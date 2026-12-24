@@ -211,6 +211,8 @@ struct PidLease {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct LanLease {
     seq: u64,
+    #[serde(default)]
+    connecting_pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,13 +250,20 @@ impl LeaseFile {
     }
 
     fn prune_dead(&mut self, is_alive: impl Fn(u32) -> bool) -> bool {
+        let mut pruned = false;
         if let Some(entry) = &self.cast {
             if !is_alive(entry.pid) {
                 self.cast = None;
-                return true;
+                pruned = true;
             }
         }
-        false
+        if let Some(lan) = &mut self.lan {
+            if lan.connecting_pid.is_some_and(|pid| !is_alive(pid)) {
+                lan.connecting_pid = None;
+                pruned = true;
+            }
+        }
+        pruned
     }
 
     fn acquire(&mut self, reason: LeaseReason, pid: Option<u32>) {
@@ -268,6 +277,7 @@ impl LeaseFile {
                 self.next_lan_seq = self.next_lan_seq.wrapping_add(1).max(1);
                 self.lan = Some(LanLease {
                     seq: self.next_lan_seq,
+                    connecting_pid: pid,
                 });
             }
         }
@@ -424,8 +434,8 @@ pub fn acquire_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
-    let preference = load(prefix);
     with_alive_leases(run_dir, is_alive, |leases, _pruned, lock_res| {
+        let preference = load(prefix);
         leases.acquire(reason, pid);
         let save_err = lock_res.and_then(|()| write_leases(run_dir, leases));
         let apply = match save_err {
@@ -460,8 +470,8 @@ pub fn release_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
-    let preference = load(prefix);
     with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        let preference = load(prefix);
         let removed = leases.release(reason);
         let save_err = if removed || pruned {
             lock_res.and_then(|()| write_leases(run_dir, leases))
@@ -481,11 +491,12 @@ pub fn release(prefix: &Path, reason: LeaseReason) -> State {
     release_at(prefix, &default_run_dir(prefix), reason, &SystemBackend)
 }
 
-/// Releases `reason` (typically `LeaseReason::Cast`) and, if a `Lan` lease is
-/// still recorded, probes `lan_is_idle()` outside the flock before applying the
-/// resulting mode. If `lan_is_idle()` returns `true` and the `Lan` lease
-/// sequence number did not change during the probe, the stale `Lan` lease is
-/// pruned atomically so power save can restore even after Launcher exited.
+/// Releases `reason` (typically `LeaseReason::Cast`) and, if a settled `Lan`
+/// lease (not actively starting under a live `connecting_pid`) is recorded,
+/// probes `lan_is_idle()` outside the flock before applying the resulting mode.
+/// If `lan_is_idle()` returns `true` and the `Lan` lease sequence number did
+/// not change during the probe, the stale `Lan` lease is pruned atomically so
+/// power save can restore even after Launcher exited.
 pub fn release_with_lan_probe_at(
     prefix: &Path,
     run_dir: &Path,
@@ -504,20 +515,22 @@ pub fn release_with_lan_probe_at_with(
     lan_is_idle: impl FnOnce() -> bool,
     backend: &dyn Backend,
 ) -> State {
-    let preference = load(prefix);
     enum Step {
         Done(State),
         Probe(u64),
     }
     let step = with_alive_leases(run_dir, &is_alive, |leases, pruned, lock_res| {
+        let preference = load(prefix);
         let removed = leases.release(reason);
         let save_err = if removed || pruned {
             lock_res.and_then(|()| write_leases(run_dir, leases))
         } else {
             lock_res
         };
-        if let Some(seq) = leases.lan.as_ref().map(|l| l.seq) {
-            return Step::Probe(seq);
+        if let Some(lan) = leases.lan.as_ref() {
+            if lan.connecting_pid.is_none() {
+                return Step::Probe(lan.seq);
+            }
         }
         let effective = leases.effective(preference);
         let apply = match save_err {
@@ -533,10 +546,15 @@ pub fn release_with_lan_probe_at_with(
     };
 
     let stale_lan = lan_is_idle();
-    let preference = load(prefix);
     with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        let preference = load(prefix);
         let mut dirty = pruned;
-        if stale_lan && leases.lan.as_ref().map(|l| l.seq) == Some(expected) {
+        if stale_lan
+            && leases
+                .lan
+                .as_ref()
+                .is_some_and(|l| l.seq == expected && l.connecting_pid.is_none())
+        {
             leases.lan = None;
             dirty = true;
         }
@@ -554,9 +572,9 @@ pub fn release_with_lan_probe_at_with(
     })
 }
 
-/// Atomically persists the user's preference FIRST, then reconciles hardware
-/// against any active `Cast`/`Lan` leases. On save failure, neither the lease
-/// state nor the wireless interface is modified.
+/// Atomically persists the user's preference and reconciles hardware against
+/// any active `Cast`/`Lan` leases under the same cross-process lock. On save
+/// failure, neither the lease state nor the wireless interface is modified.
 pub fn set_user_preference_at(
     prefix: &Path,
     run_dir: &Path,
@@ -573,8 +591,8 @@ pub fn set_user_preference_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> io::Result<State> {
-    save(prefix, enabled)?;
-    Ok(with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+    with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        save(prefix, enabled)?;
         let save_err = if pruned {
             lock_res.and_then(|()| write_leases(run_dir, leases))
         } else {
@@ -585,8 +603,8 @@ pub fn set_user_preference_at_with(
             Ok(()) => backend.apply(effective),
             Err(e) => ApplyOutcome::Failed(e.to_string()),
         };
-        build_state(enabled, leases, Some(apply))
-    }))
+        Ok(build_state(enabled, leases, Some(apply)))
+    })
 }
 
 pub fn set_user_preference(prefix: &Path, enabled: bool) -> io::Result<State> {
@@ -604,8 +622,8 @@ pub fn reconcile_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
-    let preference = load(prefix);
     with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        let preference = load(prefix);
         let save_err = if pruned {
             lock_res.and_then(|()| write_leases(run_dir, leases))
         } else {
@@ -636,8 +654,8 @@ pub fn refresh_state_at_with(
     is_alive: impl Fn(u32) -> bool,
     backend: &dyn Backend,
 ) -> State {
-    let preference = load(prefix);
     with_alive_leases(run_dir, is_alive, |leases, pruned, lock_res| {
+        let preference = load(prefix);
         if !pruned {
             return build_state(preference, leases, None);
         }
@@ -1319,6 +1337,112 @@ mod tests {
         assert_eq!(s.active_reasons, vec![LeaseReason::Lan]);
         assert!(!s.effective);
 
+        // Pending LAN connection (connecting_pid alive) is protected from idle pruning.
+        release_at(&prefix, &run_dir, LeaseReason::Lan, &backend);
+        acquire_at_with(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), |_| true, &backend);
+        acquire_at_with(&prefix, &run_dir, LeaseReason::Lan, Some(5151), |_| true, &backend);
+        let probed = Arc::new(Mutex::new(false));
+        let probed_c = probed.clone();
+        let s = release_with_lan_probe_at_with(
+            &prefix,
+            &run_dir,
+            LeaseReason::Cast,
+            |pid| pid == 5151 || pid == std::process::id(),
+            move || {
+                *probed_c.lock().unwrap() = true;
+                true
+            },
+            &backend,
+        );
+        assert!(!*probed.lock().unwrap(), "must skip idle probe while LAN is still connecting");
+        assert_eq!(s.active_reasons, vec![LeaseReason::Lan]);
+        assert!(!s.effective);
+
+        // If connecting_pid died before completing, Cast teardown clears it and may prune idle LAN.
+        acquire_at_with(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), |_| true, &backend);
+        let s = release_with_lan_probe_at_with(
+            &prefix,
+            &run_dir,
+            LeaseReason::Cast,
+            |pid| pid != 5151,
+            || true,
+            &backend,
+        );
+        assert!(s.active_reasons.is_empty());
+        assert!(s.effective);
+
+        let _ = fs::remove_dir_all(prefix.parent().unwrap());
+    }
+
+    #[test]
+    fn preference_toggle_serializes_with_lease_release() {
+        let (prefix, run_dir) = temp_dirs("pref-race");
+        save(&prefix, true).unwrap();
+        let noop = MockBackend::default();
+        acquire_at(&prefix, &run_dir, LeaseReason::Cast, Some(std::process::id()), &noop);
+
+        struct BlockingBackend {
+            calls: Mutex<Vec<bool>>,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            prefix: PathBuf,
+            saw_stale_pref: Mutex<bool>,
+        }
+        impl Backend for BlockingBackend {
+            fn apply(&self, enabled: bool) -> ApplyOutcome {
+                self.calls.lock().unwrap().push(enabled);
+                if enabled {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    // While release_at holds the lock during hardware apply(true),
+                    // set_user_preference_at(false) must wait and not overwrite the file yet.
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if !load(&self.prefix) {
+                        *self.saw_stale_pref.lock().unwrap() = true;
+                    }
+                }
+                ApplyOutcome::Applied
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(BlockingBackend {
+            calls: Mutex::new(Vec::new()),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            prefix: prefix.clone(),
+            saw_stale_pref: Mutex::new(false),
+        });
+
+        let p1 = prefix.clone();
+        let r1 = run_dir.clone();
+        let b1 = backend.clone();
+        let release_thread = std::thread::spawn(move || {
+            release_at(&p1, &r1, LeaseReason::Cast, b1.as_ref());
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("release entered backend.apply");
+        let p2 = prefix.clone();
+        let r2 = run_dir.clone();
+        let b2 = backend.clone();
+        let toggle_thread = std::thread::spawn(move || {
+            set_user_preference_at(&p2, &r2, false, b2.as_ref()).unwrap();
+        });
+
+        release_thread.join().unwrap();
+        toggle_thread.join().unwrap();
+
+        assert!(
+            !*backend.saw_stale_pref.lock().unwrap(),
+            "preference changed while release_at held the lock"
+        );
+        assert!(!load(&prefix));
+        assert_eq!(
+            backend.calls.lock().unwrap().as_slice(),
+            &[true, false],
+            "final hardware state must match the saved preference false"
+        );
         let _ = fs::remove_dir_all(prefix.parent().unwrap());
     }
 

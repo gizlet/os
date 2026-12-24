@@ -253,7 +253,7 @@ impl LanUi {
                 &prefix,
                 &run_dir,
                 LeaseReason::Lan,
-                None,
+                Some(std::process::id()),
                 backend.as_ref(),
             ));
             let api_base = sites::current(&prefix).origin();
@@ -276,7 +276,19 @@ impl LanUi {
                             auto_connect: true,
                         }
                         .save(&prefix);
-                        if !st.is_active() {
+                        if st.is_active() {
+                            // Promote to a PID-less active LAN lease (surviving Launcher <-> game handoffs)
+                            // only if no newer disconnect/sign-out superseded this attempt.
+                            if wifi_ps_gen.load(Ordering::Acquire) == my_ps_gen {
+                                wifi_ps = Some(wifi_power_save::acquire_at(
+                                    &prefix,
+                                    &run_dir,
+                                    LeaseReason::Lan,
+                                    None,
+                                    backend.as_ref(),
+                                ));
+                            }
+                        } else {
                             wifi_ps = Some(wifi_power_save::release_at(
                                 &prefix,
                                 &run_dir,
