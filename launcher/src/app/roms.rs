@@ -453,10 +453,19 @@ impl RomsState {
 }
 
 pub(super) fn canonical_platform_order(plat: &str) -> usize {
-    PLATFORMS
+    let canonical = crate::app::PlatformFilter::from_platform(Some(plat))
+        .and_then(crate::app::PlatformFilter::api_slug)
+        .unwrap_or(plat);
+    if let Some(i) = PLATFORMS.iter().position(|p| p.key.eq_ignore_ascii_case(canonical)) {
+        return i;
+    }
+    if let Some(i) = crate::assets::ROM_PLATFORMS
         .iter()
-        .position(|p| p.key.eq_ignore_ascii_case(plat))
-        .unwrap_or(100)
+        .position(|p| p.key.eq_ignore_ascii_case(canonical))
+    {
+        return PLATFORMS.len() + i;
+    }
+    100
 }
 
 impl App {
@@ -2633,5 +2642,18 @@ mod tests {
         assert!(app.roms.played_times.contains_key(app_id));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_platform_order_ranks_all_23_new_platforms_before_other() {
+        let mut prev = canonical_platform_order("atomiswave");
+        for spec in &crate::assets::ROM_PLATFORMS {
+            let ord = canonical_platform_order(spec.key);
+            assert!(ord > prev, "{} order {ord} should follow previous {prev}", spec.key);
+            assert!(ord < canonical_platform_order("other"), "{} should precede 'other'", spec.key);
+            prev = ord;
+        }
+        assert_eq!(canonical_platform_order("megadrive"), canonical_platform_order("md"));
+        assert_eq!(canonical_platform_order("PS1"), canonical_platform_order("psx"));
     }
 }

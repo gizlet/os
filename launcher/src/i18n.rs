@@ -63,6 +63,29 @@ strings! {
     PlatformDc => "DC", "DC";
     PlatformNaomi => "NAOMI", "NAOMI";
     PlatformAtomiswave => "Atomiswave", "Atomiswave";
+    PlatformFbneo => "FBNeo", "FBNeo";
+    PlatformNeogeo => "Neo Geo", "Neo Geo";
+    PlatformMame => "MAME", "MAME";
+    PlatformMd => "MD", "MD";
+    PlatformSms => "SMS", "SMS";
+    PlatformGg => "GG", "GG";
+    PlatformSega32x => "32X", "32X";
+    PlatformSegacd => "Sega CD", "Sega CD";
+    PlatformSaturn => "Saturn", "Saturn";
+    PlatformPsx => "PSX", "PSX";
+    PlatformN64 => "N64", "N64";
+    PlatformNds => "NDS", "NDS";
+    PlatformAtari2600 => "Atari 2600", "Atari 2600";
+    PlatformLynx => "Lynx", "Lynx";
+    PlatformNgp => "NGP", "NGP";
+    PlatformMsx => "MSX", "MSX";
+    PlatformVb => "Virtual Boy", "Virtual Boy";
+    PlatformGw => "G&W", "G&W";
+    PlatformPico8 => "PICO-8", "PICO-8";
+    PlatformDos => "DOS", "DOS";
+    PlatformJ2me => "J2ME", "J2ME";
+    PlatformOpenbor => "OpenBOR", "OpenBOR";
+    PlatformEasyrpg => "EasyRPG", "EasyRPG";
     Tags => "标签", "Tags";
     FilterByTag => "按标签筛选", "Filter by Tag";
     ClearFilter => "清除", "Clear";
@@ -1770,5 +1793,40 @@ mod tests {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(300 << 20), "300 MB");
+    }
+
+    #[test]
+    fn platform_labels_are_populated_in_all_languages() {
+        let keys = [
+            T::PlatformFbneo,
+            T::PlatformNeogeo,
+            T::PlatformMame,
+            T::PlatformMd,
+            T::PlatformSms,
+            T::PlatformGg,
+            T::PlatformSega32x,
+            T::PlatformSegacd,
+            T::PlatformSaturn,
+            T::PlatformPsx,
+            T::PlatformN64,
+            T::PlatformNds,
+            T::PlatformAtari2600,
+            T::PlatformLynx,
+            T::PlatformNgp,
+            T::PlatformMsx,
+            T::PlatformVb,
+            T::PlatformGw,
+            T::PlatformPico8,
+            T::PlatformDos,
+            T::PlatformJ2me,
+            T::PlatformOpenbor,
+            T::PlatformEasyrpg,
+        ];
+        assert_eq!(keys.len(), 23);
+        for key in keys {
+            for &lang in Language::CONCRETE {
+                assert!(!key.get(lang).trim().is_empty(), "empty label for {key:?} in {lang:?}");
+            }
+        }
     }
 }
