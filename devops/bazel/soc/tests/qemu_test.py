@@ -2834,7 +2834,7 @@ def ota_scenarios(image, kernel_name, flash, flash_card, pack_release, ota_fixtu
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
     kernel = work / "kernel"
     subprocess.run(["mcopy", "-i", f"{image}@@{parts['boot'][1]}", "::" + kernel_name, kernel], check=True)
-    subprocess.run(["bash", flash_card, flash, image, private, str(2 << 30)], check=True)
+    subprocess.run(["bash", flash_card, flash, image, private, str(3 << 30)], check=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
         manifest = {

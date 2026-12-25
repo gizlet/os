@@ -1,13 +1,13 @@
 """G31 experimental Rust userspace graphics drivers for Mali-G31 (ARM64)."""
 
-_VERSION = "v0.1.0-rc.1"
+_VERSION = "v0.1.0-rc.2"
 _BASE = "https://github.com/gizlet/g31/releases/download/%s" % _VERSION
 
 def _g31_impl(ctx):
     ctx.download(
         url = "%s/g31-runtime-aarch64.tar" % _BASE,
         output = "g31-runtime-aarch64.tar",
-        sha256 = "b242ed5321ec36e8b7aa60458d3e0fd156cc97117ec68cc78379ddf73095fbd5",
+        sha256 = "6e6a0eaa8bda6a5c752a833e0526d683f5d1ccd684f3228d87958e45951e435f",
     )
     ctx.download(
         url = "%s/g31-weston-aarch64.tar" % _BASE,
