@@ -98,7 +98,7 @@ A handheld can have several local profiles, one for each person who plays on it.
 | `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
 | `/data/device/settings/audio-volumes.json` | Persisted onboard and per-USB (`vid:pid`) output volumes and mute states, restored at boot and on USB attach |
 | `/data/device/settings/audio-tuning.json` | Persisted onboard speaker tuning (boost ceiling, RK817 headroom, Allwinner `Line Out` level); removed when restored to defaults |
-| `/data/device/settings/gpu-driver.ini` | Persisted Mali-G31 graphics driver selection (`driver = mesa` or `driver = g31`), latched per boot by `gizlet-run` into `/run/gizlet/gpu-driver` |
+| `/data/device/settings/gpu-driver.ini` | Persisted Mali-G31 graphics driver selection (`driver = mesa` or `driver = g31`), latched per boot by `gizlet-run` into `/run/gizlet/gpu-driver`. On the first boot frame under G31, the session supervises Launcher until `/run/gizlet/gpu-driver-healthy` is recorded after a visible, Panfrost-fault-free frame; on crash, hang, black frame, Panfrost fault, or holding SELECT at boot, the session reverts `/run/gizlet/gpu-driver` and `gpu-driver.ini` to `mesa` and retries immediately |
 | `/data/profiles/<id>/profile.ini` | The profile's name and when it was created |
 | `/data/profiles/<id>/launcher/` | `settings.ini` and `recent.ini`, the Launcher's settings and the shelf's order |
 | `/data/profiles/<id>/apps/<app-id>/` | The app's own files (`GIZLET_SAVE_DIR`) |

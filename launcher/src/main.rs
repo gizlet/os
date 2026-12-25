@@ -391,6 +391,17 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // animating on /dev/fb0; we signal finish only once GPU textures are ready.
     let mut boot_fade = boot_splash.is_some();
     let mut boot_fade_started = None;
+    let mut g31_confirmed = !KMS
+        || gizlet_launcher::gpu_driver::detect_active() != gizlet_launcher::gpu_driver::GpuDriver::G31
+        || gizlet_launcher::gpu_driver::is_regular_file(std::path::Path::new(
+            gizlet_launcher::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
+        ));
+    let g31_kmsg_seq = if !g31_confirmed {
+        gizlet_launcher::gpu_driver::kmsg_latest_seq()
+    } else {
+        None
+    };
+    let mut ota_confirmed = false;
     unsafe {
         // On the card raylib's DISPLAY/DRM/EGL/ERROR logs go to the boot logs
         // (routine FONT/TEXTURE chatter is filtered by GIZLET_QUIET_LOGS=1); on
@@ -872,6 +883,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             && !bgm_fading
             && shot.is_none()
             && !ui_busy
+            && g31_confirmed
             && !compatibility.active()
             && !unsafe { ffi::IsWindowResized() };
         if let Some((at, revision, drawn_caret)) = drawn {
@@ -918,6 +930,34 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if let Some(t) = timer.as_mut() {
             t.mark_draw();
         }
+        let g31_probe_visible = if KMS && !g31_confirmed && !boot_fade {
+            unsafe {
+                ffi::rlDrawRenderBatchActive();
+                let mut image = ffi::LoadImageFromScreen();
+                let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
+                if ffi::IsImageValid(image) && image.format != rgba {
+                    ffi::ImageFormat(&mut image, rgba);
+                }
+                let ok = if ffi::IsImageValid(image)
+                    && image.format == rgba
+                    && image.width > 0
+                    && image.height > 0
+                    && !image.data.is_null()
+                {
+                    let len = (image.width as usize)
+                        .saturating_mul(image.height as usize)
+                        .saturating_mul(4);
+                    let bytes = std::slice::from_raw_parts(image.data as *const u8, len);
+                    gizlet_launcher::gpu_driver::frame_has_visible_pixels(bytes)
+                } else {
+                    false
+                };
+                ffi::UnloadImage(image);
+                Some(ok)
+            }
+        } else {
+            None
+        };
         unsafe { ffi::EndDrawing() };
         let presented_at = std::time::Instant::now();
         let present_dt_us = last_present
@@ -944,7 +984,24 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             }
             compatibility.after_frame(&mut app);
         }
-        if KMS && first_draw {
+        if let Some(visible) = g31_probe_visible {
+            let faulted = gizlet_launcher::gpu_driver::has_panfrost_fault_after_seq(g31_kmsg_seq);
+            if !visible || faulted {
+                eprintln!(
+                    "Gizlet launcher: G31 initial frame health check failed (visible={visible}, panfrost_fault={faulted}); exiting for Mesa fallback"
+                );
+                app.flush_writes();
+                std::process::exit(1);
+            }
+            if let Err(err) = gizlet_launcher::gpu_driver::mark_healthy(std::path::Path::new(
+                gizlet_launcher::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
+            )) {
+                eprintln!("Gizlet launcher: failed to mark G31 healthy: {err}");
+            }
+            g31_confirmed = true;
+        }
+        if KMS && !ota_confirmed && g31_confirmed {
+            ota_confirmed = true;
             if std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok() {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let confirm = move || {
