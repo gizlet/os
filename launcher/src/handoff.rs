@@ -670,9 +670,51 @@ enum G31LaunchOutcome {
     Failed(String),
 }
 
-/// Runs `cmd` in its own process group and waits for `healthy_path` to appear
-/// within `timeout`. If `cmd` crashes or hangs before confirming health (and
-/// did not request a clean handoff), returns `G31LaunchOutcome::Failed`.
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn controlling_tty_fd() -> Option<libc::c_int> {
+    [0, 1, 2].into_iter().find(|&fd| unsafe { libc::isatty(fd) == 1 })
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn set_terminal_pgrp(tty_fd: libc::c_int, pgrp: libc::pid_t) {
+    unsafe {
+        let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::tcsetpgrp(tty_fd, pgrp);
+        libc::signal(libc::SIGTTOU, old);
+    }
+}
+
+/// Restores this process's group as the controlling terminal's foreground group
+/// on every return path (healthy exit, handoff, failure, timeout, or spawn error).
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+struct TerminalGuard {
+    tty_fd: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+impl TerminalGuard {
+    fn capture() -> Self {
+        Self { tty_fd: controlling_tty_fd() }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.tty_fd {
+            set_terminal_pgrp(fd, unsafe { libc::getpgrp() });
+        }
+    }
+}
+
+/// Runs `cmd` in its own foreground process group (transferring terminal
+/// ownership before exec and restoring it on exit) and waits for `healthy_path`
+/// to appear within `timeout`. If `cmd` crashes or hangs before confirming
+/// health (and did not request a clean handoff), returns `G31LaunchOutcome::Failed`.
 #[cfg(unix)]
 #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 fn supervise_g31_command(
@@ -683,7 +725,24 @@ fn supervise_g31_command(
 ) -> G31LaunchOutcome {
     use std::os::unix::process::CommandExt;
 
-    cmd.process_group(0);
+    let terminal = TerminalGuard::capture();
+    let tty_fd = terminal.tty_fd;
+    // Match `supervise::spawn`: put the child in its own process group and make
+    // it the terminal's foreground group before exec so raylib's DRM terminal
+    // setup (tcsetattr) never stops Launcher with SIGTTOU under boot-session's PTY.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if let Some(fd) = tty_fd {
+                let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                libc::tcsetpgrp(fd, libc::getpid());
+                libc::signal(libc::SIGTTOU, old);
+            }
+            Ok(())
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -1356,5 +1415,113 @@ mod tests {
             G31LaunchOutcome::Healthy(0)
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g31_supervision_transfers_and_restores_pty_ownership() {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        if std::env::var_os("GIZLET_PTY_SUPERVISE_INNER").is_some() {
+            assert_eq!(unsafe { libc::isatty(0) }, 1, "inner test must run on a controlling PTY");
+            let self_pgrp = unsafe { libc::getpgrp() };
+            assert_eq!(unsafe { libc::tcgetpgrp(0) }, self_pgrp);
+
+            let p = paths("g31-pty-inner");
+            let root = p.state.parent().unwrap().to_path_buf();
+            let healthy = root.join("gpu-driver-healthy");
+
+            // Modifying terminal attributes (stty -echo, analogous to raylib's
+            // DRM tcsetattr) stops a background process group with SIGTTOU if
+            // foreground terminal ownership was not transferred.
+            let mut ok = std::process::Command::new("/bin/sh");
+            ok.args([
+                "-c",
+                &format!("stty -echo && stty echo && touch '{}' && exit 0", healthy.display()),
+            ]);
+            assert_eq!(
+                supervise_g31_command(&mut ok, &healthy, &p, Duration::from_secs(3)),
+                G31LaunchOutcome::Healthy(0)
+            );
+            assert_eq!(
+                unsafe { libc::tcgetpgrp(0) },
+                self_pgrp,
+                "terminal ownership must be restored after healthy exit"
+            );
+
+            // A hung child that also took the PTY must be terminated on timeout
+            // and terminal ownership restored to the session group.
+            let _ = fs::remove_file(&healthy);
+            let mut hang = std::process::Command::new("/bin/sh");
+            hang.args(["-c", "stty -echo && sleep 30"]);
+            assert_eq!(
+                supervise_g31_command(&mut hang, &healthy, &p, Duration::from_millis(300)),
+                G31LaunchOutcome::Failed("startup_timeout".into())
+            );
+            assert_eq!(
+                unsafe { libc::tcgetpgrp(0) },
+                self_pgrp,
+                "terminal ownership must be restored after startup timeout"
+            );
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master_fd >= 0, "posix_openpt failed");
+        assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+        assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+        let slave_name = unsafe {
+            let ptr = libc::ptsname(master_fd);
+            assert!(!ptr.is_null(), "ptsname failed");
+            CStr::from_ptr(ptr).to_owned()
+        };
+        let slave_fd = unsafe { libc::open(slave_name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(slave_fd >= 0, "opening PTY slave failed");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child_cmd = std::process::Command::new(exe);
+        child_cmd
+            .args([
+                "--exact",
+                "handoff::tests::g31_supervision_transfers_and_restores_pty_ownership",
+                "--nocapture",
+            ])
+            .env("GIZLET_PTY_SUPERVISE_INNER", "1");
+        unsafe {
+            child_cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for target in [0, 1, 2] {
+                    if libc::dup2(slave_fd, target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if slave_fd > 2 {
+                    libc::close(slave_fd);
+                }
+                libc::close(master_fd);
+                Ok(())
+            });
+        }
+        let mut child = child_cmd.spawn().expect("spawn PTY test helper");
+        unsafe {
+            libc::close(slave_fd);
+        }
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut master, &mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let status = child.wait().expect("wait PTY test helper");
+        let output = reader.join().unwrap_or_default();
+        assert!(status.success(), "PTY supervision test failed ({status}):\n{output}");
     }
 }
