@@ -479,6 +479,15 @@ impl PhysicalDeviceState {
         self.fn_switch = Some(on);
     }
 
+    /// Seeds initially held physical button codes queried via `EVIOCGKEY` when
+    /// opening a device (e.g. SELECT held from power-on for boot recovery),
+    /// without firing edge `ExtEvent` actions.
+    pub fn seed_keys(&mut self, pressed_codes: &[u16]) {
+        for &code in pressed_codes {
+            let _ = self.apply_event(EV_KEY, code, 1);
+        }
+    }
+
     pub fn fn_switch_state(&self) -> Option<bool> {
         self.fn_switch
     }
@@ -832,5 +841,40 @@ mod tests {
         let slots = router.compute_slots(&cfg);
         assert_eq!(slots.len(), 1);
         assert!(!slots.contains_key(&1));
+    }
+
+    #[test]
+    fn seed_keys_preserves_held_select_without_spurious_ext_events() {
+        let mut dev = PhysicalDeviceState::new(
+            PhysicalDeviceInfo {
+                id: "builtin".into(),
+                name: "r36s_Gamepad".into(),
+                transport: Transport::Builtin,
+                bustype: BUS_HOST,
+                vendor: 0,
+                product: 0,
+                version: 0,
+                has_sticks: true,
+                has_right_stick: true,
+                has_dpad: true,
+                has_rumble: false,
+                has_f1: true,
+                has_f2: false,
+                has_fn_switch: false,
+                connected: true,
+            },
+            BTreeMap::new(),
+        );
+        // Holding SELECT (and F1) before open seeds pressed state immediately without emitting F1 edge action.
+        dev.seed_keys(&[BTN_SELECT, BTN_TRIGGER_HAPPY1]);
+        let mut router = SlotRouter::default();
+        router.upsert_device(dev);
+        let cfg = InputdConfig::default();
+        let slots = router.compute_slots(&cfg);
+        assert!(slots[&0].select, "held SELECT must be immediately active for boot escape");
+
+        // Releasing SELECT clears it cleanly.
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_SELECT, 0);
+        assert!(!router.compute_slots(&cfg)[&0].select);
     }
 }

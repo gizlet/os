@@ -23,12 +23,14 @@ use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+const EV_SYN: u16 = 0x00;
+const SYN_REPORT: u16 = 0x00;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: usize = 0x50;
 const EV_CNT: usize = 0x20;
@@ -112,12 +114,19 @@ fn input_group_gid() -> Option<libc::gid_t> {
 }
 
 fn set_node_owner_mode(path: &Path, uid: libc::uid_t, gid: libc::gid_t, mode: u32) {
-    if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
-        unsafe {
-            libc::chown(c.as_ptr(), uid, gid);
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.uid() != uid || meta.gid() != gid {
+        if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
+            unsafe {
+                libc::chown(c.as_ptr(), uid, gid);
+            }
         }
     }
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if (meta.mode() & 0o7777) != mode {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
 }
 
 /// Finds the sibling `/dev/input/js*` device sharing the same sysfs input parent as `eventN`.
@@ -262,6 +271,7 @@ impl OpenPhysicalNode {
 }
 
 struct IpcClient {
+    id: u64,
     stream: UnixStream,
     buf: Vec<u8>,
     subscribe_raw: bool,
@@ -305,6 +315,7 @@ struct ProbedNode {
     info: PhysicalDeviceInfo,
     abs: BTreeMap<u16, AbsAxis>,
     kind: NodeKind,
+    initial_keys: Vec<u16>,
     initial_fn_switch: Option<bool>,
 }
 
@@ -401,6 +412,18 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
         }
     }
 
+    let mut initial_keys = Vec::new();
+    if bit(&ev_bits, EV_KEY as usize) {
+        let mut key_state = [0u8; KEY_CNT / 8];
+        if unsafe { libc::ioctl(fd, eviocg(0x18, key_state.len()) as _, key_state.as_mut_ptr()) } >= 0 {
+            for code in 0..KEY_CNT {
+                if bit(&key_state, code) {
+                    initial_keys.push(code as u16);
+                }
+            }
+        }
+    }
+
     let initial_fn_switch = if has_fn_switch {
         let mut sw_state = [0u8; SW_CNT / 8];
         if unsafe { libc::ioctl(fd, eviocg(0x1b, sw_state.len()) as _, sw_state.as_mut_ptr()) } >= 0 {
@@ -436,7 +459,7 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
         connected: true,
     };
 
-    Some(ProbedNode { file, info, abs, kind, initial_fn_switch })
+    Some(ProbedNode { file, info, abs, kind, initial_keys, initial_fn_switch })
 }
 
 struct Daemon {
@@ -447,6 +470,7 @@ struct Daemon {
     router: SlotRouter,
     vpads: BTreeMap<u8, VirtualGamepad>,
     clients: Vec<IpcClient>,
+    next_client_id: u64,
 }
 
 impl Daemon {
@@ -460,6 +484,19 @@ impl Daemon {
             router: SlotRouter::default(),
             vpads: BTreeMap::new(),
             clients: Vec::new(),
+            next_client_id: 1,
+        }
+    }
+
+    fn ensure_managed_permissions(&self) {
+        ensure_vpad_permissions(self.input_gid);
+        for node in self.nodes.values() {
+            if node.kind == NodeKind::Gamepad {
+                set_node_owner_mode(&node.path, 0, 0, 0o600);
+                if let Some(ref js) = node.js_path {
+                    set_node_owner_mode(js, 0, 0, 0o600);
+                }
+            }
         }
     }
 
@@ -560,11 +597,13 @@ impl Daemon {
                     for (code, ax) in probed.abs {
                         dev.abs.entry(code).or_insert(ax);
                     }
+                    dev.seed_keys(&probed.initial_keys);
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
                     }
                 } else if probed.kind == NodeKind::Gamepad {
                     let mut dev = PhysicalDeviceState::new(probed.info.clone(), probed.abs);
+                    dev.seed_keys(&probed.initial_keys);
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
                     }
@@ -642,19 +681,23 @@ impl Daemon {
     }
 
     fn handle_physical_readable(&mut self, path: &Path) {
-        let Some(node) = self.nodes.get_mut(path) else {
+        let Some((fd, group_id)) = self
+            .nodes
+            .get(path)
+            .map(|n| (n.file.as_raw_fd(), n.group_id.clone()))
+        else {
             return;
         };
-        let group_id = node.group_id.clone();
         let mut buf: [libc::input_event; 64] = unsafe { std::mem::zeroed() };
         let mut disconnected = false;
+        let mut dirty = false;
         let mut ext_events: Vec<ExtEvent> = Vec::new();
         let mut raw_events: Vec<(&'static str, bool)> = Vec::new();
 
         loop {
             let n = unsafe {
                 libc::read(
-                    node.file.as_raw_fd(),
+                    fd,
                     buf.as_mut_ptr().cast(),
                     std::mem::size_of_val(&buf),
                 )
@@ -671,9 +714,17 @@ impl Daemon {
                 break;
             }
             let count = n as usize / std::mem::size_of::<libc::input_event>();
-            if let Some(dev) = self.router.device_mut(&group_id) {
-                for ev in &buf[..count] {
+            for ev in &buf[..count] {
+                if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
+                    if dirty {
+                        self.reconcile_vpads();
+                        dirty = false;
+                    }
+                    continue;
+                }
+                if let Some(dev) = self.router.device_mut(&group_id) {
                     let (ext, raw_name) = dev.apply_event(ev.type_, ev.code, ev.value);
+                    dirty = true;
                     if let Some(e) = ext {
                         ext_events.push(e);
                     }
@@ -694,7 +745,9 @@ impl Daemon {
             return;
         }
 
-        self.reconcile_vpads();
+        if dirty {
+            self.reconcile_vpads();
+        }
 
         for (code, pressed) in raw_events {
             self.broadcast_raw(&group_id, code, pressed);
@@ -766,12 +819,12 @@ impl Daemon {
         }
     }
 
-    fn handle_ipc_command(&mut self, client_idx: usize, cmd: InputdCommand) {
+    fn handle_ipc_command(&mut self, client_id: u64, cmd: InputdCommand) {
         let path = InputdConfig::config_path(&self.device_dir);
         match cmd {
             InputdCommand::GetState => {
                 let ev = InputdEvent::State(self.snapshot());
-                if let Some(c) = self.clients.get_mut(client_idx) {
+                if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
                     let _ = c.send_event(&ev);
                 }
             }
@@ -814,7 +867,7 @@ impl Daemon {
                 self.broadcast_state();
             }
             InputdCommand::SubscribeRaw { active } => {
-                if let Some(c) = self.clients.get_mut(client_idx) {
+                if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
                     c.subscribe_raw = active;
                 }
             }
@@ -929,7 +982,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
         Inotify,
         Physical(PathBuf),
         Vpad(u8),
-        Client(usize),
+        Client(u64),
     }
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
@@ -957,9 +1010,9 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             tags.push(FdTag::Vpad(slot));
         }
 
-        for (idx, client) in daemon.clients.iter().enumerate() {
+        for client in &daemon.clients {
             pfds.push(libc::pollfd { fd: client.stream.as_raw_fd(), events: libc::POLLIN, revents: 0 });
-            tags.push(FdTag::Client(idx));
+            tags.push(FdTag::Client(client.id));
         }
 
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
@@ -975,7 +1028,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
         }
 
         let mut need_rescan = false;
-        let mut dead_clients: Vec<usize> = Vec::new();
+        let mut dead_clients: HashSet<u64> = HashSet::new();
 
         for (pfd, tag) in pfds.iter().zip(tags.into_iter()) {
             if pfd.revents == 0 {
@@ -990,11 +1043,17 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                             }
                             let _ = stream.set_nonblocking(true);
                             if daemon.clients.len() < MAX_IPC_CLIENTS {
-                                let mut c = IpcClient { stream, buf: Vec::new(), subscribe_raw: false };
-                                let snap = InputdEvent::State(daemon.snapshot());
-                                if c.send_event(&snap) {
-                                    daemon.clients.push(c);
-                                }
+                                let id = daemon.next_client_id;
+                                daemon.next_client_id = daemon.next_client_id.wrapping_add(1).max(1);
+                                // Do not send an unsolicited snapshot before reading: one-shot
+                                // callers (`send_command_oneshot`) write a command and close
+                                // immediately, while persistent clients request `GetState`.
+                                daemon.clients.push(IpcClient {
+                                    id,
+                                    stream,
+                                    buf: Vec::new(),
+                                    subscribe_raw: false,
+                                });
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1014,10 +1073,10 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                 FdTag::Vpad(slot) => {
                     daemon.handle_vpad_ff(slot);
                 }
-                FdTag::Client(idx) => {
+                FdTag::Client(client_id) => {
                     let mut cmds = Vec::new();
                     let mut closed = false;
-                    if let Some(c) = daemon.clients.get_mut(idx) {
+                    if let Some(c) = daemon.clients.iter_mut().find(|c| c.id == client_id) {
                         let mut tmp = [0u8; 1024];
                         loop {
                             match c.stream.read(&mut tmp) {
@@ -1049,27 +1108,21 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                         }
                     }
                     for cmd in cmds {
-                        daemon.handle_ipc_command(idx, cmd);
+                        daemon.handle_ipc_command(client_id, cmd);
                     }
                     if closed {
-                        dead_clients.push(idx);
+                        dead_clients.insert(client_id);
                     }
                 }
             }
         }
 
         if !dead_clients.is_empty() {
-            dead_clients.sort_unstable();
-            dead_clients.dedup();
-            for idx in dead_clients.into_iter().rev() {
-                if idx < daemon.clients.len() {
-                    daemon.clients.remove(idx);
-                }
-            }
+            daemon.clients.retain(|c| !dead_clients.contains(&c.id));
         }
         if need_rescan {
             daemon.scan_input_dir();
-            ensure_vpad_permissions(daemon.input_gid);
+            daemon.ensure_managed_permissions();
         }
     }
 
