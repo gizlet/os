@@ -477,8 +477,7 @@ impl MountedVolumes {
     }
 
     /// Pure selection logic over an explicit volume list (exposed for tests and caller filtering).
-    /// Internal TF1 user volume (`/media/tf1` / `GIZLETDATA`) is never prompted as a "new external
-    /// card inserted"; it remains listed in Settings -> Asset Scan / Storage for manual re-indexing.
+    /// Internal TF1 user volume (`/media/tf1` / `GIZLETDATA`) is never treated as an external card.
     pub fn unindexed_promptable_volume_in(
         volumes: impl IntoIterator<Item = VolumeInfo>,
         index: &AssetIndex,
@@ -3564,6 +3563,29 @@ pub fn probe_store_package_readiness(
     let bindings = load_bindings(prefix);
     let saved = bindings.apps.get(app_id);
     let mut index = load_index(prefix);
+    // Include currently mounted volumes indexed only via L1 (`asset-file-index/*.json.gz`,
+    // e.g. scanned in My ROMs without writing legacy `asset-index.json`) in this private
+    // read-only snapshot so Store pre-download readiness checks reuse the same L1 index.
+    for vol in mounted
+        .scannable_volumes(prefix)
+        .into_iter()
+        .chain(mounted.volumes.iter().cloned())
+    {
+        if !is_forbidden_path(&vol.mount_root, true)
+            && is_existing_dir(&vol.mount_root)
+            && !index.volumes.contains_key(&vol.key)
+            && file_index::file_index_path(prefix, &vol.key).is_file()
+        {
+            index.volumes.insert(
+                vol.key.clone(),
+                VolumeIndex {
+                    label: vol.label,
+                    root: vol.mount_root.to_string_lossy().into_owned(),
+                    ..VolumeIndex::default()
+                },
+            );
+        }
+    }
     let slots = required_local
         .iter()
         .filter(|a| !saved.and_then(|m| m.get(&a.name)).is_some_and(|b| b.mode.is_protected()))
@@ -6375,6 +6397,95 @@ mod rules_v2_tests {
             load_bindings(tmp.path()).apps["io.gizlet.s.stale"]["rom"].volume.as_deref(),
             Some("uuid:OFFLINE-USB"),
             "offline Auto binding must be preserved"
+        );
+    }
+
+    #[test]
+    fn probe_store_package_readiness_reads_l1_file_index_without_asset_index_json() {
+        let tmp = TempPrefix::new("store-readiness-l1-only");
+        let tf2 = tmp.path().join("tf2");
+        fs::create_dir_all(tf2.join("nes")).unwrap();
+        fs::write(tf2.join("nes/SuperDemo.nes"), b"NES\x1aDEMO_ROM_BYTES").unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:MY-ROMS-L1-ONLY".into(),
+            label: "ROMS_64G".into(),
+            mount_root: fs::canonicalize(&tf2).unwrap(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+
+        let matching_assets: Vec<crate::store::AssetSpec> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "rom",
+                "title": "ROM",
+                "kind": "file",
+                "mount": "game.nes",
+                "download": false,
+                "required": true,
+                "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "DEMO_ROM_BYTES" }] }]
+            }
+        ]))
+        .unwrap();
+        let missing_assets: Vec<crate::store::AssetSpec> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "rom",
+                "title": "ROM",
+                "kind": "file",
+                "mount": "game.nes",
+                "download": false,
+                "required": true,
+                "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "NOT_PRESENT_ANYWHERE" }] }]
+            }
+        ]))
+        .unwrap();
+
+        // Before L1 indexing, Store readiness reports Unindexed.
+        assert_eq!(
+            probe_store_package_readiness(
+                tmp.path(),
+                "io.gizlet.s.demo",
+                "SuperDemo",
+                &BTreeMap::new(),
+                &matching_assets,
+                &mounted,
+                "en",
+                &cancel,
+            ),
+            Some(StoreAssetReadiness::Unindexed { slot_title: "ROM".into() })
+        );
+
+        // Index L1 only (same path as My ROMs) — `asset-index.json` stays absent.
+        refresh_volume_file_index(tmp.path(), &[vol], &mounted, None, ScanMode::Fast, &cancel, &mut |_| {}).unwrap();
+        assert!(load_index(tmp.path()).volumes.is_empty(), "L1 refresh must not populate asset-index.json");
+
+        assert_eq!(
+            probe_store_package_readiness(
+                tmp.path(),
+                "io.gizlet.s.demo",
+                "SuperDemo",
+                &BTreeMap::new(),
+                &matching_assets,
+                &mounted,
+                "en",
+                &cancel,
+            ),
+            Some(StoreAssetReadiness::Ready { volume_label: "ROMS_64G".into() }),
+            "Store readiness must find ROMs from L1 file index alone"
+        );
+        assert_eq!(
+            probe_store_package_readiness(
+                tmp.path(),
+                "io.gizlet.s.other",
+                "OtherGame",
+                &BTreeMap::new(),
+                &missing_assets,
+                &mounted,
+                "en",
+                &cancel,
+            ),
+            Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false }),
+            "L1-indexed card without the ROM must report Missing rather than Unindexed"
         );
     }
 }

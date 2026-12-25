@@ -75,13 +75,8 @@ impl App {
 
     pub(super) fn update_storage_mounts(&mut self, mounted: MountedVolumes) {
         self.update_tf2_mounts(&mounted);
-        // A page-entry snapshot taken before the event must not bring back a removed disk.
-        self.asset_enter_work = None;
         if self.dialog.as_ref().is_some_and(|dialog| {
             dialog.buttons.iter().any(|(_, action)| match action {
-                DialogAction::AssetScanRoot { root, .. } => {
-                    self.mounted_volumes.usb_mount(root) != mounted.usb_mount(root)
-                }
                 DialogAction::UsbEject(drive) => mounted.usb_mount(&drive.root()) != Some(drive),
                 _ => false,
             })
@@ -89,10 +84,7 @@ impl App {
             self.dialog = None;
         }
         self.mounted_volumes = mounted;
-        self.asset_prompt_dismissed
-            .retain(|k| self.mounted_volumes.is_volume_mounted(k));
         self.refresh_asset_state();
-        self.asset_new_card_prompt_pending = true;
         self.apps_revision += 1;
         self.revision += 1;
     }
@@ -115,13 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn usb_prompts_per_partition_and_ejects_once_without_stale_actions() {
+    fn usb_attaches_silently_and_ejects_once_without_stale_actions() {
         let prefix = super::super::tests::test_prefix("usb-storage");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
         app.welcome = None;
         app.pages = vec![Page::Home];
-        // A USB hub event must not invalidate the independent TF2 eject result.
+        // A USB hub event must not invalidate the independent TF2 eject result,
+        // and inserting USB volumes must never pop up a card-scan dialog.
         app.snapshot.as_mut().unwrap().tf2 = Some(crate::system::tf2::fixture(false));
         app.toast(app.t(T::Tf2Safe));
         app.update_storage_mounts(usb(20));
@@ -135,20 +128,11 @@ mod tests {
             .target
             .safe_to_remove());
         assert!(app.toasts.iter().any(|t| t.text == app.t(T::Tf2Safe)));
-        app.maybe_prompt_new_card();
-        let first = app.dialog.take().unwrap();
-        assert!(first.title.contains("USB") && first.title.contains("ROMS"));
+        assert!(app.dialog.is_none(), "attaching USB storage must not prompt to scan");
         assert!(app.asset_scan_action.is_none());
-        assert!(app.asset_new_card_prompt_pending);
-        app.maybe_prompt_new_card();
-        assert!(app.dialog.as_ref().unwrap().title.contains("MUSIC"));
-        assert!(!app.asset_new_card_prompt_pending);
         app.update_storage_mounts(usb(21));
-        assert!(
-            app.dialog.is_none(),
-            "old scan confirmation dismissed on swap"
-        );
-        for category in [Category::Storage, Category::AssetsScan, Category::Usb] {
+        assert!(app.dialog.is_none(), "swapping USB storage must not prompt to scan");
+        for category in [Category::Storage, Category::Usb] {
             let items = app.settings_items(category);
             let eject: Vec<_> = items
                 .iter()
@@ -181,7 +165,6 @@ mod tests {
         );
         app.kids = true;
         app.update_storage_mounts(usb(22));
-        app.maybe_prompt_new_card();
         assert!(app.dialog.is_none());
         let mut items = Vec::new();
         app.usb_storage_items(&mut items);

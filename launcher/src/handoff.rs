@@ -271,9 +271,9 @@ fn remove(path: &Path) -> std::io::Result<()> {
 }
 
 /// The categories of the built-in Settings, by the keys `settings/<cat>` takes.
-pub const SETTINGS_CATEGORIES: [&str; 23] = [
+pub const SETTINGS_CATEGORIES: [&str; 22] = [
     "account", "profiles", "wifi", "bluetooth", "network", "ssh", "nets", "display", "sound", "battery", "performance",
-    "controls", "usb", "printers", "storage", "downloads", "runtimes", "store", "assets", "services", "language", "time", "system",
+    "controls", "usb", "printers", "storage", "downloads", "runtimes", "store", "services", "language", "time", "system",
 ];
 
 /// A page of the built-in Launcher that `system.open` hands the screen to.
@@ -853,19 +853,19 @@ mod tests {
         for ok in [
             "home", "services", "service_detail/io.gizlet.tailscale", "app_detail/io.gizlet.overeaten", "now_playing", "profiles", "power",
             "store", "store/search", "store/updates", "store/detail/github.com/gizlet/overeaten", "store/detail/gizlet.io/idy/rocket",
-            "store/detail/rocket", "settings", "settings/wifi", "settings/performance", "settings/assets", "settings/profiles", "settings/printers",
+            "store/detail/rocket", "settings", "settings/wifi", "settings/performance", "settings/profiles", "settings/printers",
             "settings/downloads", "settings/runtimes",
         ] {
             let target = SystemTarget::parse(ok).unwrap_or_else(|| panic!("{ok}"));
             assert_eq!(target.as_string(), ok);
         }
         for bad in [
-            "", "home/x", "settings/root", "settings/", "store/detail/", "store/detail/evil.com/a/b", "store/detail/github.com/../x",
+            "", "home/x", "settings/root", "settings/assets", "settings/", "store/detail/", "store/detail/evil.com/a/b", "store/detail/github.com/../x",
             "store/other", "app_detail/../../etc", "shell", "power/off", "store/detail/a/b",
         ] {
             assert_eq!(SystemTarget::parse(bad), None, "{bad}");
         }
-        assert_eq!(SETTINGS_CATEGORIES.len(), 23);
+        assert_eq!(SETTINGS_CATEGORIES.len(), 22);
         let kids: Vec<String> = ["home", "profiles", "power", "store", "settings", "settings/wifi", "now_playing"]
             .into_iter()
             .filter(|t| SystemTarget::parse(t).unwrap().kids_allowed())

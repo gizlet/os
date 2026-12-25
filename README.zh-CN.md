@@ -125,7 +125,7 @@
 ### 1. 开发一个游戏或移植作品（`kind = "app"`，`category = "game"`）
 
 - **推荐原生技术栈：** **Rust + raylib（6.2 或 6.0）** + [`gizlet/device-input`](https://github.com/gizlet/device-input)（直接链接 Runtime 1 的 DRM/GLES3 `libraylib.so`，轻松跑 60 FPS 2D/3D）；或者 **C/C++ + SDL2 / OpenGL ES 3.0 / Vulkan**。
-- **移植游戏、拆分资源包与本地数据（Schema 4 & 5）：** 可设置 `platform = "port"`（或 `nes`、`snes`、`gb`、`gba`、`psp`、`dc` 等主机平台）并通过 [`[[assets]]`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#shared-asset-packs) 声明最多 8 个资源槽——既支持托管 `.gzla` 跨端共享资源包与可选 DLC（单包上限 2 GiB），也支持用户自备本地游戏数据 / ROM 槽（`download = false` 配合声明式 `[[assets.detect]]` 规则，由 **设置 → 资源扫描** 离线自动匹配）。原生应用也可直接挂载传递 `runtimes` 并调用 Runtime 1 内置的 `gptokeyb2`、`GIZLET_UINPUT_SOCK` 与 `SDL_GAMECONTROLLERCONFIG`。
+- **移植游戏、拆分资源包与本地数据（Schema 4 & 5）：** 可设置 `platform = "port"`（或 `nes`、`snes`、`gb`、`gba`、`psp`、`dc` 等主机平台）并通过 [`[[assets]]`](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md#shared-asset-packs) 声明最多 8 个资源槽——既支持托管 `.gzla` 跨端共享资源包与可选 DLC（单包上限 2 GiB），也支持用户自备本地游戏数据 / ROM 槽（`download = false` 配合声明式 `[[assets.detect]]` 规则，在 **我的 ROM** 离线自动匹配）。原生应用也可直接挂载传递 `runtimes` 并调用 Runtime 1 内置的 `gptokeyb2`、`GIZLET_UINPUT_SOCK` 与 `SDL_GAMECONTROLLERCONFIG`。
 - **一次打包多端可玩：** 在同一个 `gizlet.toml` 里除了掌机包 `aarch64-unknown-linux-gnu`（`lite`），还可以同时加上网页包 `wasm32-unknown-emscripten`（玩家在 `gizlet.io` 点开即玩）和 macOS / Windows 桌面包。
 - **运行时环境变量：** 启动器自动注入 `GIZLET_APP_DIR`（只读程序目录）、`GIZLET_SAVE_DIR`（当前档案 ext4 存档目录）、[`GIZLET_SHARED_DIR`](launcher/README.md#background-downloads)（跨档案共享可写的 exFAT `/media/tf1/shared/<id>/`）、`GIZLET_LANG`（`zh-CN` / `en`）、`GIZLET_SWAP_AB`、`GIZLET_FONT_DIR`（系统共享中英文字体 + Phosphor 图标）及 `SDL_GAMECONTROLLERCONFIG`。
 
@@ -238,7 +238,7 @@ args = ["-Xmx256m"]
 - **全新 60 FPS 手柄优先启动器：** 顶部彩条页面指示器串联 **我的口袋**（3D 封面轮播、支持 A–Z 快跳与不模糊右侧实时搜索抽屉的零图标高密度列表——支持全键盘、T9 九宫格及离线汉字拼音匹配、全部网格与平台视图）、**商店**、**服务**、**设置** 与动态 **正在播放**；配备 `Select` / `Fn` 毛玻璃抽屉、深浅色主题、中英双语、A/B 键位互换、可在 `GIZLETDATA/shared/launcher/` 自定义背景音乐与全部 11 种界面音效（[自定义音频文档](launcher/README.md#custom-launcher-music-and-sounds)），并支持安装第三方 **自定义主屏启动器**（[自定义启动器](launcher/README.md#custom-launchers)）。
 - **[离线多语言键盘](launcher/README.md#multilingual-keyboard)** 在档案名称、本地资源路径和我的口袋 / 商店搜索中切换英文、中文拼音和日文罗马字（全屏键盘按 `Select`，搜索侧栏点左下角 `ABC / 拼音 / かな` 键）。用 `L/R` 选词、`Y` 上屏、`B` 退格、`X` 取消当前拼写。试试输入 `nihao` 选「你好」，或输入 `nihongo` 选「にほんご」「ニホンゴ」「日本語」。
 - **FN 系统叠加层与后台播放：** 任意应用画面按 **FN** 呼出内核硬件叠加层（RK3326 VOP 与 H700 DE33 `/dev/gizlet-osd`），随时调亮度/音量、切歌、把音频应用转后台播放或安全退出；在启动器内按 **FN** 呼出毛玻璃 4×4 快捷面板与电源操作。[系统菜单](launcher/README.md#system-menu)
-- **开放商店、TF1 拖放安装与离线资源扫描：** 免账号逛 `awesome` 精选榜、带独立「启动器」卡片的 3D 平台选择器或零图标全量目录，支持实时搜索与仓库/短链直达、Stable/Dev 通道、单包最大 2 GiB 原生包与可选 DLC。把 TF1 卡插回 Mac/Windows 即可直接往 `GIZLETDATA/apps/` 拖入 `.gzl` / `.gzla` 包（开机自动后台解压并在首页与顶栏显示进度），也可在任意目录放入 ROM 或移植游戏文件，开机后在 **设置 → 资源扫描** 一键离线索引匹配。
+- **开放商店、TF1 拖放安装与我的 ROM：** 免账号逛 `awesome` 精选榜、带独立「启动器」卡片的 3D 平台选择器或零图标全量目录，支持实时搜索与仓库/短链直达、Stable/Dev 通道、单包最大 2 GiB 原生包与可选 DLC。把 TF1 卡插回 Mac/Windows 即可直接往 `GIZLETDATA/apps/` 拖入 `.gzl` / `.gzla` 包（开机自动后台解压并在首页与顶栏显示进度），也可在任意目录放入 ROM 或移植游戏文件，开机后在 **我的 ROM** 一键离线索引匹配。
 - **USB 连接电脑、Wi-Fi 远程访问、虚拟局域网与 SSH：** 在 **设置 → USB** 按物理口显式切换 `停用` / `主机` / `设备`（带 5V 防倒灌互锁），切至 **设备模式（USB 连接电脑）** 通过 CDC-NCM 直连桌面端并享受零配置反向 USB 共享上网；登录 Gizlet 账号即可开启 **Wi-Fi 访问**（HTTPS 桌面端 / HTTP 浏览器）、内置 **虚拟局域网**（`gizlet-lan`）远程组网，同时保留 SSH。[远程连接](launcher/README.md#remote-connection)
 - **PipeWire 音频与外设：** 系统级 PipeWire + WirePlumber 统一混音与无感热切换，覆盖机身扬声器 / 3.5mm、USB 声卡 / 耳机、蓝牙耳机与音箱（FastStream / aptX LL / aptX / SBC-XQ / SBC / LC3）/ 手柄 / BLE 遥控器、USB 有线网卡、AirPlay 2 / DLNA 投屏及局域网 IPP / AirPrint 免驱打印。
 - **统一硬件诊断与调校：** **设置 → 系统 → 硬件诊断** 汇总按键 / 震动 / RGB 灯效测试、多 SoC 音频与扬声器诊断、原生像素屏幕测试、USB 路由与外设检查、指示灯测试及四页签硬件 / 引导 / 休眠报告导出（`gizlet diag`）。运行 [`gizlet diag video`](launcher/README.md#video-diagnostics) 可查看视频设备和输出后端，并离屏解码一帧 1080p H.264，确认硬解是否生效。加 `--json` 可供脚本读取。**设置 → 性能** 统一提供 RK3326 CPU/GPU/内存频率范围调节（附红色超频风险提示与重启前黑屏恢复弹窗）、默认关闭的 ZRAM 内存压缩开关，以及 **扬声器调校**（最高 `+12 dB` 软拐点峰值限幅数字增益与硬件余量 / `Line Out` 微调），另有 H700 **设置 → 控制** 摇杆 RGB 灯效控制。[硬件诊断](launcher/README.md#hardware-diagnostics)
@@ -251,7 +251,7 @@ args = ["-Xmx256m"]
 
 需要包含 USB 存储驱动的系统卡镜像。掌机 OTA 只更新启动器和运行时。先断开电脑线，在 **设置 → USB** 将可切换的端口设为 **主机模式**，再通过 OTG 转接头接入 U 盘、移动硬盘或读卡器。R36S V30 和 R36MAX2 的外接口与板载 Wi-Fi 共用控制器。多盘或供电需求较高的硬盘建议接带独立供电的 USB 集线器。
 
-系统会只读挂载支持的 FAT32、exFAT、ext4 和 NTFS 分区。首次插入时确认建立索引，或在 **设置 → 资源扫描** 中和 TF1、TF2 一起扫描。重新接入可复用已有索引。在电脑上增删文件后，选择对应分区更新索引即可。拔盘或切换 USB 模式前，在 **设置 → 存储** 中选择 **安全弹出**，看到成功提示后再拔盘。此操作会卸载所选磁盘的所有分区，并保留系统卡上的索引。
+系统会只读挂载支持的 FAT32、exFAT、ext4 和 NTFS 分区。需要索引游戏时，打开 **我的 ROM** 即可与 TF1、TF2 一起扫描。重新接入可复用已有索引。在电脑上增删文件后，在 **我的 ROM** 中重新扫描对应分区即可。拔盘或切换 USB 模式前，在 **设置 → 存储** 中选择 **安全弹出**，看到成功提示后再拔盘。此操作会卸载所选磁盘的所有分区，并保留系统卡上的索引。
 
 ## 支持机型与安装
 

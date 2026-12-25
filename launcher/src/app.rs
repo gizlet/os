@@ -693,7 +693,6 @@ pub enum Category {
     Downloads,
     Runtimes,
     Services,
-    AssetsScan,
     System,
     Account,
     Store,
@@ -722,7 +721,6 @@ impl Category {
             Category::Downloads => "downloads",
             Category::Runtimes => "runtimes",
             Category::Services => "services",
-            Category::AssetsScan => "assets",
             Category::System => "system",
             Category::Account => "account",
             Category::Store => "store",
@@ -780,7 +778,6 @@ impl Category {
             Category::Downloads => T::CatDownloads,
             Category::Runtimes => T::CatRuntimes,
             Category::Services => T::Services,
-            Category::AssetsScan => T::CatAssetsScan,
             Category::System => T::CatSystem,
             Category::Account => T::StoreAccount,
             Category::Store => T::Store,
@@ -905,25 +902,7 @@ pub enum ItemId {
     /// Opens the 3→4 TF1 partition upgrade confirmation dialog in Settings -> Storage.
     StorageMigrateV2,
     Tf2(crate::system::tf2::Target),
-    /// Manual trigger in Settings -> Asset Scan to build/update file index and match games (fast).
-    AssetsScan,
-    /// Rematches games purely from cached per-volume file indices without walking disk.
-    AssetsRematch,
-    /// Deep scan inspecting every `.zip` archive (for unnamed/numeric `.zip` collections).
-    AssetsDeepScan,
-    /// Starts fast indexing for one specific mounted volume root (from Storage or Asset Scan).
-    AssetScanRoot(PathBuf),
     UsbEject(gizlet_launcher::local_assets::UsbMount),
-    /// Shortcut from Settings -> Storage directly into Settings -> Asset Scan.
-    OpenAssetsScan,
-    /// Cancels an active background TF2/storage scan.
-    AssetsScanCancel,
-    /// Opens details & cleanup actions for one indexed volume (`volume_key`).
-    AssetVolume(String),
-    /// Restores first-insert prompts for a previously ignored card (`volume_key`).
-    AssetUnignoreVolume(String),
-    /// Opens Store details for an uninstalled game discovered on a mounted card (`repo`).
-    AssetDiscovered(String),
     /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
     AppAsset(String, String),
     /// Rescans local storage / re-matches ROM & asset files for one installed app (`app_id`).
@@ -1166,11 +1145,7 @@ pub enum DialogAction {
     RuntimeCleanUnused,
     AssetScanNow,
     UsbEject(gizlet_launcher::local_assets::UsbMount),
-    AssetScanRoot { root: PathBuf, mode: gizlet_launcher::local_assets::ScanMode },
     AssetOpenDetails(String),
-    AssetOpenStore(String),
-    AssetRemoveVolume(String),
-    AssetIgnoreVolume(String),
     AssetDownload { repo: String, id: String, app_name: String, slot: String },
     AssetUninstall { repo: String, id: String, app_name: String, slot: String },
     AssetBrowse { id: String, slot: String, dir: PathBuf, kind: apps::AssetKind },
@@ -2063,7 +2038,6 @@ impl DisplayTestState {
 enum AssetScanActionDone {
     UsbEjected { disk: String, unmounted: bool },
     Started(Result<gizlet_launcher::local_assets::jobs::ScanJob, String>),
-    Cancelled(Result<bool, String>),
 }
 
 /// Pre-download local asset readiness status exposed to `ui::store::detail`.
@@ -2169,12 +2143,6 @@ pub struct App {
     asset_scan_next_poll: f64,
     /// Job ID for which completion/cancellation/failure toast was already shown.
     asset_scan_notified_id: u64,
-    /// Whether the user currently has `Category::AssetsScan` open (triggers one-shot refresh on entry).
-    asset_scan_page_open: bool,
-    /// Cached `asset-index.json` snapshot (refreshed on scan complete / mount / volume cleanup).
-    asset_index_cache: gizlet_launcher::local_assets::AssetIndex,
-    /// Cached `asset-rules.json` snapshot (for displaying titles/repos of discovered uninstalled games).
-    asset_rules_cache: gizlet_launcher::local_assets::AssetRulesFile,
     /// Per-app playability cache (`Ready` / `Offline` / `Missing`) for zero-I/O Home & Library badges.
     app_playability: HashMap<String, gizlet_launcher::local_assets::AppPlayability>,
     /// Monotonic counter incremented on every `refresh_asset_state()` so StoreDetail re-probes
@@ -2182,13 +2150,6 @@ pub struct App {
     asset_state_gen: u64,
     /// Asynchronous pre-download local asset readiness probe for the currently open `Page::StoreDetail`.
     store_asset_probe: Option<StoreAssetProbeState>,
-    /// Volume UUIDs whose first-insert prompt was already shown/dismissed during this mount session.
-    asset_prompt_dismissed: std::collections::BTreeSet<String>,
-    /// True once the one-time startup scan-service check has queued a new-card check.
-    asset_startup_prompt_checked: bool,
-    /// Deferred flag indicating a new-card prompt should be evaluated once temporary UI blockers
-    /// (Welcome screen, active dialog, on-screen keyboard, active scan) clear.
-    asset_new_card_prompt_pending: bool,
     /// In-flight background local archive import (`.zip`/`.gzla` -> `user-assets/`).
     asset_op: Option<Receiver<Result<String, String>>>,
     /// Selected installed platform filter in `Page::Library`.
@@ -2370,15 +2331,6 @@ pub struct App {
     /// Debounce deadline after scrolling the Settings sidebar or stepping `L2`/`R2`.
     /// `None` means the active category is immediately settled (direct jumps and right-pane entry).
     settings_cat_settled_at: Option<f64>,
-    /// In-flight off-thread mount + local asset rule/index sync when settling on `Category::AssetsScan`.
-    asset_enter_work: Option<
-        Receiver<(
-            gizlet_launcher::local_assets::MountedVolumes,
-            gizlet_launcher::local_assets::AssetBindings,
-            gizlet_launcher::local_assets::AssetIndex,
-            gizlet_launcher::local_assets::AssetRulesFile,
-        )>,
-    >,
     /// O(1) memoization of `focused_item()` keyed by `(revision, page, category, item_index)`.
     focused_item_cache: Option<(u64, Page, Category, usize, Option<Item>)>,
     /// Count of desktop (`!KMS`) child apps currently running alongside the Launcher,
@@ -2639,15 +2591,9 @@ impl App {
             asset_scan_poll: None,
             asset_scan_next_poll: 0.0,
             asset_scan_notified_id: 0,
-            asset_scan_page_open: false,
-            asset_index_cache: gizlet_launcher::local_assets::AssetIndex::default(),
-            asset_rules_cache: gizlet_launcher::local_assets::AssetRulesFile::default(),
             app_playability: HashMap::new(),
             asset_state_gen: 0,
             store_asset_probe: None,
-            asset_prompt_dismissed: std::collections::BTreeSet::new(),
-            asset_startup_prompt_checked: false,
-            asset_new_card_prompt_pending: false,
             asset_op: None,
             library_platform: PlatformFilter::All,
             library_tag: None,
@@ -2752,7 +2698,6 @@ impl App {
             confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
             needs_update: NeedsUpdateUi::new(&prefix),
             settings_cat_settled_at: None,
-            asset_enter_work: None,
             focused_item_cache: None,
             desktop_children: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
@@ -3077,7 +3022,6 @@ impl App {
                         || self.cast.status.phase == CastPhase::Reconnecting
                 }
                 Category::Printers => self.printers.busy() || self.printers.searching,
-                Category::AssetsScan => self.asset_scan_running() || self.asset_scan_action.is_some(),
                 Category::Downloads => self.store.busy() || self.store.checking,
                 Category::Runtimes => matches!(self.store.runtime_catalog, storefront::Load::Loading)
                     || self.store.runtime_catalog_pending()
@@ -3440,9 +3384,9 @@ impl App {
                     self.apply_inbox_poll(poll);
                 }
                 FsEvent::MountsChanged => {
-                    // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan.
+                    // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan
+                    // and ZERO automatic card-insert prompts (scanning is driven explicitly in My ROMs).
                     self.update_storage_mounts(gizlet_launcher::local_assets::MountedVolumes::detect());
-                    self.maybe_prompt_new_card();
                 }
                 FsEvent::AssetsChanged => {
                     self.refresh_asset_state();
@@ -9620,35 +9564,7 @@ impl App {
                 let buttons = vec![(self.t(T::Cancel).into(), DialogAction::Close), (self.t(T::SharedClear).into(), DialogAction::ClearShared(id.clone()))];
                 self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
             }
-            ItemId::AssetsScan => {
-                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
-            }
-            ItemId::AssetsRematch => {
-                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Rematch);
-            }
-            ItemId::AssetsDeepScan => {
-                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Deep);
-            }
             ItemId::UsbEject(drive) => self.confirm_usb_eject(drive),
-            ItemId::AssetScanRoot(root) => {
-                self.start_asset_scan_with_options(
-                    Some(vec![root.clone()]),
-                    gizlet_launcher::local_assets::ScanMode::Fast,
-                );
-            }
-            ItemId::OpenAssetsScan => {
-                if let Some(idx) = self
-                    .categories()
-                    .iter()
-                    .position(|c| *c == Category::AssetsScan)
-                {
-                    self.focus.category = idx;
-                    self.focus.in_content = true;
-                    self.settings_cat_settled_at = None;
-                    self.focus.item = 0;
-                    self.revision += 1;
-                }
-            }
             ItemId::StorageMigrateV2 => {
                 self.open_storage_migrate_v2_dialog();
             }
@@ -9669,27 +9585,6 @@ impl App {
                 self.system.send(Request::Tf2(target.clone()));
                 self.revision += 1;
             }
-            ItemId::AssetsScanCancel => {
-                self.cancel_asset_scan();
-            }
-            ItemId::AssetVolume(vol_key) => {
-                self.open_asset_volume_dialog(vol_key);
-            }
-            ItemId::AssetUnignoreVolume(vol_key) => {
-                match gizlet_launcher::local_assets::unignore_volume(&self.prefix, vol_key) {
-                    Ok(_) => {
-                        self.asset_prompt_dismissed.remove(vol_key);
-                        self.refresh_asset_state();
-                        self.toast(self.t(T::AssetsIgnoredRestored));
-                        self.revision += 1;
-                    }
-                    Err(err) => self.toast(T::Failed.fmt(self.lang(), &[&err])),
-                }
-            }
-            ItemId::AssetDiscovered(repo) => {
-                self.store.open(repo, None);
-                self.push(Page::StoreDetail);
-            }
             ItemId::AppAsset(app_id, slot_name) => {
                 self.open_asset_slot_dialog(app_id, slot_name);
             }
@@ -9702,7 +9597,7 @@ impl App {
                     );
                     self.refresh_asset_state();
                 }
-                self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
+                self.start_manual_asset_scan();
             }
             ItemId::PackageUninstall(id) => {
                 let installed = self.apps.iter().chain(self.installed_services().iter().map(|service| &service.package))
@@ -10282,46 +10177,11 @@ impl App {
                         DialogAction::AssetScanNow => {
                             self.start_manual_asset_scan();
                         }
-                        DialogAction::AssetScanRoot { root, mode } => {
-                            self.start_asset_scan_with_options(Some(vec![root]), mode);
-                        }
                         DialogAction::AssetOpenDetails(id) => {
                             let kind = self
                                 .installed_package(&id)
                                 .map_or(apps::Kind::App, |p| p.manifest.kind());
                             self.open_details(id, kind);
-                        }
-                        DialogAction::AssetOpenStore(repo) => {
-                            self.store.open(&repo, None);
-                            self.push(Page::StoreDetail);
-                        }
-                        DialogAction::AssetRemoveVolume(vol_key) => {
-                            match gizlet_launcher::local_assets::remove_volume_index(
-                                &self.library,
-                                &vol_key,
-                                &self.mounted_volumes,
-                            ) {
-                                Ok(_) => {
-                                    // Keep this mount dismissed so removing cache does not immediately re-prompt.
-                                    self.asset_prompt_dismissed.insert(vol_key);
-                                    self.refresh_asset_state();
-                                    self.toast(self.t(T::AssetsVolumeRemoved));
-                                    self.apps_revision += 1;
-                                    self.revision += 1;
-                                }
-                                Err(err) => self.toast(T::Failed.fmt(self.lang(), &[&err])),
-                            }
-                        }
-                        DialogAction::AssetIgnoreVolume(vol_key) => {
-                            match gizlet_launcher::local_assets::ignore_volume(&self.prefix, &vol_key) {
-                                Ok(_) => {
-                                    self.asset_prompt_dismissed.insert(vol_key);
-                                    self.refresh_asset_state();
-                                    self.toast(self.t(T::AssetsIgnoredDone));
-                                    self.revision += 1;
-                                }
-                                Err(err) => self.toast(T::Failed.fmt(self.lang(), &[&err])),
-                            }
                         }
                         DialogAction::AssetDownload { repo, id, app_name, slot } => {
                             let label = format!("{app_name} · {slot}");
@@ -10958,11 +10818,6 @@ impl App {
             self.printer_items(&mut items);
             return items;
         }
-        if cat == Category::AssetsScan {
-            let mut items = Vec::new();
-            self.assets_scan_items(&mut items);
-            return items;
-        }
         if cat == Category::Nets {
             let mut items = Vec::new();
             self.lan_items(&mut items);
@@ -11521,7 +11376,7 @@ impl App {
                     Err(m) => items.push(self.missing(m, T::TimeZone, None)),
                 }
             }
-            Category::Profiles | Category::Printers | Category::AssetsScan | Category::Downloads | Category::Runtimes | Category::Services => unreachable!(),
+            Category::Profiles | Category::Printers | Category::Downloads | Category::Runtimes | Category::Services => unreachable!(),
             Category::Storage => {
                 let handheld = cfg!(feature = "gizlet-os") || snap.simulated;
                 if let Some(tf1) = snap.tf1_storage {
@@ -12163,58 +12018,23 @@ impl App {
         self.revision += 1;
     }
 
-    pub fn asset_scan_job(&self) -> Option<&gizlet_launcher::local_assets::jobs::ScanJob> {
-        self.asset_scan_job.as_ref()
-    }
-
     pub fn asset_scan_running(&self) -> bool {
         self.asset_scan_job
             .as_ref()
             .is_some_and(gizlet_launcher::local_assets::jobs::ScanJob::is_running)
     }
 
-    /// Returns `(indexed_volume_count, total_indexed_files, distinct_matched_games)`.
-    pub fn asset_index_summary(&self) -> (usize, usize, usize) {
-        let vol_count = self.asset_index_cache.volumes.len();
-        let file_count: usize = self
-            .asset_index_cache
-            .volumes
-            .values()
-            .map(|v| v.indexed_files)
-            .sum();
-        let mut distinct_games: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for v in self.asset_index_cache.volumes.values() {
-            for (app_id, slots) in &v.matches {
-                if slots.values().any(|list| !list.is_empty()) {
-                    distinct_games.insert(app_id.as_str());
-                }
-            }
-        }
-        (vol_count, file_count, distinct_games.len())
-    }
-
     fn refresh_asset_state(&mut self) {
         use gizlet_launcher::local_assets;
         let bindings = local_assets::load_bindings(&self.prefix);
         let index = local_assets::load_index(&self.prefix);
-        let rules = local_assets::load_rules(&self.prefix);
-        self.apply_asset_state_loaded(bindings, index, rules);
-    }
-
-    fn apply_asset_state_loaded(
-        &mut self,
-        bindings: gizlet_launcher::local_assets::AssetBindings,
-        index: gizlet_launcher::local_assets::AssetIndex,
-        rules: gizlet_launcher::local_assets::AssetRulesFile,
-    ) {
-        self.apply_asset_state_loaded_inner(bindings, index, rules, true);
+        self.apply_asset_state_loaded_inner(bindings, index, true);
     }
 
     pub(super) fn apply_asset_state_loaded_inner(
         &mut self,
         bindings: gizlet_launcher::local_assets::AssetBindings,
         index: gizlet_launcher::local_assets::AssetIndex,
-        rules: gizlet_launcher::local_assets::AssetRulesFile,
         notify_roms: bool,
     ) {
         use gizlet_launcher::local_assets::{self, AppPlayability};
@@ -12248,8 +12068,6 @@ impl App {
                 playability.insert(pkg.id().to_string(), state);
             }
         }
-        self.asset_index_cache = index;
-        self.asset_rules_cache = rules;
         self.app_playability = playability;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
         if notify_roms {
@@ -12272,428 +12090,6 @@ impl App {
                 self.home_tile = pos;
             }
         }
-    }
-
-    fn assets_scan_items(&self, items: &mut Vec<Item>) {
-        use gizlet_launcher::local_assets::jobs::{ScanJobState, ScanPhase};
-        if self.kids {
-            return;
-        }
-        let l = self.lang();
-        let lang_code = self.lang_code();
-
-        // 1) Mounted TF, eMMC and USB volumes, clickable to index or inspect.
-        items.push(Item::section(T::AssetsScanStorageSection.get(l)));
-        let scannable = self.mounted_volumes.scannable_volumes(&self.prefix);
-        let mut any_mounted_has_file_index = false;
-        if scannable.is_empty() {
-            items.push(Item::info(T::AssetsScanNoRoots.get(l), ""));
-        } else {
-            for vol in &scannable {
-                let mount = vol.mount_root.to_string_lossy();
-                let label = if vol.label.is_empty() {
-                    mount.to_string()
-                } else {
-                    format!("{} ({mount})", vol.label)
-                };
-                if let Some(vol_idx) = self.asset_index_cache.volumes.get(&vol.key) {
-                    if vol_idx.indexed_files > 0
-                        || gizlet_launcher::local_assets::file_index::file_index_path(
-                            &self.prefix,
-                            &vol.key,
-                        )
-                        .is_file()
-                    {
-                        any_mounted_has_file_index = true;
-                    }
-                    let games = vol_idx.matched_game_count();
-                    let detail = if vol_idx.indexed_files > 0 {
-                        T::AssetsVolumeOnlineFiles.fmt(
-                            l,
-                            &[&format_count(vol_idx.indexed_files), &games.to_string()],
-                        )
-                    } else {
-                        T::AssetsVolumeOnline.fmt(l, &[&games.to_string()])
-                    };
-                    items.push(Item::new(
-                        ItemId::AssetVolume(vol.key.clone()),
-                        label,
-                        ItemValue::WideInfo(detail),
-                    ));
-                } else {
-                    items.push(Item::new(
-                        ItemId::AssetScanRoot(vol.mount_root.clone()),
-                        label,
-                        ItemValue::WideInfo(T::StorageCardUnindexed.get(l).to_string()),
-                    ));
-                }
-            }
-        }
-
-        self.usb_storage_items(items);
-
-        // 2) Background scan/index trigger, live two-phase progress, rematch, deep scan, and cancel.
-        items.push(Item::section(T::AssetsScanControlsSection.get(l)));
-        let push_idle_triggers = |items: &mut Vec<Item>| {
-            items.push(Item::new(
-                ItemId::AssetsScan,
-                T::AssetsScanTrigger.get(l),
-                ItemValue::Button,
-            ));
-            if any_mounted_has_file_index {
-                items.push(Item::new(
-                    ItemId::AssetsRematch,
-                    T::AssetsRematchTrigger.get(l),
-                    ItemValue::Button,
-                ));
-            }
-            items.push(Item::new(
-                ItemId::AssetsDeepScan,
-                T::AssetsDeepScanTrigger.get(l),
-                ItemValue::Button,
-            ));
-        };
-        if let Some(job) = &self.asset_scan_job {
-            match &job.state {
-                ScanJobState::Running {
-                    phase,
-                    current_dir,
-                    dirs_visited,
-                    files_visited,
-                    zips_inspected,
-                    matches_found,
-                    cancelling,
-                } => {
-                    if *cancelling {
-                        items.push(Item::new(
-                            ItemId::None,
-                            T::AssetsScanCancelling.get(l),
-                            ItemValue::Busy,
-                        ));
-                    } else {
-                        let dir_label = if current_dir.is_empty() {
-                            job.roots.first().map(String::as_str).unwrap_or("/media")
-                        } else {
-                            current_dir.as_str()
-                        };
-                        if *phase == ScanPhase::IndexingFiles {
-                            items.push(Item::notice(
-                                T::AssetsScanIndexingTitle.fmt(l, &[dir_label]),
-                                T::AssetsScanIndexingBody.fmt(
-                                    l,
-                                    &[&format_count(*files_visited), &format_count(*dirs_visited)],
-                                ),
-                            ));
-                        } else {
-                            items.push(Item::notice(
-                                T::AssetsScanProgressTitle.fmt(l, &[dir_label]),
-                                T::AssetsScanProgressBody.fmt(
-                                    l,
-                                    &[
-                                        &format_count(*files_visited),
-                                        &format_count(*zips_inspected),
-                                        &matches_found.to_string(),
-                                    ],
-                                ),
-                            ));
-                        }
-                        items.push(Item::new(
-                            ItemId::AssetsScanCancel,
-                            T::AssetsScanCancel.get(l),
-                            ItemValue::Button,
-                        ));
-                    }
-                }
-                ScanJobState::Completed(summary) => {
-                    push_idle_triggers(items);
-                    let secs = (summary.scan_ms as f64 / 1000.0).max(0.1);
-                    let sec_text = if secs >= 10.0 {
-                        format!("{secs:.0}")
-                    } else {
-                        format!("{secs:.1}")
-                    };
-                    let summary_text = if summary.matched_installable_games > 0 {
-                        T::AssetsScanSummaryWithInstallable.fmt(
-                            l,
-                            &[
-                                &summary.matched_installed_games.to_string(),
-                                &summary.matched_installable_games.to_string(),
-                                &format_count(summary.files_visited),
-                                &format_count(summary.zips_inspected),
-                                &sec_text,
-                            ],
-                        )
-                    } else {
-                        T::AssetsScanSummary.fmt(
-                            l,
-                            &[
-                                &summary.matched_games.to_string(),
-                                &format_count(summary.files_visited),
-                                &format_count(summary.zips_inspected),
-                                &sec_text,
-                            ],
-                        )
-                    };
-                    items.push(Item::notice(summary_text, ""));
-                }
-                ScanJobState::Cancelled => {
-                    push_idle_triggers(items);
-                    items.push(Item::notice(T::AssetsScanCancelled.get(l), ""));
-                }
-                ScanJobState::Failed { message } => {
-                    push_idle_triggers(items);
-                    items.push(Item::notice(T::Failed.fmt(l, &[message]), ""));
-                }
-            }
-        } else if self.asset_scan_action.is_some() {
-            items.push(Item::new(
-                ItemId::None,
-                T::AssetsScanning.get(l),
-                ItemValue::Busy,
-            ));
-        } else {
-            push_idle_triggers(items);
-        }
-
-        // 3) Indexed volumes (shows file count + distinct matched games; click for details & actions).
-        items.push(Item::section(T::AssetsIndexedSection.get(l)));
-        if self.asset_index_cache.volumes.is_empty() {
-            items.push(Item::info(
-                T::AssetsIndexedVolumes.get(l),
-                T::AssetsIndexedNone.get(l),
-            ));
-        } else {
-            for (vol_key, vol_idx) in &self.asset_index_cache.volumes {
-                let label = if vol_idx.label.is_empty() {
-                    vol_key.clone()
-                } else {
-                    vol_idx.label.clone()
-                };
-                let games = vol_idx.matched_game_count();
-                let online = self.mounted_volumes.is_volume_mounted(vol_key);
-                let detail = if vol_idx.indexed_files > 0 {
-                    let files = format_count(vol_idx.indexed_files);
-                    if online {
-                        T::AssetsVolumeOnlineFiles.fmt(l, &[&files, &games.to_string()])
-                    } else {
-                        T::AssetsVolumeOfflineFiles.fmt(l, &[&files, &games.to_string()])
-                    }
-                } else if online {
-                    T::AssetsVolumeOnline.fmt(l, &[&games.to_string()])
-                } else {
-                    T::AssetsVolumeOffline.fmt(l, &[&games.to_string()])
-                };
-                items.push(Item::new(
-                    ItemId::AssetVolume(vol_key.clone()),
-                    label,
-                    ItemValue::WideInfo(detail),
-                ));
-            }
-        }
-
-        // 4) Uninstalled Store games discovered on currently mounted indexed volumes.
-        let mut discovered: Vec<(String, String)> = Vec::new();
-        let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for (vol_key, vol_idx) in &self.asset_index_cache.volumes {
-            if !self.mounted_volumes.is_volume_mounted(vol_key) {
-                continue;
-            }
-            for app_id in vol_idx.matches.keys() {
-                if self.installed_package(app_id).is_some() || !seen_ids.insert(app_id.clone()) {
-                    continue;
-                }
-                if let Some(rule_entry) = self
-                    .asset_rules_cache
-                    .entries
-                    .iter()
-                    .find(|e| e.id == *app_id && !e.repo.is_empty())
-                {
-                    let name = rule_entry
-                        .names
-                        .get(lang_code)
-                        .or_else(|| rule_entry.names.get("en"))
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            if rule_entry.name.is_empty() {
-                                app_id.as_str()
-                            } else {
-                                rule_entry.name.as_str()
-                            }
-                        });
-                    discovered.push((name.to_string(), rule_entry.repo.clone()));
-                }
-            }
-        }
-        if !discovered.is_empty() {
-            items.push(Item::section(T::AssetsDiscoveredSection.get(l)));
-            for (name, repo) in discovered {
-                items.push(Item::new(
-                    ItemId::AssetDiscovered(repo),
-                    name,
-                    ItemValue::WideInfo(T::AssetsDiscoveredInstall.get(l).to_string()),
-                ));
-            }
-        }
-
-        // 5) Ignored cards (user chose "Ignore this card" on first-insert prompt; click to restore).
-        if !self.asset_index_cache.ignored_volumes.is_empty() {
-            items.push(Item::section(T::AssetsIgnoredSection.get(l)));
-            for vol_key in &self.asset_index_cache.ignored_volumes {
-                let label = self
-                    .mounted_volumes
-                    .volumes
-                    .iter()
-                    .find(|v| v.key == *vol_key && !v.label.is_empty())
-                    .map(|v| format!("{} ({vol_key})", v.label))
-                    .unwrap_or_else(|| vol_key.clone());
-                items.push(Item::new(
-                    ItemId::AssetUnignoreVolume(vol_key.clone()),
-                    label,
-                    ItemValue::WideInfo(T::AssetsIgnoredRestore.get(l).to_string()),
-                ));
-            }
-        }
-    }
-
-    fn open_asset_volume_dialog(&mut self, vol_key: &str) {
-        use gizlet_launcher::local_assets::{file_index, is_forbidden_path, ScanMode};
-        if self.kids {
-            return;
-        }
-        let Some(vol_idx) = self.asset_index_cache.volumes.get(vol_key).cloned() else {
-            return;
-        };
-        let l = self.lang();
-        let lang_code = self.lang_code();
-        let label = if vol_idx.label.is_empty() {
-            vol_key.to_string()
-        } else {
-            vol_idx.label.clone()
-        };
-        let mounted_root = self
-            .mounted_volumes
-            .find_volume(vol_key)
-            .map(|v| v.mount_root.clone())
-            .or_else(|| {
-                let root = Path::new(&vol_idx.root);
-                (vol_key.starts_with("path:") && !is_forbidden_path(root, true) && root.is_dir())
-                    .then(|| root.to_path_buf())
-            });
-        let status = if mounted_root.is_some() {
-            T::AssetsVolumeStatusOnline.get(l)
-        } else {
-            T::AssetsVolumeStatusOffline.get(l)
-        };
-        let mut installed_buttons: Vec<(String, DialogAction)> = Vec::new();
-        let mut discovered_buttons: Vec<(String, DialogAction)> = Vec::new();
-        for (app_id, slots) in &vol_idx.matches {
-            let sample = slots
-                .values()
-                .flat_map(|v| v.iter())
-                .next()
-                .map(|m| {
-                    Path::new(&m.path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| m.path.clone())
-                })
-                .unwrap_or_default();
-            if let Some(pkg) = self.installed_package(app_id) {
-                let name = pkg.manifest.name_for(lang_code);
-                let text = if sample.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{name} · {sample}")
-                };
-                installed_buttons.push((text, DialogAction::AssetOpenDetails(app_id.clone())));
-            } else if let Some(rule_entry) = self
-                .asset_rules_cache
-                .entries
-                .iter()
-                .find(|e| e.id == *app_id && !e.repo.is_empty())
-            {
-                let name = rule_entry
-                    .names
-                    .get(lang_code)
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(if rule_entry.name.is_empty() {
-                        app_id.as_str()
-                    } else {
-                        rule_entry.name.as_str()
-                    });
-                let text = format!("{name} ({})", T::AssetsDiscoveredInstall.get(l));
-                discovered_buttons.push((text, DialogAction::AssetOpenStore(rule_entry.repo.clone())));
-            }
-        }
-        let mut buttons: Vec<(String, DialogAction)> = installed_buttons
-            .into_iter()
-            .chain(discovered_buttons)
-            .take(11)
-            .collect();
-        if let Some(root) = mounted_root {
-            buttons.push((
-                T::AssetsVolumeUpdateIndex.get(l).to_string(),
-                DialogAction::AssetScanRoot {
-                    root: root.clone(),
-                    mode: ScanMode::Fast,
-                },
-            ));
-            if vol_idx.indexed_files > 0 || file_index::file_index_path(&self.prefix, vol_key).is_file() {
-                buttons.push((
-                    T::AssetsVolumeRematch.get(l).to_string(),
-                    DialogAction::AssetScanRoot {
-                        root: root.clone(),
-                        mode: ScanMode::Rematch,
-                    },
-                ));
-            }
-            buttons.push((
-                T::AssetsVolumeDeepScan.get(l).to_string(),
-                DialogAction::AssetScanRoot {
-                    root,
-                    mode: ScanMode::Deep,
-                },
-            ));
-        }
-        buttons.push((
-            T::AssetsVolumeRemove.get(l).to_string(),
-            DialogAction::AssetRemoveVolume(vol_key.to_string()),
-        ));
-        buttons.push((T::Close.get(l).to_string(), DialogAction::Close));
-
-        let games = vol_idx.matched_game_count();
-        let title = if vol_idx.indexed_files > 0 {
-            T::AssetsVolumeDialogTitleFiles.fmt(
-                l,
-                &[
-                    &label,
-                    status,
-                    &format_count(vol_idx.indexed_files),
-                    &format_count(vol_idx.indexed_zips),
-                    &games.to_string(),
-                    &human_size(vol_idx.file_index_bytes),
-                ],
-            )
-        } else {
-            T::AssetsVolumeDialogTitle.fmt(
-                l,
-                &[
-                    &label,
-                    status,
-                    &games.to_string(),
-                    &vol_idx.total_match_hits().to_string(),
-                ],
-            )
-        };
-        self.dialog = Some(Dialog {
-            title,
-            warning: None,
-            buttons,
-            focus: 0,
-            opened: self.time,
-        });
     }
 
     fn package_asset_items(&self, items: &mut Vec<Item>, package: &apps::App) {
@@ -12762,36 +12158,14 @@ impl App {
     }
 
     fn start_manual_asset_scan(&mut self) {
-        self.start_asset_scan_with_options(None, gizlet_launcher::local_assets::ScanMode::Fast);
-    }
-
-    fn start_asset_scan_with_options(
-        &mut self,
-        custom_roots: Option<Vec<PathBuf>>,
-        mode: gizlet_launcher::local_assets::ScanMode,
-    ) {
         use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
         if self.kids || self.tf2_pending.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() {
             return;
         }
         let mounted = MountedVolumes::detect();
-        let roots = match custom_roots {
-            Some(r) if r.iter().any(|root| mounted.usb_mount(root) != self.mounted_volumes.usb_mount(root)) => {
-                self.update_storage_mounts(mounted);
-                self.toast(self.t(T::UsbChanged));
-                return;
-            }
-            Some(r) => r,
-            None if mode == ScanMode::Rematch => mounted.rematchable_roots_for_prefix(&self.prefix),
-            None => mounted.default_scan_roots_for_prefix(&self.prefix),
-        };
+        let roots = mounted.default_scan_roots_for_prefix(&self.prefix);
         if roots.is_empty() {
-            let msg = if mode == ScanMode::Rematch {
-                self.t(T::AssetsIndexedNone)
-            } else {
-                self.t(T::AssetsScanNoRoots)
-            };
-            self.toast(msg);
+            self.toast(self.t(T::AssetsScanNoRoots));
             return;
         }
         let usb = mounted.usb_for_roots(&roots);
@@ -12803,106 +12177,8 @@ impl App {
         self.asset_scan_next_poll = 0.0;
         self.revision += 1;
         std::thread::spawn(move || {
-            let res = gizlet_launcher::local_assets::jobs::start_for_mounts(&prefix, roots, mode, usb);
+            let res = gizlet_launcher::local_assets::jobs::start_for_mounts(&prefix, roots, ScanMode::Fast, usb);
             let _ = tx.send(AssetScanActionDone::Started(res));
-        });
-    }
-
-    /// Shows a one-time non-intrusive prompt when an identifiable external volume (`uuid:...`)
-    /// that has never been indexed and never been ignored is inserted. Already-indexed cards
-    /// never prompt automatically; users rebuild/update them manually from Settings.
-    ///
-    /// If temporary UI blockers (Welcome screen, open dialog, keyboard, active scan) are present,
-    /// keeps `asset_new_card_prompt_pending` armed so the prompt triggers once the UI becomes eligible.
-    fn maybe_prompt_new_card(&mut self) {
-        // A second partition can remain pending throughout a long scan or
-        // while the first prompt is open. Avoid mount probes on every frame.
-        if self.dialog.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() {
-            return;
-        }
-        let candidates = self.mounted_volumes.scannable_volumes(&self.prefix);
-        self.maybe_prompt_new_card_in(candidates);
-    }
-
-    fn maybe_prompt_new_card_in(&mut self, candidates: Vec<gizlet_launcher::local_assets::VolumeInfo>) {
-        use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
-        if self.kids {
-            self.asset_new_card_prompt_pending = false;
-            return;
-        }
-        if self.dialog.is_some()
-            || self.keyboard.is_some()
-            || self.profile_editor.is_some()
-            || self.welcome.is_some()
-            || self.confirm.challenge.is_some()
-            || self.tf2_pending.is_some()
-            || self.asset_scan_running()
-            || self.asset_scan_action.is_some()
-            || !matches!(self.page(), Page::Home | Page::Library | Page::Store | Page::Settings)
-        {
-            return;
-        }
-        self.asset_new_card_prompt_pending = false;
-        let mut candidates = candidates.into_iter();
-        let Some(vol) = MountedVolumes::unindexed_promptable_volume_in(
-            &mut candidates,
-            &self.asset_index_cache,
-            &self.asset_prompt_dismissed,
-        ) else {
-            return;
-        };
-        self.asset_prompt_dismissed.insert(vol.key.clone());
-        // A hub or a partitioned disk can deliver several volumes in one event.
-        self.asset_new_card_prompt_pending = MountedVolumes::unindexed_promptable_volume_in(
-            candidates, &self.asset_index_cache, &self.asset_prompt_dismissed,
-        ).is_some();
-        let l = self.lang();
-        let label = if vol.label.is_empty() {
-            vol.mount_root.to_string_lossy().into_owned()
-        } else {
-            vol.label.clone()
-        };
-        let title = if self.mounted_volumes.usb_mount(&vol.mount_root).is_some() {
-            T::UsbIndexPrompt
-        } else {
-            T::AssetsNewCardTitle
-        };
-        self.dialog = Some(Dialog {
-            title: title.fmt(l, &[&label]),
-            warning: None,
-            buttons: vec![
-                (
-                    T::AssetsNewCardIndex.get(l).to_string(),
-                    DialogAction::AssetScanRoot {
-                        root: vol.mount_root,
-                        mode: ScanMode::Fast,
-                    },
-                ),
-                (T::AssetsNewCardLater.get(l).to_string(), DialogAction::Close),
-                (
-                    T::AssetsNewCardIgnore.get(l).to_string(),
-                    DialogAction::AssetIgnoreVolume(vol.key),
-                ),
-            ],
-            focus: 0,
-            opened: self.time,
-        });
-        self.revision += 1;
-    }
-
-    fn cancel_asset_scan(&mut self) {
-        if self.kids || !self.asset_scan_running() || self.asset_scan_action.is_some() {
-            return;
-        }
-        let prefix = self.prefix.clone();
-        let (tx, rx) = mpsc::channel();
-        self.asset_scan_action = Some(rx);
-        self.asset_scan_poll = None;
-        self.asset_scan_next_poll = 0.0;
-        self.revision += 1;
-        std::thread::spawn(move || {
-            let res = gizlet_launcher::local_assets::jobs::cancel(&prefix);
-            let _ = tx.send(AssetScanActionDone::Cancelled(res));
         });
     }
 
@@ -12993,44 +12269,6 @@ impl App {
     }
 
     fn poll_asset_tasks(&mut self) {
-        if let Some(rx) = &self.asset_enter_work {
-            match rx.try_recv() {
-                Ok((mounted, bindings, index, rules)) => {
-                    self.asset_enter_work = None;
-                    self.mounted_volumes = mounted;
-                    self.apply_asset_state_loaded(bindings, index, rules);
-                    self.revision += 1;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(_) => self.asset_enter_work = None,
-            }
-        }
-        let on_scan_page = !self.kids
-            && self.page() == Page::Settings
-            && self.focused_category() == Category::AssetsScan;
-        let scan_settled = !self.kids && self.settings_category_settled(Category::AssetsScan);
-        if scan_settled && !self.asset_scan_page_open && self.asset_enter_work.is_none() {
-            // Re-sync mounts, local asset rules & index cache off-thread once settled on Asset Scan.
-            let prefix = self.prefix.clone();
-            let (tx, rx) = mpsc::channel();
-            self.asset_enter_work = Some(rx);
-            std::thread::spawn(move || {
-                use gizlet_launcher::local_assets;
-                let library = Library::new(prefix.clone());
-                let mounted = local_assets::MountedVolumes::detect();
-                let _ = local_assets::try_sync_local_rules(&library);
-                let bindings = local_assets::load_bindings(&prefix);
-                let index = local_assets::load_index(&prefix);
-                let rules = local_assets::load_rules(&prefix);
-                let _ = tx.send((mounted, bindings, index, rules));
-            });
-            if self.asset_scan_poll.is_none() && self.asset_scan_action.is_none() {
-                self.asset_scan_next_poll = 0.0;
-            }
-            self.revision += 1;
-        }
-        self.asset_scan_page_open = on_scan_page && (self.asset_scan_page_open || scan_settled);
-
         if let Some(rx) = &self.asset_scan_action {
             match rx.try_recv() {
                 Ok(done) => {
@@ -13052,27 +12290,9 @@ impl App {
                         AssetScanActionDone::Started(Ok(job)) => {
                             self.apply_asset_scan_job(Some(job), false);
                             self.asset_scan_next_poll = self.time + 0.25;
-                            if !self.asset_scan_page_open {
-                                self.toast(self.t(T::AssetsScanStartedBg));
-                            }
+                            self.toast(self.t(T::AssetsScanStartedBg));
                         }
                         AssetScanActionDone::Started(Err(err)) => {
-                            self.toast(T::Failed.fmt(self.lang(), &[&err]));
-                        }
-                        AssetScanActionDone::Cancelled(Ok(true)) => {
-                            if let Some(gizlet_launcher::local_assets::jobs::ScanJob {
-                                state: gizlet_launcher::local_assets::jobs::ScanJobState::Running { cancelling, .. },
-                                ..
-                            }) = &mut self.asset_scan_job
-                            {
-                                *cancelling = true;
-                            }
-                            self.asset_scan_next_poll = self.time + 0.2;
-                        }
-                        AssetScanActionDone::Cancelled(Ok(false)) => {
-                            self.asset_scan_next_poll = 0.0;
-                        }
-                        AssetScanActionDone::Cancelled(Err(err)) => {
                             self.toast(T::Failed.fmt(self.lang(), &[&err]));
                         }
                     }
@@ -13100,23 +12320,12 @@ impl App {
                             }
                         }
                     }
-                    if !self.asset_startup_prompt_checked {
-                        self.asset_startup_prompt_checked = true;
-                        self.asset_new_card_prompt_pending = true;
-                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(_) => {
                     self.asset_scan_poll = None;
-                    if !self.asset_startup_prompt_checked {
-                        self.asset_startup_prompt_checked = true;
-                        self.asset_new_card_prompt_pending = true;
-                    }
                 }
             }
-        }
-        if self.asset_new_card_prompt_pending {
-            self.maybe_prompt_new_card();
         }
 
         let should_poll = !self.kids
@@ -20963,69 +20172,7 @@ mod tests {
         assert_eq!(app.package_playability_tier("dev.example.b-offline"), 1);
         assert_eq!(app.package_playability_tier("dev.example.a-missing"), 2);
 
-        // 3) Dedicated Settings -> AssetsScan shows file & game counts, triggers, volumes, and discovered games.
-        assert_eq!(app.asset_index_summary(), (2, 44_292, 2));
-        let items = app.settings_items(Category::AssetsScan);
-        assert!(items.iter().any(|i| i.id == ItemId::AssetsScan));
-        assert!(items.iter().any(|i| i.id == ItemId::AssetsDeepScan));
-        assert!(items.iter().any(|i| i.id == ItemId::AssetVolume("uuid:ONLINE".into())));
-        assert!(items.iter().any(|i| i.id == ItemId::AssetVolume("uuid:OFFLINE".into())));
-        assert!(items.iter().any(|i| i.id == ItemId::AssetDiscovered("gizlet.io/idy/uninstalled".into())));
-        let vol_row = items
-            .iter()
-            .find(|i| i.id == ItemId::AssetVolume("uuid:ONLINE".into()))
-            .expect("online volume row");
-        if let ItemValue::WideInfo(detail) = &vol_row.value {
-            assert!(detail.contains("43,092"), "volume row should display formatted indexed file count: {detail}");
-        } else {
-            panic!("expected WideInfo on volume row");
-        }
-
-        // 4) Clicking an indexed volume opens the volume detail dialog with file count, update/deep/remove actions.
-        app.open_asset_volume_dialog("uuid:ONLINE");
-        let dlg = app.dialog.as_ref().expect("volume dialog opened");
-        assert!(dlg.title.contains("43,092"), "dialog title should show indexed files: {}", dlg.title);
-        assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetOpenDetails("dev.example.c-ready".into())));
-        assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetOpenStore("gizlet.io/idy/uninstalled".into())));
-        assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Fast, .. })));
-        assert!(dlg.buttons.iter().any(|(_, a)| matches!(a, DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Rematch, .. })));
-        assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::AssetRemoveVolume("uuid:ONLINE".into())));
-
-        // The public mount is available even when a private mount has the same UUID.
-        let original_mounts = app.mounted_volumes.clone();
-        let private_mount = VolumeInfo {
-            key: "uuid:ONLINE".into(),
-            label: "GIZLETDATA".into(),
-            mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
-        };
-        app.mounted_volumes.volumes.insert(0, private_mount.clone());
-        app.dialog = None;
-        app.open_asset_volume_dialog("uuid:ONLINE");
-        let dlg = app.dialog.as_ref().expect("volume dialog reopened");
-        let scan_roots: Vec<PathBuf> = dlg
-            .buttons
-            .iter()
-            .filter_map(|(_, a)| match a {
-                DialogAction::AssetScanRoot { root, .. } => Some(root.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(!scan_roots.is_empty());
-        assert!(
-            scan_roots
-                .iter()
-                .all(|r| r != Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
-            "volume dialog must never target protected private mount: {scan_roots:?}"
-        );
-
-        app.mounted_volumes = MountedVolumes::from_volumes(vec![private_mount]);
-        app.open_asset_volume_dialog("uuid:ONLINE");
-        let dlg = app.dialog.as_ref().expect("offline volume dialog opened");
-        assert!(dlg.title.contains(T::AssetsVolumeStatusOffline.get(app.lang())));
-        assert!(dlg.buttons.iter().all(|(_, action)| !matches!(action, DialogAction::AssetScanRoot { .. })));
-        app.mounted_volumes = original_mounts;
-
-        // 5) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
+        // 3) Refreshing playability while on Page::Library preserves focus on the selected game even when it reorders.
         app.dialog = None;
         app.open_library();
         app.refocus_grid(Some("dev.example.a-missing"));
@@ -21056,98 +20203,33 @@ mod tests {
     }
 
     #[test]
-    fn new_card_first_insert_prompt_respects_indexed_and_ignored_volumes() {
-        use gizlet_launcher::local_assets::{self, MountedVolumes, VolumeIndex, VolumeInfo};
+    fn inserting_unindexed_card_never_prompts_outside_my_roms() {
+        use gizlet_launcher::local_assets::{MountedVolumes, VolumeInfo};
 
-        let prefix = test_prefix("new-card-prompt");
+        let prefix = test_prefix("no-card-insert-prompt");
         let tf2 = prefix.join("mock-tf2");
         std::fs::create_dir_all(&tf2).unwrap();
         let canonical_tf2 = std::fs::canonicalize(&tf2).unwrap();
 
         let mut app = App::with_prefix(prefix.clone(), None);
         app.welcome = None;
-        app.pages = vec![Page::Home];
         let card = VolumeInfo {
             key: "uuid:NEW-CARD-1".into(),
             label: "TB_CN_64G".into(),
-            mount_root: canonical_tf2.clone(),
+            mount_root: canonical_tf2,
         };
-        app.mounted_volumes = MountedVolumes::from_volumes(vec![card.clone()]);
 
-        // 0) While Welcome or another dialog is active, the pending prompt stays deferred
-        //    and retries automatically once the temporary blocker clears (including when
-        //    finishing Welcome lands on Store on an empty pocket).
-        app.pages = vec![Page::Welcome];
-        app.welcome = Some(WelcomeState::new(app.time));
-        app.asset_new_card_prompt_pending = true;
-        app.maybe_prompt_new_card_in(vec![card.clone()]);
-        assert!(app.dialog.is_none(), "must not pop over Welcome screen");
-        assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while Welcome is open");
-
-        app.finish_welcome();
-        assert_eq!(app.page(), Page::Store, "empty pocket lands on Store after Welcome");
-        app.dialog = Some(Dialog {
-            title: "Temporary dialog".into(),
-            warning: None,
-            buttons: vec![("Close".into(), DialogAction::Close)],
-            focus: 0,
-            opened: app.time,
-        });
-        app.maybe_prompt_new_card_in(vec![card.clone()]);
-        assert_eq!(app.dialog.as_ref().unwrap().title, "Temporary dialog");
-        assert!(app.asset_new_card_prompt_pending, "pending flag must remain armed while another dialog is open");
-
-        // 1) Once temporary blockers clear on Store, the deferred prompt opens with Index / Later / Ignore.
-        app.dialog = None;
-        app.maybe_prompt_new_card_in(vec![card.clone()]);
-        assert!(!app.asset_new_card_prompt_pending, "pending flag clears once evaluated on eligible UI");
-        let dlg = app.dialog.as_ref().expect("unindexed card must open prompt");
-        assert!(dlg.title.contains("TB_CN_64G"));
-        assert!(dlg.buttons.iter().any(|(_, a)| matches!(
-            a,
-            DialogAction::AssetScanRoot { mode: local_assets::ScanMode::Fast, .. }
-        )));
-        assert!(dlg.buttons.iter().any(|(_, a)| *a == DialogAction::Close));
-        assert!(dlg
-            .buttons
-            .iter()
-            .any(|(_, a)| *a == DialogAction::AssetIgnoreVolume("uuid:NEW-CARD-1".into())));
-
-        // 2) Dismissing ("Not now") suppresses duplicate prompts during the same mount session.
-        app.dialog = None;
-        app.maybe_prompt_new_card_in(vec![card.clone()]);
-        assert!(app.dialog.is_none(), "must not re-prompt during the same mount session");
-
-        // 3) Persisting Ignore suppresses prompts even across remounts/restarts.
-        local_assets::ignore_volume(&prefix, "uuid:NEW-CARD-1").unwrap();
-        app.asset_prompt_dismissed.clear();
-        app.refresh_asset_state();
-        app.maybe_prompt_new_card_in(vec![card.clone()]);
-        assert!(app.dialog.is_none(), "ignored UUID card must never auto-prompt");
-        let scan_items = app.settings_items(Category::AssetsScan);
-        assert!(scan_items
-            .iter()
-            .any(|i| i.id == ItemId::AssetUnignoreVolume("uuid:NEW-CARD-1".into())));
-
-        // 4) Once a card is indexed in `asset-index.json`, it NEVER prompts automatically.
-        local_assets::unignore_volume(&prefix, "uuid:NEW-CARD-1").unwrap();
-        local_assets::update_index(&prefix, |idx| {
-            idx.volumes.insert(
-                "uuid:NEW-CARD-1".into(),
-                VolumeIndex {
-                    label: "TB_CN_64G".into(),
-                    root: canonical_tf2.to_string_lossy().into_owned(),
-                    indexed_files: 100,
-                    ..VolumeIndex::default()
-                },
+        for page in [Page::Home, Page::Library, Page::Store, Page::Settings, Page::Roms] {
+            app.pages = vec![page];
+            app.dialog = None;
+            app.update_storage_mounts(MountedVolumes::from_volumes(vec![card.clone()]));
+            app.poll_asset_tasks();
+            assert!(
+                app.dialog.is_none(),
+                "mounting an unindexed card on {page:?} must never open a scan prompt"
             );
-            Ok((true, ()))
-        })
-        .unwrap();
-        app.asset_prompt_dismissed.clear();
-        app.refresh_asset_state();
-        app.maybe_prompt_new_card_in(vec![card]);
-        assert!(app.dialog.is_none(), "already-indexed UUID card must NEVER auto-prompt");
+            assert!(app.mounted_volumes.is_volume_mounted("uuid:NEW-CARD-1"));
+        }
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -22027,7 +21109,8 @@ mod tests {
 
         // 1. Settings hints stay hidden when focus is in the sidebar (!in_content),
         //    Storage has no Y hint, and signed-out Nets has no Y hint.
-        assert!(!Category::ALL.contains(&Category::AssetsScan));
+        assert!(Category::ALL.iter().all(|c| c.key() != "assets"));
+        assert_eq!(Category::ALL.len(), gizlet_launcher::handoff::SETTINGS_CATEGORIES.len());
         app.open_settings_cat_focus(Category::Storage, false);
         assert_eq!(app.settings_hints(&[]), (None, None));
         app.focus.in_content = true;
