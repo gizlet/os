@@ -23,6 +23,13 @@ SOC_IMAGES = (
     ("allwinner", "h700-lpddr3", "gizlet-os-h700-lpddr3.img.gz"),
     ("allwinner", "a133", "gizlet-os-a133.img.gz"),
 )
+OS_BASE_SOCS = (
+    ("rockchip", "rk3326"),
+    ("rockchip", "rk3566"),
+    ("allwinner", "h700"),
+    ("allwinner", "a133"),
+)
+OS_BASE_ID = re.compile(r"b1-[0-9a-f]{8}")
 
 
 def artifact(output, path):
@@ -79,13 +86,60 @@ def assemble(tag, commit, build, output, signing_key, channel="stable"):
              build / "gizlet-cli", output / launcher],
             check=True,
         )
-        manifest["ota"] = {
+        ota = {
             "protocol": 3,
             "arch": "aarch64",
             "runtime_abi": 1,
             "runtime": artifact(output, runtime),
             "launcher": artifact(output, launcher),
         }
+        if channel != "dev":
+            os_base_socs = {}
+            for vendor, soc in OS_BASE_SOCS:
+                src_dir = build / "os-base" / f"{vendor}-{soc}"
+                if not src_dir.is_dir():
+                    raise ValueError(f"Missing OS-base OTA build outputs in {src_dir}")
+                base_id = (src_dir / "os-base-id").read_text().strip()
+                if not OS_BASE_ID.fullmatch(base_id):
+                    raise ValueError(f"Invalid os-base-id for {vendor}/{soc}: {base_id!r}")
+                models_lines = [line.strip() for line in (src_dir / "update-models").read_text().splitlines() if line.strip()]
+                if not models_lines or models_lines[0] != "GIZLET-UPDATE-MODELS-1" or len(models_lines) < 2:
+                    raise ValueError(f"Invalid update-models for {vendor}/{soc}")
+                ota_dir = Path("soc") / vendor / soc / "ota"
+                (output / ota_dir).mkdir(parents=True, exist_ok=True)
+                files = {}
+                for field, filename in (
+                    ("kernel", "Image"),
+                    ("boot_script", "boot.scr"),
+                    ("dtbs", "dtbs.tar"),
+                    ("rootfs", "rootfs.sqfs"),
+                ):
+                    rel = ota_dir / filename
+                    shutil.copyfile(src_dir / filename, output / rel)
+                    files[field] = artifact(output, rel)
+                os_base_socs[f"{vendor}/{soc}"] = {
+                    "os_base_id": base_id,
+                    **files,
+                    "models": models_lines[1:],
+                }
+                # H700 LPDDR3 (0x48373033) shares Image and rootfs.sqfs with H700 LPDDR4,
+                # supplying only its distinct PARTUUID boot-lpddr3.scr and dtbs-lpddr3.tar.
+                if (vendor, soc) == ("allwinner", "h700"):
+                    lpddr3_files = dict(files)
+                    for field, filename in (
+                        ("boot_script", "boot-lpddr3.scr"),
+                        ("dtbs", "dtbs-lpddr3.tar"),
+                    ):
+                        rel = ota_dir / filename
+                        shutil.copyfile(src_dir / filename, output / rel)
+                        lpddr3_files[field] = artifact(output, rel)
+                    os_base_socs["allwinner/h700-lpddr3"] = {
+                        "os_base_id": base_id,
+                        **lpddr3_files,
+                        "models": models_lines[1:],
+                    }
+            ota["os_base"] = {"format": 1, "socs": os_base_socs}
+        manifest["ota"] = ota
         manifest_path = output / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
         subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", "gizlet-launcher", manifest_path], check=True)

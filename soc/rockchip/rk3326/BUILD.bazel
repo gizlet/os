@@ -171,6 +171,7 @@ soc_linux_kernel(
     extra_dtb_targets = ["rockchip/" + p.dtb for p in BOARDS[1:]],
     extra_dtbs = [p.dtb for p in BOARDS[1:]],
     image = "Image",
+    initramfs = "//services/initramfs:initramfs",
     # ROCKNIX applies this set with plain `patch -p1`, whose default fuzz is 2.
     patch_fuzz = 2,
     patches = [":kernel_patches"],

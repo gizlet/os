@@ -117,6 +117,7 @@ soc_linux_kernel(
     extra_dtb_targets = ["rockchip/" + p.dtb for p in BOARDS[1:]],
     extra_dtbs = [p.dtb for p in BOARDS[1:]],
     image = "Image",
+    initramfs = "//services/initramfs:initramfs",
     module_archives = [
         "@aic8800dc//:aic8800dc.tar.gz",
         "@esp_hosted//:esp-hosted-linux.tar.gz",

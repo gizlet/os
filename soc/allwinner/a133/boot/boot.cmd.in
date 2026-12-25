@@ -20,7 +20,80 @@ elif test "${gizlet_select_mode}" = 'manual' && test -e mmc 0:1 dtbs/${gizlet_se
 fi
 
 gizlet_boot_reason
-setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1 gizlet.boot_reason=${gizlet_boot_reason} cpufreq.default_governor=powersave"
-fatload mmc 0:1 $kernel_addr_r Image
-fatload mmc 0:1 $fdt_addr_r ${gizlet_dtb}
-booti $kernel_addr_r - $fdt_addr_r
+setenv gizlet_slot factory
+setenv gizlet_os_trial 0
+if test -e mmc 0:1 ota_curb.flg; then
+    setenv gizlet_slot b
+elif test -e mmc 0:1 ota_cura.flg; then
+    setenv gizlet_slot a
+fi
+if test "${gizlet_boot_reason}" != 'charger'; then
+    if test -e mmc 0:1 ota_tryb.flg; then
+        if test -e mmc 0:1 ota_att.flg; then
+            setenv gizlet_os_rb b
+        elif fatload mmc 0:1 $fdt_addr_r ota_tryb.flg; then
+            if save mmc 0:1 $fdt_addr_r ota_att.flg ${filesize}; then
+                setenv gizlet_slot b
+                setenv gizlet_os_trial 1
+            fi
+        fi
+    elif test -e mmc 0:1 ota_trya.flg; then
+        if test -e mmc 0:1 ota_att.flg; then
+            setenv gizlet_os_rb a
+        elif fatload mmc 0:1 $fdt_addr_r ota_trya.flg; then
+            if save mmc 0:1 $fdt_addr_r ota_att.flg ${filesize}; then
+                setenv gizlet_slot a
+                setenv gizlet_os_trial 1
+            fi
+        fi
+    fi
+fi
+setenv gizlet_img Image
+setenv gizlet_slot_dtb ${gizlet_dtb}
+if test "${gizlet_slot}" = 'b'; then
+    if test -e mmc 0:1 slot_b/Image; then
+        setenv gizlet_img slot_b/Image
+        if test -e mmc 0:1 slot_b/${gizlet_dtb}; then
+            setenv gizlet_slot_dtb slot_b/${gizlet_dtb}
+        fi
+    else
+        setenv gizlet_slot factory
+        setenv gizlet_os_trial 0
+        if test -e mmc 0:1 ota_cura.flg; then
+            setenv gizlet_slot a
+            if test -e mmc 0:1 slot_a/${gizlet_dtb}; then
+                setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+            fi
+        fi
+    fi
+elif test "${gizlet_slot}" = 'a'; then
+    if test -e mmc 0:1 slot_a/${gizlet_dtb}; then
+        setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+    fi
+fi
+setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=${gizlet_os_trial} cpufreq.default_governor=powersave"
+if fatload mmc 0:1 $kernel_addr_r ${gizlet_img} && fatload mmc 0:1 $fdt_addr_r ${gizlet_slot_dtb}; then
+    booti $kernel_addr_r - $fdt_addr_r
+elif test "${gizlet_img}" != 'Image'; then
+    setenv gizlet_slot factory
+    setenv gizlet_slot_dtb ${gizlet_dtb}
+    if test -e mmc 0:1 ota_cura.flg; then
+        setenv gizlet_slot a
+        if test -e mmc 0:1 slot_a/${gizlet_dtb}; then
+            setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+        fi
+    fi
+    setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    if fatload mmc 0:1 $kernel_addr_r Image && fatload mmc 0:1 $fdt_addr_r ${gizlet_slot_dtb}; then
+        booti $kernel_addr_r - $fdt_addr_r
+    fi
+elif test -e mmc 0:1 ota_curb.flg && test -e mmc 0:1 slot_b/Image; then
+    setenv gizlet_slot_dtb ${gizlet_dtb}
+    if test -e mmc 0:1 slot_b/${gizlet_dtb}; then
+        setenv gizlet_slot_dtb slot_b/${gizlet_dtb}
+    fi
+    setenv bootargs "console=@CONSOLE@ vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro powervr.exp_hw_support=1 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=b gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    if fatload mmc 0:1 $kernel_addr_r slot_b/Image && fatload mmc 0:1 $fdt_addr_r ${gizlet_slot_dtb}; then
+        booti $kernel_addr_r - $fdt_addr_r
+    fi
+fi

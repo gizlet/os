@@ -66,17 +66,24 @@ jobs:
           # past the tests' own waits.
           bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 "$soc:release_tests"
           bazel build --config=rk3326 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$soc:gizlet-os-rk3326_gz" //runtime:gizlet-runtime-1 \
-            //launcher:gizlet-launcher //launcher:gizlet-cli
+            "$soc:gizlet-os-rk3326_gz" "$soc:rootfs" "$soc:dtbs_tar" "$soc:os_base_id" \
+            //soc/rockchip/rk3326:Image //soc/rockchip/rk3326:boot.scr \
+            //runtime:gizlet-runtime-1 //launcher:gizlet-launcher //launcher:gizlet-cli
           runtime_id=$(unsquashfs -cat bazel-bin/runtime/gizlet-runtime-1.sqfs runtime-id)
           [[ "$runtime_id" =~ ^r1-[0-9a-f]{8}$ ]]
           runtime_listing=$(unsquashfs -l bazel-bin/runtime/gizlet-runtime-1.sqfs)
           ! grep -qx 'squashfs-root/release-tag' <<< "$runtime_listing"
-          mkdir -p "$RUNNER_TEMP/os-build"
+          mkdir -p "$RUNNER_TEMP/os-build/os-base/rockchip-rk3326"
           cp -L bazel-bin/targets/sd_image/soc/rockchip/rk3326/release/gizlet-os-rk3326.img.gz \
             bazel-bin/runtime/gizlet-runtime-1.sqfs \
             bazel-bin/launcher/gizlet-launcher bazel-bin/launcher/gizlet-cli \
             "$RUNNER_TEMP/os-build/"
+          cp -L bazel-bin/soc/rockchip/rk3326/Image bazel-bin/soc/rockchip/rk3326/boot.scr \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3326/parts/dtbs.tar \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3326/parts/rootfs.sqfs \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3326/parts/os-base-id \
+            soc/rockchip/rk3326/boot/update-models \
+            "$RUNNER_TEMP/os-build/os-base/rockchip-rk3326/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: os-build-rk3326
@@ -121,11 +128,21 @@ jobs:
           bazel test --config=h700 --test_output=errors --local_test_jobs=1 \
             "$soc:image_test" "$soc:image_lpddr3_test" "$soc:rootfs_test" "$soc:boot_test"
           bazel build --config=h700 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$soc:gizlet-os-h700_gz" "$soc:gizlet-os-h700-lpddr3_gz"
-          mkdir -p "$RUNNER_TEMP/os-build"
+            "$soc:gizlet-os-h700_gz" "$soc:gizlet-os-h700-lpddr3_gz" \
+            "$soc:rootfs" "$soc:dtbs_tar" "$soc:dtbs_lpddr3_tar" "$soc:os_base_id" \
+            //soc/allwinner/h700:Image //soc/allwinner/h700:boot.scr //soc/allwinner/h700:boot-lpddr3.scr
+          mkdir -p "$RUNNER_TEMP/os-build/os-base/allwinner-h700"
           cp -L bazel-bin/targets/sd_image/soc/allwinner/h700/release/gizlet-os-h700.img.gz \
             bazel-bin/targets/sd_image/soc/allwinner/h700/release/gizlet-os-h700-lpddr3.img.gz \
             "$RUNNER_TEMP/os-build/"
+          cp -L bazel-bin/soc/allwinner/h700/Image \
+            bazel-bin/soc/allwinner/h700/boot.scr bazel-bin/soc/allwinner/h700/boot-lpddr3.scr \
+            bazel-bin/targets/sd_image/soc/allwinner/h700/parts/dtbs.tar \
+            bazel-bin/targets/sd_image/soc/allwinner/h700/parts/dtbs-lpddr3.tar \
+            bazel-bin/targets/sd_image/soc/allwinner/h700/parts/rootfs.sqfs \
+            bazel-bin/targets/sd_image/soc/allwinner/h700/parts/os-base-id \
+            soc/allwinner/h700/boot/update-models \
+            "$RUNNER_TEMP/os-build/os-base/allwinner-h700/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: os-build-h700
@@ -170,10 +187,17 @@ jobs:
           bazel test --config=a133 --test_output=errors --local_test_jobs=1 \
             "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test"
           bazel build --config=a133 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$soc:gizlet-os-a133_gz"
-          mkdir -p "$RUNNER_TEMP/os-build"
+            "$soc:gizlet-os-a133_gz" "$soc:rootfs" "$soc:dtbs_tar" "$soc:os_base_id" \
+            //soc/allwinner/a133:Image //soc/allwinner/a133:boot.scr
+          mkdir -p "$RUNNER_TEMP/os-build/os-base/allwinner-a133"
           cp -L bazel-bin/targets/sd_image/soc/allwinner/a133/release/gizlet-os-a133.img.gz \
             "$RUNNER_TEMP/os-build/"
+          cp -L bazel-bin/soc/allwinner/a133/Image bazel-bin/soc/allwinner/a133/boot.scr \
+            bazel-bin/targets/sd_image/soc/allwinner/a133/parts/dtbs.tar \
+            bazel-bin/targets/sd_image/soc/allwinner/a133/parts/rootfs.sqfs \
+            bazel-bin/targets/sd_image/soc/allwinner/a133/parts/os-base-id \
+            soc/allwinner/a133/boot/update-models \
+            "$RUNNER_TEMP/os-build/os-base/allwinner-a133/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: os-build-a133
@@ -218,10 +242,17 @@ jobs:
           bazel test --config=rk3566 --test_output=errors --local_test_jobs=1 \
             "$soc:image_test" "$soc:rootfs_test" "$soc:boot_test"
           bazel build --config=rk3566 --define "gizlet_release_version=${GITHUB_REF_NAME#v}" \
-            "$soc:gizlet-os-rk3566_gz"
-          mkdir -p "$RUNNER_TEMP/os-build"
+            "$soc:gizlet-os-rk3566_gz" "$soc:rootfs" "$soc:dtbs_tar" "$soc:os_base_id" \
+            //soc/rockchip/rk3566:Image //soc/rockchip/rk3566:boot.scr
+          mkdir -p "$RUNNER_TEMP/os-build/os-base/rockchip-rk3566"
           cp -L bazel-bin/targets/sd_image/soc/rockchip/rk3566/release/gizlet-os-rk3566.img.gz \
             "$RUNNER_TEMP/os-build/"
+          cp -L bazel-bin/soc/rockchip/rk3566/Image bazel-bin/soc/rockchip/rk3566/boot.scr \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3566/parts/dtbs.tar \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3566/parts/rootfs.sqfs \
+            bazel-bin/targets/sd_image/soc/rockchip/rk3566/parts/os-base-id \
+            soc/rockchip/rk3566/boot/update-models \
+            "$RUNNER_TEMP/os-build/os-base/rockchip-rk3566/"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: os-build-rk3566

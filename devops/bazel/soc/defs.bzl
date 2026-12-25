@@ -98,6 +98,9 @@ def _kernel(ctx):
     if len(ctx.attr.extra_dtb_targets) != len(ctx.outputs.extra_dtbs):
         fail("extra_dtb_targets and extra_dtbs must have the same length")
     inputs = [ctx.file.archive, ctx.file.config] + ctx.files.patches + ctx.files.dts_files + ctx.files.dts_dirs + ctx.files.builtin_sources
+    if ctx.file.initramfs:
+        inputs.append(ctx.file.initramfs)
+        params.append(["initramfs", ctx.file.initramfs.path])
     outputs = [ctx.outputs.image, ctx.outputs.dtb] + ctx.outputs.extra_dtbs
     if ctx.outputs.modules_tar or ctx.files.module_archives or ctx.files.module_packagers:
         if not ctx.outputs.modules_tar:
@@ -122,6 +125,7 @@ soc_linux_kernel = rule(
         "extra_dtb_targets": attr.string_list(doc = "Further Kbuild DTB or `.dtbo` overlay targets, built into `extra_dtbs` in order. DTBs keep their symbols for overlays."),
         "builtin_sources": attr.label_keyed_string_dict(allow_files = True, doc = "C sources, headers and firmware files mapped to source-tree paths. C files are linked into their directory as obj-y; files under firmware/ can be named in CONFIG_EXTRA_FIRMWARE with CONFIG_EXTRA_FIRMWARE_DIR=\"firmware\"."),
         "image": attr.output(mandatory = True),
+        "initramfs": attr.label(allow_single_file = [".cpio"], doc = "Optional cpio archive staged as gizlet-initramfs.cpio in the kernel tree for CONFIG_INITRAMFS_SOURCE."),
         "dtb": attr.output(mandatory = True),
         "extra_dtbs": attr.output_list(),
         "module_archives": attr.label_list(allow_files = True, doc = "Out-of-tree module source archives, paired in order with module_packagers."),

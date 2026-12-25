@@ -20,7 +20,15 @@ pub mod jobs;
 fn store_dir() -> PathBuf {
     crate::profiles::system_device_path("ota")
 }
+#[cfg(target_os = "linux")]
+fn os_store_dir() -> PathBuf {
+    crate::profiles::system_device_path("os")
+}
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
+const KERNEL_LIMIT: u64 = 48 * 1024 * 1024;
+const BOOT_SCRIPT_LIMIT: u64 = 256 * 1024;
+const DTBS_LIMIT: u64 = 16 * 1024 * 1024;
+const ROOTFS_LIMIT: u64 = 256 * 1024 * 1024;
 const RUNTIME_LIMIT: u64 = 512 * 1024 * 1024;
 const LAUNCHER_LIMIT: u64 = 64 * 1024 * 1024;
 /// OTA protocol version required by this card's base system (rootfs).
@@ -33,6 +41,11 @@ pub const RUNTIME_ABI: u32 = 1;
 pub const CANCELLED: &str = "Update download cancelled";
 /// Present on a card whose boot scripts follow the system update channel.
 const CHANNEL_FEATURE: &str = "/usr/lib/gizlet/features/system-channel";
+/// Present on a rootfs whose boot scripts support A/B OS-base OTA.
+#[cfg(target_os = "linux")]
+const OS_AB_FEATURE: &str = "/usr/lib/gizlet/features/os-ota-ab";
+const OS_BASE_ID_PATH: &str = "/usr/lib/gizlet/os-base-id";
+const OS_SLOT_PATH: &str = "/run/gizlet-os-slot";
 
 fn factory_version() -> Option<&'static str> {
     option_env!("GIZLET_RELEASE_VERSION").filter(|text| version(text).is_some())
@@ -45,6 +58,24 @@ struct Artifact {
     bytes: u64,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct OsBaseSoc {
+    os_base_id: String,
+    kernel: Artifact,
+    boot_script: Artifact,
+    dtbs: Artifact,
+    rootfs: Artifact,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsBase {
+    format: u32,
+    #[serde(default)]
+    socs: std::collections::BTreeMap<String, OsBaseSoc>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Metadata {
     protocol: u32,
@@ -54,6 +85,8 @@ struct Metadata {
     runtime: Option<Artifact>,
     #[serde(default)]
     launcher: Option<Artifact>,
+    #[serde(default)]
+    os_base: Option<OsBase>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +112,7 @@ struct LatestRelease {
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub tag: String,
+    pub os_base_changed: bool,
     pub runtime_changed: bool,
     pub launcher_changed: bool,
     #[cfg(target_os = "linux")]
@@ -88,19 +122,24 @@ pub struct Offer {
     /// The release's folder on the device, laid out as on the site, instead of the site.
     #[cfg(target_os = "linux")]
     local: Option<PathBuf>,
+    os_base: Option<OsBaseSoc>,
     runtime: Artifact,
     launcher: Artifact,
 }
 
 impl Offer {
     pub fn bytes(&self) -> u64 {
-        self.launcher.bytes + if self.runtime_changed { self.runtime.bytes } else { 0 }
+        let os_bytes = self.os_base.as_ref().map_or(0, |o| {
+            o.kernel.bytes + o.boot_script.bytes + o.dtbs.bytes + o.rootfs.bytes
+        });
+        os_bytes + self.launcher.bytes + if self.runtime_changed { self.runtime.bytes } else { 0 }
     }
 
     #[doc(hidden)]
     pub fn for_test(tag: &str, runtime_changed: bool, launcher_changed: bool, runtime_bytes: u64, launcher_bytes: u64) -> Self {
         Self {
             tag: tag.into(),
+            os_base_changed: false,
             runtime_changed,
             launcher_changed,
             #[cfg(target_os = "linux")]
@@ -109,6 +148,7 @@ impl Offer {
             allow_http: false,
             #[cfg(target_os = "linux")]
             local: None,
+            os_base: None,
             runtime: Artifact { path: "runtime/gizlet-runtime-1.sqfs".into(), sha256: "a".repeat(64), bytes: runtime_bytes },
             launcher: Artifact { path: format!("launcher/gizlet-launcher-{}.gizlet", tag.trim_start_matches('v')), sha256: "b".repeat(64), bytes: launcher_bytes },
         }
@@ -136,6 +176,10 @@ pub struct Installed {
     pub launcher: String,
     pub runtime: Option<String>,
     pub runtime_tag: Option<String>,
+    pub os_base_id: Option<String>,
+    pub os_slot: Option<String>,
+    pub soc: Option<String>,
+    pub model: Option<String>,
     pub pending: Option<String>,
     pub failed: Option<String>,
 }
@@ -148,6 +192,7 @@ impl Installed {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Progress {
+    System(u8),
     Runtime(u8),
     Launcher(u8),
     Verify,
@@ -300,6 +345,61 @@ fn valid_runtime_id(id: &str) -> bool {
     number(abi).is_some_and(|n| n >= 1)
         && digest.len() == 8
         && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_os_base_id(id: &str) -> bool {
+    let Some((format, digest)) = id.split_once('-') else { return false };
+    let Some(format) = format.strip_prefix('b') else { return false };
+    number(format).is_some_and(|n| n >= 1)
+        && digest.len() == 8
+        && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn soc_from_kernel_and_cmdline(release: &str, cmdline: Option<&str>) -> Option<&'static str> {
+    if release.ends_with("-gizlet-r36s") {
+        Some("rockchip/rk3326")
+    } else if release.ends_with("-gizlet-rk3566") {
+        Some("rockchip/rk3566")
+    } else if release.ends_with("-gizlet-h700") {
+        // v0.35.1+ H700 LPDDR3 cards carry distinct MBR disk signature 0x48373033.
+        if cmdline.is_some_and(|c| c.split_whitespace().any(|tok| tok.starts_with("root=PARTUUID=48373033-"))) {
+            Some("allwinner/h700-lpddr3")
+        } else {
+            Some("allwinner/h700")
+        }
+    } else if release.ends_with("-gizlet-a133") {
+        Some("allwinner/a133")
+    } else {
+        None
+    }
+}
+
+fn running_os_base_id() -> Option<String> {
+    std::env::var("GIZLET_RUNNING_OS_BASE_ID")
+        .ok()
+        .or_else(|| fs::read_to_string(OS_BASE_ID_PATH).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|id| valid_os_base_id(id))
+}
+
+pub fn running_os_slot() -> Option<String> {
+    if let Ok(slot) = fs::read_to_string(OS_SLOT_PATH) {
+        let slot = slot.trim();
+        if matches!(slot, "a" | "b" | "factory") {
+            return Some(slot.to_owned());
+        }
+    }
+    cfg!(feature = "gizlet-os").then(|| "factory".into())
+}
+
+fn running_soc() -> Option<String> {
+    if !cfg!(feature = "gizlet-os") {
+        return None;
+    }
+    let kernel = crate::machine::kernel();
+    let release = kernel.split_whitespace().nth(1).unwrap_or(kernel.as_str());
+    let cmdline = fs::read_to_string("/proc/cmdline").ok();
+    soc_from_kernel_and_cmdline(release, cmdline.as_deref()).map(str::to_owned)
 }
 
 fn runtime_release_tag(root: &Path) -> Option<String> {
@@ -465,9 +565,59 @@ pub(crate) fn running_runtime_sha256(prefix: &Path) -> Option<String> {
     runtime_hash_cached(prefix, &runtime_image_path(&root))
 }
 
+/// Reconciles an OS-base OTA rollback on pre-A/B factory cards (e.g. v0.35.0)
+/// whose base `/usr/lib/gizlet/gizlet-ota-boot` predates `reconcile_os_boot`.
+/// On all normal boots this exits after a single `stat` check.
+#[cfg(target_os = "linux")]
+fn reconcile_legacy_os_rollback() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if Path::new(OS_AB_FEATURE).is_file() || Path::new("/run/gizlet-os-trial").is_file() {
+        return;
+    }
+    let pending_tag_path = os_store_dir().join("pending-tag");
+    if !pending_tag_path.is_file() || !crate::bootfs::should_mount_bootfs() {
+        return;
+    }
+    let try_slot = {
+        let Ok(ro) = crate::bootfs::BootfsMountGuard::mount("ro") else { return };
+        if !ro.path().join("ota_att.flg").is_file() {
+            return;
+        }
+        if ro.path().join("ota_tryb.flg").is_file() {
+            Some("b")
+        } else if ro.path().join("ota_trya.flg").is_file() {
+            Some("a")
+        } else {
+            None
+        }
+    };
+    if let Ok(rw) = crate::bootfs::BootfsMountGuard::mount("rw") {
+        for name in ["ota_trya.flg", "ota_tryb.flg", "ota_att.flg"] {
+            let _ = fs::remove_file(rw.path().join(name));
+        }
+    }
+    if let Ok(tag) = fs::read_to_string(&pending_tag_path) {
+        let tag = tag.trim();
+        if valid_tag(tag) {
+            let _ = crate::write_atomic(&store_dir().join("failed"), format!("{tag}\n").as_bytes());
+        }
+    }
+    let _ = fs::remove_file(&pending_tag_path);
+    if let Some(slot) = try_slot {
+        let _ = fs::remove_dir_all(os_store_dir().join(format!("slot_{slot}")));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reconcile_legacy_os_rollback() {}
+
 /// Fast startup version of [`installed`] that reads only release tags and OTA
 /// state without hashing the 80-250 MiB Runtime SquashFS image.
 pub fn installed_fast() -> Installed {
+    reconcile_legacy_os_rollback();
     let launcher = running_launcher();
     let failed = fs::read_to_string(store_dir().join("failed")).ok()
         .map(|text| text.trim().to_owned()).filter(|tag| valid_tag(tag));
@@ -477,6 +627,10 @@ pub fn installed_fast() -> Installed {
         launcher,
         runtime: None,
         runtime_tag: runtime_release_tag(&root),
+        os_base_id: running_os_base_id(),
+        os_slot: running_os_slot(),
+        soc: running_soc(),
+        model: cfg!(feature = "gizlet-os").then(crate::machine::model).flatten(),
         pending,
         failed,
     }
@@ -821,11 +975,50 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
     {
         return Err("Release does not support this device or OTA protocol".into());
     }
+    let mut os_base_changed = false;
+    let mut selected_os_base = None;
+    if let Some(os_base) = ota.os_base.filter(|ob| ob.format == 1) {
+        if let Some(soc) = current.soc.as_deref() {
+            if let Some(entry) = os_base.socs.get(soc) {
+                let (kernel_path, boot_script_path, dtbs_path, rootfs_path) = if soc == "allwinner/h700-lpddr3" {
+                    (
+                        "soc/allwinner/h700/ota/Image".to_string(),
+                        "soc/allwinner/h700/ota/boot-lpddr3.scr".to_string(),
+                        "soc/allwinner/h700/ota/dtbs-lpddr3.tar".to_string(),
+                        "soc/allwinner/h700/ota/rootfs.sqfs".to_string(),
+                    )
+                } else {
+                    let prefix = format!("soc/{soc}/ota");
+                    (
+                        format!("{prefix}/Image"),
+                        format!("{prefix}/boot.scr"),
+                        format!("{prefix}/dtbs.tar"),
+                        format!("{prefix}/rootfs.sqfs"),
+                    )
+                };
+                if !valid_os_base_id(&entry.os_base_id)
+                    || !artifact_valid(&entry.kernel, &kernel_path, KERNEL_LIMIT)
+                    || !artifact_valid(&entry.boot_script, &boot_script_path, BOOT_SCRIPT_LIMIT)
+                    || !artifact_valid(&entry.dtbs, &dtbs_path, DTBS_LIMIT)
+                    || !artifact_valid(&entry.rootfs, &rootfs_path, ROOTFS_LIMIT)
+                {
+                    return Err("Release does not support this device or OTA protocol".into());
+                }
+                let model_ok = entry.models.is_empty()
+                    || current.model.as_deref().is_some_and(|m| entry.models.iter().any(|allowed| allowed == m));
+                if model_ok && current.os_base_id.as_deref() != Some(entry.os_base_id.as_str()) {
+                    os_base_changed = true;
+                    selected_os_base = Some(entry.clone());
+                }
+            }
+        }
+    }
     let runtime_changed = current.runtime.as_ref() != Some(&runtime.sha256);
     let launcher_changed = candidate_version > installed_version;
-    if runtime_changed || launcher_changed {
+    if os_base_changed || runtime_changed || launcher_changed {
         Ok(CheckOutcome::Available(Offer {
             tag: tag.into(),
+            os_base_changed,
             runtime_changed,
             launcher_changed,
             #[cfg(target_os = "linux")]
@@ -834,6 +1027,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
             allow_http: false,
             #[cfg(target_os = "linux")]
             local: None,
+            os_base: selected_os_base,
             runtime,
             launcher,
         }))
@@ -957,6 +1151,164 @@ fn verify_file(artifact: &Artifact, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn verify_os_base_binaries(kernel: &Path, boot_script: &Path, rootfs: &Path) -> Result<(), String> {
+    let mut kbuf = [0u8; 64];
+    File::open(kernel).map_err(error)?.read_exact(&mut kbuf).map_err(|_| "Invalid kernel image".to_string())?;
+    if &kbuf[56..60] != b"ARM\x64" {
+        return Err("Invalid AArch64 kernel image".into());
+    }
+    let mut sbuf = [0u8; 64];
+    File::open(boot_script).map_err(error)?.read_exact(&mut sbuf).map_err(|_| "Invalid boot script".to_string())?;
+    if &sbuf[0..4] != &[0x27, 0x05, 0x19, 0x56] || sbuf[30] != 6 {
+        return Err("Invalid U-Boot boot script".into());
+    }
+    let mut rbuf = [0u8; 4];
+    File::open(rootfs).map_err(error)?.read_exact(&mut rbuf).map_err(|_| "Invalid system rootfs image".to_string())?;
+    if &rbuf != b"hsqs" {
+        return Err("Invalid system SquashFS image".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn safe_dtb_entry_path(raw: &str) -> Option<&str> {
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    if rel == "features" || rel == "dtbs/boards.json" {
+        return Some(rel);
+    }
+    let name = rel.strip_prefix("dtbs/")?;
+    if name.ends_with(".dtb")
+        && name.len() > 4
+        && !name.contains('/')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Some(rel);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unpack_and_verify_dtbs_tar(tar_path: &Path, dest_dir: &Path) -> Result<u64, String> {
+    use std::io::Write;
+
+    let file = File::open(tar_path).map_err(error)?;
+    let mut archive = tar::Archive::new(file);
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    let mut dtb_count = 0usize;
+    for entry in archive.entries().map_err(|_| "Invalid device tree archive".to_string())? {
+        let mut entry = entry.map_err(|_| "Invalid device tree archive entry".to_string())?;
+        if !entry.header().entry_type().is_file() {
+            return Err("Unexpected non-file entry in device tree archive".into());
+        }
+        let path = entry.path().map_err(|_| "Invalid device tree archive path".to_string())?;
+        let path_str = path.to_str().ok_or("Non-UTF-8 path in device tree archive")?;
+        let Some(rel) = safe_dtb_entry_path(path_str) else {
+            return Err(format!("Unexpected path in device tree archive: {path_str}"));
+        };
+        let size = entry.header().size().map_err(|_| "Invalid device tree entry size".to_string())?;
+        count += 1;
+        total_bytes = total_bytes.checked_add(size).ok_or("Device tree archive size overflow")?;
+        if count > 64 || total_bytes > DTBS_LIMIT {
+            return Err("Device tree archive exceeds safety limits".into());
+        }
+        if rel.ends_with(".dtb") {
+            dtb_count += 1;
+        }
+        let target = dest_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(error)?;
+        }
+        let mut out = File::create(&target).map_err(error)?;
+        let written = io::copy(&mut entry, &mut out).map_err(error)?;
+        if written != size {
+            return Err("Truncated device tree archive entry".into());
+        }
+        out.flush().map_err(error)?;
+    }
+    if dtb_count == 0 {
+        return Err("Device tree archive contains no .dtb files".into());
+    }
+    Ok(total_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn available_bytes(path: &Path) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(error)?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
+}
+
+#[cfg(target_os = "linux")]
+fn path_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(path_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+fn copy_verified_atomic(src: &Path, dst: &Path, expected_sha256: &str) -> Result<(), String> {
+    let tmp = dst.with_file_name(format!("{}.new", dst.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = fs::remove_file(&tmp);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(error)?;
+    }
+    {
+        let mut reader = File::open(src).map_err(error)?;
+        let mut writer = File::create(&tmp).map_err(error)?;
+        io::copy(&mut reader, &mut writer).map_err(error)?;
+        writer.sync_all().map_err(error)?;
+    }
+    if hash(&tmp).map_err(error)? != expected_sha256 {
+        let _ = fs::remove_file(&tmp);
+        return Err("Boot partition write verification failed".into());
+    }
+    fs::rename(&tmp, dst).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        error(err)
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_dir_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(error)?;
+    for entry in fs::read_dir(src_dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let src = entry.path();
+        let dst = dst_dir.join(entry.file_name());
+        let kind = entry.file_type().map_err(error)?;
+        if kind.is_dir() {
+            copy_dir_files(&src, &dst)?;
+        } else if kind.is_file() {
+            let mut reader = File::open(&src).map_err(error)?;
+            let mut writer = File::create(&dst).map_err(error)?;
+            io::copy(&mut reader, &mut writer).map_err(error)?;
+            writer.sync_all().map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn fetch_artifact(
     offer: &Offer,
@@ -1026,6 +1378,108 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
         }
     }
     let work = Temp::new(&store.join(".stage.XXXXXX"))?;
+    let mut os_stage: Option<(Temp, &'static str, PathBuf, PathBuf, PathBuf, PathBuf)> = None;
+    if let Some(os_base) = offer.os_base.as_ref() {
+        if let Some(bat) = crate::machine::battery_level(Path::new("/sys/class/power_supply")) {
+            if !bat.charging && bat.percent < 20 {
+                return Err("Charge battery to at least 20% or connect power before a system update".into());
+            }
+        }
+        if !crate::bootfs::should_mount_bootfs() {
+            return Err("Boot partition is not available for system updates".into());
+        }
+        let (target_slot, p1_budget) = {
+            let ro = crate::bootfs::BootfsMountGuard::mount("ro").map_err(error)?;
+            let boot = ro.path();
+            if boot.join(crate::storage_v2::MIGRATE_REQ_FILE).exists() {
+                return Err("Restart to finish pending storage migration first".into());
+            }
+            let target_slot = if boot.join("ota_curb.flg").is_file()
+                && running_os_slot().as_deref() == Some("b")
+            {
+                "a"
+            } else {
+                "b"
+            };
+            let reclaimable = if target_slot == "b" {
+                path_size_bytes(&boot.join("slot_b"))
+            } else {
+                path_size_bytes(&boot.join("Image")) + path_size_bytes(&boot.join("slot_a"))
+            };
+            let p1_avail = available_bytes(boot)?;
+            (target_slot, p1_avail.saturating_add(reclaimable))
+        };
+        let p1_needed = os_base.kernel.bytes
+            .saturating_add(os_base.dtbs.bytes)
+            .saturating_add(4 * 1024 * 1024);
+        if p1_budget < p1_needed {
+            return Err("Not enough space on boot partition for system update".into());
+        }
+        let os_root = os_store_dir();
+        fs::create_dir_all(&os_root).map_err(error)?;
+        for entry in fs::read_dir(&os_root).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(".stage."))
+                && entry.file_type().map_err(error)?.is_dir()
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let reclaimable_p3 = path_size_bytes(&os_root.join(format!("slot_{target_slot}")));
+        let p3_avail = available_bytes(&os_root)?;
+        let p3_needed = offer.bytes().saturating_add(128 * 1024 * 1024);
+        if p3_avail.saturating_add(reclaimable_p3) < p3_needed {
+            return Err("Not enough space on system partition for update".into());
+        }
+
+        let stage = Temp::new(&os_root.join(".stage.XXXXXX"))?;
+        let stage_kernel = stage.0.join("Image");
+        let stage_boot_script = stage.0.join("boot.scr");
+        let stage_dtbs_tar = stage.0.join("dtbs.tar");
+        let stage_dtbs_dir = stage.0.join("dtbs_unpacked");
+        let stage_rootfs = stage.0.join("rootfs.sqfs");
+
+        let total_os = (os_base.kernel.bytes
+            + os_base.boot_script.bytes
+            + os_base.dtbs.bytes
+            + os_base.rootfs.bytes).max(1);
+        let mut done_os = 0u64;
+        let mut last_pct = 0u8;
+        progress(Progress::System(0));
+        for (artifact, dest) in [
+            (&os_base.boot_script, &stage_boot_script),
+            (&os_base.dtbs, &stage_dtbs_tar),
+            (&os_base.kernel, &stage_kernel),
+            (&os_base.rootfs, &stage_rootfs),
+        ] {
+            if cancel.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            let weight = artifact.bytes;
+            fetch_artifact(offer, artifact, dest, cancel, |part_pct| {
+                let bytes_now = done_os.saturating_add(weight.saturating_mul(u64::from(part_pct)) / 100);
+                let pct = ((bytes_now.min(total_os) * 100) / total_os).min(100) as u8;
+                if pct != last_pct {
+                    progress(Progress::System(pct));
+                    last_pct = pct;
+                }
+            })?;
+            done_os = done_os.saturating_add(weight);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        verify_os_base_binaries(&stage_kernel, &stage_boot_script, &stage_rootfs)?;
+        let extracted_dtbs_bytes = unpack_and_verify_dtbs_tar(&stage_dtbs_tar, &stage_dtbs_dir)?;
+        let actual_p1_needed = os_base.kernel.bytes
+            .saturating_add(extracted_dtbs_bytes)
+            .saturating_add(4 * 1024 * 1024);
+        if p1_budget < actual_p1_needed {
+            return Err("Not enough space on boot partition for system update".into());
+        }
+        os_stage = Some((stage, target_slot, stage_kernel, stage_boot_script, stage_dtbs_dir, stage_rootfs));
+    }
+
     let image = work.0.join("image.sqfs");
     let bundle = work.0.join("launcher.gizlet");
     progress(Progress::Runtime(0));
@@ -1063,6 +1517,63 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     crate::accounts::set_mode(&work.0, 0o711).map_err(error)?;
     persist(&work.0)?;
     fs::rename(&work.0, store.join(&generation)).map_err(error)?;
+
+    // Commit OS-base A/B slot only after Runtime + Launcher also verified cleanly.
+    if let (Some(os_base), Some((_stage, target_slot, stage_kernel, stage_boot_script, stage_dtbs_dir, stage_rootfs))) =
+        (offer.os_base.as_ref(), os_stage)
+    {
+        let os_root = os_store_dir();
+        let slot_dir = os_root.join(format!("slot_{target_slot}"));
+        fs::create_dir_all(&slot_dir).map_err(error)?;
+        let rootfs_new = slot_dir.join("rootfs.sqfs.new");
+        let rootfs_dst = slot_dir.join("rootfs.sqfs");
+        let _ = fs::remove_file(&rootfs_new);
+        fs::rename(&stage_rootfs, &rootfs_new).map_err(error)?;
+        crate::sync_file(&rootfs_new).map_err(error)?;
+        fs::rename(&rootfs_new, &rootfs_dst).map_err(error)?;
+        crate::write_atomic(&os_root.join("pending-tag"), format!("{}\n", offer.tag).as_bytes()).map_err(error)?;
+        persist(&os_root)?;
+
+        let rw = crate::bootfs::BootfsMountGuard::mount("rw").map_err(error)?;
+        let boot = rw.path();
+        let other_slot = if target_slot == "b" { "a" } else { "b" };
+        let p1_slot_dir = boot.join(format!("slot_{target_slot}"));
+        // Remove the inactive bank before copying so peak FAT16 usage never exceeds 2x Image.
+        if p1_slot_dir.exists() {
+            fs::remove_dir_all(&p1_slot_dir).map_err(error)?;
+        }
+        let kernel_dst = if target_slot == "b" {
+            p1_slot_dir.join("Image")
+        } else {
+            let root_image = boot.join("Image");
+            if root_image.exists() {
+                fs::remove_file(&root_image).map_err(error)?;
+            }
+            root_image
+        };
+        copy_dir_files(&stage_dtbs_dir, &p1_slot_dir)?;
+        copy_verified_atomic(&stage_kernel, &kernel_dst, &os_base.kernel.sha256)?;
+        let boot_scr_dst = boot.join("boot.scr");
+        let boot_scr_same = hash(&boot_scr_dst).ok().as_deref() == Some(os_base.boot_script.sha256.as_str());
+        if !boot_scr_same {
+            copy_verified_atomic(&stage_boot_script, &boot_scr_dst, &os_base.boot_script.sha256)?;
+        }
+        let _ = crate::freq::reset_boot_config(boot);
+        persist(boot)?;
+        let _ = fs::remove_file(boot.join(format!("ota_try{other_slot}.flg")));
+        let _ = fs::remove_file(boot.join("ota_att.flg"));
+        let try_flag = boot.join(format!("ota_try{target_slot}.flg"));
+        let try_tmp = boot.join(format!("ota_try{target_slot}.new"));
+        {
+            use std::io::Write;
+            let mut f = File::create(&try_tmp).map_err(error)?;
+            f.write_all(format!("slot={target_slot}\n").as_bytes()).map_err(error)?;
+            f.sync_all().map_err(error)?;
+        }
+        fs::rename(&try_tmp, &try_flag).map_err(error)?;
+        persist(boot)?;
+    }
+
     let next = store.join("pending.new");
     if let Err(err) = fs::remove_file(&next) {
         if err.kind() != io::ErrorKind::NotFound {
@@ -1072,8 +1583,10 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     symlink(&generation, &next).map_err(error)?;
     fs::rename(next, store.join("pending")).map_err(error)?;
     persist(store)?;
-    if let Err(err) = crate::freq::reset_on_device() {
-        eprintln!("Gizlet OTA: failed to reset boot clock flags: {err}");
+    if offer.os_base.is_none() {
+        if let Err(err) = crate::freq::reset_on_device() {
+            eprintln!("Gizlet OTA: failed to reset boot clock flags: {err}");
+        }
     }
     crate::inbox::describe_device(&crate::apps::prefix());
     Ok(())
@@ -1145,6 +1658,17 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
             ));
         }
     };
+    // Offline desktop inbox packages may omit OS-base files when desktop already reflashed p1/p2.
+    if let Some(ref os_base) = offer.os_base {
+        if !dir.join(&os_base.kernel.path).is_file() {
+            offer.os_base = None;
+            offer.os_base_changed = false;
+            if !offer.runtime_changed && !offer.launcher_changed {
+                let running = current.launcher_tag().unwrap_or(current.launcher);
+                return Ok(LocalStaged::Current(format!("{running} already runs")));
+            }
+        }
+    }
     // Staging checks each file against the manifest as it takes it.
     offer.local = Some(dir.to_path_buf());
     install(&offer, &AtomicBool::new(false), |_| {}).map_err(|err| {
@@ -1152,7 +1676,7 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
             "An update is already in progress" | "Restart to finish the pending update" => LocalFailure::Busy,
             "Launcher bundle verification failed" => LocalFailure::Signature,
             "Update file checksum mismatch" => LocalFailure::Checksum,
-            _ if err.contains("No space left on device") || err.contains("os error 28") => LocalFailure::Space,
+            _ if err.contains("No space left on device") || err.contains("Not enough space") || err.contains("os error 28") => LocalFailure::Space,
             _ => LocalFailure::Failed,
         };
         (kind, err)
@@ -1200,10 +1724,12 @@ pub fn command(args: &[String]) -> Result<(), String> {
     match args {
         [action] if action == "status" => {
             let launcher = current.launcher_tag();
-            println!("Launcher: {}\nRuntime 1: {}\nRuntime release: {}\nChannel: {}",
+            println!("Launcher: {}\nRuntime 1: {}\nRuntime release: {}\nOS base: {} (slot: {})\nChannel: {}",
                 launcher.as_deref().unwrap_or(&current.launcher),
                 current.runtime.as_deref().unwrap_or("unknown"),
                 current.runtime_tag.as_deref().unwrap_or("unknown"),
+                current.os_base_id.as_deref().unwrap_or("factory"),
+                current.os_slot.as_deref().unwrap_or("factory"),
                 channel());
             if let Some(tag) = current.pending { println!("Pending restart: {tag}"); }
             if let Some(tag) = current.failed { println!("Rolled back: {tag}"); }
@@ -1216,7 +1742,11 @@ pub fn command(args: &[String]) -> Result<(), String> {
         }
         [action] if action == "check" => {
             match check(&current)? {
-                CheckOutcome::Available(offer) => println!("Available: {} (Runtime: {}, Launcher: {}, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes()),
+                CheckOutcome::Available(offer) => if offer.os_base_changed {
+                    println!("Available: {} (Runtime: {}, Launcher: {}, System: true, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes());
+                } else {
+                    println!("Available: {} (Runtime: {}, Launcher: {}, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes());
+                },
                 CheckOutcome::NeedsReflash { tag, required_protocol } => println!("Reflash required: {tag} (OTA protocol {required_protocol})"),
                 CheckOutcome::Current => println!("No update available"),
             }
@@ -1230,6 +1760,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
                 _ => return Err("That release is no longer offered. Check for updates again.".into()),
             };
             install(&offer, &AtomicBool::new(false), |phase| match phase {
+                Progress::System(0) => println!("Downloading system"),
                 Progress::Runtime(0) => println!("Preparing Runtime"),
                 Progress::Launcher(0) => println!("Downloading Launcher"),
                 Progress::Verify => println!("Verifying and staging"),
@@ -1270,7 +1801,17 @@ mod tests {
     }
 
     fn current() -> Installed {
-        Installed { launcher: "1.0.9".into(), runtime: Some("a".repeat(64)), runtime_tag: None, pending: None, failed: None }
+        Installed {
+            launcher: "1.0.9".into(),
+            runtime: Some("a".repeat(64)),
+            runtime_tag: None,
+            os_base_id: None,
+            os_slot: Some("factory".into()),
+            soc: Some("rockchip/rk3326".into()),
+            model: Some("Game Console R36S V30".into()),
+            pending: None,
+            failed: None,
+        }
     }
 
     #[test]
@@ -1680,5 +2221,169 @@ mod tests {
         fs::remove_file(store.join("pending")).unwrap();
         symlink("v0.26.1-dev.149.x9Y8z7", store.join("pending")).unwrap();
         assert_eq!(pending_in(&work.0).as_deref(), Some("v0.26.1-dev.149"));
+    }
+
+    fn manifest_with_os_base(os_base_id: &str) -> Manifest {
+        let mut m = manifest();
+        m.ota.as_mut().unwrap().as_object_mut().unwrap().insert(
+            "os_base".into(),
+            serde_json::json!({
+                "format": 1,
+                "socs": {
+                    "rockchip/rk3326": {
+                        "os_base_id": os_base_id,
+                        "kernel": { "path": "soc/rockchip/rk3326/ota/Image", "sha256": "1".repeat(64), "bytes": 1000 },
+                        "boot_script": { "path": "soc/rockchip/rk3326/ota/boot.scr", "sha256": "2".repeat(64), "bytes": 200 },
+                        "dtbs": { "path": "soc/rockchip/rk3326/ota/dtbs.tar", "sha256": "3".repeat(64), "bytes": 300 },
+                        "rootfs": { "path": "soc/rockchip/rk3326/ota/rootfs.sqfs", "sha256": "4".repeat(64), "bytes": 4000 },
+                        "models": ["Game Console R36S V30", "R36MAX2 (1024x768)"],
+                    }
+                }
+            }),
+        );
+        m
+    }
+
+    #[test]
+    fn maps_kernel_release_to_soc_and_validates_os_base_id() {
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-gizlet-r36s", None), Some("rockchip/rk3326"));
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-gizlet-rk3566", None), Some("rockchip/rk3566"));
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-gizlet-h700", Some("root=PARTUUID=48373030-02 ro")), Some("allwinner/h700"));
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-gizlet-h700", Some("root=PARTUUID=48373033-02 ro")), Some("allwinner/h700-lpddr3"));
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-gizlet-a133", None), Some("allwinner/a133"));
+        assert_eq!(soc_from_kernel_and_cmdline("6.12.1-generic", None), None);
+        assert!(valid_os_base_id("b1-0123abcd"));
+        for bad in ["b0-0123abcd", "r1-0123abcd", "b1-0123ABCd", "b1-0123abc", "b1-0123abcde", "v1.0.0"] {
+            assert!(!valid_os_base_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn offers_os_base_only_when_id_differs_and_model_matches() {
+        let mut installed = current();
+        installed.launcher = "1.0.10".into();
+        // Legacy factory card (os_base_id == None) gets OS-base even when launcher/runtime match.
+        let CheckOutcome::Available(update) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
+        assert!(update.os_base_changed);
+        assert!(!update.launcher_changed);
+        assert!(!update.runtime_changed);
+        assert_eq!(update.bytes(), 1000 + 200 + 300 + 4000 + 1);
+
+        // Matching os_base_id skips OS-base download completely (Launcher-only release stays tiny).
+        installed.os_base_id = Some("b1-0123abcd".into());
+        assert!(matches!(offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
+        installed.launcher = "1.0.9".into();
+        let CheckOutcome::Available(launcher_only) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
+        assert!(!launcher_only.os_base_changed);
+        assert!(launcher_only.launcher_changed);
+        assert_eq!(launcher_only.bytes(), 1);
+
+        // Model not in allowlist skips OS-base instead of risking a wrong board.
+        installed.os_base_id = Some("b1-deadbeef".into());
+        installed.model = Some("Unknown Board".into());
+        let CheckOutcome::Available(model_skip) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
+        assert!(!model_skip.os_base_changed);
+
+        // Future os_base.format != 1 is gracefully ignored.
+        installed.model = Some("Game Console R36S V30".into());
+        let mut future_fmt = manifest_with_os_base("b1-0123abcd");
+        future_fmt.ota.as_mut().unwrap()["os_base"]["format"] = serde_json::json!(2);
+        let CheckOutcome::Available(fmt_skip) = offer(future_fmt, "v1.0.10", &installed).unwrap() else {
+            panic!("expected Available");
+        };
+        assert!(!fmt_skip.os_base_changed);
+
+        // Invalid path inside matching SoC os_base is rejected.
+        let mut bad_path = manifest_with_os_base("b1-0123abcd");
+        bad_path.ota.as_mut().unwrap()["os_base"]["socs"]["rockchip/rk3326"]["kernel"]["path"] = serde_json::json!("../Image");
+        assert!(offer(bad_path, "v1.0.10", &installed).is_err());
+    }
+
+    #[test]
+    fn validates_os_base_binaries_and_dtbs_tar() {
+        let work = Temp::new(&std::env::temp_dir().join("gizlet-osbase-val.XXXXXX")).unwrap();
+        let kernel = work.0.join("Image");
+        let boot_scr = work.0.join("boot.scr");
+        let rootfs = work.0.join("rootfs.sqfs");
+
+        let mut kbytes = vec![0u8; 64];
+        kbytes[56..60].copy_from_slice(b"ARM\x64");
+        fs::write(&kernel, &kbytes).unwrap();
+        let mut sbytes = vec![0u8; 64];
+        sbytes[0..4].copy_from_slice(&[0x27, 0x05, 0x19, 0x56]);
+        sbytes[30] = 6;
+        fs::write(&boot_scr, &sbytes).unwrap();
+        fs::write(&rootfs, b"hsqs0000").unwrap();
+        assert!(verify_os_base_binaries(&kernel, &boot_scr, &rootfs).is_ok());
+
+        kbytes[56] = b'X';
+        fs::write(&kernel, &kbytes).unwrap();
+        assert!(verify_os_base_binaries(&kernel, &boot_scr, &rootfs).is_err());
+        kbytes[56] = b'A';
+        fs::write(&kernel, &kbytes).unwrap();
+
+        sbytes[30] = 2; // IH_TYPE_KERNEL instead of IH_TYPE_SCRIPT
+        fs::write(&boot_scr, &sbytes).unwrap();
+        assert!(verify_os_base_binaries(&kernel, &boot_scr, &rootfs).is_err());
+        sbytes[30] = 6;
+        fs::write(&boot_scr, &sbytes).unwrap();
+
+        fs::write(&rootfs, b"bad!0000").unwrap();
+        assert!(verify_os_base_binaries(&kernel, &boot_scr, &rootfs).is_err());
+
+        // Valid dtbs.tar extracts cleanly.
+        let tar_path = work.0.join("dtbs.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&tar_path).unwrap());
+            for (name, data) in [
+                ("dtbs/board.dtb", b"dtb-payload".as_slice()),
+                ("dtbs/boards.json", b"{}".as_slice()),
+                ("features", b"os-ota-ab\n".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let dest = work.0.join("out");
+        let bytes = unpack_and_verify_dtbs_tar(&tar_path, &dest).unwrap();
+        assert_eq!(bytes, 11 + 2 + 10);
+        assert_eq!(fs::read(dest.join("dtbs/board.dtb")).unwrap(), b"dtb-payload");
+        assert_eq!(fs::read(dest.join("features")).unwrap(), b"os-ota-ab\n");
+
+        // Rejects dtbs/selection.txt (must never overwrite user selection) and symlinks.
+        let bad_tar = work.0.join("bad.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&bad_tar).unwrap());
+            let data = b"auto\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "dtbs/selection.txt", &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(unpack_and_verify_dtbs_tar(&bad_tar, &work.0.join("out2")).is_err());
+
+        let sym_tar = work.0.join("sym.tar");
+        {
+            let mut builder = tar::Builder::new(File::create(&sym_tar).unwrap());
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder.append_link(&mut header, "dtbs/board.dtb", "/etc/passwd").unwrap();
+            builder.finish().unwrap();
+        }
+        assert!(unpack_and_verify_dtbs_tar(&sym_tar, &work.0.join("out3")).is_err());
     }
 }

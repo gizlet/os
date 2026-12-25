@@ -101,6 +101,23 @@ sunxi_card_test(
 )
 
 genrule(
+    name = "dtbs_lpddr3_tar",
+    srcs = [_SOC + p.dtb for p in BOARDS] + [
+        _SOC + "boot/boards-lpddr3.json",
+        _SOC + "boot/features",
+    ],
+    outs = ["parts/dtbs-lpddr3.tar"],
+    tools = ["//targets/sd_image/soc:pack_os_meta.py"],
+    cmd = "python3 $(location //targets/sd_image/soc:pack_os_meta.py) dtbs 1704067200 $@ " + " ".join(
+        ["dtbs/%s=$(location %s%s)" % (p.dtb, _SOC, p.dtb) for p in BOARDS] + [
+            "dtbs/boards.json=$(location %sboot/boards-lpddr3.json)" % _SOC,
+            "features=$(location %sboot/features)" % _SOC,
+        ],
+    ),
+    target_compatible_with = [_SOC + "h700"],
+)
+
+genrule(
     name = "gizlet-os-h700-lpddr3_gz",
     srcs = [":gizlet-os-h700-lpddr3"],
     outs = ["release/gizlet-os-h700-lpddr3.img.gz"],

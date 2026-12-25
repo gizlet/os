@@ -49,6 +49,18 @@ with tempfile.TemporaryDirectory() as tmp:
     rt_bytes = b"fake-runtime-sqfs"
     for _, _, filename, img_bytes in soc_fixtures:
         (build / filename).write_bytes(img_bytes)
+    for idx, (vendor, soc) in enumerate(release.OS_BASE_SOCS):
+        sdir = build / "os-base" / f"{vendor}-{soc}"
+        sdir.mkdir(parents=True)
+        (sdir / "Image").write_bytes(f"fake-kernel-{soc}".encode())
+        (sdir / "boot.scr").write_bytes(f"fake-bootscr-{soc}".encode())
+        (sdir / "dtbs.tar").write_bytes(f"fake-dtbs-{soc}".encode())
+        (sdir / "rootfs.sqfs").write_bytes(f"fake-rootfs-{soc}".encode())
+        (sdir / "os-base-id").write_text(f"b1-0000000{idx}\n")
+        (sdir / "update-models").write_text(f"GIZLET-UPDATE-MODELS-1\nTest Model {soc}\n")
+        if (vendor, soc) == ("allwinner", "h700"):
+            (sdir / "boot-lpddr3.scr").write_bytes(b"fake-bootscr-h700-lpddr3")
+            (sdir / "dtbs-lpddr3.tar").write_bytes(b"fake-dtbs-h700-lpddr3")
     (build / "gizlet-runtime-1.sqfs").write_bytes(rt_bytes)
     for name in ("gizlet-launcher", "gizlet-cli"):
         p = build / name
@@ -86,14 +98,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert manifest["runtime"] == {"arm64": "runtime/gizlet-runtime-1.sqfs"}
     assert manifest["launcher"] == {"arm64": "launcher/gizlet-launcher-0.9.0.gizlet"}
     assert manifest["ota"]["protocol"] == 3
+    os_base = manifest["ota"]["os_base"]
+    assert os_base["format"] == 1
+    assert sorted(os_base["socs"].keys()) == sorted(
+        [*(f"{v}/{s}" for v, s in release.OS_BASE_SOCS), "allwinner/h700-lpddr3"]
+    )
+    for idx, (vendor, soc) in enumerate(release.OS_BASE_SOCS):
+        entry = os_base["socs"][f"{vendor}/{soc}"]
+        assert entry["os_base_id"] == f"b1-0000000{idx}"
+        assert entry["models"] == [f"Test Model {soc}"]
+        for key, filename in (("kernel", "Image"), ("boot_script", "boot.scr"), ("dtbs", "dtbs.tar"), ("rootfs", "rootfs.sqfs")):
+            assert entry[key]["path"] == f"soc/{vendor}/{soc}/ota/{filename}"
+            assert (stable_out / entry[key]["path"]).is_file()
+    lp3 = os_base["socs"]["allwinner/h700-lpddr3"]
+    assert lp3["os_base_id"] == os_base["socs"]["allwinner/h700"]["os_base_id"]
+    assert lp3["kernel"] == os_base["socs"]["allwinner/h700"]["kernel"]
+    assert lp3["rootfs"] == os_base["socs"]["allwinner/h700"]["rootfs"]
+    assert lp3["boot_script"]["path"] == "soc/allwinner/h700/ota/boot-lpddr3.scr"
+    assert lp3["dtbs"]["path"] == "soc/allwinner/h700/ota/dtbs-lpddr3.tar"
+    assert (stable_out / lp3["boot_script"]["path"]).is_file()
+    assert (stable_out / lp3["dtbs"]["path"]).is_file()
 
-    # Dev release: no card image, no boards key
+    # Dev release: no card image, no boards key, no os_base key
     dev_out = work / "dev-out"
     dev_out.mkdir()
     release.assemble("v0.9.1-dev.7", commit, build, dev_out, signing_key, channel="dev")
     dev_manifest = json.loads((dev_out / "manifest.json").read_text())
     assert dev_manifest["channel"] == "dev"
     assert "boards" not in dev_manifest
+    assert "os_base" not in dev_manifest["ota"]
     assert not (dev_out / "soc").exists()
 
 print("release_test: all assertions passed")

@@ -93,6 +93,9 @@ configure_make() {
 linux_kernel() {
     unpack
     configure_make arm64
+    if [ -n "$(entries initramfs)" ]; then
+        cp "$in/$(param initramfs)" gizlet-initramfs.cpio
+    fi
     config=$in/$(param config)
     cp "$config" .config
     make -s olddefconfig

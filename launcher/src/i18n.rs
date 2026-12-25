@@ -506,6 +506,7 @@ strings! {
     Services => "服务", "Services";
 
     OtaTitle => "系统更新", "System updates";
+    OtaSystem => "系统内核与底层", "Base system";
     OtaRuntime => "运行时", "Runtime";
     OtaLauncher => "启动器和 CLI", "Launcher and CLI";
     NetworkOffline => "未连接到网络", "Not connected";
@@ -532,6 +533,7 @@ strings! {
     SourceDetecting => "检测中…", "Detecting…";
     SourceUnavailable => "无法获取", "Unavailable";
     OtaBoth => "运行时、启动器和 CLI", "Runtime, Launcher and CLI";
+    OtaFullSystem => "完整系统、运行时与启动器", "Full system, Runtime and Launcher";
     OtaReading => "正在读取版本…", "Reading versions…";
     OtaCheck => "检查更新", "Check for updates";
     OtaChecking => "正在检查更新…", "Checking for updates…";
@@ -543,6 +545,7 @@ strings! {
     OtaNeedsReflashBody => "该版本更新了系统底层服务，无法直接 OTA。请使用 Gizlet 桌面应用写卡更新（保留全部数据），完成后即可继续接收 OTA 更新。", "This release updates core system services and cannot install over OTA. Reflash with the Gizlet desktop app (keeping all data) to upgrade and continue receiving OTA updates.";
     OtaConfirm => "在后台下载更新？下载完成后可手动重启。", "Download the update in the background? Restart when it is ready.";
     OtaDownload => "后台下载", "Download in background";
+    OtaDownloadingSystem => "正在下载系统底层…", "Downloading base system…";
     OtaPreparingRuntime => "正在准备运行时…", "Preparing Runtime…";
     OtaDownloadingLauncher => "正在下载启动器…", "Downloading Launcher…";
     OtaVerifying => "正在验证并暂存…", "Verifying and staging…";

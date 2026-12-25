@@ -484,6 +484,37 @@ steps=$mig_steps"
     step migrated
 }
 
+# Locate partition 3 (and partition 4 if present) on the boot disk.
+# When the embedded initramfs mounted an A/B OS rootfs from p3, p3 is already
+# mounted read-only at /run/gizlet-os-backing and /run/gizlet-boot-disk names
+# the whole boot disk; remount it rw and bind it to /var/lib/gizlet.
+store=/var/lib/gizlet
+need_stage5=
+if mountpoint -q /run/gizlet-os-backing && [ -r /run/gizlet-boot-disk ]; then
+    IFS= read -r disk < /run/gizlet-boot-disk || disk=
+    disk_sys=/sys/block/${disk##*/}
+    [ -d "$disk_sys" ] || { say 'boot disk sysfs missing'; exit 1; }
+    data_dev=
+    p4_dev=
+    for sibling in "$disk_sys"/*; do
+        attr "$sibling/partition"
+        case "$a" in
+            3) data_dev=/dev/${sibling##*/} ;;
+            4) p4_dev=/dev/${sibling##*/} ;;
+        esac
+    done
+    [ -b "$data_dev" ] || { say 'data partition missing'; exit 1; }
+    read_ext4_sb "$data_dev"
+    if [ "$magic" != ef53 ] || [ "$uuid" != "$DATA_UUID" ]; then
+        say 'unexpected data filesystem'
+        exit 1
+    fi
+    step identified
+    mkdir -p "$store"
+    mount -o remount,rw,nodev,nosuid,noatime /run/gizlet-os-backing
+    mount --bind /run/gizlet-os-backing "$store"
+    step mounted
+else
 # Locate partition 3 (and partition 4 if present) on the very disk that supplied
 # the mounted SquashFS (p2).
 root_device=
@@ -548,7 +579,6 @@ for sibling in "$disk_sys"/*; do
     [ "$a" -gt "$p3_start" ] && last=
 done
 
-need_stage5=
 read_migrate_req
 
 if [ -n "$p4_dev" ]; then
@@ -709,7 +739,6 @@ elif [ "$last" = yes ]; then
     fi
 fi
 
-store=/var/lib/gizlet
 mkdir -p "$store"
 # noinit_itable: the kernel would otherwise zero the inode tables of a grown
 # filesystem in the background, tens of seconds of SD card writes on the first
@@ -717,6 +746,7 @@ mkdir -p "$store"
 # group checksums already mark those tables unused, so they need no zeroing.
 mount -t ext4 -o rw,nodev,nosuid,noatime,noinit_itable "$data_dev" "$store"
 step mounted
+fi
 # mount(8) can fall back to read-only mode when the card is write protected.
 writable=
 while read -r id parent device fsroot target opts rest; do

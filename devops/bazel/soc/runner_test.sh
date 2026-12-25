@@ -34,7 +34,7 @@ expect_failure() {
 mkdir -p src/upstream/arch/arm64/boot/dts/vendor
 printf '%s\n' \
     'olddefconfig:' "${tab}@sed -i /CONFIG_DROPPED/d .config" \
-    'Image:' "${tab}@cat version drivers/Makefile > arch/arm64/boot/Image" \
+    'Image:' "${tab}@cat version drivers/Makefile > arch/arm64/boot/Image; [ ! -f gizlet-initramfs.cpio ] || cat gizlet-initramfs.cpio >> arch/arm64/boot/Image" \
     'vendor/console.dtb:' "${tab}@cp arch/arm64/boot/dts/vendor/console.dts arch/arm64/boot/dts/vendor/console.dtb" \
     > src/upstream/Makefile
 printf 'upstream' > src/upstream/arch/arm64/boot/dts/vendor/console.dts
@@ -56,6 +56,12 @@ params kernel.params "${base[@]}" "config|config" "dts|consumer.dts|vendor/conso
 sh "$runner" Kernel kernel.params
 [[ $(cat out/Image) == $'final\nobj-y += x.o' ]] || fail "Image: $(cat out/Image)"
 [[ $(cat out/console.dtb) == "consumer board" ]] || fail "dtb: $(cat out/console.dtb)"
+
+printf 'initrd-payload\n' > initramfs.cpio
+params initrd.params "${base[@]}" "config|config" "initramfs|initramfs.cpio" "dts|consumer.dts|vendor/console.dts" \
+    "dtb_target|vendor/console.dtb" "builtin|driver.c|drivers/x.c" "output|$root/out/Image-initrd" "output|$root/out/console-initrd.dtb"
+sh "$runner" Kernel initrd.params
+[[ $(cat out/Image-initrd) == $'final\nobj-y += x.o\ninitrd-payload' ]] || fail "Image-initrd: $(cat out/Image-initrd)"
 
 params dropped.params "${base[@]}" "config|dropped" "dtb_target|vendor/console.dtb" "output|$root/out/a" "output|$root/out/b"
 expect_failure "Unresolved Kconfig settings: CONFIG_DROPPED=y" Kernel dropped.params

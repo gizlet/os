@@ -1,0 +1,39 @@
+load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//devops/bazel/debian:defs.bzl", "debian_cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+debian_cc_binary(
+    name = "init",
+    srcs = [
+        "init.c",
+        "init_logic.h",
+    ],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+)
+
+genrule(
+    name = "initramfs",
+    srcs = [
+        ":init",
+        "mkcpio.py",
+    ],
+    outs = ["gizlet-initramfs.cpio"],
+    cmd = "python3 $(location mkcpio.py) $(location :init) 1704067200 $@",
+)
+
+cc_test(
+    name = "init_test",
+    srcs = [
+        "init_logic.h",
+        "init_test.c",
+    ],
+    target_compatible_with = HOST_CONSTRAINTS,
+)
