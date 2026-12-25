@@ -1,12 +1,14 @@
 //! Looks up the device's public UDP endpoint, IP region and Gizlet origin.
 //!
-//! Public IP and endpoint discovery races three standard RFC 5389 STUN servers
-//! in parallel and maps the discovered IP to a 2-letter ISO region offline using
-//! the embedded RIR allocation table (`rir_geoip`). A complete answer is kept
-//! until the device's connections or addresses change, or for at most
-//! [`MAX_AGE`] (10 minutes), as the router's public address can change behind
-//! them. An incomplete answer, as while the network comes up, is retried after
-//! [`RETRY`].
+//! Public IP and endpoint discovery races public RFC 5389 STUN servers in
+//! parallel and maps the discovered IP to a 2-letter ISO region offline using
+//! the embedded RIR allocation table (`rir_geoip`). The official mirror table
+//! is fetched by racing IP-literal DoH resolvers (`223.5.5.5` and `1.1.1.1`) in
+//! parallel. A complete answer is kept until the device's connections or
+//! addresses change, or for at most [`MAX_AGE`] (10 minutes), as the router's
+//! public address can change behind them. An incomplete answer, as while the
+//! network comes up or STUN fails, keeps the last known region (if any) without
+//! carrying a stale UDP endpoint and retries after [`RETRY`].
 
 use crate::network;
 pub use crate::region_timezones::time_zone_for_region;
@@ -17,8 +19,11 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
-use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, OnceLock,
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,8 +39,8 @@ pub const RETRY: Duration = Duration::from_secs(30);
 pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const MIRRORS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const RESOLVERS: [&str; 2] = [
-    "https://doh.pub/dns-query?name=sites.gizlet.io&type=TXT",
-    "https://cloudflare-dns.com/dns-query?name=sites.gizlet.io&type=TXT",
+    "https://223.5.5.5/resolve?name=sites.gizlet.io&type=TXT",
+    "https://1.1.1.1/dns-query?name=sites.gizlet.io&type=TXT",
 ];
 const TERRITORIES: &str = include_str!("territories.tsv");
 
@@ -389,10 +394,12 @@ pub fn current(prefix: &Path) -> OfficialSite {
         }
     }
     let selection = online.then(|| selection_on(prefix, net_key, Refresh::Cached));
-    let mirrors = selection.as_ref().map(|source| source.mirrors().clone())
+    let fallback_selection = if selection.is_none() { last_known_region_selection(prefix) } else { None };
+    let effective_selection = selection.as_ref().or(fallback_selection.as_ref());
+    let mirrors = effective_selection.map(|source| source.mirrors().clone())
         .unwrap_or_else(|| MirrorTable::cached(prefix));
     let preferences = Preferences::load(prefix);
-    let host = preferences.host(&mirrors, selection.as_ref());
+    let host = preferences.host(&mirrors, effective_selection);
     let site = OfficialSite { origin: format!("https://{host}"), mirrors };
     publish(prefix, &site.origin);
     publish_endpoint(prefix, selection.as_ref(), net_key);
@@ -510,9 +517,11 @@ pub fn publish_cached(prefix: &Path) {
     let links = network::links();
     let net_key = network::key(&links);
     let selection = cached_on(prefix, net_key);
-    let mirrors = selection.as_ref().map(|source| source.mirrors().clone()).unwrap_or_else(|| MirrorTable::cached(prefix));
+    let fallback_selection = if selection.is_none() { last_known_region_selection(prefix) } else { None };
+    let effective_selection = selection.as_ref().or(fallback_selection.as_ref());
+    let mirrors = effective_selection.map(|source| source.mirrors().clone()).unwrap_or_else(|| MirrorTable::cached(prefix));
     let preferences = Preferences::load(prefix);
-    let host = preferences.host(&mirrors, selection.as_ref());
+    let host = preferences.host(&mirrors, effective_selection);
     publish(prefix, &format!("https://{host}"));
     publish_endpoint(prefix, selection.as_ref(), net_key);
 }
@@ -565,9 +574,41 @@ pub enum Refresh {
     Mirrors,
 }
 
-pub fn cached_on(prefix: &Path, network: u64) -> Option<Selection> {
+fn normalize_region_code(code: &str) -> Option<String> {
+    let trimmed = code.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn load_saved(prefix: &Path) -> Option<Selection> {
     let bytes = fs::read(Selection::path(prefix)).ok()?;
     let mut selection: Selection = serde_json::from_slice(&bytes).ok()?;
+    selection.region = selection.region.as_deref().and_then(normalize_region_code);
+    Some(selection)
+}
+
+/// Returns a non-holding `Selection` carrying only the last persisted region and
+/// cached mirror table (no stale IP or UDP endpoint), so offline boots and
+/// network transitions keep the previous region until a fresh STUN probe runs.
+pub fn last_known_region_selection(prefix: &Path) -> Option<Selection> {
+    let region = load_saved(prefix)?.region?;
+    Some(Selection {
+        ip: None,
+        endpoint: None,
+        region: Some(region),
+        stun_server: None,
+        mirrors: MirrorTable::cached(prefix),
+        network: 0,
+        complete: false,
+        checked: UNIX_EPOCH,
+    })
+}
+
+pub fn cached_on(prefix: &Path, network: u64) -> Option<Selection> {
+    let mut selection = load_saved(prefix)?;
     if !selection.holds_on(network) {
         return None;
     }
@@ -580,6 +621,16 @@ pub fn cached_on(prefix: &Path, network: u64) -> Option<Selection> {
 }
 
 pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection {
+    selection_on_with(prefix, network, refresh, discover_mirrors, lookup_stun_address)
+}
+
+fn selection_on_with(
+    prefix: &Path,
+    network: u64,
+    refresh: Refresh,
+    discover: impl FnOnce() -> Option<MirrorTable> + Send,
+    lookup: impl FnOnce() -> Address,
+) -> Selection {
     if let Some(selection) = (refresh == Refresh::Cached).then(|| cached_on(prefix, network)).flatten() {
         return selection;
     }
@@ -588,11 +639,12 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
     if let Some(selection) = (refresh == Refresh::Cached).then(|| cached_on(prefix, network)).flatten() {
         return selection;
     }
+    let previous = load_saved(prefix);
     let selection = thread::scope(|scope| {
-        let mirrors = scope.spawn(|| MirrorTable::refresh(prefix, refresh == Refresh::Mirrors, discover_mirrors));
-        let address = lookup_stun_address();
+        let mirrors = scope.spawn(|| MirrorTable::refresh(prefix, refresh == Refresh::Mirrors, discover));
+        let address = lookup();
         let (mirrors, mirrors_current) = mirrors.join().unwrap();
-        select(address, network, mirrors, mirrors_current)
+        select_with_previous(address, network, mirrors, mirrors_current, previous.as_ref())
     });
     if let Err(error) = serde_json::to_vec(&selection).map_err(io::Error::from)
         .and_then(|bytes| crate::write_atomic(&path, &bytes))
@@ -605,9 +657,21 @@ pub fn selection_on(prefix: &Path, network: u64, refresh: Refresh) -> Selection 
     selection
 }
 
+#[cfg(test)]
 fn select(address: Address, network: u64, mirrors: MirrorTable, mirrors_current: bool) -> Selection {
-    let region = address.country_code.map(|code| code.to_ascii_lowercase());
-    let complete = address.ip.is_some() && region.is_some() && mirrors_current;
+    select_with_previous(address, network, mirrors, mirrors_current, None)
+}
+
+fn select_with_previous(
+    address: Address,
+    network: u64,
+    mirrors: MirrorTable,
+    mirrors_current: bool,
+    previous: Option<&Selection>,
+) -> Selection {
+    let fresh_region = address.country_code.as_deref().and_then(normalize_region_code);
+    let complete = address.ip.is_some() && fresh_region.is_some() && mirrors_current;
+    let region = fresh_region.or_else(|| previous.and_then(|prev| prev.region.clone()));
     Selection {
         ip: address.ip,
         endpoint: address.endpoint,
@@ -638,19 +702,96 @@ fn address_from_stun(res: crate::stun::ProbeResult) -> Address {
     }
 }
 
+type ChildList = Mutex<Vec<Arc<Mutex<Option<Child>>>>>;
+
 fn discover_mirrors() -> Option<MirrorTable> {
-    RESOLVERS.into_iter().find_map(|url| request::<DnsResponse>(url, "application/dns-json")?.mirrors())
+    let cancelled = AtomicBool::new(false);
+    let children: ChildList = Mutex::new(Vec::new());
+    race_mirrors(
+        &RESOLVERS,
+        |url| request_cancellable::<DnsResponse>(url, "application/dns-json", &cancelled, &children)?.mirrors(),
+        || {
+            cancelled.store(true, Ordering::Release);
+            if let Ok(list) = children.lock() {
+                for slot in list.iter() {
+                    if let Ok(mut guard) = slot.lock() {
+                        if let Some(child) = guard.as_mut() {
+                            let _ = child.kill();
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
-fn request<T: serde::de::DeserializeOwned>(url: &str, accept: &str) -> Option<T> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-fsS", "--proto", "=https", "--connect-timeout", "2",
-        "--max-time", "3", "--max-filesize", "32768", "-H", &format!("Accept: {accept}"), "--", url]);
-    let response = crate::process::isolate_child(&mut cmd).output().ok()?;
-    if !response.status.success() {
+fn race_mirrors<F, C>(resolvers: &[&str], fetch: F, cancel: C) -> Option<MirrorTable>
+where
+    F: Fn(&str) -> Option<MirrorTable> + Sync,
+    C: Fn(),
+{
+    if resolvers.is_empty() {
         return None;
     }
-    serde_json::from_slice(&response.stdout).ok()
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        for &url in resolvers {
+            let tx = tx.clone();
+            let fetch = &fetch;
+            scope.spawn(move || {
+                let _ = tx.send(fetch(url));
+            });
+        }
+        drop(tx);
+        for res in rx {
+            if let Some(table) = res {
+                cancel();
+                return Some(table);
+            }
+        }
+        None
+    })
+}
+
+fn request_cancellable<T: serde::de::DeserializeOwned>(
+    url: &str,
+    accept: &str,
+    cancelled: &AtomicBool,
+    children: &ChildList,
+) -> Option<T> {
+    use std::io::Read;
+
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q", "-fsS", "--proto", "=https", "--connect-timeout", "2",
+        "--max-time", "3", "--max-filesize", "32768",
+        "-H", &format!("Accept: {accept}"), "--", url,
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = crate::process::isolate_child(&mut cmd).spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let slot = Arc::new(Mutex::new(Some(child)));
+    {
+        let mut list = children.lock().ok()?;
+        if cancelled.load(Ordering::Acquire) {
+            if let Some(mut c) = slot.lock().ok()?.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return None;
+        }
+        list.push(Arc::clone(&slot));
+    }
+    let mut buf = Vec::new();
+    let read_ok = stdout.take(32_769).read_to_end(&mut buf).is_ok() && buf.len() <= 32_768;
+    let status = slot.lock().ok().and_then(|mut guard| guard.take()).and_then(|mut c| c.wait().ok());
+    if !read_ok || !status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
 }
 
 #[derive(Default)]
@@ -1166,5 +1307,131 @@ mod tests {
         assert!(ep.is_fresh(base + MAX_AGE - Duration::from_secs(1)));
         assert!(!ep.is_fresh(base + MAX_AGE), "published endpoint must expire at MAX_AGE");
         assert!(!ep.is_fresh(base - Duration::from_secs(1)), "future timestamp must not be treated as fresh");
+    }
+
+    #[test]
+    fn races_ip_doh_resolvers_in_parallel_and_falls_back_on_error() {
+        assert_eq!(
+            RESOLVERS,
+            [
+                "https://223.5.5.5/resolve?name=sites.gizlet.io&type=TXT",
+                "https://1.1.1.1/dns-query?name=sites.gizlet.io&type=TXT",
+            ]
+        );
+        let cancelled = AtomicBool::new(false);
+        let started = Instant::now();
+        let winner = race_mirrors(
+            &RESOLVERS,
+            |url| {
+                if url.contains("223.5.5.5") {
+                    for _ in 0..50 {
+                        if cancelled.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Some(mirrors("cn: slow.example"))
+                } else {
+                    Some(mirrors("cn: gizlet.cc"))
+                }
+            },
+            || cancelled.store(true, Ordering::Release),
+        )
+        .unwrap();
+        assert_eq!(winner.host(Some("cn")), "gizlet.cc");
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // When one resolver fails immediately, the remaining resolver still succeeds.
+        let fallback = race_mirrors(
+            &RESOLVERS,
+            |url| {
+                if url.contains("1.1.1.1") {
+                    None
+                } else {
+                    thread::sleep(Duration::from_millis(20));
+                    Some(mirrors("cn: gizlet.cc"))
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fallback.host(Some("cn")), "gizlet.cc");
+    }
+
+    #[test]
+    fn preserves_last_known_region_across_failed_probes_and_network_switches() {
+        let prefix = crate::apps::tests::temp("preserve-region");
+        let first = selection_on_with(
+            &prefix,
+            100,
+            Refresh::Mirrors,
+            || Some(mirrors("cn: gizlet.cc, jp: jp.gizlet.io")),
+            || Address {
+                ip: "114.114.114.114".parse().ok(),
+                endpoint: "114.114.114.114:54321".parse().ok(),
+                country_code: Some("CN".into()),
+                stun_server: Some("stun.miwifi.com:3478".into()),
+            },
+        );
+        assert!(first.complete);
+        assert_eq!(first.region.as_deref(), Some("cn"));
+        assert_eq!(first.host(), "gizlet.cc");
+
+        // Offline / cold-boot helper carries only region and mirrors, never a stale endpoint.
+        let saved = last_known_region_selection(&prefix).unwrap();
+        assert_eq!(saved.region.as_deref(), Some("cn"));
+        assert_eq!(saved.host(), "gizlet.cc");
+        assert!(saved.ip.is_none() && saved.endpoint.is_none());
+        assert!(!saved.holds_on(100) && !saved.holds_on(200));
+
+        // Switching to a new network where STUN fails keeps `cn` without carrying the old endpoint.
+        let failed = selection_on_with(
+            &prefix,
+            200,
+            Refresh::Cached,
+            || None,
+            Address::default,
+        );
+        assert!(!failed.complete);
+        assert_eq!(failed.region.as_deref(), Some("cn"));
+        assert_eq!(failed.host(), "gizlet.cc");
+        assert!(failed.ip.is_none() && failed.endpoint.is_none());
+        assert_eq!(cached_endpoint_on(&prefix, 200), None);
+        assert!(failed.holds_on(200));
+
+        // Once STUN succeeds on the new network, the new region replaces the preserved one.
+        let recovered = selection_on_with(
+            &prefix,
+            200,
+            Refresh::Mirrors,
+            || Some(mirrors("cn: gizlet.cc, jp: jp.gizlet.io")),
+            || Address {
+                ip: "202.12.27.33".parse().ok(),
+                endpoint: "202.12.27.33:55555".parse().ok(),
+                country_code: Some("JP".into()),
+                stun_server: Some("stun.cloudflare.com:3478".into()),
+            },
+        );
+        assert!(recovered.complete);
+        assert_eq!(recovered.region.as_deref(), Some("jp"));
+        assert_eq!(recovered.host(), "jp.gizlet.io");
+        assert_eq!(recovered.endpoint, "202.12.27.33:55555".parse().ok());
+
+        // Without any previously known region, a failed probe cleanly defaults to gizlet.io.
+        let fresh_prefix = crate::apps::tests::temp("no-prior-region");
+        let cold_fail = selection_on_with(
+            &fresh_prefix,
+            300,
+            Refresh::Mirrors,
+            || Some(mirrors("cn: gizlet.cc")),
+            Address::default,
+        );
+        assert!(!cold_fail.complete);
+        assert_eq!(cold_fail.region, None);
+        assert_eq!(cold_fail.host(), DEFAULT_HOST);
+
+        let _ = fs::remove_dir_all(prefix);
+        let _ = fs::remove_dir_all(fresh_prefix);
     }
 }

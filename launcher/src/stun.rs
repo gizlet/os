@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 /// Optional comma-separated `host:port` override for offline/test environments.
 pub const STUN_SERVERS_ENV: &str = "GIZLET_STUN_SERVERS";
 
-/// Default public STUN servers raced in parallel: two mainland-China servers
+/// Default public STUN servers raced in parallel: four mainland-China servers
 /// plus Cloudflare's global Anycast STUN.
-pub const DEFAULT_SERVERS: [&str; 3] = [
+pub const DEFAULT_SERVERS: [&str; 5] = [
     "stun.miwifi.com:3478",
+    "stun.chat.bilibili.com:3478",
+    "stun.hitv.com:3478",
     "stun.qq.com:3478",
     "stun.cloudflare.com:3478",
 ];

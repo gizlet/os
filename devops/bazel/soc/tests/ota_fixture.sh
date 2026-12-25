@@ -12,7 +12,7 @@ cat > "$work/bin/curl" <<'EOF'
 #!/bin/sh
 for arg do
     case "$arg" in
-        https://doh.pub/dns-query*)
+        https://223.5.5.5/resolve*|https://1.1.1.1/dns-query*)
             printf '%s\n' '{"Status":0,"Answer":[{"type":16,"name":"sites.gizlet.io.","data":"\"cn: mirror.test\""}]}'
             exit
             ;;
