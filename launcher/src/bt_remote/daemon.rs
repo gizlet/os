@@ -850,12 +850,52 @@ impl<T> UhidLifecycle<T> {
 }
 
 #[cfg(target_os = "linux")]
+fn remote_buttons_to_inputd(buttons: &BTreeSet<PhysicalButton>) -> crate::inputd::RemoteGamepadInput {
+    let mut out = crate::inputd::RemoteGamepadInput::default();
+    let mut hx = 0i8;
+    let mut hy = 0i8;
+    for &b in buttons {
+        match b {
+            PhysicalButton::South => out.south = true,
+            PhysicalButton::East => out.east = true,
+            PhysicalButton::North => out.north = true,
+            PhysicalButton::West => out.west = true,
+            PhysicalButton::Tl => out.l1 = true,
+            PhysicalButton::Tr => out.r1 = true,
+            PhysicalButton::Tl2 => out.l2 = true,
+            PhysicalButton::Tr2 => out.r2 = true,
+            PhysicalButton::Select => out.select = true,
+            PhysicalButton::Start => out.start = true,
+            PhysicalButton::Mode => out.mode = true,
+            PhysicalButton::ThumbL => out.l3 = true,
+            PhysicalButton::ThumbR => out.r3 = true,
+            PhysicalButton::DpadLeft => hx -= 1,
+            PhysicalButton::DpadRight => hx += 1,
+            PhysicalButton::DpadUp => hy -= 1,
+            PhysicalButton::DpadDown => hy += 1,
+        }
+    }
+    out.hat_x = hx.clamp(-1, 1);
+    out.hat_y = hy.clamp(-1, 1);
+    out
+}
+
+#[cfg(target_os = "linux")]
 fn sync_uhid(
     uhid: &mut UhidLifecycle<UhidGamepad>,
     nodes: &HashMap<PathBuf, OpenEvdev>,
     router: &KeyRouter,
 ) {
     let active = has_remote_grab(nodes.values().map(|n| n.role));
+    // Prefer injecting directly into gizlet-inputd when its daemon socket is live so
+    // Bluetooth remotes share canonical slot 0 without spawning a duplicate UHID gamepad.
+    if Path::new(crate::inputd::SOCKET_PATH).exists() {
+        let state = active.then(|| remote_buttons_to_inputd(&router.aggregate_buttons()));
+        if crate::inputd::send_command_oneshot(&crate::inputd::InputdCommand::InjectRemote { state }) {
+            let _ = uhid.sync(false, UhidGamepad::create, BTreeSet::new, |_, _| {});
+            return;
+        }
+    }
     if let Some(err) = uhid.sync(
         active,
         UhidGamepad::create,
@@ -1166,8 +1206,11 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         }
     }
 
-    // Orderly shutdown: flush UHID zero report + destroy, remove bt-remote.sock,
-    // and stop+join ATVV so PwMicWriter::drop tears down gizlet_atvv_mic cleanly.
+    // Orderly shutdown: flush UHID zero report + destroy, clear any injected inputd state,
+    // remove bt-remote.sock, and stop+join ATVV so PwMicWriter::drop tears down gizlet_atvv_mic cleanly.
+    if Path::new(crate::inputd::SOCKET_PATH).exists() {
+        let _ = crate::inputd::send_command_oneshot(&crate::inputd::InputdCommand::InjectRemote { state: None });
+    }
     drop(uhid);
     atvv.stop_and_join();
     let _ = fs::remove_file(sock_path);
@@ -1243,7 +1286,13 @@ fn apply_effects(
     for eff in effects {
         match eff {
             RouterEffect::UpdateUhid(held) => {
-                if let Some(pad) = uhid.as_mut() {
+                if Path::new(crate::inputd::SOCKET_PATH).exists()
+                    && crate::inputd::send_command_oneshot(&crate::inputd::InputdCommand::InjectRemote {
+                        state: Some(remote_buttons_to_inputd(&held)),
+                    })
+                {
+                    // Handled via gizlet-inputd slot 0 injection.
+                } else if let Some(pad) = uhid.as_mut() {
                     let _ = pad.send_report(&held);
                 }
             }

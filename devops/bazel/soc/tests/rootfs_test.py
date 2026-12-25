@@ -1066,10 +1066,13 @@ def main():
     ):
         assert setting in bt_main_conf, f"/etc/bluetooth/main.conf lacks {setting}"
     bt_input_conf = (root / "etc/bluetooth/input.conf").read_text()
-    for setting in ("UserspaceHID = true", "IdleTimeout = 0"):
+    for setting in ("UserspaceHID = true", "ClassicBondedOnly = false", "IdleTimeout = 0"):
         assert setting in bt_input_conf, f"/etc/bluetooth/input.conf lacks {setting}"
     bt_remote_unit = (units / "gizlet-bt-remote.service").read_text()
     assert "ExecStart=/usr/bin/gizlet bt-remote serve" in bt_remote_unit, bt_remote_unit
+    assert (systemd / "multi-user.target.wants/gizlet-inputd.service").is_symlink(), "gizlet-inputd.service is enabled"
+    inputd_unit = (units / "gizlet-inputd.service").read_text()
+    assert "ExecStart=/usr/lib/gizlet/launcher-release start --inputd" in inputd_unit, inputd_unit
     # Static /etc/asound.conf routes all ALSA apps to PipeWire; no dynamic /run/gizlet-asound.conf symlink.
     asound_conf = root / "etc/asound.conf"
     assert asound_conf.is_file() and not asound_conf.is_symlink(), "/etc/asound.conf must be a static file"

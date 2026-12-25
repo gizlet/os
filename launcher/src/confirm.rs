@@ -1645,8 +1645,11 @@ mod overlay {
                     }
                     let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) else { continue };
                     // Ignore app-controlled virtual devices from GIZLET_UINPUT_SOCK so an app
-                    // can never spoof an install confirmation press.
-                    if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd()) {
+                    // can never spoof an install confirmation press, and skip raw physical
+                    // gamepads whenever gizlet-inputd exposes canonical virtual pads.
+                    if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd())
+                        || crate::inputd::should_skip_physical_gamepad(file.as_raw_fd())
+                    {
                         continue;
                     }
                     let Some(caps) = keys(&file, EVIOCGBIT_KEY) else { continue };

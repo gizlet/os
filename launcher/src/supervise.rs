@@ -879,7 +879,10 @@ mod pad {
             }
             self.dir_stamp = stamp;
             self.ignored.clear();
-            self.devices.retain(|path, _| path.exists());
+            let vpad_active = crate::inputd::has_active_vpad();
+            self.devices.retain(|path, (file, is_gp)| {
+                path.exists() && !(*is_gp && vpad_active && !crate::inputd::is_vpad_fd(file.as_raw_fd()))
+            });
             let Ok(dir) = std::fs::read_dir("/dev/input") else { return };
             for e in dir.flatten() {
                 let path = e.path();
@@ -895,6 +898,10 @@ mod pad {
                         continue;
                     }
                     if let Some(homepage_is_home) = home_device_caps(file.as_raw_fd()) {
+                        if homepage_is_home && crate::inputd::should_skip_physical_gamepad(file.as_raw_fd()) {
+                            self.ignored.insert(path);
+                            continue;
+                        }
                         self.devices.insert(path, (file, homepage_is_home));
                     } else {
                         self.ignored.insert(path);

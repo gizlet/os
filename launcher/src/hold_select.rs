@@ -119,6 +119,7 @@ mod evdev {
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
                 .filter_map(|entry| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(entry.path()).ok())
                 .filter(|file| !crate::uinput_broker::is_broker_device_fd(file.as_raw_fd()))
+                .filter(|file| !crate::inputd::should_skip_physical_gamepad(file.as_raw_fd()))
                 .filter(|file| bits(file, EVIOCGBIT_KEY).is_some_and(|caps| FACE.iter().any(|&code| bit(&caps, code))))
                 .map(|file| {
                     let mut axes = [0u8; 8];

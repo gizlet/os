@@ -1,0 +1,15 @@
+[Unit]
+Description=Gizlet unified virtual gamepad input daemon
+After=gizlet-data.service systemd-udevd.service
+Before=gizlet-session.service gizlet-system-ui.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/gizlet/launcher-release start --inputd
+Restart=always
+RestartSec=200ms
+TimeoutStopSec=5
+SyslogIdentifier=gizlet-inputd
+
+[Install]
+WantedBy=multi-user.target

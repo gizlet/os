@@ -111,6 +111,7 @@ fn is_danger_button(id: &ItemId) -> bool {
             | ItemId::AirPlayAudioDisconnect
             | ItemId::RuntimeCleanUnused
             | ItemId::RuntimeRemove { .. }
+            | ItemId::GamepadReset
             | ItemId::SystemPower(PowerAction::PowerOff)
     )
 }
@@ -196,6 +197,11 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         ItemValue::Notice { body, tone } => notice_layout(p, &item.label, body, *tone, card_w),
         ItemValue::Toggle(_) if item.id == ItemId::SwapAb => {
             let lines = p.wrap(app.t(T::SwapAbBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
+            let n = lines.len().clamp(1, 2);
+            (42.0 + n as f32 * 20.0, lines)
+        }
+        ItemValue::Toggle(_) if item.id == ItemId::DpadAsLeftStick => {
+            let lines = p.wrap(app.t(T::DpadAsLeftStickBody), (card_w - ROW_PAD_X * 2.0 - 60.0).max(80.0), SMALL, Weight::Regular);
             let n = lines.len().clamp(1, 2);
             (42.0 + n as f32 * 20.0, lines)
         }
@@ -791,7 +797,11 @@ fn draw_split_row(
             let show_chev = !matches!(item.id, ItemId::RuntimeBack | ItemId::StoreCancel(_) | ItemId::SystemPower(_));
             let split = matches!(
                 item.id,
-                ItemId::RuntimeOpen(_) | ItemId::OpenStoreUpdates | ItemId::OpenRuntimes | ItemId::StoreCancel(_)
+                ItemId::RuntimeOpen(_)
+                    | ItemId::OpenStoreUpdates
+                    | ItemId::OpenRuntimes
+                    | ItemId::StoreCancel(_)
+                    | ItemId::GamepadDevice(_)
             )
             .then(|| item.label.split_once(" · "))
             .flatten();

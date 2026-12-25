@@ -32,6 +32,7 @@ pub mod http;
 pub mod inbox;
 pub mod image_size;
 pub mod input_resolve;
+pub mod inputd;
 pub mod lan;
 pub mod layout;
 pub mod local_assets;

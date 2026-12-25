@@ -1526,6 +1526,108 @@ def check_system_ui(console):
     console.command(f"gizlet uninstall {PLAYER} >/dev/null")
 
 
+def check_inputd(console):
+    """Verifies gizlet-inputd end-to-end against the Linux kernel: active systemd service with
+    GIZLET_RUNNING_LAUNCHER tracking, root-only IPC socket and runtime udev rule, hotplug capture
+    and 0600 hardening of a synthetic physical gamepad, canonical Xbox 360 virtual gamepad creation
+    (gizlet-vpad/slot0, 0660 root:input), live BTN_SOUTH forwarding, CLI status, and clean unplug."""
+    expect_lines(
+        console,
+        "for i in $(seq 30); do systemctl -q is-active gizlet-inputd.service && [ -S /run/gizlet/inputd.sock ] && break; sleep 1; done; "
+        "systemctl is-active gizlet-inputd.service; "
+        "stat -c '%a' /run/gizlet/inputd.sock; "
+        "test -f /run/udev/rules.d/85-gizlet-inputd.rules && echo udev-rule-ok; "
+        "tr '\\0' '\\n' < /proc/$(systemctl show -P MainPID gizlet-inputd.service)/environ | grep -c '^GIZLET_RUNNING_LAUNCHER=.'",
+        b"active",
+        b"600",
+        b"udev-rule-ok",
+        b"1",
+    )
+    script = (
+        b'use strict;\n'
+        b'use warnings;\n'
+        b'use Fcntl qw(O_RDONLY O_RDWR O_NONBLOCK);\n'
+        b'sub slurp { open(my $f, "<", $_[0]) or return ""; local $/; my $v = <$f>; close($f); $v =~ s/\\s+$//; $v }\n'
+        b'sysopen(my $u, "/dev/uinput", O_RDWR | O_NONBLOCK) or die "open /dev/uinput: $!\\n";\n'
+        b'my $UI_DEV_CREATE  = 0x5501;\n'
+        b'my $UI_DEV_DESTROY = 0x5502;\n'
+        b'my $UI_DEV_SETUP   = 0x405c5503;\n'
+        b'my $UI_SET_EVBIT   = 0x40045564;\n'
+        b'my $UI_SET_KEYBIT  = 0x40045565;\n'
+        b'ioctl($u, $UI_SET_EVBIT, 1) or die "UI_SET_EVBIT: $!\\n";\n'
+        b'for my $btn (0x130, 0x131, 0x133, 0x134) { ioctl($u, $UI_SET_KEYBIT, $btn) or die "UI_SET_KEYBIT $btn: $!\\n"; }\n'
+        b'my $setup = pack("SSSSa80L<", 0x0003, 0x1234, 0x5678, 0x0100, "Test Raw Gamepad", 0);\n'
+        b'ioctl($u, $UI_DEV_SETUP, $setup) or die "UI_DEV_SETUP: $!\\n";\n'
+        b'ioctl($u, $UI_DEV_CREATE, 0) or die "UI_DEV_CREATE: $!\\n";\n'
+        b'my ($phys_ev, $vpad_ev);\n'
+        b'for (1..160) {\n'
+        b'    for my $nf (glob("/sys/class/input/event*/device/name")) {\n'
+        b'        my $ev = ($nf =~ m{/sys/class/input/(event\\d+)/}) ? $1 : next;\n'
+        b'        my $nm = slurp($nf);\n'
+        b'        my $ph = slurp("/sys/class/input/$ev/device/phys");\n'
+        b'        $phys_ev = $ev if $nm eq "Test Raw Gamepad";\n'
+        b'        $vpad_ev = $ev if $ph eq "gizlet-vpad/slot0" && $nm eq "Microsoft X-Box 360 pad";\n'
+        b'    }\n'
+        b'    if (defined $phys_ev && defined $vpad_ev) {\n'
+        b'        my @pst = stat("/dev/input/$phys_ev");\n'
+        b'        my @vst = stat("/dev/input/$vpad_ev");\n'
+        b'        last if @pst && @vst && ($pst[2] & 0777) == 0600 && ($vst[2] & 0777) == 0660;\n'
+        b'    }\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "inputd did not create vpad/harden phys ($phys_ev / $vpad_ev)\\n" unless defined $phys_ev && defined $vpad_ev;\n'
+        b'my @pst = stat("/dev/input/$phys_ev");\n'
+        b'my @vst = stat("/dev/input/$vpad_ev");\n'
+        b'die sprintf("phys perms %o", $pst[2] & 0777) unless ($pst[2] & 0777) == 0600 && $pst[4] == 0 && $pst[5] == 0;\n'
+        b'my $input_gid = getgrnam("input");\n'
+        b'die sprintf("vpad perms %o gid %d", $vst[2] & 0777, $vst[5]) unless ($vst[2] & 0777) == 0660 && $vst[4] == 0 && $vst[5] == $input_gid;\n'
+        b'print "inputd-perms-ok\\n";\n'
+        b'sysopen(my $vfd, "/dev/input/$vpad_ev", O_RDONLY | O_NONBLOCK) or die "open vpad: $!\\n";\n'
+        b'my $drain = ""; while (sysread($vfd, $drain, 240)) {}\n'
+        b'my $ev_down = pack("q<q<S<S<l<", 0, 0, 1, 0x130, 1) . pack("q<q<S<S<l<", 0, 0, 0, 0, 0);\n'
+        b'my $ev_up   = pack("q<q<S<S<l<", 0, 0, 1, 0x130, 0) . pack("q<q<S<S<l<", 0, 0, 0, 0, 0);\n'
+        b'syswrite($u, $ev_down) == 48 or die "write down: $!\\n";\n'
+        b'select(undef, undef, undef, 0.05);\n'
+        b'syswrite($u, $ev_up) == 48 or die "write up: $!\\n";\n'
+        b'my ($saw_down, $saw_up) = (0, 0);\n'
+        b'for (1..60) {\n'
+        b'    my $buf = "";\n'
+        b'    while (my $n = sysread($vfd, $buf, 24)) {\n'
+        b'        last if $n != 24;\n'
+        b'        my ($s, $us, $ty, $cd, $vl) = unpack("q<q<S<S<l<", $buf);\n'
+        b'        $saw_down = 1 if $ty == 1 && $cd == 0x130 && $vl == 1;\n'
+        b'        $saw_up   = 1 if $ty == 1 && $cd == 0x130 && $vl == 0;\n'
+        b'    }\n'
+        b'    last if $saw_down && $saw_up;\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "vpad did not forward BTN_SOUTH ($saw_down,$saw_up)\\n" unless $saw_down && $saw_up;\n'
+        b'print "inputd-forward-ok\\n";\n'
+        b'my $st = `gizlet inputd status --json`;\n'
+        b'die "bad status json: $st\\n" unless $st =~ /Test Raw Gamepad/ && $st =~ /"active_slots":\\s*\\[\\s*0\\s*\\]/;\n'
+        b'print "inputd-status-ok\\n";\n'
+        b'close($vfd);\n'
+        b'ioctl($u, $UI_DEV_DESTROY, 0);\n'
+        b'close($u);\n'
+        b'my $gone = 0;\n'
+        b'for (1..100) {\n'
+        b'    if (!-e "/sys/class/input/$vpad_ev") { $gone = 1; last; }\n'
+        b'    select(undef, undef, undef, 0.05);\n'
+        b'}\n'
+        b'die "vpad lingered after physical unplug\\n" unless $gone;\n'
+        b'print "inputd-unplug-ok\\n";\n'
+    )
+    send(console, script, "/tmp/inputd-e2e.pl")
+    expect_lines(
+        console,
+        "perl /tmp/inputd-e2e.pl; rm -f /tmp/inputd-e2e.pl",
+        b"inputd-perms-ok",
+        b"inputd-forward-ok",
+        b"inputd-status-ok",
+        b"inputd-unplug-ok",
+    )
+
+
 def service_gzl(service_id, version, body, settings=True, capabilities=None, extra_files=None):
     """A schema 2 service package whose entry is the shell script BODY, with
     the settings program every service provides unless SETTINGS is false,
@@ -3814,6 +3916,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         )
         check_apps(console)
         check_system_ui(console)
+        check_inputd(console)
         check_store(console, runner_fixtures(work))
         check_services(console)
         check_unprivileged(console, rootfs_image(work))

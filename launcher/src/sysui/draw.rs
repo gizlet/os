@@ -285,6 +285,7 @@ mod icon {
     pub const SKIP_FORWARD: char = '\u{e5a6}';
     pub const STOP: char = '\u{e46c}';
     pub const HOUSE: char = '\u{e2c2}';
+    pub const GAMEPAD: char = '\u{e26e}';
     pub const X: char = '\u{e4f6}';
     pub const SPEAKER_HIGH: char = '\u{e44a}';
     pub const SPEAKER_X: char = '\u{e45c}';
@@ -411,7 +412,7 @@ enum Group {
 
 fn group(row: Row) -> Group {
     match row {
-        Row::Continue | Row::Home | Row::Exit | Row::Power => Group::Actions,
+        Row::Continue | Row::Home | Row::Exit | Row::DpadStick | Row::Power => Group::Actions,
         Row::NowPlaying => Group::Session,
         Row::Download => Group::Download,
         Row::Volume | Row::Brightness | Row::MusicVolume => Group::Levels,
@@ -424,7 +425,7 @@ fn row_height(row: Row) -> f32 {
         Row::Download => DOWNLOAD_H,
         Row::Volume | Row::Brightness | Row::MusicVolume => SLIDER_H,
         Row::Power => POWER_H,
-        Row::Continue | Row::Home | Row::Exit => ROW_H,
+        Row::Continue | Row::Home | Row::Exit | Row::DpadStick => ROW_H,
     }
 }
 
@@ -592,6 +593,22 @@ impl Renderer {
                     let app = ctx.foreground.as_deref().unwrap_or_default();
                     let label = if ctx.zh { format!("退出 {app}") } else { format!("Quit {app}") };
                     self.action(canvas, s, rect, icon::X, (tint(pal.power_off, 0x29), pal.power_off), &label, pal.text, focused);
+                }
+                Row::DpadStick => {
+                    let on = ctx.dpad_as_left_stick;
+                    let (bg, fg) = if on || focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.dim) };
+                    let state = match (ctx.zh, on) {
+                        (true, true) => "开",
+                        (true, false) => "关",
+                        (false, true) => "On",
+                        (false, false) => "Off",
+                    };
+                    let label = if ctx.zh {
+                        format!("十字键模拟左摇杆 · {state}")
+                    } else {
+                        format!("D-Pad as Left Stick · {state}")
+                    };
+                    self.action(canvas, s, rect, icon::GAMEPAD, (bg, fg), &label, if on { pal.accent } else { pal.text }, focused);
                 }
                 Row::NowPlaying => {
                     if let Some(np) = &ctx.now_playing {
@@ -1034,6 +1051,7 @@ impl Renderer {
                     hints.push((b, t("关闭", "Close")));
                     hints
                 }
+                (Row::DpadStick, _) => vec![(a, t("切换", "Toggle")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))],
                 (Row::Volume | Row::Brightness | Row::MusicVolume, _) => {
                     vec![("◀ ▶", t("调节", "Adjust")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))]
                 }

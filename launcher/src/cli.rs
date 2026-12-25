@@ -124,6 +124,8 @@ PROFILE is a profile's ID or name.
   remote serve           run the service here (gizlet-remote.service does)
   usb-relay serve        run the USB reverse network relay (gizlet-usb-relay.service does)
   bt-remote serve        run Bluetooth remote UHID + ATVV voice daemon
+  inputd serve|ensure|status|reload
+                         run or inspect the unified virtual gamepad daemon (gizlet-inputd.service)
   diag [--json]          print full redacted hardware, boot, and sleep diagnostics
   diag video [--json]    check video backends and decode a 1080p H.264 frame offscreen
   diag save              save the diagnostics report to /var/lib/gizlet/device/diagnostics/
@@ -388,6 +390,7 @@ pub fn main(args: &[String]) -> i32 {
         ("ai", rest) => ai(&library, rest),
         ("remote", rest) => remote(&library, rest),
         ("bt-remote", rest) => bt_remote(library.device_dir(), rest),
+        ("inputd", rest) => inputd_command(library.prefix(), library.device_dir(), rest),
         ("usb-relay", rest) => usb_relay(library.prefix(), rest),
         ("diag" | "diagnostics", rest) => diag_command(&library, rest),
         ("test" | "compat", rest) => compatibility_test_command(&library, rest),
@@ -581,6 +584,56 @@ fn bt_remote(device_dir: std::path::PathBuf, args: &[String]) -> Result<(), Stri
     {
         let _ = (device_dir, args);
         Err("gizlet bt-remote is only supported on Linux".into())
+    }
+}
+
+fn inputd_command(prefix: &Path, device_dir: std::path::PathBuf, args: &[String]) -> Result<(), String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["serve"] => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::inputd::daemon::run(device_dir).map_err(|e| format!("inputd serve: {e}"))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = device_dir;
+                Err("gizlet inputd serve is only supported on Linux".into())
+            }
+        }
+        ["ensure"] => crate::inputd::ensure_running(prefix),
+        ["reload"] => {
+            if crate::inputd::send_command_oneshot(&crate::inputd::InputdCommand::Reload) {
+                Ok(())
+            } else {
+                Err("gizlet-inputd is not running".into())
+            }
+        }
+        ["status"] | ["status", "--json"] => {
+            let Some(snap) = crate::inputd::query_snapshot() else {
+                return Err("gizlet-inputd is not running".into());
+            };
+            if words.len() == 2 {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| format!("serialize status: {e}"))?
+                );
+            } else {
+                println!(
+                    "gizlet-inputd: {} physical device(s), active slots {:?}, dpad_as_left_stick={}, rumble={}",
+                    snap.devices.len(),
+                    snap.active_slots,
+                    snap.config.dpad_as_left_stick,
+                    snap.config.rumble_enabled
+                );
+                for dev in &snap.devices {
+                    let prof = snap.config.effective_profile(&dev.id, &dev.name);
+                    println!("  {} ({:?}) [{}] -> {:?}", dev.name, dev.transport, dev.id, prof.slot_mode);
+                }
+            }
+            Ok(())
+        }
+        _ => Err("usage: gizlet inputd <serve|ensure|status [--json]|reload>".into()),
     }
 }
 
@@ -1296,6 +1349,9 @@ fn service(library: &Library, args: &[String]) -> Result<(), String> {
             // The AI gateway runs whatever services are installed, and Remote
             // Connection whenever the device is signed in and its switch is on.
             if cfg!(feature = "gizlet-os") {
+                if let Err(error) = crate::inputd::ensure_running(library.prefix()) {
+                    eprintln!("gizlet: cannot start gizlet-inputd: {error}");
+                }
                 if let Err(error) = crate::ai::ensure_running(library.prefix()) {
                     eprintln!("gizlet: cannot start the AI gateway: {error}");
                 }
