@@ -7279,7 +7279,12 @@ impl App {
         // Always advance the Store clock before the idle fast-path so freshness
         // windows and retry backoffs never freeze while the Store is idle.
         self.store.set_clock(self.time);
-        if !self.store.has_poll_work() {
+        // Fast path for artwork completions & queue pumping: never recompute Home
+        // focus, library filters, or the My ROMs catalog when only covers arrive.
+        if self.store.has_art_poll_work() && self.store.poll_art() {
+            self.revision += 1;
+        }
+        if !self.store.has_state_poll_work() {
             return;
         }
         let focused = matches!(
@@ -7317,14 +7322,16 @@ impl App {
         let lang = self.lang();
         self.store.set_clock(self.time);
         self.store.grid_cols = self.display_cols();
-        let (notes, changed) = self.store.poll_with_search(&self.redesign.search, lang);
+        let (notes, changes) = self.store.poll_with_search_changes(&self.redesign.search, lang);
         if self.page() != Page::Settings {
             if let Some(signing_in) = self.store.signing_in.as_mut() {
                 signing_in.qr = false;
             }
         }
-        if changed {
+        if changes.any {
             self.revision += 1;
+        }
+        if changes.state {
             self.refocus(focused);
             self.converge_library_filters();
             self.refocus_home(home_focused.as_deref());
@@ -7332,7 +7339,7 @@ impl App {
             if matches!(self.page(), Page::Library | Page::Services) {
                 self.refocus_grid(grid_id.as_deref());
             }
-            if self.page() == Page::Roms {
+            if changes.roms_affected && self.page() == Page::Roms {
                 self.rebuild_roms_games(None);
             }
         }
@@ -7795,6 +7802,8 @@ impl App {
                     if matches!(self.page(), Page::Store | Page::Roms) && self.redesign.quick_list {
                         self.redesign.drawer = Drawer::Search;
                         self.redesign.search.focus_list = true;
+                    } else if self.page() == Page::Roms {
+                        self.want_visible_rom_icons();
                     }
                     return;
                 }

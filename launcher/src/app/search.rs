@@ -2352,7 +2352,7 @@ mod tests {
                 args: Vec::new(),
                 entry: None,
                 can_direct_launch: true,
-                slots: Vec::new(),
+                slots: std::sync::Arc::from([]),
                 state,
                 installed: state == RomGameState::ReadyInstalled,
                 runtime_installed: true,

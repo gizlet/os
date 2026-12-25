@@ -253,6 +253,9 @@ pub struct RomsState {
     pub match_caches: HashMap<String, VolumeMatchCache>,
     /// Unfiltered matched games for `active_card_volume` (all platforms).
     pub scope_games: Vec<RomGameRow>,
+    /// Cached `RomsScope::AllCards` game list (all playable games + installed unplayable
+    /// games) so switching sidebar cards back to `AllCards` avoids rebuilding from rules.
+    all_cards_scope_games: Vec<RomGameRow>,
     /// All currently playable games across all online storage cards & platforms
     /// (shown in `Page::Roms`'s `Select` quick-search list).
     pub all_playable_games: Vec<RomGameRow>,
@@ -327,6 +330,7 @@ impl Default for RomsState {
             cards: Vec::new(),
             match_caches: HashMap::new(),
             scope_games: Vec::new(),
+            all_cards_scope_games: Vec::new(),
             all_playable_games: Vec::new(),
             revision: 0,
             platforms: vec![None],
@@ -711,7 +715,7 @@ impl App {
             args: pkg.manifest.args.clone(),
             entry: (!pkg.manifest.entry.is_empty()).then(|| pkg.manifest.entry.clone()),
             can_direct_launch: false,
-            slots: Vec::new(),
+            slots: Arc::from([]),
             state,
             installed: true,
             runtime_installed: true,
@@ -758,14 +762,7 @@ impl App {
         }
     }
 
-    /// Recomputes `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
-    /// (zero disk I/O) while preserving focus by ID.
-    pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
-        let keep_id = focus_id
-            .map(ToOwned::to_owned)
-            .or_else(|| self.roms.focused_game().map(|g| g.id.clone()));
-        let keep_plat = self.roms.active_platform().map(ToOwned::to_owned);
-
+    fn roms_installing_ids(&self) -> HashSet<String> {
         let mut installing = HashSet::new();
         if let Some(job) = &self.store.job {
             installing.insert(job.id.clone());
@@ -778,6 +775,106 @@ impl App {
                 installing.insert(pending.id.clone());
             }
         }
+        installing
+    }
+
+    fn installed_times_map(apps: &[gizlet_launcher::apps::App]) -> HashMap<&str, u64> {
+        apps.iter()
+            .map(|pkg| {
+                let secs = pkg
+                    .installed
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                (pkg.id(), secs)
+            })
+            .collect()
+    }
+
+    fn refresh_roms_platforms_and_filter(
+        &mut self,
+        keep_plat: Option<&str>,
+        keep_id: Option<&str>,
+    ) {
+        let mut plat_set: Vec<String> = Vec::new();
+        for g in &self.roms.scope_games {
+            let key = g.platform.as_deref().unwrap_or("other");
+            if !plat_set.iter().any(|p| p == key) {
+                plat_set.push(key.to_owned());
+            }
+        }
+        plat_set.sort_by(|a, b| {
+            canonical_platform_order(a)
+                .cmp(&canonical_platform_order(b))
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut platforms: Vec<Option<String>> = Vec::with_capacity(plat_set.len() + 1);
+        platforms.push(None);
+        for p in plat_set {
+            platforms.push(Some(p));
+        }
+        self.roms.platforms = platforms;
+        self.roms.platform_idx = keep_plat
+            .and_then(|kp| {
+                self.roms
+                    .platforms
+                    .iter()
+                    .position(|p| p.as_deref() == Some(kp))
+            })
+            .unwrap_or(0);
+        self.apply_roms_platform_filter(keep_id);
+    }
+
+    /// Rebuilds ONLY `scope_games`, `platforms`, and filtered `games` for the active
+    /// sidebar card scope (reusing cached `all_cards_scope_games` when switching to
+    /// `AllCards`, and invoking `build_rom_games_with_runtimes` at most once for a card).
+    fn rebuild_roms_scope(&mut self, focus_id: Option<&str>) {
+        let keep_id = focus_id
+            .map(ToOwned::to_owned)
+            .or_else(|| self.roms.focused_game().map(|g| g.id.clone()));
+        let keep_plat = self.roms.active_platform().map(ToOwned::to_owned);
+
+        self.roms.scope_games = match &self.roms.active_scope {
+            RomsScope::AllCards => self.roms.all_cards_scope_games.clone(),
+            RomsScope::Card(vk) => {
+                let installing = self.roms_installing_ids();
+                let runtime_specs = self.cached_installed_runtime_specs();
+                let installed_times = Self::installed_times_map(&self.apps);
+                let mut rows = rom_catalog::build_rom_games_with_runtimes(
+                    &self.roms.rules,
+                    &self.roms.cards,
+                    &self.roms.match_caches,
+                    Some(vk.as_str()),
+                    &self.apps,
+                    &runtime_specs,
+                    &installing,
+                    self.lang_code(),
+                );
+                self.apply_installed_readiness(&mut rows, &installing);
+                rows.sort_by(|a, b| {
+                    let act = |g: &RomGameRow| {
+                        let p = self.roms.played_times.get(&g.id).copied().unwrap_or(0);
+                        let i = installed_times.get(g.id.as_str()).copied().unwrap_or(0);
+                        (p.max(i), p, i)
+                    };
+                    act(b).cmp(&act(a))
+                });
+                rows
+            }
+        };
+        self.roms.revision = self.roms.revision.wrapping_add(1);
+        self.refresh_roms_platforms_and_filter(keep_plat.as_deref(), keep_id.as_deref());
+    }
+
+    /// Recomputes `all_playable_games`, `scope_games`, dynamic `platforms`, and filtered
+    /// `games` purely in RAM (zero disk I/O) while preserving focus by ID.
+    pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
+        let keep_id = focus_id
+            .map(ToOwned::to_owned)
+            .or_else(|| self.roms.focused_game().map(|g| g.id.clone()));
+        let keep_plat = self.roms.active_platform().map(ToOwned::to_owned);
+
+        let installing = self.roms_installing_ids();
         let runtime_specs = self.cached_installed_runtime_specs();
 
         self.roms.total_matched_games = {
@@ -792,19 +889,10 @@ impl App {
             ids.len()
         };
 
-        let installed_times: HashMap<&str, u64> = self
-            .apps
-            .iter()
-            .map(|pkg| {
-                let secs = pkg
-                    .installed
-                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                (pkg.id(), secs)
-            })
-            .collect();
+        let installed_times = Self::installed_times_map(&self.apps);
+        let played_times = &self.roms.played_times;
         let activity = |g: &RomGameRow| {
-            let p = self.roms.played_times.get(&g.id).copied().unwrap_or(0);
+            let p = played_times.get(&g.id).copied().unwrap_or(0);
             let i = installed_times.get(g.id.as_str()).copied().unwrap_or(0);
             (p.max(i), p, i)
         };
@@ -832,27 +920,24 @@ impl App {
             .map(|pkg| self.fallback_installed_rom_row(pkg))
             .collect();
 
-        let mut playable: Vec<RomGameRow> = all_cards_games
-            .iter()
-            .filter(|g| g.is_playable())
-            .cloned()
-            .chain(unmatched_installed.iter().filter(|g| g.is_playable()).cloned())
-            .collect();
+        let mut playable: Vec<RomGameRow> = Vec::new();
+        let mut all_cards_scope: Vec<RomGameRow> = Vec::new();
+        for g in all_cards_games.into_iter().chain(unmatched_installed.into_iter()) {
+            if g.is_playable() {
+                playable.push(g.clone());
+                all_cards_scope.push(g);
+            } else if g.installed {
+                all_cards_scope.push(g);
+            }
+        }
         playable.sort_by(|a, b| activity(b).cmp(&activity(a)));
+        all_cards_scope.sort_by(|a, b| activity(b).cmp(&activity(a)));
         self.roms.all_playable_games = playable;
+        self.roms.all_cards_scope_games = all_cards_scope;
 
         let lc = self.lang_code();
         self.roms.scope_games = match &self.roms.active_scope {
-            RomsScope::AllCards => {
-                let mut rows = self.roms.all_playable_games.clone();
-                for g in all_cards_games.into_iter().chain(unmatched_installed.into_iter()) {
-                    if g.installed && !g.is_playable() {
-                        rows.push(g);
-                    }
-                }
-                rows.sort_by(|a, b| activity(b).cmp(&activity(a)));
-                rows
-            }
+            RomsScope::AllCards => self.roms.all_cards_scope_games.clone(),
             RomsScope::Card(vk) => {
                 let mut rows = rom_catalog::build_rom_games_with_runtimes(
                     &self.roms.rules,
@@ -870,38 +955,8 @@ impl App {
             }
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
-
-        let mut plat_set: Vec<String> = Vec::new();
-        for g in &self.roms.scope_games {
-            let key = g.platform.clone().unwrap_or_else(|| "other".into());
-            if !plat_set.iter().any(|p| p == &key) {
-                plat_set.push(key);
-            }
-        }
-        plat_set.sort_by(|a, b| {
-            canonical_platform_order(a)
-                .cmp(&canonical_platform_order(b))
-                .then_with(|| a.cmp(b))
-        });
-
-        let mut platforms: Vec<Option<String>> = Vec::with_capacity(plat_set.len() + 1);
-        platforms.push(None);
-        for p in plat_set {
-            platforms.push(Some(p));
-        }
-        self.roms.platforms = platforms;
-        self.roms.platform_idx = keep_plat
-            .as_deref()
-            .and_then(|kp| {
-                self.roms
-                    .platforms
-                    .iter()
-                    .position(|p| p.as_deref() == Some(kp))
-            })
-            .unwrap_or(0);
-
         self.roms.rule_unique_games = self.roms.rules.unique_game_count();
-        self.apply_roms_platform_filter(keep_id.as_deref());
+        self.refresh_roms_platforms_and_filter(keep_plat.as_deref(), keep_id.as_deref());
     }
 
     pub fn roms_can_filter(&self) -> bool {
@@ -955,20 +1010,52 @@ impl App {
         }
     }
 
-    pub(super) fn want_visible_rom_icons(&mut self) {
-        if self.roms.showing_tools_pane() || self.roms.games.is_empty() {
+    pub(crate) fn want_visible_rom_icons(&mut self) {
+        if self.roms.showing_tools_pane() || self.in_roms_list() || self.roms.games.is_empty() {
+            self.store.want_external_art(Vec::new());
             return;
         }
-        let start = self.roms.game_sel.saturating_sub(6);
-        let end = (self.roms.game_sel + 16).min(self.roms.games.len());
-        let urls: Vec<String> = self.roms.games[start..end]
-            .iter()
-            .filter_map(|g| g.device_icon_url.clone())
-            .filter(|u| !u.trim().is_empty())
-            .collect();
-        for url in urls {
-            self.store.want(&url);
+        let cols = self.roms.grid_cols.get().max(1);
+        let len = self.roms.games.len();
+        let sel = self.roms.game_sel.min(len - 1);
+        let focus_row = sel / cols;
+        let start = focus_row.saturating_sub(1) * cols;
+        let end = ((focus_row + 4) * cols).min(len);
+        let mut requests: Vec<(String, u8)> = Vec::with_capacity(end.saturating_sub(start));
+        for (offset, g) in self.roms.games[start..end].iter().enumerate() {
+            let idx = start + offset;
+            // Installed ROM shells with a local `icon.png` never display the remote cover.
+            if g.installed
+                && self
+                    .apps
+                    .iter()
+                    .any(|pkg| pkg.id() == g.id && pkg.icon_ref().is_some())
+            {
+                continue;
+            }
+            let Some(url) = g
+                .device_icon_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let row = idx / cols;
+            let priority = if idx == sel || row == focus_row {
+                0
+            } else if row > focus_row && row <= focus_row + 2 {
+                1
+            } else {
+                2
+            };
+            if let Some((_, existing)) = requests.iter_mut().find(|(u, _)| u == url) {
+                *existing = (*existing).min(priority);
+            } else {
+                requests.push((url.to_owned(), priority));
+            }
         }
+        self.store.want_external_art(requests);
     }
 
     fn start_roms_sync_rules(&mut self, notify: bool) {
@@ -2012,6 +2099,7 @@ impl App {
     fn on_roms_sidebar_focus_changed(&mut self) {
         if self.roms.showing_tools_pane() {
             self.roms.tool_sel = 0;
+            self.want_visible_rom_icons();
             return;
         }
         let next_scope = match self.roms.focused_sidebar_item() {
@@ -2027,7 +2115,10 @@ impl App {
             if self.roms.active_scope != scope {
                 self.roms.active_scope = scope;
                 self.roms.game_sel = 0;
-                self.rebuild_roms_games(None);
+                self.rebuild_roms_scope(None);
+                self.want_visible_rom_icons();
+            } else {
+                // Returning from Tools to the previously selected scope restores cover downloads.
                 self.want_visible_rom_icons();
             }
         }
@@ -2501,7 +2592,7 @@ mod tests {
             args: Vec::new(),
             entry: Some("rom.nes".into()),
             can_direct_launch: true,
-            slots: vec![slot],
+            slots: Arc::from([slot]),
             state: RomGameState::ReadyDirectLaunch,
             installed: false,
             runtime_installed: true,
@@ -2653,5 +2744,236 @@ mod tests {
         }
         assert_eq!(canonical_platform_order("megadrive"), canonical_platform_order("md"));
         assert_eq!(canonical_platform_order("PS1"), canonical_platform_order("psx"));
+    }
+
+    #[test]
+    fn rom_cover_art_completion_redraws_without_rebuilding_roms_catalog() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-roms-art-norebuild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.roms.loaded = true;
+        app.roms.rules.entries.push(rom_catalog::RomRuleEntry {
+            repo: "gizlet/contra".into(),
+            id: "io.gizlet.nes.contra".into(),
+            platform: Some("nes".into()),
+            name: "Contra".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: Some("https://example.invalid/contra.png".into()),
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: gizlet_launcher::apps::AssetKind::File,
+            mount: "rom.nes".into(),
+            required: true,
+            download: false,
+            detect: Vec::new(),
+        });
+        app.roms.cards.push(RomCard {
+            volume_key: "tf2".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 1,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 1,
+        });
+        app.roms.match_caches.insert(
+            "tf2".into(),
+            VolumeMatchCache {
+                volume_key: "tf2".into(),
+                results: vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                    id: "io.gizlet.nes.contra".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/contra".into(),
+                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                        volume: "tf2".into(),
+                        label: "TF2".into(),
+                        display_path: "roms/nes/contra.nes".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        app.rebuild_roms_games(None);
+        app.go_module(crate::app::NavModule::Roms, 1.0);
+        assert_eq!(app.page(), Page::Roms);
+
+        let app_rev_before = app.revision;
+        let roms_rev_before = app.roms.revision;
+        let icon_path = prefix.join("contra.png");
+        app.store
+            .inject_art_done("https://example.invalid/contra.png", icon_path.clone());
+        app.update_store();
+
+        assert!(app.revision > app_rev_before, "cover arrival must still schedule a redraw");
+        assert_eq!(
+            app.store.art_path(Some("https://example.invalid/contra.png")),
+            Some(&icon_path),
+            "downloaded cover path must become available immediately"
+        );
+        assert_eq!(
+            app.roms.revision, roms_rev_before,
+            "Done::Art must NEVER trigger rebuild_roms_games on the UI thread"
+        );
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn roms_cover_queue_prunes_stale_prioritizes_visible_and_clears_on_leave_or_tools() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-roms-art-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.roms.loaded = true;
+        app.roms.cols_pref = 4;
+        app.roms.grid_cols.set(4);
+
+        // Install game 0 with a local icon so My ROMs skips downloading its remote cover.
+        let mut local_pkg = fake_pkg("io.gizlet.nes.g00", "NES 00", "nes", "app");
+        local_pkg.icon_path = Some(prefix.join("local-g00.png"));
+        app.apps.push(local_pkg);
+
+        let mut results = Vec::new();
+        for i in 0..32usize {
+            let (plat, id) = if i < 24 {
+                ("nes", format!("io.gizlet.nes.g{i:02}"))
+            } else {
+                ("snes", format!("io.gizlet.snes.g{i:02}"))
+            };
+            let repo = format!("gizlet/{plat}-g{i:02}");
+            app.roms.rules.entries.push(rom_catalog::RomRuleEntry {
+                repo: repo.clone(),
+                id: id.clone(),
+                platform: Some(plat.into()),
+                name: format!("{plat} {i:02}"),
+                names: BTreeMap::new(),
+                tags: Vec::new(),
+                color: None,
+                device_icon_url: Some(format!("https://example.invalid/{plat}-{i:02}.png")),
+                runner: None,
+                args: Vec::new(),
+                entry: None,
+                can_direct_launch: true,
+                asset: "rom".into(),
+                kind: gizlet_launcher::apps::AssetKind::File,
+                mount: "rom.bin".into(),
+                required: true,
+                download: false,
+                detect: Vec::new(),
+            });
+            results.push(gizlet_launcher::local_assets::StatelessRuleResult {
+                id,
+                asset: "rom".into(),
+                repo,
+                matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                    volume: "tf2".into(),
+                    label: "TF2".into(),
+                    display_path: format!("roms/{plat}/g{i:02}.bin"),
+                    zip_entry: None,
+                }],
+            });
+        }
+        app.roms.cards.push(RomCard {
+            volume_key: "tf2".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 32,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 32,
+        });
+        app.roms.match_caches.insert(
+            "tf2".into(),
+            VolumeMatchCache {
+                volume_key: "tf2".into(),
+                results,
+                ..Default::default()
+            },
+        );
+        app.rebuild_roms_games(None);
+        app.go_module(crate::app::NavModule::Roms, 1.0);
+
+        // Initial window around game 0: skips installed game 0's local icon and bounds queue size.
+        let q0 = app.store.art_queue_urls();
+        assert!(
+            !q0.iter().any(|u| u.contains("nes-00.png")),
+            "installed ROM with local icon must not queue a remote cover download"
+        );
+        assert!(q0.len() <= 16, "initial 4-col window must be bounded, got {}", q0.len());
+        assert!(
+            !q0.iter().any(|u| u.contains("snes-31.png")),
+            "far off-screen covers must not be queued"
+        );
+
+        // Scrolling down to row 5 (index 20) prunes row 0..3 URLs so queue never snowballs.
+        app.roms.game_sel = 20;
+        app.want_visible_rom_icons();
+        let q_scrolled = app.store.art_queue_urls();
+        assert!(
+            !q_scrolled.iter().any(|u| u.contains("nes-01.png")),
+            "scrolling away must prune stale off-screen ROM cover URLs"
+        );
+        assert!(
+            q_scrolled.iter().any(|u| u.contains("nes-20.png")),
+            "newly visible focused row must be queued"
+        );
+
+        // Switching platform to SNES immediately prunes NES URLs and queues SNES URLs.
+        let snes_idx = app
+            .roms
+            .platforms
+            .iter()
+            .position(|p| p.as_deref() == Some("snes"))
+            .expect("SNES platform tab present");
+        app.roms.platform_idx = snes_idx;
+        app.apply_roms_platform_filter(None);
+        app.roms.game_sel = 0;
+        app.want_visible_rom_icons();
+        let q_snes = app.store.art_queue_urls();
+        assert!(
+            q_snes.iter().all(|u| u.contains("snes-")),
+            "platform switch must drop previous platform covers: {q_snes:?}"
+        );
+        assert_eq!(q_snes.len(), 8);
+
+        // Moving sidebar focus to Tools clears queued ROM covers; moving back restores them.
+        app.roms.in_content = false;
+        app.roms.sidebar_sel = app
+            .roms
+            .sidebar_items()
+            .iter()
+            .position(|i| *i == RomsSidebarItem::Tools)
+            .unwrap();
+        app.on_roms_sidebar_focus_changed();
+        assert!(app.store.art_queue_urls().is_empty(), "Tools pane must prune queued ROM covers");
+
+        app.roms.sidebar_sel = 0;
+        app.on_roms_sidebar_focus_changed();
+        assert!(!app.store.art_queue_urls().is_empty(), "returning from Tools must restore visible covers");
+
+        // Switching away to Home clears queued ROM covers so background pages stay idle.
+        app.go_module(crate::app::NavModule::Home, -1.0);
+        assert!(app.store.art_queue_urls().is_empty(), "leaving My ROMs must prune queued ROM covers");
+
+        // Switching back to My ROMs immediately re-queues visible covers cleanly.
+        app.go_module(crate::app::NavModule::Roms, 1.0);
+        assert!(!app.store.art_queue_urls().is_empty());
+
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 }

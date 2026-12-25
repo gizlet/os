@@ -1,7 +1,7 @@
 //! The Store pages' state: what gizlet.io lists for this device, the gizlet
 //! open, a search, what is being installed, the art on its way, and the
 //! account the device is signed in to. Every request runs on a worker thread
-//! through [`Store`]; [`Storefront::poll_with_search`] takes in what they finished.
+//! through [`Store`]; [`Storefront::poll_art`] and [`Storefront::poll_with_search_changes`] take in what they finished.
 //! Browsing needs no account; signing in (Settings → Store) lets downloads
 //! count toward one's Fame. The lists and search show apps and services. A
 //! short link or GitHub address can also open an unlisted gizlet. Pages in
@@ -25,8 +25,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Shared 4-thread worker pool for Store API & artwork tasks so downloading images
-/// or browsing tabs never spawns a fresh OS thread per request.
+/// Shared worker pool for Store API & artwork tasks so downloading images
+/// or browsing tabs never spawns a fresh OS thread per request. Reserves 2
+/// threads above [`ART_AT_ONCE`] so interactive API fetches never wait behind
+/// concurrent artwork downloads.
+const STORE_POOL_THREADS: usize = ART_AT_ONCE + 2;
+
 struct StorePool {
     tx: Sender<Box<dyn FnOnce() + Send + 'static>>,
 }
@@ -39,7 +43,7 @@ fn store_pool() -> Option<&'static StorePool> {
             let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
             let rx = Arc::new(Mutex::new(rx));
             let mut spawned = 0usize;
-            for i in 0..4 {
+            for i in 0..STORE_POOL_THREADS {
                 let rx = Arc::clone(&rx);
                 let ok = std::thread::Builder::new()
                     .name(format!("store-worker-{i}"))
@@ -757,20 +761,50 @@ pub enum Note {
     RequestFailed { file: PathBuf, error: Error },
 }
 
+/// Categorized changes observed during a Store poll tick so pure artwork
+/// completions and download progress ticks never trigger unrelated catalog rebuilds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollChanges {
+    /// Any visible Store or artwork state changed (caller should bump `revision`).
+    pub any: bool,
+    /// Non-artwork Store state changed (lists, details, updates, jobs, origins, account).
+    pub state: bool,
+    /// Active/queued install job IDs or package origins changed (affects `Page::Roms`).
+    pub roms_affected: bool,
+}
+
+type ArtDone = (String, Result<PathBuf, Error>);
+
 #[derive(Clone)]
 struct WorkSender {
     tx: Sender<Done>,
     ready: Arc<std::sync::atomic::AtomicUsize>,
+    art_tx: Sender<ArtDone>,
+    art_ready: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl WorkSender {
     fn send(&self, done: Done) -> Result<(), mpsc::SendError<Done>> {
-        self.ready.fetch_add(1, Ordering::Release);
-        let res = self.tx.send(done);
-        if res.is_err() {
-            self.ready.fetch_sub(1, Ordering::AcqRel);
+        match done {
+            Done::Art(url, result) => {
+                self.art_ready.fetch_add(1, Ordering::Release);
+                match self.art_tx.send((url, result)) {
+                    Ok(()) => Ok(()),
+                    Err(mpsc::SendError((url, result))) => {
+                        self.art_ready.fetch_sub(1, Ordering::AcqRel);
+                        Err(mpsc::SendError(Done::Art(url, result)))
+                    }
+                }
+            }
+            other => {
+                self.ready.fetch_add(1, Ordering::Release);
+                let res = self.tx.send(other);
+                if res.is_err() {
+                    self.ready.fetch_sub(1, Ordering::AcqRel);
+                }
+                res
+            }
         }
-        res
     }
 }
 
@@ -780,6 +814,8 @@ pub struct Storefront {
     send: WorkSender,
     work: Receiver<Done>,
     work_ready: Arc<std::sync::atomic::AtomicUsize>,
+    art_rx: Receiver<ArtDone>,
+    art_ready: Arc<std::sync::atomic::AtomicUsize>,
     preload_pending: bool,
     pub home: Load<Vec<Summary>>,
     /// The lists shown are the ones saved last time, as the Store cannot be reached.
@@ -907,6 +943,9 @@ pub struct Storefront {
     next_art_order: u64,
     /// Consecutive urgent selections, used to give adjacent work a turn.
     art_urgent_streak: usize,
+    /// True while an external page (e.g. `Page::Roms`) owns `art_queue`, preventing
+    /// background Store updates/preloads from clobbering its queued cover downloads.
+    external_art: bool,
     /// In-memory index of PNG files currently cached under `<prefix>/device/store/cache`.
     disk_cache: HashSet<PathBuf>,
     /// Cached `featured-list.json` (or legacy cache) loaded in the background at startup
@@ -1062,7 +1101,14 @@ impl Storefront {
     fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
         let (tx, work) = mpsc::channel();
         let work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let send = WorkSender { tx, ready: Arc::clone(&work_ready) };
+        let (art_tx, art_rx) = mpsc::channel();
+        let art_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let send = WorkSender {
+            tx,
+            ready: Arc::clone(&work_ready),
+            art_tx,
+            art_ready: Arc::clone(&art_ready),
+        };
         Storefront {
             origins: store.all_origins(&Library::new(prefix.clone())),
             account: store.account(),
@@ -1072,6 +1118,8 @@ impl Storefront {
             send,
             work,
             work_ready,
+            art_rx,
+            art_ready,
             preload_pending: false,
             home: Load::Loading,
             saved: false,
@@ -1151,6 +1199,7 @@ impl Storefront {
             art_requests: HashMap::new(),
             next_art_order: 0,
             art_urgent_streak: 0,
+            external_art: false,
             disk_cache: HashSet::new(),
             saved_featured: None,
             browsing: false,
@@ -1205,10 +1254,12 @@ impl Storefront {
     }
 
     /// Drops cache entries whose files were removed from disk (reported by the decode pool),
-    /// and re-queues visible artwork if needed.
-    pub fn evict_missing(&mut self, paths: &[PathBuf]) {
+    /// and re-queues visible Store artwork when Store owns the art queue. Returns `true`
+    /// when any tracked entry was invalidated (allowing external callers like `Page::Roms`
+    /// to re-queue their visible icons).
+    pub fn evict_missing(&mut self, paths: &[PathBuf]) -> bool {
         if paths.is_empty() {
-            return;
+            return false;
         }
         let mut affected = false;
         for path in paths {
@@ -1222,9 +1273,10 @@ impl Storefront {
                 }
             }
         }
-        if affected {
+        if affected && !self.external_art {
             self.want_shown();
         }
+        affected
     }
 
     /// The Store and its files, as the device's account lives beside them.
@@ -1348,8 +1400,16 @@ impl Storefront {
         self.cancel_sign_in();
         let (tx, work) = mpsc::channel();
         self.work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        self.send = WorkSender { tx, ready: Arc::clone(&self.work_ready) };
+        let (art_tx, art_rx) = mpsc::channel();
+        self.art_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.send = WorkSender {
+            tx,
+            ready: Arc::clone(&self.work_ready),
+            art_tx,
+            art_ready: Arc::clone(&self.art_ready),
+        };
         self.work = work;
+        self.art_rx = art_rx;
         self.preload_pending = false;
         self.home = Load::Loading;
         self.saved = false;
@@ -1394,6 +1454,7 @@ impl Storefront {
         self.art_requests.clear();
         self.next_art_order = 0;
         self.art_urgent_streak = 0;
+        self.external_art = false;
         let active_job_icons: Vec<String> = self
             .jobs()
             .into_iter()
@@ -1951,27 +2012,94 @@ impl Storefront {
         self.want_shown();
     }
 
-    /// True if `poll()` has queued worker messages, unpumped artwork requests, or a due job-status poll.
-    pub fn has_poll_work(&self) -> bool {
+    /// True if completed artwork replies or queued artwork downloads need pumping.
+    pub fn has_art_poll_work(&self) -> bool {
+        self.art_ready.load(Ordering::Acquire) > 0
+            || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
+    }
+
+    /// True if non-artwork Store worker messages, manual refresh, or job-status polls are due.
+    pub fn has_state_poll_work(&self) -> bool {
         self.work_ready.load(Ordering::Acquire) > 0
             || self.manual_refresh.is_some()
-            || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
             || self.busy()
             || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
     }
 
+    /// True if `poll()` has queued worker messages, unpumped artwork requests, or a due job-status poll.
+    pub fn has_poll_work(&self) -> bool {
+        self.has_art_poll_work() || self.has_state_poll_work()
+    }
+
+    /// Drains completed artwork downloads on the dedicated art channel and pumps the next
+    /// queued requests without touching Store lists, jobs, or focus state.
+    pub fn poll_art(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((url, result)) = self.art_rx.try_recv() {
+            self.art_ready.fetch_sub(1, Ordering::AcqRel);
+            changed = true;
+            self.apply_art_done(url, result);
+        }
+        self.pump_art();
+        changed
+    }
+
+    fn apply_art_done(&mut self, url: String, result: Result<PathBuf, Error>) {
+        self.art_running = self.art_running.saturating_sub(1);
+        let prior = self.art_requests.remove(&url);
+        // A completed URL must not occupy a pending slot as well. Otherwise
+        // pump_art can bypass the failure backoff or download a cache hit again.
+        if prior.as_ref().is_some_and(|request| request.queued) {
+            self.art_queue.retain(|queued| queued != &url);
+        }
+        match result {
+            Ok(path) => {
+                self.disk_cache.insert(path.clone());
+                self.art.insert(url, Art::Ready(path));
+            }
+            Err(_) => {
+                let (priority, order) = prior.map_or((4, self.next_art_order), |request| (request.priority, request.order));
+                self.art_requests.insert(
+                    url.clone(),
+                    ArtRequest {
+                        priority,
+                        order,
+                        queued: false,
+                        in_flight: false,
+                        retry_after: Some(self.clock + ART_RETRY_DELAY),
+                    },
+                );
+                self.art.insert(url.clone(), Art::Failed);
+                // A failed Featured cover unlocks its fallback icon without re-queuing the failed URL.
+                if self.browsing && !self.external_art {
+                    self.want_featured_fallback_icons(&url);
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn poll(&mut self) -> (Vec<Note>, bool) {
-        self.poll_with_search(&DenseListSearchState::default(), Language::En)
+        let (notes, changes) = self.poll_with_search_changes(&DenseListSearchState::default(), Language::En);
+        (notes, changes.any)
     }
 
     /// Apply completed requests. Only actual page appends need to rebuild the displayed row order.
-    pub fn poll_with_search(&mut self, search: &DenseListSearchState, lang: Language) -> (Vec<Note>, bool) {
+    pub fn poll_with_search_changes(&mut self, search: &DenseListSearchState, lang: Language) -> (Vec<Note>, PollChanges) {
         let mut notes = Vec::new();
-        let mut changed = false;
+        let mut changes = PollChanges::default();
+        if self.poll_art() {
+            changes.any = true;
+        }
         while let Ok(done) = self.work.try_recv() {
             self.work_ready.fetch_sub(1, Ordering::AcqRel);
-            changed = true;
+            if let Done::Art(url, result) = done {
+                changes.any = true;
+                self.apply_art_done(url, result);
+                continue;
+            }
+            changes.any = true;
+            changes.state = true;
             match done {
                 Done::Preloaded {
                     featured,
@@ -2018,7 +2146,7 @@ impl Storefront {
                                 },
                             );
                             self.rebuild_featured_shelf();
-                            if self.active_browse_key() == Some(key) {
+                            if self.browsing && !self.external_art && self.active_browse_key() == Some(key) {
                                 self.clamp_browse_sel();
                                 self.want_shown();
                             }
@@ -2045,6 +2173,7 @@ impl Storefront {
                 }
                 Done::Origins(origins) => {
                     self.origins = origins;
+                    changes.roms_affected = true;
                 }
                 Done::Home(Ok(featured)) => {
                     self.home_pending = false;
@@ -2081,7 +2210,7 @@ impl Storefront {
                         if key.section == StoreSection::Featured {
                             self.rebuild_featured_shelf();
                         }
-                        if self.active_browse_key() == Some(key) {
+                        if self.browsing && !self.external_art && self.active_browse_key() == Some(key) {
                             self.clamp_browse_sel();
                             self.want_shown();
                         }
@@ -2195,7 +2324,9 @@ impl Storefront {
                                                 }
                                             }
                                         }
-                                        self.want_shown();
+                                        if self.browsing && !self.external_art {
+                                            self.want_shown();
+                                        }
                                     }
                                     if cursors_advanced {
                                         self.prefetch_browse_pages(key);
@@ -2247,9 +2378,11 @@ impl Storefront {
                                 }
                             }
                         }
-                        if active {
+                        if active && self.browsing && !self.external_art {
                             self.clamp_browse_sel();
                             self.want_shown();
+                        } else if active {
+                            self.clamp_browse_sel();
                         }
                     }
                 }
@@ -2455,37 +2588,7 @@ impl Storefront {
                     });
                 }
                 Done::Resolved(..) => {}
-                Done::Art(url, result) => {
-                    self.art_running = self.art_running.saturating_sub(1);
-                    let prior = self.art_requests.remove(&url);
-                    // A completed URL must not occupy a pending slot as well. Otherwise
-                    // pump_art can bypass the failure backoff or download a cache hit again.
-                    if prior.as_ref().is_some_and(|request| request.queued) {
-                        self.art_queue.retain(|queued| queued != &url);
-                    }
-                    match result {
-                        Ok(path) => {
-                            self.disk_cache.insert(path.clone());
-                            self.art.insert(url, Art::Ready(path));
-                        }
-                        Err(_) => {
-                            let (priority, order) = prior.map_or((4, self.next_art_order), |request| (request.priority, request.order));
-                            self.art_requests.insert(
-                                url.clone(),
-                                ArtRequest {
-                                    priority,
-                                    order,
-                                    queued: false,
-                                    in_flight: false,
-                                    retry_after: Some(self.clock + ART_RETRY_DELAY),
-                                },
-                            );
-                            self.art.insert(url.clone(), Art::Failed);
-                            // A failed Featured cover unlocks its fallback icon without re-queuing the failed URL.
-                            self.want_featured_fallback_icons(&url);
-                        }
-                    }
-                }
+                Done::Art(..) => unreachable!("handled above"),
                 Done::SignInCode(seq, code) => {
                     if let Some(signing_in) = self.signing_in.as_mut().filter(|s| s.seq == seq) {
                         signing_in.code = Some(code);
@@ -2519,17 +2622,28 @@ impl Storefront {
                 Done::Requested { file, name, result } => notes.push(match result {
                     Ok((offer, _)) if offer.kind != "app" => Note::RequestRefused { file, name },
                     Ok((offer, channel)) => match self.install(&offer.repo, &offer.id, &name, Kind::App, channel) {
-                        Ok(_) => Note::RequestQueued { file, name },
+                        Ok(_) => {
+                            changes.roms_affected = true;
+                            Note::RequestQueued { file, name }
+                        }
                         Err(error) => Note::RequestFailed { file, error },
                     },
                     Err(error) => Note::RequestFailed { file, error },
                 }),
             }
         }
-        changed |= self.poll_jobs(&mut notes);
-        changed |= self.tick_manual_refresh();
+        let (jobs_changed, jobs_roms_affected) = self.poll_jobs(&mut notes);
+        if jobs_changed {
+            changes.any = true;
+            changes.state = true;
+            changes.roms_affected |= jobs_roms_affected;
+        }
+        if self.tick_manual_refresh() {
+            changes.any = true;
+            changes.state = true;
+        }
         self.pump_art();
-        (notes, changed)
+        (notes, changes)
     }
 
     fn apply_snapshot(
@@ -2538,7 +2652,7 @@ impl Storefront {
         origins: Option<BTreeMap<String, Origin>>,
         now: Instant,
         notes: &mut Vec<Note>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Snapshot { active, mut waiting, finished } = snapshot;
         self.jobs_error = None;
         // Preserve locally queued jobs until their submissions are acknowledged.
@@ -2548,7 +2662,12 @@ impl Storefront {
                 waiting.push(job.clone());
             }
         }
-        let changed = self.job != active || self.queue != waiting || !finished.is_empty();
+        let job_ids_changed = self.job.as_ref().map(|j| j.id.as_str()) != active.as_ref().map(|j| j.id.as_str())
+            || self.queue.len() != waiting.len()
+            || self.queue.iter().zip(&waiting).any(|(a, b)| a.id != b.id)
+            || !finished.is_empty();
+        let changed = job_ids_changed || self.job != active || self.queue != waiting;
+        let roms_affected = job_ids_changed || origins.is_some();
         self.job = active;
         self.queue = waiting;
         self.job_summaries.retain(|id, _| {
@@ -2587,16 +2706,16 @@ impl Storefront {
                 self.check_updates();
             }
         }
-        changed
+        (changed, roms_affected)
     }
 
-    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> bool {
+    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> (bool, bool) {
         let now = Instant::now();
         match &mut self.jobs {
             #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
             Jobs::Local(queue) => {
                 if self.next_job_poll.is_none_or(|next| now < next) {
-                    return false;
+                    return (false, false);
                 }
                 let snapshot = queue.snapshot();
                 let origins = (!snapshot.finished.is_empty()).then(|| self.store.all_origins(&Library::new(self.prefix.clone())));
@@ -2608,7 +2727,7 @@ impl Storefront {
     }
 
     #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> bool {
+    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> (bool, bool) {
         let mut replies = Vec::new();
         match &mut self.jobs {
             Jobs::Remote(worker) => {
@@ -2620,15 +2739,18 @@ impl Storefront {
                 }
             }
             #[cfg(test)]
-            Jobs::Local(_) => return false,
+            Jobs::Local(_) => return (false, false),
         }
         let mut changed = false;
+        let mut roms_affected = false;
         let mut schedule_snapshot = false;
         for reply in replies {
             match reply {
                 RemoteReply::Snapshot(result) => match result {
                     Ok((snapshot, origins)) => {
-                        changed |= self.apply_snapshot(snapshot, origins, now, notes);
+                        let (c, r) = self.apply_snapshot(snapshot, origins, now, notes);
+                        changed |= c;
+                        roms_affected |= r;
                     }
                     Err(error) => {
                         self.next_job_poll = Some(now + Duration::from_secs(3));
@@ -2647,6 +2769,7 @@ impl Storefront {
                             None => Note::Failed(error),
                         });
                         changed = true;
+                        roms_affected = true;
                     }
                     schedule_snapshot = true;
                 }
@@ -2674,7 +2797,7 @@ impl Storefront {
                 Jobs::Local(_) => {}
             }
         }
-        changed
+        (changed, roms_affected)
     }
 
     /// Cards currently displayed for a platform-filtered tab (`Games` or `Apps`).
@@ -2777,7 +2900,9 @@ impl Storefront {
             self.bar_focused = false;
         }
         self.clamp_browse_sel();
-        self.want_shown();
+        if !self.external_art {
+            self.want_shown();
+        }
     }
 
     /// Shows `kind`'s tab: now when the lists are read, else as soon as they are, whatever tab the
@@ -2977,10 +3102,34 @@ impl Storefront {
         }
     }
 
-    /// Asks for the art of the currently visible view, dropping stale queued
+    /// Asks for the art of the currently visible Store view, dropping stale queued
     /// off-screen URLs while preserving requests already owned by a worker.
     pub fn want_shown(&mut self) {
+        self.external_art = false;
         let requests = self.visible_art_requests();
+        self.sync_art_queue(requests);
+    }
+
+    /// Replaces the pending artwork download queue with prioritized requests for an
+    /// external page (such as `Page::Roms`), pruning stale off-screen URLs while
+    /// preserving active Store download job icons and in-flight worker tasks.
+    pub fn want_external_art(&mut self, mut requests: Vec<(String, u8)>) {
+        self.external_art = !requests.is_empty();
+        for (job, _) in self.jobs() {
+            if Self::is_download_job(job) {
+                if let Some(url) = self.summary_for_job(job).and_then(|s| s.device_icon_url.as_ref()) {
+                    if let Some((_, existing)) = requests.iter_mut().find(|(u, _)| u == url) {
+                        *existing = (*existing).min(4);
+                    } else {
+                        requests.push((url.clone(), 4));
+                    }
+                }
+            }
+        }
+        self.sync_art_queue(requests);
+    }
+
+    fn sync_art_queue(&mut self, requests: Vec<(String, u8)>) {
         let wanted_set: HashSet<&str> = requests.iter().map(|(url, _)| url.as_str()).collect();
         let mut stale = Vec::new();
         self.art_queue.retain(|url| {
@@ -3232,6 +3381,16 @@ impl Storefront {
             Some(Art::Ready(path)) => Some(path),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn art_queue_urls(&self) -> Vec<String> {
+        self.art_queue.iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_art_done(&self, url: &str, path: PathBuf) {
+        let _ = self.send.send(Done::Art(url.to_string(), Ok(path)));
     }
 
     /// Opens a gizlet's page; `preview` is what a list showed of it.
@@ -4177,7 +4336,7 @@ impl Storefront {
         self.rebuild_featured_shelf();
         if self.section == StoreSection::Featured || self.section.has_hero() {
             self.clamp_browse_sel();
-            if self.browsing {
+            if self.browsing && !self.external_art {
                 self.want_shown();
             }
         }
@@ -6475,5 +6634,89 @@ mod tests {
         let urls6 = s.visible_art_urls();
         assert_eq!(urls6.len(), 18, "6-col grid requests 3 rows (18 items)");
         assert!(urls6.iter().any(|u| u == "https://example.invalid/icon-17.png"));
+    }
+
+    #[test]
+    fn art_completion_uses_art_channel_without_marking_state_or_roms_changed() {
+        let mut s = front();
+        // Drain the initial startup job poll so `next_job_poll` settles to idle.
+        let _ = s.poll();
+        let url = "https://gizlet.io/rom-cover.png";
+        s.want_external_art(vec![(url.to_string(), 0)]);
+        assert!(s.has_art_poll_work());
+        assert!(!s.has_state_poll_work());
+
+        let path = s.store.cache_path(url);
+        s.send.send(Done::Art(url.into(), Ok(path.clone()))).unwrap();
+        assert!(s.has_art_poll_work());
+        assert!(!s.has_state_poll_work(), "Done::Art must stay off the state channel");
+
+        let (notes, changes) = s.poll_with_search_changes(&DenseListSearchState::default(), Language::En);
+        assert!(notes.is_empty());
+        assert!(changes.any, "art completion must report any=true so UI redraws");
+        assert!(!changes.state, "pure art completion must not mark state=true");
+        assert!(!changes.roms_affected, "pure art completion must not mark roms_affected=true");
+        assert_eq!(s.art_path(Some(url)), Some(&path));
+    }
+
+    #[test]
+    fn external_art_queue_prunes_stale_and_survives_background_store_rebuild() {
+        let mut s = front();
+        s.want_external_art(vec![
+            ("https://gizlet.io/rom-a.png".into(), 0),
+            ("https://gizlet.io/rom-b.png".into(), 1),
+        ]);
+        assert_eq!(s.art_queue.len(), 2);
+
+        // Background Store update check triggers `rebuild()`, which must not wipe My ROMs art.
+        s.send.send(Done::Updates(s.updates_asked, Ok(Vec::new()), None)).unwrap();
+        let (_, changes) = s.poll_with_search_changes(&DenseListSearchState::default(), Language::En);
+        assert!(changes.state);
+        assert!(!changes.roms_affected);
+        assert!(s.art_queue.iter().any(|u| u == "https://gizlet.io/rom-a.png") || s.art_running > 0);
+
+        // Replacing external art set drops stale URLs immediately.
+        s.art_running = ART_AT_ONCE;
+        s.want_external_art(vec![("https://gizlet.io/rom-c.png".into(), 0)]);
+        assert_eq!(s.art_queue, ["https://gizlet.io/rom-c.png"]);
+
+        // Clearing external art drops all unstarted ROM downloads.
+        s.want_external_art(Vec::new());
+        assert!(s.art_queue.is_empty());
+    }
+
+    #[test]
+    fn job_progress_tick_does_not_mark_roms_affected() {
+        let mut s = front();
+        let make_job = |bytes: u64| Job {
+            repo: "github.com/gizlet/contra".into(),
+            id: "io.gizlet.contra".into(),
+            name: "Contra".into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: Some(Progress::Downloading(bytes, 1000)),
+            switching: None,
+            kind: Some(Kind::App),
+            unpacking: false,
+        };
+        let mut notes = Vec::new();
+        let now = Instant::now();
+        let (changed1, roms1) = s.apply_snapshot(
+            Snapshot { active: Some(make_job(100)), waiting: Vec::new(), finished: Vec::new() },
+            None,
+            now,
+            &mut notes,
+        );
+        assert!(changed1 && roms1, "starting a job must mark roms_affected");
+
+        let (changed2, roms2) = s.apply_snapshot(
+            Snapshot { active: Some(make_job(500)), waiting: Vec::new(), finished: Vec::new() },
+            None,
+            now,
+            &mut notes,
+        );
+        assert!(changed2, "progress tick updates overlay");
+        assert!(!roms2, "progress tick for the same job ID must not rebuild My ROMs");
     }
 }

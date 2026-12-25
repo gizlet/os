@@ -709,11 +709,12 @@ impl Ui {
         if app.time > 3.0 {
             self.platform_art.prefetch(&[], &[]);
         }
-        let store_scrolling = app.page() == Page::Store && self.scene.store_scrolling();
-        self.art.prepare_frame(app.time, store_scrolling);
+        let defer_art = (app.page() == Page::Store && self.scene.store_scrolling())
+            || (app.page() == Page::Roms && self.roms_ui.scrolling());
+        self.art.prepare_frame(app.time, defer_art);
         let missing = self.art.take_missing_paths();
-        if !missing.is_empty() {
-            app.store.evict_missing(&missing);
+        if !missing.is_empty() && app.store.evict_missing(&missing) && app.page() == Page::Roms {
+            app.want_visible_rom_icons();
         }
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_art();
@@ -1039,6 +1040,11 @@ impl Ui {
                 self.library_grid_y = (0.0, 0.0);
                 self.tag_drawer_t = 0.0;
                 self.tag_drawer_scroll = 0.0;
+            }
+            if prev_page != Some(new_page)
+                && matches!(prev_page, Some(Page::Roms | Page::Store | Page::StoreDetail | Page::StoreSearch))
+            {
+                self.art.clear_pending_remote();
             }
             self.page_key = key;
             store::opened(self, app, new_page);
@@ -1571,6 +1577,17 @@ fn prewarm_visible_text(
         Page::Roms => {
             if !app.in_roms_list() {
                 roms::prewarm(p, app);
+                if !app.roms.showing_tools_pane() && !app.roms.games.is_empty() {
+                    let sel = app.roms.game_sel.min(app.roms.games.len() - 1);
+                    let mut budget = 1usize;
+                    for dist in 1..=3usize {
+                        for idx in [sel.checked_sub(dist), sel.checked_add(dist)].into_iter().flatten() {
+                            if let Some(g) = app.roms.games.get(idx) {
+                                stagger_prewarm_card(p, &mut prewarm_seen.1, &mut budget, g.name_for(lang), None);
+                            }
+                        }
+                    }
+                }
             }
         }
         Page::Settings | Page::RuntimeDetails => {
