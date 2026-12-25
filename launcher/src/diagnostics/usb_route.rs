@@ -255,6 +255,9 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
         .as_deref()
         .or(wifi_power_dir.as_deref())
         .and_then(|dir| read_optional_trimmed(&dir.join("mode")));
+    let wifi_power_onboard = wifi_power_dir
+        .as_deref()
+        .and_then(|dir| read_optional_trimmed(&dir.join("onboard_device")));
 
     let internal_wifi_forced = match usb_route_mode.as_deref() {
         Some("disabled" | "internal_wifi") => Some(true),
@@ -283,8 +286,14 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
     let mut internal_wifi_usb = None;
     let mut external_otg_devices = Vec::new();
     for dev in &devices {
-        let is_internal_wifi =
-            matches_vid_pid(dev, AIC8800DC_VID_PID) || matches_vid_pid(dev, RTL8188EU_VID_PID);
+        let is_internal_wifi = matches_vid_pid(dev, AIC8800DC_VID_PID)
+            || (has_wifi_power_driver
+                && is_v30_onboard_wifi(
+                    dev,
+                    usb_route_mode.as_deref(),
+                    wifi_power_onboard.as_deref(),
+                ))
+            || (!has_wifi_power_driver && matches_vid_pid(dev, RTL8188EU_VID_PID));
         let summary = AttachedUsbSummary::from_device(dev);
         if is_internal_wifi {
             internal_wifi_usb = Some(summary);
@@ -305,6 +314,7 @@ pub fn probe_with(paths: &UsbRoutePaths) -> UsbRouteReport {
         has_wifi_power_driver,
         internal_wifi_forced,
         usb_route_mode.as_deref(),
+        wifi_power_onboard.as_deref(),
         usb_device_active,
         all_ports_disabled,
         paths.dt_usb_ports.is_dir(),
@@ -361,6 +371,7 @@ fn classify_route_target(
     has_wifi_power_driver: bool,
     internal_wifi_forced: Option<bool>,
     usb_route_mode: Option<&str>,
+    wifi_power_onboard: Option<&str>,
     usb_device_active: bool,
     all_ports_disabled: bool,
     has_dt_usb_ports: bool,
@@ -407,6 +418,7 @@ fn classify_route_target(
         return match usb_route_mode {
             Some("device" | "external_device") => UsbRouteTarget::ExternalDevice,
             Some("host" | "off") => UsbRouteTarget::ExternalOtg,
+            _ if wifi_power_onboard == Some("none") => UsbRouteTarget::Disabled,
             _ => UsbRouteTarget::SharedOtgBus,
         };
     }
@@ -438,6 +450,37 @@ fn existing_dir(primary: &Path, fallback: &Path) -> Option<PathBuf> {
 
 fn matches_vid_pid(dev: &UsbDevice, pair: (&str, &str)) -> bool {
     dev.vendor_id.eq_ignore_ascii_case(pair.0) && dev.product_id.eq_ignore_ascii_case(pair.1)
+}
+
+fn is_v30_onboard_wifi(
+    dev: &UsbDevice,
+    usb_route_mode: Option<&str>,
+    onboard_hint: Option<&str>,
+) -> bool {
+    if matches!(
+        usb_route_mode,
+        Some("host" | "off" | "device" | "external_device")
+    ) {
+        return false;
+    }
+    match onboard_hint {
+        Some("none") => return false,
+        Some(hint) if hint.starts_with("rtl8xxxu ") => {
+            let vid_pid = format!("{}:{}", dev.vendor_id, dev.product_id);
+            return vid_pid.eq_ignore_ascii_case(hint.trim_start_matches("rtl8xxxu ").trim());
+        }
+        Some(hint) if hint.starts_with("hub ") || hint.starts_with("unsupported ") => {
+            return false;
+        }
+        _ => {}
+    }
+    matches_vid_pid(dev, RTL8188EU_VID_PID)
+        || (dev.vendor_id.eq_ignore_ascii_case("0bda")
+            && dev.drivers.iter().any(|d| {
+                d.eq_ignore_ascii_case("rtl8xxxu")
+                    || d.eq_ignore_ascii_case("r8188eu")
+                    || d.to_ascii_lowercase().starts_with("rtw88")
+            }))
 }
 
 fn is_otg_vbus_regulator(name: &str) -> bool {
@@ -717,5 +760,33 @@ mod tests {
         let rep_host = probe_with(&tree.paths());
         assert_eq!(rep_host.route_target, UsbRouteTarget::ExternalOtg);
         assert_eq!(rep_host.internal_wifi_forced, Some(false));
+
+        // Alternate Realtek rtl8xxxu onboard chip (0bda:8179) recognized via onboard_device/driver.
+        tree.write("bus/r36-wifi-power/mode", b"disabled\n");
+        tree.write("bus/r36-wifi-power/onboard_device", b"rtl8xxxu 0bda:8179\n");
+        write_mock_usb(&tree, "1-1", "0bda", "8179", "802.11n NIC", "rtl8xxxu");
+        let rep_8179 = probe_with(&tree.paths());
+        assert_eq!(rep_8179.route_target, UsbRouteTarget::SharedOtgBus);
+        assert_eq!(
+            rep_8179.internal_wifi_usb.as_ref().map(|d| d.vid_pid.as_str()),
+            Some("0bda:8179")
+        );
+
+        // Wi-Fi-less board sharing r36s-v30.dtb (onboard_device=none) reports Disabled cleanly.
+        let _ = fs::remove_dir_all(tree.root.join("usb/devices/1-1"));
+        tree.write("bus/r36-wifi-power/onboard_device", b"none\n");
+        let rep_none = probe_with(&tree.paths());
+        assert_eq!(rep_none.route_target, UsbRouteTarget::Disabled);
+        assert!(rep_none.internal_wifi_usb.is_none());
+
+        // External Realtek dongle attached in Host mode on a Wi-Fi-less board must be classified
+        // as an external OTG peripheral rather than onboard Wi-Fi.
+        tree.write("bus/r36-wifi-power/mode", b"host\n");
+        write_mock_usb(&tree, "1-1", "0bda", "8179", "802.11n NIC", "rtl8xxxu");
+        let rep_ext_rtl = probe_with(&tree.paths());
+        assert_eq!(rep_ext_rtl.route_target, UsbRouteTarget::ExternalOtg);
+        assert!(rep_ext_rtl.internal_wifi_usb.is_none());
+        assert_eq!(rep_ext_rtl.external_otg_devices.len(), 1);
+        assert_eq!(rep_ext_rtl.external_otg_devices[0].vid_pid, "0bda:8179");
     }
 }

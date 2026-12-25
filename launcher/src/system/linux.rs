@@ -1715,10 +1715,19 @@ impl UsbPorts for GizletUsbPorts {
                     return Ok(());
                 }
                 let stderr = err.trim();
+                match stderr {
+                    "usb_hub_conflict" => return Err(UsbModeError::UsbHubConflict),
+                    "unsupported_onboard_device" => {
+                        return Err(UsbModeError::UnsupportedOnboardDevice)
+                    }
+                    _ => {}
+                }
                 match status.code() {
                     Some(4) => Err(UsbModeError::CableAttached),
                     Some(6) => Err(UsbModeError::WifiQuiesceFailed),
                     Some(8) => Err(UsbModeError::StorageBusy),
+                    Some(9) => Err(UsbModeError::UsbHubConflict),
+                    Some(10) => Err(UsbModeError::UnsupportedOnboardDevice),
                     Some(3) => Err(UsbModeError::UnsupportedMode),
                     Some(5) => Err(UsbModeError::NoHardware),
                     _ => Err(UsbModeError::Message(if stderr.is_empty() {
@@ -2214,6 +2223,92 @@ esac
         let recovered = ports.state().unwrap();
         assert_eq!(recovered[0].mode, UsbPortMode::Host);
         assert_eq!(recovered[0].error, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usb_ports_mode_helper_distinguishes_onboard_conflict_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-usb-mode-errors-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let err_file = dir.join("err");
+        let mode_script = dir.join("gizlet-usb-mode");
+        let body = format!(
+            r#"#!/bin/sh
+set -eu
+ERR="{err}"
+case "${{1:-}}" in
+    status)
+        e=$(cat "$ERR" 2>/dev/null || true)
+        if [ -n "$e" ]; then
+            ej="\"$e\""
+        else
+            ej="null"
+        fi
+        printf '{{"ports":[{{"id":"port-otg","label":"otg","supported_modes":["disabled","host","device"],"default_mode":"disabled","mode":"disabled","configured_mode":"disabled","internal_role":"wifi","quiesce_wifi":true,"onboard_device":"hub 1a40:0101","controllers":["ff300000.usb"],"error":%s,"iface":null,"udc_state":null,"cable_connected":false,"ipv4":null,"ipv6_ll":null,"gamepad_available":false}}]}}\n' "$ej"
+        ;;
+    set)
+        e=$(cat "$ERR" 2>/dev/null || true)
+        case "$e" in
+            usb_hub_conflict)
+                echo 'usb_hub_conflict' >&2
+                exit 9
+                ;;
+            unsupported_onboard_device)
+                echo 'unsupported_onboard_device' >&2
+                exit 10
+                ;;
+            wifi_quiesce_failed)
+                echo 'wifi_quiesce_failed' >&2
+                exit 6
+                ;;
+            *)
+                exit 0
+                ;;
+        esac
+        ;;
+    *)
+        exit 2
+        ;;
+esac
+"#,
+            err = err_file.display(),
+        );
+        fs::write(&mode_script, body).unwrap();
+        fs::set_permissions(&mode_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing_legacy = dir.join("gizlet-usb-device-absent");
+        let mut ports = GizletUsbPorts::detect_with(&mode_script, &missing_legacy).unwrap();
+
+        fs::write(&err_file, "usb_hub_conflict").unwrap();
+        assert_eq!(
+            ports.set_mode("port-otg", UsbPortMode::Device),
+            Err(UsbModeError::UsbHubConflict)
+        );
+        assert_eq!(ports.state().unwrap()[0].error.as_deref(), Some("usb_hub_conflict"));
+
+        fs::write(&err_file, "unsupported_onboard_device").unwrap();
+        assert_eq!(
+            ports.set_mode("port-otg", UsbPortMode::Device),
+            Err(UsbModeError::UnsupportedOnboardDevice)
+        );
+        assert_eq!(
+            ports.state().unwrap()[0].error.as_deref(),
+            Some("unsupported_onboard_device")
+        );
+
+        fs::write(&err_file, "wifi_quiesce_failed").unwrap();
+        assert_eq!(
+            ports.set_mode("port-otg", UsbPortMode::Device),
+            Err(UsbModeError::WifiQuiesceFailed)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

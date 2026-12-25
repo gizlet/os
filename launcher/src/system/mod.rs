@@ -213,8 +213,12 @@ impl UsbPortState {
 pub enum UsbModeError {
     /// Host mode blocked because a computer USB cable is attached (5V conflict guard).
     CableAttached,
-    /// R36S V30 onboard RTL8188EU failed to quiesce (typically OTG cable attached).
+    /// Shared OTG bus Wi-Fi failed to quiesce (typically OTG cable attached).
     WifiQuiesceFailed,
+    /// An onboard USB hub occupies the shared OTG bus; Device mode is unsupported.
+    UsbHubConflict,
+    /// An onboard USB device on the shared OTG bus does not support soft-disconnect.
+    UnsupportedOnboardDevice,
     /// A drive on this host controller is still mounted.
     StorageBusy,
     UnsupportedMode,

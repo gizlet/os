@@ -55,6 +55,7 @@ _TREE = {
         [_PMIC, "vcc9-supply", _PMIC + "/regulators/BOOST"],
         ["/r36-wifi-power", "wifi-supply", _PMIC + "/regulators/LDO_REG9"],
         ["/r36-wifi-power", "vbus-supply", _PMIC + "/regulators/OTG_SWITCH"],
+        ["/r36-wifi-power", "extcon", "/syscon@ff2c0000/usb2phy@100"],
     ],
 }
 

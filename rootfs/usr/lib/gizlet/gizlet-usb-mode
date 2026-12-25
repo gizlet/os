@@ -28,6 +28,9 @@ MAC_FILE="$DATA_ROOT/device/settings/usb-gadget-mac"
 FALLBACK_MAC_FILE="$STATE_DIR/mac"
 MAX2_ROUTE_MODE="$SYS_ROOT/bus/platform/devices/r36-usb-route/mode"
 V30_WIFI_MODE="$SYS_ROOT/bus/platform/devices/r36-wifi-power/mode"
+V30_WIFI_ONBOARD="$SYS_ROOT/bus/platform/devices/r36-wifi-power/onboard_device"
+V30_WIFI_ERROR="$SYS_ROOT/bus/platform/devices/r36-wifi-power/last_error"
+V30_WIFI_PERSISTED_ABSENT="$SYS_ROOT/bus/platform/devices/r36-wifi-power/persisted_absent"
 RELAY_UNIT=gizlet-usb-relay.service
 RELAY_STATE="$RUN_ROOT/gizlet/usb-relay.json"
 DNSSD_FILE="$RUN_ROOT/systemd/dnssd/gizlet-usb.dnssd"
@@ -347,6 +350,57 @@ read_v30_mode() {
 set_v30_mode() {
     [ -e "$V30_WIFI_MODE" ] || return 1
     { printf '%s\n' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1
+}
+
+read_v30_onboard_device() {
+    [ -r "$V30_WIFI_ONBOARD" ] || return 1
+    tr -d '\000-\037' < "$V30_WIFI_ONBOARD" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+}
+
+read_v30_last_error() {
+    [ -r "$V30_WIFI_ERROR" ] || return 1
+    tr -d '[:space:]' < "$V30_WIFI_ERROR" 2>/dev/null || true
+}
+
+set_v30_persisted_absent() {
+    [ -w "$V30_WIFI_PERSISTED_ABSENT" ] || return 0
+    { printf '%s\n' "$1" > "$V30_WIFI_PERSISTED_ABSENT"; } 2>/dev/null || true
+}
+
+has_v30_onboard_absent() {
+    _ha_id=$1
+    [ -r "$PERSIST_DIR/$_ha_id.onboard-absent" ] && return 0
+    [ -r "$STATE_DIR/$_ha_id.onboard-absent" ] && return 0
+    return 1
+}
+
+sync_v30_onboard_absent() {
+    _sa_id=$1
+    _sa_ob=$(read_v30_onboard_device 2>/dev/null || true)
+    case "$_sa_ob" in
+        none)
+            if [ ! -f "$STATE_DIR/$_sa_id.onboard-absent" ] && mkdir -p "$STATE_DIR" 2>/dev/null; then
+                printf '1\n' > "$STATE_DIR/$_sa_id.onboard-absent" 2>/dev/null || true
+            fi
+            if [ ! -f "$PERSIST_DIR/$_sa_id.onboard-absent" ] && { [ -f "$DATA_READY" ] || [ -d "$PERSIST_DIR" ]; }; then
+                if mkdir -p "$PERSIST_DIR" 2>/dev/null; then
+                    printf '1\n' > "$PERSIST_DIR/$_sa_id.onboard-absent.tmp.$$" 2>/dev/null && \
+                    mv "$PERSIST_DIR/$_sa_id.onboard-absent.tmp.$$" "$PERSIST_DIR/$_sa_id.onboard-absent" 2>/dev/null && \
+                    sync || rm -f "$PERSIST_DIR/$_sa_id.onboard-absent.tmp.$$" 2>/dev/null || true
+                fi
+            fi
+            set_v30_persisted_absent 1
+            ;;
+        rtl8xxxu\ *|hub\ *|unsupported\ *)
+            if [ -e "$STATE_DIR/$_sa_id.onboard-absent" ]; then
+                rm -f "$STATE_DIR/$_sa_id.onboard-absent" 2>/dev/null || true
+            fi
+            if [ -e "$PERSIST_DIR/$_sa_id.onboard-absent" ]; then
+                rm -f "$PERSIST_DIR/$_sa_id.onboard-absent" 2>/dev/null && sync || true
+            fi
+            set_v30_persisted_absent 0
+            ;;
+    esac
 }
 
 read_max2_mode() {
@@ -785,6 +839,7 @@ apply_port_mode() {
                     echo 'v30_mode_failed' >&2
                     return 5
                 fi
+                sync_v30_onboard_absent "$_ap_id"
             elif port_uses_max2; then
                 if ! set_max2_mode disabled; then
                     record_port_error "$_ap_id" "max2_mode_failed"
@@ -895,14 +950,36 @@ apply_port_mode() {
                         return 5
                     }
                     wait_for_port_root_hub "$_ap_prev_role" "$_ap_persist"
+                    if has_v30_onboard_absent "$_ap_id"; then
+                        set_v30_persisted_absent 1
+                    else
+                        set_v30_persisted_absent 0
+                    fi
                     if ! set_v30_mode device; then
                         # Kernel leaves VBUS off and LDO9 powered (safe disabled state).
+                        sync_v30_onboard_absent "$_ap_id"
                         mkdir -p "$STATE_DIR"
                         printf 'disabled\n' > "$STATE_DIR/$_ap_id.mode"
-                        record_port_error "$_ap_id" "wifi_quiesce_failed"
-                        echo 'wifi_quiesce_failed' >&2
-                        return 6
+                        _ap_v30_err=$(read_v30_last_error 2>/dev/null || true)
+                        case "$_ap_v30_err" in
+                            usb_hub_conflict)
+                                record_port_error "$_ap_id" "usb_hub_conflict"
+                                echo 'usb_hub_conflict' >&2
+                                return 9
+                                ;;
+                            unsupported_onboard_device)
+                                record_port_error "$_ap_id" "unsupported_onboard_device"
+                                echo 'unsupported_onboard_device' >&2
+                                return 10
+                                ;;
+                            *)
+                                record_port_error "$_ap_id" "wifi_quiesce_failed"
+                                echo 'wifi_quiesce_failed' >&2
+                                return 6
+                                ;;
+                        esac
                     fi
+                    sync_v30_onboard_absent "$_ap_id"
                 fi
                 set_role_switch "$_ap_role_sw" device || {
                     record_port_error "$_ap_id" "role_switch_failed"
@@ -1042,9 +1119,18 @@ cmd_status() {
         _st_mode=$(read_active_mode "$_st_pid")
         _st_cfg=$(read_configured_mode "$_st_pid")
         _st_err=$(read_port_error "$_st_pid")
+        _st_internal_role="$PORT_INTERNAL_ROLE"
         _st_quiesce=false
+        _st_onboard=
         if port_uses_v30; then
-            _st_quiesce=true
+            sync_v30_onboard_absent "$_st_pid"
+            _st_onboard=$(read_v30_onboard_device 2>/dev/null || true)
+            if [ "$_st_onboard" = "none" ] || { [ "$_st_onboard" = "unknown" ] && has_v30_onboard_absent "$_st_pid"; }; then
+                _st_internal_role=
+                _st_quiesce=false
+            else
+                _st_quiesce=true
+            fi
         fi
 
         _st_iface=
@@ -1074,15 +1160,16 @@ cmd_status() {
             _st_cable=true
         fi
 
-        printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s,"gamepad_available":%s}' \
+        printf '{"id":%s,"label":%s,"supported_modes":%s,"default_mode":%s,"mode":%s,"configured_mode":%s,"internal_role":%s,"quiesce_wifi":%s,"onboard_device":%s,"controllers":%s,"error":%s,"iface":%s,"udc_state":%s,"cable_connected":%s,"ipv4":%s,"ipv6_ll":%s,"gamepad_available":%s}' \
             "$(json_str_or_null "$PORT_ID")" \
             "$(json_str_or_null "$PORT_LABEL")" \
             "$(json_str_array "$PORT_MODES")" \
             "$(json_str_or_null "$PORT_DEFAULT_MODE")" \
             "$(json_str_or_null "$_st_mode")" \
             "$(json_str_or_null "$_st_cfg")" \
-            "$(json_str_or_null "$PORT_INTERNAL_ROLE")" \
+            "$(json_str_or_null "$_st_internal_role")" \
             "$_st_quiesce" \
+            "$(json_str_or_null "$_st_onboard")" \
             "$(json_str_array "$PORT_CONTROLLERS")" \
             "$(json_str_or_null "$_st_err")" \
             "$(json_str_or_null "$_st_iface")" \

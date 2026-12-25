@@ -243,3 +243,10 @@ sh_test(
     args = ["$(rootpath kernel/adc-keys-press-tolerance.patch)"],
     data = ["kernel/adc-keys-press-tolerance.patch"],
 )
+
+sh_test(
+    name = "wifi_power_test",
+    srcs = ["boards/r36/r36s-v30/wifi_power_test.sh"],
+    args = ["$(rootpath boards/r36/r36s-v30/wifi-power.c)"],
+    data = ["boards/r36/r36s-v30/wifi-power.c"],
+)
