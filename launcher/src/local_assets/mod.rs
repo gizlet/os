@@ -1963,10 +1963,11 @@ fn match_indexed_package<'a>(
         let Some(files) = file_index::load_volume_file_index(prefix, key) else { continue };
         let info = VolumeInfo { key: key.clone(), label: volume.label.clone(), mount_root };
         let root = resolve_file_index_root(&info, &files);
-        // Keep numeric ZIPs and loose ROMs from earlier deep scans eligible for
+        // Keep numeric ZIPs and loose ROMs from earlier deep scans (both legacy
+        // `asset-index.json` and My ROMs `rom-matches/*.json`) eligible for
         // verification without opening unrelated archives on the same card.
         let prefixes = volume_rel_prefixes(&root, &files, volume);
-        let known = volume
+        let mut known: HashSet<String> = volume
             .matches
             .get(id)
             .into_iter()
@@ -1974,6 +1975,15 @@ fn match_indexed_package<'a>(
             .flatten()
             .filter_map(|m| match_rel_posix(&m.path, &prefixes))
             .collect();
+        if let Some(cache) = crate::rom_catalog::load_volume_match_cache(prefix, key) {
+            for r in cache.results.iter().filter(|r| r.id == id) {
+                for m in &r.matches {
+                    if file_index::is_safe_relative_path(&m.display_path) {
+                        known.insert(m.display_path.clone());
+                    }
+                }
+            }
+        }
         let mut matches =
             match tree.match_file_index_with_control(&files, &root, ScanMode::Fast, &known, cancel, &mut |_| {}) {
                 Ok((mut hits, _)) => hits.remove(id).unwrap_or_default(),
@@ -6456,7 +6466,7 @@ mod rules_v2_tests {
         );
 
         // Index L1 only (same path as My ROMs) — `asset-index.json` stays absent.
-        refresh_volume_file_index(tmp.path(), &[vol], &mounted, None, ScanMode::Fast, &cancel, &mut |_| {}).unwrap();
+        refresh_volume_file_index(tmp.path(), &[vol.clone()], &mounted, None, ScanMode::Fast, &cancel, &mut |_| {}).unwrap();
         assert!(load_index(tmp.path()).volumes.is_empty(), "L1 refresh must not populate asset-index.json");
 
         assert_eq!(
@@ -6486,6 +6496,117 @@ mod rules_v2_tests {
             ),
             Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false }),
             "L1-indexed card without the ROM must report Missing rather than Unindexed"
+        );
+
+        // Numeric ZIP discovered by My ROMs Deep Scan (`rom-matches/*.json`, no `asset-index.json`):
+        // Store readiness uses the cached relative path as a Fast-mode candidate hint and
+        // revalidates it against the offered release's rules.
+        let numeric_zip = tf2.join("nes/000001.zip");
+        {
+            let rom_bytes = b"NES\x1aCONTRA_DEEP_ROM_BYTES";
+            let file = fs::File::create(&numeric_zip).unwrap();
+            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            let mut cursor = std::io::Cursor::new(rom_bytes.as_slice());
+            zw.add_file(
+                "Contra.nes",
+                std::time::SystemTime::UNIX_EPOCH,
+                rom_bytes.len() as u64,
+                &mut cursor,
+                &mut |_| {},
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let contra_assets: Vec<crate::store::AssetSpec> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "rom",
+                "title": "ROM",
+                "kind": "file",
+                "mount": "game.nes",
+                "download": false,
+                "required": true,
+                "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "CONTRA_DEEP_ROM_BYTES" }] }]
+            }
+        ]))
+        .unwrap();
+        let contra_rules = crate::rom_catalog::RomRulesCache {
+            entries: vec![crate::rom_catalog::RomRuleEntry {
+                id: "io.gizlet.s.contra".into(),
+                repo: "gizlet.io/idy/contra".into(),
+                platform: Some("nes".into()),
+                name: "Contra".into(),
+                names: BTreeMap::new(),
+                tags: Vec::new(),
+                color: None,
+                device_icon_url: None,
+                runner: None,
+                args: Vec::new(),
+                entry: None,
+                can_direct_launch: false,
+                asset: "rom".into(),
+                kind: AssetKind::File,
+                mount: "game.nes".into(),
+                required: true,
+                download: false,
+                detect: contra_assets[0].detect.clone(),
+            }],
+            ..Default::default()
+        };
+        refresh_volume_file_index(tmp.path(), &[vol.clone()], &mounted, None, ScanMode::Deep, &cancel, &mut |_| {}).unwrap();
+        let deep_cache = crate::rom_catalog::match_mounted_volume_and_save(
+            tmp.path(),
+            &contra_rules,
+            &vol,
+            ScanMode::Deep,
+            &cancel,
+        )
+        .unwrap()
+        .expect("My ROMs deep scan should produce rom-matches cache");
+        assert!(
+            deep_cache.matched_game_ids().contains("io.gizlet.s.contra"),
+            "My ROMs deep scan should match numeric ZIP"
+        );
+        assert!(load_index(tmp.path()).volumes.is_empty(), "My ROMs deep scan must not populate asset-index.json");
+        assert_eq!(
+            probe_store_package_readiness(
+                tmp.path(),
+                "io.gizlet.s.contra",
+                "Contra",
+                &BTreeMap::new(),
+                &contra_assets,
+                &mounted,
+                "en",
+                &cancel,
+            ),
+            Some(StoreAssetReadiness::Ready { volume_label: "ROMS_64G".into() }),
+            "Store readiness must preserve My ROMs deep-scan numeric ZIP discoveries"
+        );
+        // Changing the offered release's rules still revalidates rather than trusting cached rom-matches blindly.
+        let stricter_contra_assets: Vec<crate::store::AssetSpec> = serde_json::from_value(serde_json::json!([
+            {
+                "name": "rom",
+                "title": "ROM",
+                "kind": "file",
+                "mount": "game.nes",
+                "download": false,
+                "required": true,
+                "detect": [{ "extensions": [".nes"], "checks": [{ "contains": "DIFFERENT_REV_ONLY" }] }]
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            probe_store_package_readiness(
+                tmp.path(),
+                "io.gizlet.s.contra",
+                "Contra",
+                &BTreeMap::new(),
+                &stricter_contra_assets,
+                &mounted,
+                "en",
+                &cancel,
+            ),
+            Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false }),
+            "Store readiness must revalidate hinted numeric ZIP against the offered release's rules"
         );
     }
 }
