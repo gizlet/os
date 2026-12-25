@@ -2702,7 +2702,7 @@ def start_ota_fixture(console, pack_release, ota_fixture, tag, dev_tag=None):
     as the latest on the dev channel (`tag` too without it)."""
     mount_test_tools(console)
     work = f"/data/ota-fixture/{dev_tag or tag}"
-    console.command(f"mkdir -p {work} && cd {work} && ssh-keygen -qt ed25519 -N '' -f test-key "
+    console.command(f"rm -rf /data/ota-fixture && mkdir -p {work} && cd {work} && ssh-keygen -qt ed25519 -N '' -f test-key "
                     "&& mkdir -p /data/device/launcher-releases "
                     "&& ssh-keygen -qt ed25519 -N '' -f manual-key "
                     "&& (printf 'launcher '; cat manual-key.pub) > /data/device/settings/allowed_signers")
@@ -2834,7 +2834,7 @@ def ota_scenarios(image, kernel_name, flash, flash_card, pack_release, ota_fixtu
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
     kernel = work / "kernel"
     subprocess.run(["mcopy", "-i", f"{image}@@{parts['boot'][1]}", "::" + kernel_name, kernel], check=True)
-    subprocess.run(["bash", flash_card, flash, image, private, str(3 << 30)], check=True)
+    subprocess.run(["bash", flash_card, flash, image, private, str(2 << 30)], check=True)
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
         manifest = {
