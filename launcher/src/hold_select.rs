@@ -61,7 +61,7 @@ mod evdev {
     //! The gamepads as they are now, read without grabbing them: their keys (`EVIOCGKEY`) and axes
     //! (`EVIOCGABS`).
     use super::pulled;
-    use crate::confirm::{hat_keys, pad_of, ABS_HAT0X, ABS_HAT0Y, KEYS};
+    use crate::confirm::{hat_keys, pad_of, stick_keys, ABS_HAT0X, ABS_HAT0Y, ABS_X, ABS_Y, KEYS};
     use gizlet_device_input::Pad;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
@@ -148,6 +148,13 @@ mod evdev {
                             }
                         }
                     }
+                    for axis in [ABS_X, ABS_Y].into_iter().filter(|&axis| has(axis)) {
+                        if let Some((value, min, max)) = abs(&pad.file, axis) {
+                            for (i, held) in stick_keys(axis, value, min, max).into_iter().flatten() {
+                                down[i] |= held;
+                            }
+                        }
+                    }
                     let mut state = pad_of(&down);
                     let brake_gas = has(ABS_BRAKE) && has(ABS_GAS) && !has(ABS_RX) && !has(ABS_RY);
                     let triggers = if brake_gas { [ABS_BRAKE, ABS_GAS] } else { [ABS_Z, ABS_RZ] };
@@ -166,7 +173,7 @@ mod evdev {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::confirm::{hat_keys, pad_of, ABS_HAT0Y, KEYS};
+    use crate::confirm::{hat_keys, pad_of, stick_keys, ABS_HAT0Y, ABS_Y, KEYS};
 
     fn pad(names: &[&str]) -> Pad {
         pad_of(&KEYS.map(|(_, name)| names.contains(&name)))
@@ -197,6 +204,13 @@ mod tests {
         }
         assert!(presses_select(&mapping("dpad_down"), &pad_of(&down)));
         assert!(!presses_select(&mapping("dpad_up"), &pad_of(&down)));
+        // A D-pad direction emulated on the left stick (stickless D-Pad-as-Left-Stick mode).
+        let mut stick_down = [false; KEYS.len()];
+        for (i, held) in stick_keys(ABS_Y, 32767, -32768, 32767).into_iter().flatten() {
+            stick_down[i] |= held;
+        }
+        assert!(presses_select(&mapping("dpad_down"), &pad_of(&stick_down)));
+        assert!(!presses_select(&mapping("dpad_up"), &pad_of(&stick_down)));
         // An analog trigger, 0..255 or -32768..32767, counts once pulled past half.
         let trigger = |value, min, max| {
             let mut pad = Pad::default();

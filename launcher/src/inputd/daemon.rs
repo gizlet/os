@@ -12,10 +12,9 @@ use super::config::{ExtAction, InputdConfig};
 use super::normalize::{
     classify_physical_group, detect_right_stick_layout, AbsAxis, ExtEvent, PhysicalDeviceInfo,
     PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter, ABS_BRAKE, ABS_GAS,
-    ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_DOWN,
-    BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2,
-    BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE,
-    SW_KEYPAD_SLIDE,
+    ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_RIGHT,
+    BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2,
+    BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
 use super::{InputdCommand, InputdEvent, InputdSnapshot, RUNTIME_UDEV_RULE_PATH, SOCKET_PATH};

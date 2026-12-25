@@ -1360,12 +1360,33 @@ pub(crate) fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     pad
 }
 
-/// `ABS_X`/`ABS_Y` (left stick, including stickless D-Pad-as-Left-Stick emulation)
+/// `ABS_X`/`ABS_Y` (left stick, including stickless D-Pad-as-Left-Stick emulation),
+/// `ABS_Z`/`ABS_RZ` (analog triggers, e.g. canonical virtual Xbox 360 L2/R2),
 /// and `ABS_HAT0X`/`ABS_HAT0Y` (a D-pad reported as a hat axis).
 pub(crate) const ABS_X: u16 = 0x00;
 pub(crate) const ABS_Y: u16 = 0x01;
+pub(crate) const ABS_Z: u16 = 0x02;
+pub(crate) const ABS_RZ: u16 = 0x05;
 pub(crate) const ABS_HAT0X: u16 = 0x10;
 pub(crate) const ABS_HAT0Y: u16 = 0x11;
+
+/// The trigger position of [`KEYS`] an analog trigger axis `code` at `value` within `[min, max]`
+/// holds down past 50% travel (so custom mappings assigning confirm buttons to `left_trigger` or
+/// `right_trigger` keep working with canonical virtual gamepads).
+pub(crate) fn trigger_key(code: u16, value: i32, min: i32, max: i32) -> Option<(usize, bool)> {
+    let name = match code {
+        ABS_Z => "left_trigger",
+        ABS_RZ => "right_trigger",
+        _ => return None,
+    };
+    let span = (max as i64) - (min as i64);
+    if span <= 0 {
+        return None;
+    }
+    let idx = KEYS.iter().position(|(_, n)| *n == name)?;
+    let pulled = ((value as i64) - (min as i64)) * 2 >= span;
+    Some((idx, pulled))
+}
 
 /// The D-pad positions of [`KEYS`] a hat axis `code` at `value` holds down: the two it moves
 /// between, each with whether it is down. None for any other axis.
@@ -1411,6 +1432,8 @@ struct Presses {
     stick_down: [bool; KEYS.len()],
     /// Left-stick `[ABS_X, ABS_Y]` `(min, max)` bounds used by [`stick_keys`].
     stick_bounds: [Option<(i32, i32)>; 2],
+    /// Analog trigger `[ABS_Z, ABS_RZ]` `(min, max)` bounds used by [`trigger_key`].
+    trigger_bounds: [Option<(i32, i32)>; 2],
     /// Seen up since the bar showed.
     armed: [bool; KEYS.len()],
     /// Held by an event already counted: a hat axis repeats its value, and a key its press.
@@ -1424,16 +1447,25 @@ const EV_ABS: u16 = 0x03;
 impl Presses {
     /// As the bar shows, with `down` held now: nothing held counts until it is let go.
     fn arm(down: [bool; KEYS.len()]) -> Presses {
-        Self::arm_with_sticks(down, [Some((-32768, 32767)), Some((-32768, 32767))])
+        Self::arm_with_axes(
+            down,
+            [Some((-32768, 32767)), Some((-32768, 32767))],
+            [Some((0, 255)), Some((0, 255))],
+        )
     }
 
-    fn arm_with_sticks(down: [bool; KEYS.len()], stick_bounds: [Option<(i32, i32)>; 2]) -> Presses {
+    fn arm_with_axes(
+        down: [bool; KEYS.len()],
+        stick_bounds: [Option<(i32, i32)>; 2],
+        trigger_bounds: [Option<(i32, i32)>; 2],
+    ) -> Presses {
         Presses {
             down,
             key_down: down,
             hat_down: [false; KEYS.len()],
             stick_down: [false; KEYS.len()],
             stick_bounds,
+            trigger_bounds,
             armed: down.map(|d| !d),
             held: down,
         }
@@ -1468,6 +1500,18 @@ impl Presses {
                                 out.push(i);
                             }
                             out
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else if matches!(code, ABS_Z | ABS_RZ) {
+                    let slot = usize::from(code == ABS_RZ);
+                    if let Some((min, max)) = self.trigger_bounds[slot] {
+                        if let Some((i, d)) = trigger_key(code, value, min, max) {
+                            self.stick_down[i] = d;
+                            vec![i]
                         } else {
                             Vec::new()
                         }
@@ -1644,7 +1688,12 @@ mod overlay {
         //! The gamepads, read straight from evdev and grabbed while the bar shows when they can
         //! be, so the app does not take the answer as its own input. A device the app grabbed
         //! first still says which buttons are down (`EVIOCGKEY`), which is read too.
-        use super::super::{hat_keys, Presses, ABS_HAT0X, ABS_HAT0Y, KEYS};
+        use super::super::{
+            hat_keys, stick_keys, trigger_key, Presses, ABS_HAT0X, ABS_HAT0Y, ABS_RZ, ABS_X,
+            ABS_Y, ABS_Z, KEYS,
+        };
+        const ABS_RX: u16 = 0x03;
+        const ABS_RY: u16 = 0x04;
         use std::fs::{File, OpenOptions};
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -1738,6 +1787,7 @@ mod overlay {
                     let mut axes = [0u8; 8];
                     let has_axes = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_ABS as _, axes.as_mut_ptr()) } >= 0;
                     let mut stick_bounds = [None, None];
+                    let mut trigger_bounds = [None, None];
                     if has_axes {
                         for (slot, axis) in [(0, ABS_X), (1, ABS_Y)] {
                             if bit(&axes, axis) {
@@ -1746,6 +1796,18 @@ mod overlay {
                                     && info[2] > info[1]
                                 {
                                     stick_bounds[slot] = Some((info[1], info[2]));
+                                }
+                            }
+                        }
+                        if bit(&axes, ABS_RX) && bit(&axes, ABS_RY) {
+                            for (slot, axis) in [(0, ABS_Z), (1, ABS_RZ)] {
+                                if bit(&axes, axis) {
+                                    let mut info = [0i32; 6];
+                                    if unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0
+                                        && info[2] > info[1]
+                                    {
+                                        trigger_bounds[slot] = Some((info[1], info[2]));
+                                    }
                                 }
                             }
                         }
@@ -1759,11 +1821,11 @@ mod overlay {
                         file,
                         grabbed,
                         directions,
-                        presses: Presses::arm_with_sticks([false; N], stick_bounds),
+                        presses: Presses::arm_with_axes([false; N], stick_bounds, trigger_bounds),
                     };
                     device.drain();
                     let Some(down) = device.look() else { continue };
-                    device.presses = Presses::arm_with_sticks(down, stick_bounds);
+                    device.presses = Presses::arm_with_axes(down, stick_bounds, trigger_bounds);
                     self.devices.push(device);
                 }
             }
@@ -1773,7 +1835,11 @@ mod overlay {
                 for device in &mut self.devices {
                     device.drain();
                     if let Some(down) = device.look() {
-                        device.presses = Presses::arm_with_sticks(down, device.presses.stick_bounds);
+                        device.presses = Presses::arm_with_axes(
+                            down,
+                            device.presses.stick_bounds,
+                            device.presses.trigger_bounds,
+                        );
                     }
                 }
             }
@@ -1832,6 +1898,17 @@ mod overlay {
                     let mut info = [0i32; 6];
                     if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
                         for (i, held) in stick_keys(axis, info[0], info[1], info[2]).into_iter().flatten() {
+                            down[i] |= held;
+                        }
+                    }
+                }
+                for (slot, axis) in [(0, ABS_Z), (1, ABS_RZ)] {
+                    if self.presses.trigger_bounds[slot].is_none() {
+                        continue;
+                    }
+                    let mut info = [0i32; 6];
+                    if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
+                        if let Some((i, held)) = trigger_key(axis, info[0], info[1], info[2]) {
                             down[i] |= held;
                         }
                     }
@@ -2377,6 +2454,30 @@ mod tests {
         }
         let steps: Vec<Step> = out.into_iter().map(|i| step_for(&mut seq, key_of(&cfg, i), true)).collect();
         assert_eq!(steps, [Step::Next, Step::Next, Step::Next, Step::Accepted]);
+
+        // Analog trigger axis (ABS_Z 0..255) works when a custom mapping binds A to left_trigger.
+        let lt_cfg = gizlet_device_input::InputConfig::parse(
+            r#"{"version":1,"gamepad":{"a":["left_trigger"]}}"#,
+        )
+        .unwrap();
+        let mut lt_seq = Sequence::of([Direction::Up, Direction::Up, Direction::Up]);
+        let mut lt_presses = Presses::arm([false; KEYS.len()]);
+        let mut lt_out = Vec::new();
+        for &(kind, code, val) in &[
+            (EV_ABS, ABS_HAT0Y, -1),
+            (EV_ABS, ABS_HAT0Y, 0),
+            (EV_ABS, ABS_HAT0Y, -1),
+            (EV_ABS, ABS_HAT0Y, 0),
+            (EV_ABS, ABS_HAT0Y, -1),
+            (EV_ABS, ABS_HAT0Y, 0),
+            (EV_ABS, ABS_Z, 50),  // below 50%: ignored
+            (EV_ABS, ABS_Z, 255), // full pull -> A
+            (EV_ABS, ABS_Z, 0),
+        ] {
+            lt_presses.event(kind, code, val, &mut lt_out);
+        }
+        let lt_steps: Vec<Step> = lt_out.into_iter().map(|i| step_for(&mut lt_seq, key_of(&lt_cfg, i), true)).collect();
+        assert_eq!(lt_steps, [Step::Next, Step::Next, Step::Next, Step::Accepted]);
     }
 
     /// With the Runtime's fonts (`GIZLET_FONT_DIR`), real text fits as the stand-in does; with
