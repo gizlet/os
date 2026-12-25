@@ -145,7 +145,7 @@ case "$url" in
             printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output"
             printf '%s\n' "${GIZLET_TEST_CDN_STATUS:-200}"
         fi ;;
-    https://doh.pub/*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
+    https://223.5.5.5/resolve*|https://1.1.1.1/dns-query*) printf '%s\n' '{"Status":0,"Answer":[{"name":"sites.gizlet.io.","type":16,"data":"cn: mirror.test,jp: tokyo.test"}]}' ;;
     */api/v1/os/releases/latest) printf '%s\n' '{"tag":"v1.2.3","manifest_url":"https://gizlet.io/assets/releases/v1.2.3/manifest.json"}' > "$output" ;;
     */assets/releases/v1.2.3/manifest.json) printf '%s\n' '{"tag":"v1.2.3","schema_version":1}' > "$output" ;;
     */assets/fixture.gzl) printf 'fixture package bytes' > "$output" ;;
@@ -211,7 +211,7 @@ esac
     let client_out = client_cmd.env("GIZLET_MIRROR", "https://override.test/").output().unwrap();
     assert!(client_out.status.success(), "{client_out:?}");
     let seen = fs::read_to_string(&requests).unwrap();
-    assert!(!seen.contains("doh.pub") && !seen.contains("myip"), "{seen}");
+    assert!(!seen.contains("223.5.5.5") && !seen.contains("1.1.1.1") && !seen.contains("doh.pub") && !seen.contains("myip"), "{seen}");
     assert_eq!(stun_hits.load(Ordering::SeqCst), hits_before_override, "GIZLET_MIRROR must skip STUN");
     for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json"] {
         assert!(seen.lines().any(|url| url.starts_with(&format!("https://override.test{path}"))), "{seen}");
@@ -334,7 +334,7 @@ esac
     assert!(client_out.status.success(), "{local_origin}: {client_out:?}");
 
     let seen_curl = fs::read_to_string(&requests).unwrap();
-    assert!(!seen_curl.contains("doh.pub") && !seen_curl.contains("myip"), "{seen_curl}");
+    assert!(!seen_curl.contains("223.5.5.5") && !seen_curl.contains("1.1.1.1") && !seen_curl.contains("doh.pub") && !seen_curl.contains("myip"), "{seen_curl}");
     for path in ["/api/v1/os/releases/latest", "/assets/releases/v1.2.3/manifest.json", "/assets/fixture.gzl"] {
         assert!(seen_curl.lines().any(|url| url.starts_with(&format!("{local_origin}{path}"))), "{seen_curl}");
     }

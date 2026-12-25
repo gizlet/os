@@ -2600,7 +2600,7 @@ impl App {
             source_network: None,
             source_usb_internet: false,
             source_usb_retry: false,
-            source: None,
+            source: sites::last_known_region_selection(&prefix),
             source_work: None,
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
@@ -4436,7 +4436,8 @@ impl App {
         self.source_usb_internet = usb_internet;
         if self.source_network != Some(network) {
             self.source_network = Some(network);
-            let source = online.then(|| sites::cached_on(&self.prefix, network)).flatten();
+            let source = online.then(|| sites::cached_on(&self.prefix, network)).flatten()
+                .or_else(|| sites::last_known_region_selection(&self.prefix));
             self.apply_source(source);
         }
         if let Some(work) = &self.source_work {
