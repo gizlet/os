@@ -182,7 +182,7 @@ impl Worker {
 
     fn cancel(&self) -> bool {
         let mut slot = self.job.lock().unwrap();
-        let Some(Job { state: State::Working { phase: Progress::Runtime(_) | Progress::Launcher(_), cancelling }, .. }) = slot.as_mut()
+        let Some(Job { state: State::Working { phase: Progress::System(_) | Progress::Runtime(_) | Progress::Launcher(_), cancelling }, .. }) = slot.as_mut()
             else { return false };
         self.cancel.store(true, std::sync::atomic::Ordering::Release);
         *cancelling = true;

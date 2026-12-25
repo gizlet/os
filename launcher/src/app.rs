@@ -1485,7 +1485,7 @@ impl Updates {
 
     /// Whether the install is still downloading, so it can be cancelled.
     fn downloading(&self) -> bool {
-        matches!(self.phase(), Some((ota::Progress::Runtime(_) | ota::Progress::Launcher(_), false)))
+        matches!(self.phase(), Some((ota::Progress::System(_) | ota::Progress::Runtime(_) | ota::Progress::Launcher(_), false)))
             && !self.action_in_flight()
     }
 
@@ -1494,7 +1494,7 @@ impl Updates {
             return None;
         }
         match self.phase()? {
-            (ota::Progress::Runtime(p) | ota::Progress::Launcher(p), false) => Some(u64::from(p)),
+            (ota::Progress::System(p) | ota::Progress::Runtime(p) | ota::Progress::Launcher(p), false) => Some(u64::from(p)),
             _ => None,
         }
     }
@@ -12791,11 +12791,11 @@ impl App {
             match phase {
                 _ if cancelling => items.push(Item::new(ItemId::None, t(T::OtaCancelling), ItemValue::Busy)),
                 ota::Progress::Verify => items.push(Item::new(ItemId::None, t(T::OtaVerifying), ItemValue::Busy)),
-                ota::Progress::Runtime(percent) | ota::Progress::Launcher(percent) => {
-                    let label = if matches!(phase, ota::Progress::Runtime(_)) {
-                        T::OtaPreparingRuntime
-                    } else {
-                        T::OtaDownloadingLauncher
+                ota::Progress::System(percent) | ota::Progress::Runtime(percent) | ota::Progress::Launcher(percent) => {
+                    let label = match phase {
+                        ota::Progress::System(_) => T::OtaDownloadingSystem,
+                        ota::Progress::Runtime(_) => T::OtaPreparingRuntime,
+                        _ => T::OtaDownloadingLauncher,
                     };
                     items.push(Item::new(ItemId::None, t(label), ItemValue::Bar {
                         value: format!("{percent}%"),
@@ -12831,10 +12831,21 @@ impl App {
             }
             UpdateState::Current => items.push(Item::notice(t(T::OtaCurrent), "")),
             UpdateState::Available(offer) => {
-                let (title, component) = match (offer.runtime_changed, offer.launcher_changed) {
-                    (true, true) => (T::OtaAvailable, T::OtaBoth),
-                    (true, false) => (T::OtaRuntimeAvailable, T::OtaRuntime),
-                    _ => (T::OtaAvailable, T::OtaLauncher),
+                let (title, component) = if offer.os_base_changed {
+                    (
+                        T::OtaAvailable,
+                        if offer.runtime_changed || offer.launcher_changed {
+                            T::OtaFullSystem
+                        } else {
+                            T::OtaSystem
+                        },
+                    )
+                } else {
+                    match (offer.runtime_changed, offer.launcher_changed) {
+                        (true, true) => (T::OtaAvailable, T::OtaBoth),
+                        (true, false) => (T::OtaRuntimeAvailable, T::OtaRuntime),
+                        _ => (T::OtaAvailable, T::OtaLauncher),
+                    }
                 };
                 let size = human_size(offer.bytes());
                 items.push(Item::notice(title.fmt(lang, &[&offer.tag]), format!("{} · {}", t(component), size)));
@@ -13850,6 +13861,10 @@ mod tests {
             launcher: "1.2.3".into(),
             runtime: Some("a".repeat(64)),
             runtime_tag: Some("v1.2.2".into()),
+            os_base_id: None,
+            os_slot: Some("factory".into()),
+            soc: None,
+            model: None,
             pending: None,
             failed: None,
         }
@@ -14863,6 +14878,10 @@ mod tests {
                 launcher: "0.26.0".into(),
                 runtime: None,
                 runtime_tag: Some("r1-3b4b1f38".into()),
+                os_base_id: None,
+                os_slot: Some("factory".into()),
+                soc: None,
+                model: None,
                 pending: None,
                 failed: None,
             }),

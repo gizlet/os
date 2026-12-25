@@ -71,10 +71,47 @@ def gizlet_soc_image(
         target_compatible_with = target_compatible_with,
     )
 
+    dtb_pairs = [
+        ("dtbs/" + p.dtb, soc_pkg + p.dtb)
+        for p in boards
+    ] + [
+        ("dtbs/boards.json", soc_pkg + "boot/boards.json"),
+        ("features", soc_pkg + "boot/features"),
+    ]
+    native.genrule(
+        name = "dtbs_tar",
+        srcs = [src for _, src in dtb_pairs],
+        outs = ["parts/dtbs.tar"],
+        tools = ["//targets/sd_image/soc:pack_os_meta.py"],
+        cmd = "python3 $(location //targets/sd_image/soc:pack_os_meta.py) dtbs %d $@ %s" % (
+            source_date_epoch,
+            " ".join(["%s=$(location %s)" % (dest, src) for dest, src in dtb_pairs]),
+        ),
+        target_compatible_with = target_compatible_with,
+    )
+
+    # Content-addressed OS-base identifier covering kernel, boot script, DTBs and
+    # base rootfs (excluding the overlaid Launcher/CLI so Launcher-only releases
+    # skip downloading the ~120 MiB OS-base OTA artifacts).
+    native.genrule(
+        name = "os_base_id",
+        srcs = [
+            soc_pkg + "Image",
+            soc_pkg + "boot.scr",
+            ":parts/dtbs.tar",
+            ":parts/base-rootfs.sqfs",
+        ],
+        outs = ["parts/os-base-id"],
+        tools = ["//targets/sd_image/soc:pack_os_meta.py"],
+        cmd = "python3 $(location //targets/sd_image/soc:pack_os_meta.py) id $@ $(location %sImage) $(location %sboot.scr) $(location :parts/dtbs.tar) $(location :parts/base-rootfs.sqfs)" % (soc_pkg, soc_pkg),
+        target_compatible_with = target_compatible_with,
+    )
+
     debian_overlay(
         name = "rootfs",
         base = ":parts/base-rootfs.sqfs",
         out = "parts/rootfs.sqfs",
+        files = {":parts/os-base-id": "usr/lib/gizlet/os-base-id"},
         executables = ROOTFS_LAUNCHER_EXECUTABLES,
         source_date_epoch = source_date_epoch,
         target_compatible_with = target_compatible_with,
@@ -84,6 +121,7 @@ def gizlet_soc_image(
         name = "cli_rootfs",
         base = ":parts/base-rootfs.sqfs",
         out = "parts/cli-rootfs.sqfs",
+        files = {":parts/os-base-id": "usr/lib/gizlet/os-base-id"},
         executables = ROOTFS_CLI_EXECUTABLES,
         source_date_epoch = source_date_epoch,
         target_compatible_with = target_compatible_with,
@@ -210,6 +248,17 @@ def gizlet_soc_image(
         flash = "//devops/scripts:flash.sh",
         image = ":" + image_name,
         ota = True,
+        tags = ["manual"],
+        target_compatible_with = target_compatible_with,
+    )
+
+    gizlet_qemu_test(
+        name = "os_ota_test",
+        size = "medium",
+        timeout = "eternal",
+        flash = "//devops/scripts:flash.sh",
+        image = ":" + image_name,
+        os_ota = True,
         tags = ["manual"],
         target_compatible_with = target_compatible_with,
     )

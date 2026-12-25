@@ -1259,6 +1259,9 @@ def main():
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
     # The Launcher offers the system update channel only on a card whose boot scripts follow it.
     assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"
+    assert (root / "usr/lib/gizlet/features/os-ota-ab").is_file(), "rootfs declares A/B OS OTA support"
+    os_base_id = (root / "usr/lib/gizlet/os-base-id").read_text("ascii").strip()
+    assert re.fullmatch(r"b1-[0-9a-f]{8}", os_base_id), f"unexpected os-base-id: {os_base_id!r}"
     apps_readme = root / "usr/lib/gizlet/apps-README.md"
     assert apps_readme.is_file(), "rootfs ships apps-README.md"
     assert 0 < apps_readme.stat().st_size < 4096, "apps-README.md fits in one 4 KiB exFAT cluster"
