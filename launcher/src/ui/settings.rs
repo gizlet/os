@@ -81,7 +81,6 @@ fn category_visual(cat: Category) -> (Glyph, u32, usize) {
         Category::Downloads => (Glyph::Download, 0x346fd6, 3),
         Category::Runtimes => (Glyph::Chip, 0x346fd6, 3),
         Category::Store => (Glyph::Bag, 0xe5822b, 3),
-        Category::AssetsScan => (Glyph::Search, 0x7b61d9, 3),
         Category::Services => (Glyph::Chip, 0x2fae78, 4),
         Category::Language => (Glyph::Globe, 0x2b85c9, 4),
         Category::Time => (Glyph::Clock, 0x4f7bd9, 4),

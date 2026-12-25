@@ -73,7 +73,6 @@ pub enum RomsJobKind {
 type LoadedAssetState = (
     local_assets::AssetBindings,
     local_assets::AssetIndex,
-    local_assets::AssetRulesFile,
 );
 
 struct RomsDiskSnapshot {
@@ -89,7 +88,6 @@ fn load_asset_state(prefix: &std::path::Path) -> LoadedAssetState {
     (
         local_assets::load_bindings(prefix),
         local_assets::load_index(prefix),
-        local_assets::load_rules(prefix),
     )
 }
 
@@ -598,8 +596,8 @@ impl App {
         if let Some(m) = snap.mounted {
             self.mounted_volumes = m;
         }
-        if let Some((bindings, index, rules)) = snap.asset_state {
-            self.apply_asset_state_loaded_inner(bindings, index, rules, false);
+        if let Some((bindings, index)) = snap.asset_state {
+            self.apply_asset_state_loaded_inner(bindings, index, false);
         }
         self.roms.rules = snap.rules;
         self.roms.cards = snap.cards;
