@@ -210,6 +210,11 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
             let n = lines.len().clamp(1, 4);
             (42.0 + n as f32 * 20.0, lines)
         }
+        ItemValue::Choice(_) if item.id == ItemId::GpuDriver => {
+            let lines = p.wrap(app.t(T::GpuDriverBody), (card_w - ROW_PAD_X * 2.0).max(80.0), SMALL, Weight::Regular);
+            let n = lines.len().clamp(1, 4);
+            (42.0 + n as f32 * 20.0, lines)
+        }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
         ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
@@ -742,6 +747,17 @@ fn draw_split_row(
                 }
                 p.text_center(lbl, ox + bw * 0.5, cy, SMALL, Weight::Bold, if active { pal.primary } else { pal.on_surface_variant });
                 ox += bw + 4.0;
+            }
+        }
+        ItemValue::Choice(v) if !lines.is_empty() => {
+            let text = format!("‹ {v} ›");
+            let vw = p.measure(&text, CAPTION, Weight::Bold).min(w * 0.56);
+            let lf = p.fit(&item.label, (w - vw - 16.0).max(40.0), CAPTION, Weight::Bold);
+            p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
+            let vf = p.fit(&text, vw, CAPTION, Weight::Bold);
+            p.text_right(&vf, right, y + 20.0, CAPTION, Weight::Bold, pal.primary);
+            for (i, line) in lines.iter().take(4).enumerate() {
+                p.text_mid(line, x, y + 40.0 + i as f32 * 20.0, SMALL, Weight::Regular, pal.on_surface_variant);
             }
         }
         ItemValue::Choice(v) => {
@@ -1523,10 +1539,31 @@ mod tests {
                 "Wi-Fi power save body for {language:?} exceeded 4 lines: {}",
                 wifi_ps_lines.len()
             );
+            let gpu_body = app.t(T::GpuDriverBody);
+            let gpu_unwrapped = p.wrap(gpu_body, (card_w - ROW_PAD_X * 2.0).max(80.0), SMALL, Weight::Regular);
+            let gpu_item = Item {
+                id: ItemId::GpuDriver,
+                label: app.t(T::GpuDriverChoice).into(),
+                value: ItemValue::Choice(app.t(T::GpuDriverG31).into()),
+            };
+            let (_gh, glines) = row_height_and_lines(&mut p, &app, &gpu_item, card_w);
+            assert_eq!(
+                glines.len(),
+                gpu_unwrapped.len(),
+                "GPU driver body for {language:?} truncated at {} lines (wanted {})",
+                glines.len(),
+                gpu_unwrapped.len()
+            );
+            assert!(
+                glines.len() <= 4,
+                "GPU driver body for {language:?} exceeded 4 lines: {}",
+                glines.len()
+            );
             for (title_tok, notice_body, tone) in [
                 (T::FreqRestartTitle, T::FreqRestartBody, NoticeTone::Warn),
                 (T::FreqRestartOverclockTitle, T::FreqRestartBody, NoticeTone::Danger),
                 (T::FreqRestartTitle, T::ZramRestartBody, NoticeTone::Info),
+                (T::FreqRestartTitle, T::GpuDriverRestartBody, NoticeTone::Info),
                 (T::FreqRestartTitle, T::PerfRestartBody, NoticeTone::Warn),
                 (T::FreqRestartOverclockTitle, T::PerfRestartBody, NoticeTone::Danger),
                 (T::FreqActiveOverclockTitle, T::FreqActiveOverclockBody, NoticeTone::Danger),

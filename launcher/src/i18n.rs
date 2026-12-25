@@ -817,7 +817,15 @@ strings! {
     WifiPowerSaveUnsupported => "偏好已保存；当前无线网卡驱动不支持切换省电模式。", "Preference saved; this Wi-Fi driver does not support power save control.";
     WifiPowerSaveApplyFailed => "偏好已保存，但暂时无法应用到无线网卡：{}", "Preference saved, but could not apply to Wi-Fi adapter: {}";
     WifiPowerSaveSavedPaused => "偏好已保存；投屏或虚拟局域网结束后恢复开启。", "Preference saved; will turn back on after Cast or Virtual LAN ends.";
-    PerfRestartBody => "频率与 ZRAM 将在重启后生效。若黑屏或无法开机，请拔出 TF1 卡插到电脑删除 GIZLETBOOT/freq.txt，或在桌面端恢复默认频率。", "Clock and ZRAM changes apply on restart. If it black-screens or won't boot, delete GIZLETBOOT/freq.txt on a computer or reset in Gizlet Desktop.";
+    GpuDriverSection => "显卡驱动", "Graphics Driver";
+    GpuDriverChoice => "显卡驱动", "Graphics Driver";
+    GpuDriverMesa => "Mesa", "Mesa";
+    GpuDriverG31 => "G31 (实验)", "G31 (Exp.)";
+    GpuDriverBody => "Mesa 为默认稳定驱动；G31 为实验性 Rust 驱动，部分游戏更快但可能存在兼容性问题。", "Mesa is the stable default. G31 is an experimental Rust driver—faster in some games, may have quirks.";
+    GpuDriverRestartBody => "显卡驱动更改将在重启主机后生效。如出现画面异常，可随时切回 Mesa 并重启恢复。", "Graphics driver changes apply after restarting. Switch back to Mesa and restart anytime to revert.";
+    GpuDriverRestartConfirm => "重启主机以应用显卡驱动设置？", "Restart to apply graphics driver setting?";
+    GpuDriverSavedRestart => "显卡驱动设置已保存，请重启主机以生效。", "Graphics driver setting saved. Restart to apply.";
+    PerfRestartBody => "性能设置更改将在重启后生效。若频率导致黑屏或无法开机，请拔出 TF1 卡插到电脑删除 GIZLETBOOT/freq.txt。", "Performance changes apply on restart. If clocks cause a black screen, delete GIZLETBOOT/freq.txt on a computer.";
     PerfRestartConfirm => "重启主机以应用性能设置？", "Restart to apply performance settings?";
     PerfSave => "保存设置", "Save Settings";
     PerfSaveHint => "保存", "Save";

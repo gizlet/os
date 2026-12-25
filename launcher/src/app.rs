@@ -852,6 +852,7 @@ pub enum ItemId {
     FreqReset,
     Zram,
     WifiPowerSave,
+    GpuDriver,
     PerfSave,
     RestartPerf,
     SwapAb,
@@ -2103,11 +2104,16 @@ pub struct PerfDraft {
     pub gpu: Option<crate::system::FreqRange>,
     pub ram: Option<crate::system::FreqRange>,
     pub zram: Option<bool>,
+    pub gpu_driver: Option<gizlet_launcher::gpu_driver::GpuDriver>,
 }
 
 impl PerfDraft {
     pub fn is_empty(self) -> bool {
-        self.cpu.is_none() && self.gpu.is_none() && self.ram.is_none() && self.zram.is_none()
+        self.cpu.is_none()
+            && self.gpu.is_none()
+            && self.ram.is_none()
+            && self.zram.is_none()
+            && self.gpu_driver.is_none()
     }
 }
 
@@ -2116,6 +2122,7 @@ impl PerfDraft {
 pub struct PerfSaving {
     pub ranges: crate::system::FreqRanges,
     pub zram: Option<bool>,
+    pub gpu_driver: Option<gizlet_launcher::gpu_driver::GpuDriver>,
     pub leave_after: bool,
     pub focus_restart: bool,
 }
@@ -2299,6 +2306,7 @@ pub struct App {
     pub wifi_power_save: gizlet_launcher::wifi_power_save::State,
     wifi_power_save_pending: Option<bool>,
     cast_was_active: bool,
+    pub gpu_driver: gizlet_launcher::gpu_driver::GpuDriverState,
     audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
@@ -2698,6 +2706,11 @@ impl App {
             wifi_power_save: gizlet_launcher::wifi_power_save::state(&prefix),
             wifi_power_save_pending: None,
             cast_was_active: false,
+            gpu_driver: gizlet_launcher::gpu_driver::GpuDriverState {
+                supported: gizlet_launcher::gpu_driver::detect_supported(),
+                configured: gizlet_launcher::gpu_driver::load(&prefix),
+                active: gizlet_launcher::gpu_driver::detect_active(),
+            },
             audio_tuning_pending: None,
             zone_switching: None,
             time_editor: None,
@@ -2972,8 +2985,16 @@ impl App {
         self.zram.supported && self.perf_draft.zram.is_some_and(|v| v != self.zram.configured)
     }
 
+    pub(super) fn perf_gpu_driver_dirty(&self) -> bool {
+        self.gpu_driver.supported
+            && self
+                .perf_draft
+                .gpu_driver
+                .is_some_and(|v| v != self.gpu_driver.configured)
+    }
+
     pub(super) fn perf_dirty(&self) -> bool {
-        self.perf_freq_dirty() || self.perf_zram_dirty()
+        self.perf_freq_dirty() || self.perf_zram_dirty() || self.perf_gpu_driver_dirty()
     }
 
     pub fn switching_profile(&self) -> bool {
@@ -6163,6 +6184,13 @@ impl App {
                                 gizlet_launcher::zram::render_config(enabled).into_bytes(),
                             );
                         }
+                        if let Some(driver) = saving.and_then(|s| s.gpu_driver) {
+                            self.gpu_driver.configured = driver;
+                            self.bg_writer.write_atomic(
+                                gizlet_launcher::gpu_driver::config_path(&self.prefix),
+                                gizlet_launcher::gpu_driver::render_config(driver).into_bytes(),
+                            );
+                        }
                         self.perf_draft = PerfDraft::default();
                         self.toast_perf_saved();
                         let on_perf = self.page() == Page::Settings
@@ -8424,6 +8452,9 @@ impl App {
                         {
                             self.ui_sound(Sfx::Move);
                         }
+                        Some((ItemId::GpuDriver, _)) if self.toggle_gpu_driver_draft() => {
+                            self.ui_sound(Sfx::Move);
+                        }
                         Some((ItemId::RuntimeCatalogChannel, _)) => {
                             let wanted = if a == Action::Left {
                                 gizlet_launcher::store::Channel::Stable
@@ -8772,6 +8803,11 @@ impl App {
         if !self.zram.supported || self.perf_draft.zram == Some(self.zram.configured) {
             self.perf_draft.zram = None;
         }
+        if !self.gpu_driver.supported
+            || self.perf_draft.gpu_driver == Some(self.gpu_driver.configured)
+        {
+            self.perf_draft.gpu_driver = None;
+        }
     }
 
     fn displayed_freq_range(
@@ -8806,6 +8842,25 @@ impl App {
         self.perf_draft.zram.unwrap_or(self.zram.configured)
     }
 
+    fn displayed_gpu_driver(&self) -> gizlet_launcher::gpu_driver::GpuDriver {
+        if let Some(saving) = self.perf_saving {
+            if let Some(driver) = saving.gpu_driver {
+                return driver;
+            }
+        }
+        self.perf_draft.gpu_driver.unwrap_or(self.gpu_driver.configured)
+    }
+
+    fn toggle_gpu_driver_draft(&mut self) -> bool {
+        if !self.gpu_driver.supported || self.freq_saving() {
+            return false;
+        }
+        let next = self.displayed_gpu_driver().toggle();
+        self.perf_draft.gpu_driver = (next != self.gpu_driver.configured).then_some(next);
+        self.revision += 1;
+        true
+    }
+
     fn perf_staged_needs_reboot(&self, freq: Option<&crate::system::FreqState>) -> bool {
         let freq_reboot = freq.is_some_and(|f| {
             f.cpu.as_ref().is_some_and(|d| {
@@ -8817,7 +8872,9 @@ impl App {
             })
         });
         let zram_reboot = self.zram.supported && self.displayed_zram() != self.zram.active;
-        freq_reboot || zram_reboot
+        let gpu_driver_reboot =
+            self.gpu_driver.supported && self.displayed_gpu_driver() != self.gpu_driver.active;
+        freq_reboot || zram_reboot || gpu_driver_reboot
     }
 
     fn perf_staged_overclock(&self, freq: Option<&crate::system::FreqState>) -> bool {
@@ -8935,11 +8992,13 @@ impl App {
             .and_then(|s| s.freq.as_ref())
             .is_some_and(crate::system::FreqState::needs_reboot);
         let zram_pending = self.zram.needs_reboot();
-        let msg = match (freq_pending, zram_pending) {
-            (true, true) => T::PerfSavedRestart,
-            (true, false) => T::FreqSavedRestart,
-            (false, true) => T::ZramSavedRestart,
-            (false, false) => T::PerfSaved,
+        let gpu_driver_pending = self.gpu_driver.needs_reboot();
+        let msg = match (freq_pending, zram_pending, gpu_driver_pending) {
+            (false, false, false) => T::PerfSaved,
+            (true, false, false) => T::FreqSavedRestart,
+            (false, true, false) => T::ZramSavedRestart,
+            (false, false, true) => T::GpuDriverSavedRestart,
+            _ => T::PerfSavedRestart,
         };
         self.toast(self.t(msg));
     }
@@ -8951,7 +9010,8 @@ impl App {
         }
         let freq_dirty = self.perf_freq_dirty();
         let zram_dirty = self.perf_zram_dirty();
-        if !freq_dirty && !zram_dirty {
+        let gpu_driver_dirty = self.perf_gpu_driver_dirty();
+        if !freq_dirty && !zram_dirty && !gpu_driver_dirty {
             if leave_after && self.page() == Page::Settings && self.focused_category() == Category::Performance {
                 self.focus.in_content = false;
                 self.revision += 1;
@@ -8959,6 +9019,7 @@ impl App {
             return;
         }
         let zram_next = zram_dirty.then_some(self.perf_draft.zram).flatten();
+        let gpu_driver_next = gpu_driver_dirty.then_some(self.perf_draft.gpu_driver).flatten();
         if !freq_dirty {
             if let Some(enabled) = zram_next {
                 self.zram.configured = enabled;
@@ -8966,6 +9027,14 @@ impl App {
                 self.bg_writer.write_atomic(
                     gizlet_launcher::zram::config_path(&self.prefix),
                     gizlet_launcher::zram::render_config(enabled).into_bytes(),
+                );
+            }
+            if let Some(driver) = gpu_driver_next {
+                self.gpu_driver.configured = driver;
+                self.perf_draft.gpu_driver = None;
+                self.bg_writer.write_atomic(
+                    gizlet_launcher::gpu_driver::config_path(&self.prefix),
+                    gizlet_launcher::gpu_driver::render_config(driver).into_bytes(),
                 );
             }
             self.toast_perf_saved();
@@ -9009,6 +9078,7 @@ impl App {
         self.perf_saving = Some(PerfSaving {
             ranges,
             zram: zram_next,
+            gpu_driver: gpu_driver_next,
             leave_after,
             focus_restart,
         });
@@ -9861,6 +9931,9 @@ impl App {
                 self.system.send(Request::SetWifiPowerSave(next));
                 self.revision += 1;
             }
+            ItemId::GpuDriver => {
+                self.toggle_gpu_driver_draft();
+            }
             ItemId::PerfSave => {
                 self.save_perf_settings(false, true);
             }
@@ -9873,11 +9946,13 @@ impl App {
                 let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
                 let freq_overclock = freq.is_some_and(crate::system::FreqState::any_configured_overclock);
                 let zram_pending = self.zram.needs_reboot();
-                let confirm = match (freq_pending, zram_pending) {
-                    (true, true) => T::PerfRestartConfirm,
-                    (false, true) => T::ZramRestartConfirm,
-                    (true, false) if freq_overclock => T::FreqRestartOverclockConfirm,
-                    _ => T::FreqRestartConfirm,
+                let gpu_driver_pending = self.gpu_driver.needs_reboot();
+                let confirm = match (freq_pending, zram_pending, gpu_driver_pending) {
+                    (false, true, false) => T::ZramRestartConfirm,
+                    (false, false, true) => T::GpuDriverRestartConfirm,
+                    (true, false, false) if freq_overclock => T::FreqRestartOverclockConfirm,
+                    (true, false, false) => T::FreqRestartConfirm,
+                    _ => T::PerfRestartConfirm,
                 };
                 self.dialog = Some(Dialog {
                     title: self.t(confirm).into(),
@@ -11274,10 +11349,23 @@ impl App {
                 } else {
                     items.push(Item::notice(t(T::ZramToggle), t(T::ZramNeedsReflash)));
                 }
+                if self.gpu_driver.supported {
+                    items.push(Item::section(t(T::GpuDriverSection)));
+                    let driver_label = match self.displayed_gpu_driver() {
+                        gizlet_launcher::gpu_driver::GpuDriver::Mesa => t(T::GpuDriverMesa),
+                        gizlet_launcher::gpu_driver::GpuDriver::G31 => t(T::GpuDriverG31),
+                    };
+                    items.push(Item::new(
+                        ItemId::GpuDriver,
+                        t(T::GpuDriverChoice),
+                        ItemValue::Choice(driver_label),
+                    ));
+                }
                 let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
                 let freq_custom_pending = freq.is_some_and(|f| f.needs_reboot() && !f.is_default());
                 let freq_overclock_pending = freq.is_some_and(|f| f.needs_reboot() && f.any_configured_overclock());
                 let zram_pending = self.zram.needs_reboot();
+                let gpu_driver_pending = self.gpu_driver.needs_reboot();
                 if self.freq_saving() {
                     items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
                 } else if self.perf_dirty() {
@@ -11292,11 +11380,12 @@ impl App {
                         items.push(Item::notice(t(T::PerfUnsavedTitle), t(body)));
                     }
                     items.push(Item::new(ItemId::PerfSave, t(T::PerfSave), ItemValue::Button));
-                } else if freq_pending || zram_pending {
-                    let body = match (freq_pending, zram_pending) {
-                        (true, true) => T::PerfRestartBody,
-                        (false, true) => T::ZramRestartBody,
-                        _ => T::FreqRestartBody,
+                } else if freq_pending || zram_pending || gpu_driver_pending {
+                    let body = match (freq_pending, zram_pending, gpu_driver_pending) {
+                        (true, false, false) => T::FreqRestartBody,
+                        (false, true, false) => T::ZramRestartBody,
+                        (false, false, true) => T::GpuDriverRestartBody,
+                        _ => T::PerfRestartBody,
                     };
                     let notice = if freq_overclock_pending {
                         Item::danger_notice(t(T::FreqRestartOverclockTitle), t(body))
@@ -20546,6 +20635,80 @@ mod tests {
     }
 
     #[test]
+    fn performance_gpu_driver_stages_saves_and_restarts() {
+        use gizlet_launcher::gpu_driver::{self, GpuDriver, GpuDriverState};
+
+        let prefix = test_prefix("perf-gpu-driver");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::En;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.freq = None;
+        snap.power = vec![PowerAction::Reboot];
+        app.snapshot = Some(snap);
+        app.gpu_driver = GpuDriverState {
+            supported: true,
+            configured: GpuDriver::Mesa,
+            active: GpuDriver::Mesa,
+        };
+        app.pages = vec![Page::Home, Page::Settings];
+        app.focus.category = app.categories().iter().position(|&c| c == Category::Performance).unwrap();
+        app.focus.in_content = true;
+
+        let items = app.settings_items(Category::Performance);
+        let gpu_item = items.iter().find(|i| i.id == ItemId::GpuDriver).cloned().unwrap();
+        assert_eq!(gpu_item.value, ItemValue::Choice(app.t(T::GpuDriverMesa).into()));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::PerfSave | ItemId::RestartPerf)));
+
+        // Stepping via Right stages G31 without writing gpu-driver.ini until Save Settings.
+        app.focus.item = items.iter().position(|i| i.id == ItemId::GpuDriver).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
+        app.flush_saves();
+        assert_eq!(gpu_driver::load(&prefix), GpuDriver::Mesa);
+        assert!(app.perf_dirty());
+        let staged = app.settings_items(Category::Performance);
+        assert!(staged.iter().any(|i| {
+            i.id == ItemId::GpuDriver && i.value == ItemValue::Choice(app.t(T::GpuDriverG31).into())
+        }));
+
+        // Save commits gpu-driver.ini without touching GIZLETBOOT and reveals Restart and Apply.
+        let save_btn = staged.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+        app.activate(&save_btn);
+        app.flush_saves();
+        assert_eq!(requests.try_recv().ok(), None);
+        assert_eq!(gpu_driver::load(&prefix), GpuDriver::G31);
+        assert!(!app.perf_dirty());
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::GpuDriverSavedRestart)));
+        let pending = app.settings_items(Category::Performance);
+        assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::GpuDriverRestartBody))));
+        let restart_btn = pending.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
+        app.activate(&restart_btn);
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::GpuDriverRestartConfirm)));
+        app.dialog = None;
+
+        // Switching back to Mesa clears pending reboot once saved.
+        app.activate(&gpu_item);
+        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
+        app.activate(&save_btn);
+        app.flush_saves();
+        assert_eq!(gpu_driver::load(&prefix), GpuDriver::Mesa);
+        assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
+        assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+
+        // Hidden completely on non-Mali-G31 boards (e.g. Allwinner A133 / RK3566).
+        app.gpu_driver = GpuDriverState {
+            supported: false,
+            configured: GpuDriver::G31,
+            active: GpuDriver::Mesa,
+        };
+        let hidden = app.settings_items(Category::Performance);
+        assert!(!hidden.iter().any(|i| matches!(i.id, ItemId::GpuDriver | ItemId::RestartPerf)));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn assets_scan_category_playability_badges_and_library_sorting() {
         use gizlet_launcher::local_assets::{
             self, AppPlayability, AssetIndex, AssetRuleEntry, AssetRuleSource, AssetRulesFile,
@@ -21397,6 +21560,7 @@ mod tests {
                 ram: None,
             },
             zram: None,
+            gpu_driver: None,
             leave_after: false,
             focus_restart: false,
         });

@@ -10,7 +10,7 @@ The Launcher uses a minimum layout of 640×480 logical units. At 1.5× zoom each
 | My Pocket | Press `Y` to choose Recent, All, By Platform or List. Recent shows up to eight recently played or installed apps. The platform picker includes [custom launchers](#custom-launchers). |
 | Services | Press `A` on a service to see its status, settings and startup controls. |
 | Store | Press `Y` to choose a section. In All, press `X` to search by name, GitHub repository or short ID. |
-| Settings | Network, Wi-Fi, Bluetooth, Remote Connection (a web page for debugging, and SSH), display, sound, battery, performance (CPU/GPU/RAM clocks, ZRAM, and Speaker Tuning), controls, USB devices (including USB Route and OTG VBUS status), language, date and time, storage, printers, system information, unified Hardware Diagnostics (Button Test, Audio Diagnostics, Screen Test, USB Route, LEDs, and Hardware & Sleep Report) and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
+| Settings | Network, Wi-Fi, Bluetooth, Remote Connection (a web page for debugging, and SSH), display, sound, battery, performance (CPU/GPU/RAM clocks, ZRAM, Graphics Driver on Mali-G31 boards, and Speaker Tuning), controls, USB devices (including USB Route and OTG VBUS status), language, date and time, storage, printers, system information, unified Hardware Diagnostics (Button Test, Audio Diagnostics, Screen Test, USB Route, LEDs, and Hardware & Sleep Report) and updates, the Gizlet account and apps' AI, and profiles with optional parental controls |
 | Button test | Opened from Settings → System → Hardware Diagnostics; a handheld drawn from primitives that lights up with every button, stick and trigger, plus controller rumble (`A` / `Y` / `L2`/`R2`) and gamepad RGB LED (`X`) testing; hold Back to leave |
 
 In **My Pocket** and the **Store**, press `A` on an app to see details and `B` to go back. Press `Start` on the app or its details page to run it directly. If the app is missing, downloading or unpacking, the Launcher shows a message. Kids mode keeps both `A` and `Start` for launching allowed apps.
@@ -98,6 +98,7 @@ A handheld can have several local profiles, one for each person who plays on it.
 | `/data/device/settings/brightness` | Persisted backlight brightness percentage (`5`–`100`), restored once per boot |
 | `/data/device/settings/audio-volumes.json` | Persisted onboard and per-USB (`vid:pid`) output volumes and mute states, restored at boot and on USB attach |
 | `/data/device/settings/audio-tuning.json` | Persisted onboard speaker tuning (boost ceiling, RK817 headroom, Allwinner `Line Out` level); removed when restored to defaults |
+| `/data/device/settings/gpu-driver.ini` | Persisted Mali-G31 graphics driver selection (`driver = mesa` or `driver = g31`), latched per boot by `gizlet-run` into `/run/gizlet/gpu-driver` |
 | `/data/profiles/<id>/profile.ini` | The profile's name and when it was created |
 | `/data/profiles/<id>/launcher/` | `settings.ini` and `recent.ini`, the Launcher's settings and the shelf's order |
 | `/data/profiles/<id>/apps/<app-id>/` | The app's own files (`GIZLET_SAVE_DIR`) |

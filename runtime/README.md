@@ -29,6 +29,7 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 | `lib/alsa-lib/` | Self-contained PipeWire ALSA PCM and CTL plugins (`libasound_module_{pcm,ctl}_pipewire.so`) loaded automatically by Runtime 1's `libasound` so `/etc/asound.conf`'s `default` device connects directly to `/run/pipewire/pipewire-0` |
 | `lib/pipewire-0.3/`, `lib/spa-0.2/` | Minimal self-contained PipeWire client modules and SPA audio plugins matching Runtime 1's `libpipewire-0.3.so.0` and `share/pipewire/client.conf.d/10-gizlet.conf` |
 | `lib/dri/`, `lib/gbm/` | Mesa's Gallium drivers and its GBM backend |
+| `drivers/g31/` | Optional [gizlet/g31](../third_party/g31/repositories.bzl) Rust Mali-G31 userspace stack (`lib/libg31_core.so.1`, `libEGL_g31.so.0`, `libgbm.so.1`, `libGLX_g31.so.0`, `libvulkan_g31.so`, plus its EGL vendor JSON and Vulkan ICD manifest), isolated from default `lib/` and enabled per boot by `gizlet-run` when `/data/device/settings/gpu-driver.ini` selects `g31` on a Mali-G31 board (or via `GIZLET_GPU_DRIVER=g31`) |
 | `lib/ossl-modules/` | OpenSSL 3 provider modules |
 | `lib/locale/C.utf8/` | `C.UTF-8` locale data from Debian forky's `libc-bin`; `gizlet-run` sets `LOCPATH` to `lib/locale` and defaults `LANG=C.UTF-8` when unset or empty |
 | `share/glvnd/egl_vendor.d/` | The EGL vendor file naming Mesa |
@@ -66,7 +67,7 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 
 ## Mali-G31 graphics
 
-The launcher, raylib apps and programs that load Runtime 1’s libraries directly share the same [Mesa build](../third_party/mesa/README.md). The DRM backend in raylib 6.0 uses the same ES3 attributes to count and retrieve EGL window configurations, matching the behavior in 6.2. The GLX vendor library in Runtime 1 lets Xwayland clients resolve the matching Gallium backend through the usual runtime-first library search order.
+The launcher, raylib apps and programs that load Runtime 1’s libraries directly share the same [Mesa build](../third_party/mesa/README.md) by default. Runtime 1 also bundles the optional [gizlet/g31](../third_party/g31/repositories.bzl) Rust userspace Mali-G31 stack isolated under `drivers/g31/` (with its notice in `share/doc/g31/NOTICE`); on Mali-G31 boards (RK3326/PX30 and Allwinner H700/H616), **Settings → Performance → Graphics Driver** writes `/data/device/settings/gpu-driver.ini`, which `gizlet-run` latches once per boot into `/run/gizlet/gpu-driver` so every process in a boot uses the same driver (`GIZLET_GPU_DRIVER=mesa|g31` overrides for one launch, and `LIBGL_ALWAYS_SOFTWARE=1` forces Mesa software rendering). The DRM backend in raylib 6.0 uses the same ES3 attributes to count and retrieve EGL window configurations, matching the behavior in 6.2. The GLX vendor library in Runtime 1 lets Xwayland clients resolve the matching Gallium backend through the usual runtime-first library search order.
 
 The [GLThread default](00-gizlet-g31.conf) enables a GL command worker and respects Mesa’s application exceptions. Use `mesa_glthread=false` to disable the worker for one launch. A package that puts bundled drivers first may bypass these defaults.
 

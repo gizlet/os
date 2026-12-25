@@ -7,10 +7,21 @@ rt=$PWD/runtime
 unsquashfs -no-progress -d "$rt" "$2"
 grep -Eq '^r1-[[:xdigit:]]{8}$' "$rt/runtime-id"
 test -s "$rt/share/doc/mesa-libgallium/copyright"
+test -s "$rt/share/doc/g31/NOTICE"
 test -s "$rt/share/drirc.d/00-gizlet-g31.conf"
 test ! -e "$rt/lib/g31"
 test ! -e "$rt/lib/stock"
 test -s "$rt/lib/dri/zink_dri.so"
+for g31_file in \
+    drivers/g31/lib/libg31_core.so.1 \
+    drivers/g31/lib/libEGL_g31.so.0 \
+    drivers/g31/lib/libgbm.so.1 \
+    drivers/g31/lib/libGLX_g31.so.0 \
+    drivers/g31/lib/libvulkan_g31.so \
+    drivers/g31/share/glvnd/egl_vendor.d/50_g31.json \
+    drivers/g31/share/vulkan/icd.d/g31_icd.json; do
+    test -s "$rt/$g31_file"
+done
 for file in $(cd expected && find lib share -type f); do
     cmp "expected/$file" "$rt/$file"
 done
@@ -48,6 +59,14 @@ for mode in launcher direct; do
     grep -Fx "$rt/lib/libgallium-26.3.2.so" loaded
     test "$(grep -c '/libgallium-' loaded)" = 1
 done
+echo "Driver selection g31"
+GIZLET_GPU_DRIVER=g31 "$rt/bin/gizlet-run" "$PWD/probe" >loaded-g31
+grep -Fx "$rt/drivers/g31/lib/libg31_core.so.1" loaded-g31
+grep -Fx "$rt/drivers/g31/lib/libEGL_g31.so.0" loaded-g31
+grep -Fx "$rt/drivers/g31/lib/libgbm.so.1" loaded-g31
+grep -Fx "$rt/drivers/g31/lib/libGLX_g31.so.0" loaded-g31
+grep -Fx "$rt/drivers/g31/lib/libvulkan_g31.so" loaded-g31
+test "$(grep -c '/libgallium-' loaded-g31)" = 0
 for driver in default llvmpipe softpipe; do
     (
         if [[ $driver != default ]]; then export GALLIUM_DRIVER="$driver"; fi
