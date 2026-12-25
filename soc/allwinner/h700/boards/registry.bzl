@@ -5,15 +5,19 @@ revision via `dtbs/selection.txt` on GIZLETBOOT (legacy empty
 `force-<dtb-stem>` root files remain supported for compatibility).
 """
 
-_ROOT = "PARTUUID=48373030-02"
+H700_DISK_SIGNATURE = "48373030"
+H700_LPDDR3_DISK_SIGNATURE = "48373033"
 
-def _board(name, dtb, model, label, hint, upstream = False, local_dts = False):
+_ROOT = "PARTUUID=" + H700_DISK_SIGNATURE + "-02"
+_LPDDR3_ROOT = "PARTUUID=" + H700_LPDDR3_DISK_SIGNATURE + "-02"
+
+def _board(name, dtb, model, label, hint, root = _ROOT, upstream = False, local_dts = False):
     return struct(
         path = "anbernic/h700",
         name = name,
         label = label,
         hint = hint,
-        root = _ROOT,
+        root = root,
         dtb = dtb,
         model = model,
         upstream = upstream,
@@ -251,6 +255,20 @@ BOARDS = [
             "2.83インチ 640x480 コンパクト · 横型",
         ),
     ),
+]
+
+LPDDR3_BOARDS = [
+    _board(
+        p.name,
+        p.dtb,
+        p.model,
+        p.label,
+        p.hint,
+        root = _LPDDR3_ROOT,
+        upstream = p.upstream,
+        local_dts = p.local_dts,
+    )
+    for p in BOARDS
 ]
 
 def board_file(profile, filename):

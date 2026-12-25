@@ -2,7 +2,7 @@
 image boot.vfat {
     vfat {
         label = "GIZLETBOOT"
-        extraargs = "--invariant -F 16 -i 48373030 -h 32768"
+        extraargs = "--invariant -F 16 -i @DISK_SIGNATURE@ -h 32768"
         files = { "boot.scr", "Image", "features" }
         file "dtbs/selection.txt" { image = "selection.txt" }
         file "dtbs/boards.json" { image = "boards.json" }
@@ -25,7 +25,7 @@ image data.ext4 {
 image sdcard.img {
     hdimage {
         partition-table-type = "mbr"
-        disk-signature = 0x48373030
+        disk-signature = 0x@DISK_SIGNATURE@
         fill = true
     }
     partition update-models {
