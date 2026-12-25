@@ -1,6 +1,12 @@
 load("//devops/bazel/soc:defs.bzl", "arm_trusted_firmware", "soc_linux_kernel", "sunxi_mainline_uboot")
 load("//soc/allwinner/common:image_templates.bzl", "sunxi_image_templates")
-load(":boards/registry.bzl", "BOARDS")
+load(
+    ":boards/registry.bzl",
+    "BOARDS",
+    "H700_DISK_SIGNATURE",
+    "H700_LPDDR3_DISK_SIGNATURE",
+    "LPDDR3_BOARDS",
+)
 load(":card.bzl", "H700_CONSOLE")
 
 package(default_visibility = ["//visibility:public"])
@@ -35,7 +41,14 @@ exports_files([
     "config/gizlet-rtw88.conf",
 ])
 
-sunxi_image_templates(BOARDS, H700_CONSOLE)
+sunxi_image_templates(BOARDS, H700_CONSOLE, disk_signature = H700_DISK_SIGNATURE)
+
+sunxi_image_templates(
+    LPDDR3_BOARDS,
+    H700_CONSOLE,
+    variant = "lpddr3",
+    disk_signature = H700_LPDDR3_DISK_SIGNATURE,
+)
 
 _EPOCH = 1704067200
 
@@ -201,7 +214,7 @@ sunxi_mainline_uboot(
     name = "bootloader_lpddr3",
     archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
     bl31 = ":bl31.bin",
-    boot_command = "boot/boot.cmd",
+    boot_command = "boot/boot-lpddr3.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rg35xx_h700_lpddr3_defconfig",
     patches = _UBOOT_PATCHES,

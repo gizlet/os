@@ -39,7 +39,9 @@ def _board_manifest_entry(profile):
         "root": profile.root,
     }
 
-def sunxi_image_templates(profiles, console):
+def sunxi_image_templates(profiles, console, variant = "", disk_signature = None):
+    rule_suffix = "_" + variant if variant else ""
+    file_suffix = "-" + variant if variant else ""
     fallback = profiles[0]
     manual_board_branches = []
     for profile in profiles:
@@ -68,9 +70,9 @@ def sunxi_image_templates(profiles, console):
             root = profile.root,
         ))
     _render(
-        name = "boot_commands",
+        name = "boot_commands" + rule_suffix,
         template = "boot/boot.cmd.in",
-        out = "boot/boot.cmd",
+        out = "boot/boot%s.cmd" % file_suffix,
         substitutions = {
             "@CONSOLE@": console,
             "@DTB@": fallback.dtb,
@@ -80,11 +82,12 @@ def sunxi_image_templates(profiles, console):
             "@DETECT@": ("\n" + "\n".join(branches)) if branches else "",
         },
     )
-    _write(
-        name = "boot_selection",
-        out = "boot/selection.txt",
-        content = fallback.dtb + "\n",
-    )
+    if not variant:
+        _write(
+            name = "boot_selection",
+            out = "boot/selection.txt",
+            content = fallback.dtb + "\n",
+        )
     boards_manifest = {
         "schema_version": 1,
         "supports_auto": False,
@@ -92,15 +95,18 @@ def sunxi_image_templates(profiles, console):
         "boards": [_board_manifest_entry(p) for p in profiles],
     }
     _write(
-        name = "boards_manifest",
-        out = "boot/boards.json",
+        name = "boards_manifest" + rule_suffix,
+        out = "boot/boards%s.json" % file_suffix,
         content = json.encode_indent(boards_manifest, indent = "  ") + "\n",
     )
+    card_substitutions = {
+        "@DTBS@": "\n".join(['        file "dtbs/%s" { image = "%s" }' % (p.dtb, p.dtb) for p in profiles]),
+    }
+    if disk_signature != None:
+        card_substitutions["@DISK_SIGNATURE@"] = disk_signature
     _render(
-        name = "card_layout",
+        name = "card_layout" + rule_suffix,
         template = "sdcard.cfg.in",
-        out = "sdcard.cfg",
-        substitutions = {
-            "@DTBS@": "\n".join(['        file "dtbs/%s" { image = "%s" }' % (p.dtb, p.dtb) for p in profiles]),
-        },
+        out = "sdcard%s.cfg" % file_suffix,
+        substitutions = card_substitutions,
     )
