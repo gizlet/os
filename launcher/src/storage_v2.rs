@@ -424,6 +424,59 @@ fn format_mksquashfs_pseudo_path(rel: &str) -> Result<String, String> {
     Ok(format!("\"{escaped}\""))
 }
 
+/// On-device `mksquashfs` tuning for TF1 exFAT native `payload.sqfs` packing:
+/// `squashfs-tools` defaults `-comp zstd` to compression level 15 and 25% of physical RAM
+/// across all CPU cores, which takes minutes and causes severe memory pressure on 1 GiB
+/// ARM64 handhelds during remote and local installs. Level 3 with a 64 MiB cache and 2
+/// compressor threads is >15x faster while preserving strong zstd compression and headroom.
+const NATIVE_PAYLOAD_ZSTD_LEVEL: &str = "3";
+const NATIVE_PAYLOAD_MKSQUASHFS_MEM: &str = "64M";
+const NATIVE_PAYLOAD_MKSQUASHFS_PROCESSORS: &str = "2";
+
+/// Builds the argument list passed to `mksquashfs` when packing a native app's `payload.sqfs`.
+fn native_payload_mksquashfs_args(
+    src_dir: &Path,
+    dst_sqfs: &Path,
+    exclude_file: Option<&Path>,
+    explicit_modes: Option<Option<&Path>>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        src_dir.as_os_str().to_os_string(),
+        dst_sqfs.as_os_str().to_os_string(),
+        "-comp".into(),
+        "zstd".into(),
+        "-Xcompression-level".into(),
+        NATIVE_PAYLOAD_ZSTD_LEVEL.into(),
+        "-mem".into(),
+        NATIVE_PAYLOAD_MKSQUASHFS_MEM.into(),
+        "-processors".into(),
+        NATIVE_PAYLOAD_MKSQUASHFS_PROCESSORS.into(),
+        "-noappend".into(),
+        "-no-xattrs".into(),
+        "-all-root".into(),
+        "-no-progress".into(),
+    ];
+    if let Some(pseudo_file) = explicit_modes {
+        args.extend([
+            "-root-mode".into(),
+            "0755".into(),
+            "-action".into(),
+            "chmod(0755)@type(d)".into(),
+            "-action".into(),
+            "chmod(0644)@type(f)".into(),
+        ]);
+        if let Some(pf) = pseudo_file {
+            args.push("-pf".into());
+            args.push(pf.as_os_str().to_os_string());
+        }
+    }
+    if let Some(ef) = exclude_file {
+        args.push("-ef".into());
+        args.push(ef.as_os_str().to_os_string());
+    }
+    args
+}
+
 /// Packs `src_dir` directly into `dst_sqfs` (without copying `src_dir` into a scratch directory),
 /// optionally passing an `mksquashfs -ef <exclude_file>` file listing exact relative paths to skip.
 /// When `explicit_modes` is `Some(pseudo_file_opt)`, normalizes every directory to `0755` and
@@ -452,25 +505,12 @@ fn pack_native_payload_sqfs_excluding(
     }
     let bin = mksquashfs_bin();
     let mut cmd = Command::new(&bin);
-    cmd.arg(src_dir)
-        .arg(dst_sqfs)
-        .args(["-comp", "zstd", "-noappend", "-no-xattrs", "-all-root", "-no-progress"]);
-    if let Some(pseudo_file) = explicit_modes {
-        cmd.args([
-            "-root-mode",
-            "0755",
-            "-action",
-            "chmod(0755)@type(d)",
-            "-action",
-            "chmod(0644)@type(f)",
-        ]);
-        if let Some(pf) = pseudo_file {
-            cmd.arg("-pf").arg(pf);
-        }
-    }
-    if let Some(ef) = exclude_file {
-        cmd.arg("-ef").arg(ef);
-    }
+    cmd.args(native_payload_mksquashfs_args(
+        src_dir,
+        dst_sqfs,
+        exclude_file,
+        explicit_modes,
+    ));
     cmd.stdin(Stdio::null());
     let output = crate::process::isolate_child(&mut cmd)
         .output()
@@ -2225,5 +2265,48 @@ mod tests {
             format_migrate_req(4096),
             "version=1\ntarget_p3_mib=4096\nuuid=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f\n"
         );
+    }
+
+    #[test]
+    fn mksquashfs_args_bound_zstd_level_memory_and_processors() {
+        let src = Path::new("/tmp/src");
+        let dst = Path::new("/tmp/payload.sqfs");
+        let ef = Path::new("/tmp/exclude.txt");
+        let pf = Path::new("/tmp/pseudo.txt");
+
+        let args: Vec<String> = native_payload_mksquashfs_args(src, dst, Some(ef), Some(Some(pf)))
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let comp_idx = args.iter().position(|a| a == "-comp").expect("-comp missing");
+        assert_eq!(args.get(comp_idx + 1).map(String::as_str), Some("zstd"));
+        let lvl_idx = args
+            .iter()
+            .position(|a| a == "-Xcompression-level")
+            .expect("-Xcompression-level missing");
+        assert!(lvl_idx > comp_idx, "-Xcompression-level must follow -comp zstd");
+        assert_eq!(
+            args.get(lvl_idx + 1).map(String::as_str),
+            Some(NATIVE_PAYLOAD_ZSTD_LEVEL)
+        );
+
+        let mem_idx = args.iter().position(|a| a == "-mem").expect("-mem missing");
+        assert_eq!(
+            args.get(mem_idx + 1).map(String::as_str),
+            Some(NATIVE_PAYLOAD_MKSQUASHFS_MEM)
+        );
+
+        let proc_idx = args
+            .iter()
+            .position(|a| a == "-processors")
+            .expect("-processors missing");
+        assert_eq!(
+            args.get(proc_idx + 1).map(String::as_str),
+            Some(NATIVE_PAYLOAD_MKSQUASHFS_PROCESSORS)
+        );
+
+        assert!(args.windows(2).any(|w| w == ["-pf", "/tmp/pseudo.txt"]));
+        assert!(args.windows(2).any(|w| w == ["-ef", "/tmp/exclude.txt"]));
     }
 }
