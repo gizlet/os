@@ -8322,6 +8322,9 @@ impl App {
                 Action::Left | Action::Right => {
                     let step = if a == Action::Left { -1.0 } else { 1.0 };
                     match item.as_ref().map(|i| (&i.id, &i.value)) {
+                        Some((ItemId::Brightness, ItemValue::Slider(_))) => {
+                            self.step_brightness(step * 0.05, 0.05);
+                        }
                         Some((id, ItemValue::Slider(v))) => self.slide(id, *v + step * 0.05),
                         Some((id @ (ItemId::WifiIpMode | ItemId::WifiIpDns), _)) => {
                             self.change_wifi_ip(id);
@@ -8679,9 +8682,31 @@ impl App {
     }
 
     fn adjust_brightness_step(&mut self, delta: f32) {
-        if let Some(Ok(current)) = self.snapshot.as_ref().map(|s| &s.brightness) {
-            let next = *current + delta;
-            self.slide(&ItemId::Brightness, next);
+        self.step_brightness(delta, 0.05);
+    }
+
+    /// Steps screen brightness relatively by `delta` (`±0.05` in Settings / Screen Test,
+    /// `±0.10` in Quick Settings) with floor `min_fraction`.
+    /// Updates the UI immediately on the 5% grid while sending a relative step to the
+    /// system worker so coarse hardware backlights (e.g. `max_brightness = 11`) always
+    /// advance at least one hardware tick instead of deadlocking under `round()`.
+    pub(crate) fn step_brightness(&mut self, delta: f32, min_fraction: f32) {
+        if !delta.is_finite() || delta == 0.0 {
+            return;
+        }
+        let min_fraction = min_fraction.clamp(0.0, 1.0);
+        let Some(s) = self.snapshot.as_mut() else { return };
+        let Ok(old) = s.brightness else { return };
+        if (delta < 0.0 && old <= min_fraction) || (delta > 0.0 && old >= 1.0) {
+            return;
+        }
+        let optimistic = (((old + delta) * 20.0).round() / 20.0).clamp(min_fraction, 1.0);
+        let moved = (old - optimistic).abs() > 0.001;
+        s.brightness = Ok(optimistic);
+        self.brightness_sent += 1;
+        self.system.send(Request::StepBrightness { delta, min: min_fraction });
+        if moved {
+            self.ui_sound(Sfx::Move);
         }
     }
 
@@ -18191,6 +18216,44 @@ mod tests {
 
         app.update(&press(Action::B), 0.016);
         assert_eq!(app.page(), Page::Diagnostics);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn settings_and_quick_brightness_send_relative_steps_and_respect_bounds() {
+        let prefix = test_prefix("brightness-step-requests");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let (system, requests) = System::for_test();
+        app.system = system;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.brightness = Ok(8.0 / 11.0); // 73%, old A133 Brick Pro default
+        app.snapshot = Some(snap);
+
+        // Settings -> Display -> Brightness sends relative ±0.05 steps with 0.05 floor.
+        app.step_brightness(-0.05, 0.05);
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Request::StepBrightness { delta, min } if (delta + 0.05).abs() < 1e-6 && (min - 0.05).abs() < 1e-6
+        ));
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 0.70).abs() < 1e-4);
+
+        app.step_brightness(0.05, 0.05);
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            Request::StepBrightness { delta, min } if (delta - 0.05).abs() < 1e-6 && (min - 0.05).abs() < 1e-6
+        ));
+
+        // Quick Settings (min = 0.10) never raises a 1/11 (9%) backlight when pressing Left.
+        app.snapshot.as_mut().unwrap().brightness = Ok(1.0 / 11.0);
+        app.step_brightness(-0.10, 0.10);
+        assert!(requests.try_recv().is_err(), "Left at or below min_fraction must be a no-op");
+        assert!((app.snapshot.as_ref().unwrap().brightness.as_ref().unwrap() - 1.0 / 11.0).abs() < 1e-4);
+
+        // At 100%, pressing Right is also a no-op.
+        app.snapshot.as_mut().unwrap().brightness = Ok(1.0);
+        app.step_brightness(0.05, 0.05);
+        assert!(requests.try_recv().is_err(), "Right at 100% must be a no-op");
 
         let _ = std::fs::remove_dir_all(prefix);
     }

@@ -374,6 +374,11 @@ impl SysfsBacklight {
             Gone::Error(error) => Missing::Error(error),
         })
     }
+
+    #[cfg(feature = "gizlet-os")]
+    pub(crate) fn set_toward(&mut self, value: f32, direction: i8) -> Result<f32, String> {
+        self.0.set_toward(value, direction)
+    }
 }
 
 impl Level for SysfsBacklight {
@@ -383,6 +388,10 @@ impl Level for SysfsBacklight {
 
     fn set(&mut self, value: f32) -> Result<(), String> {
         self.0.set(value)
+    }
+
+    fn step(&mut self, delta: f32, min: f32) -> Result<(), String> {
+        self.0.step(delta, min)
     }
 }
 
