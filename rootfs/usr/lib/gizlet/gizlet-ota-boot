@@ -4,19 +4,42 @@ umask 077
 # The release rules: system_channel, dev_version, version_key and newer.
 . /usr/lib/gizlet/release-rules
 store=/var/lib/gizlet/device/ota
+os_store=/var/lib/gizlet/device/os
 launcher=/run/gizlet-ota-launcher
 runtime=/run/gizlet-ota-runtime
 trial=/run/gizlet-ota-trial
 healthy=/run/gizlet-ota-healthy
 restored_stamp=/run/gizlet-ota-restored
+os_slot_file=/run/gizlet-os-slot
+os_trial_file=/run/gizlet-os-trial
+boot_mnt=/run/gizlet-bootfs
 runtime_helper=/usr/lib/gizlet/gizlet-runtime
 # A generation: the release's tag, vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-dev.N
 # from the dev channel, then a dot and six letters or digits. One that has
 # started its Launcher holds the file `confirmed`; a rolled-back one does not.
 generation_pattern='v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?\.[a-zA-Z0-9]{6}'
+tag_pattern='v(0|[1-9][0-9]{0,8})(\.(0|[1-9][0-9]{0,8})){2}(-dev\.(0|[1-9][0-9]{0,8}))?'
 
 generation() {
     printf '%s\n' "$1" | grep -Exq "$generation_pattern"
+}
+
+valid_tag() {
+    printf '%s\n' "$1" | grep -Exq "$tag_pattern"
+}
+
+os_slot() {
+    if [ -r "$os_slot_file" ]; then
+        IFS= read -r _slot < "$os_slot_file" || _slot=factory
+        case "$_slot" in
+            a | b | factory) printf '%s\n' "$_slot"; return 0 ;;
+        esac
+    fi
+    printf '%s\n' factory
+}
+
+os_trial_active() {
+    [ -f "$os_trial_file" ]
 }
 
 pointer() {
@@ -60,6 +83,127 @@ rollback() {
     rm -f "$store/pending" "$store/attempt"
     sync -f "$store"
     printf 'Gizlet OS: update %s rolled back\n' "${1%.*}"
+}
+
+# Commits the active A/B OS slot on GIZLETBOOT (p1) in crash-safe order:
+#   1) write ota_cur<slot>.flg + remove ota_cur<other>.flg + sync
+#   2) remove ota_trya.flg / ota_tryb.flg + sync
+#   3) remove ota_att.flg + sync
+# Then reclaims the inactive OS slot on p3 to keep steady-state storage lean.
+commit_os_slot() {
+    slot=$(os_slot)
+    case "$slot" in
+        a) other=b ;;
+        b) other=a ;;
+        *) return 0 ;;
+    esac
+    mkdir -p "$boot_mnt"
+    (
+        flock 9
+        /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw || exit 1
+        printf 'slot=%s\n' "$slot" > "$boot_mnt/ota_cur${slot}.flg.new"
+        mv -f "$boot_mnt/ota_cur${slot}.flg.new" "$boot_mnt/ota_cur${slot}.flg"
+        rm -f "$boot_mnt/ota_cur${other}.flg"
+        sync -f "$boot_mnt"
+        rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg"
+        sync -f "$boot_mnt"
+        rm -f "$boot_mnt/ota_att.flg"
+        sync -f "$boot_mnt"
+        if [ -f "$boot_mnt/slot_${slot}/dtbs/boards.json" ] && [ -d "$boot_mnt/dtbs" ]; then
+            cp "$boot_mnt/slot_${slot}/dtbs/boards.json" "$boot_mnt/dtbs/boards.json.new" &&
+                mv -f "$boot_mnt/dtbs/boards.json.new" "$boot_mnt/dtbs/boards.json" || rm -f "$boot_mnt/dtbs/boards.json.new"
+        fi
+        if [ -f "$boot_mnt/slot_${slot}/features" ]; then
+            cp "$boot_mnt/slot_${slot}/features" "$boot_mnt/features.new" &&
+                mv -f "$boot_mnt/features.new" "$boot_mnt/features" || rm -f "$boot_mnt/features.new"
+        fi
+        sync -f "$boot_mnt"
+        umount "$boot_mnt" || :
+    ) 9> /run/gizlet-bootfs.lock
+    rm -f "$os_trial_file" "$os_store/pending-tag"
+    rm -rf "$os_store/slot_${other}"
+    sync -f "$os_store" 2>/dev/null || :
+}
+
+# Reconciles p1 OS OTA state after a rollback, an interrupted commit cleanup,
+# or a PC flash.sh --update that reset p1 back to factory.
+reconcile_os_boot() {
+    os_trial_active && return 0
+    [ -d "$os_store" ] || return 0
+    cur_slot=$(os_slot)
+    mkdir -p "$boot_mnt"
+    state=$(
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" ro 2>/dev/null; then
+            flags=
+            [ -f "$boot_mnt/ota_cura.flg" ] && flags="${flags}cura "
+            [ -f "$boot_mnt/ota_curb.flg" ] && flags="${flags}curb "
+            [ -f "$boot_mnt/ota_trya.flg" ] && flags="${flags}trya "
+            [ -f "$boot_mnt/ota_tryb.flg" ] && flags="${flags}tryb "
+            [ -f "$boot_mnt/ota_att.flg" ] && flags="${flags}att "
+            umount "$boot_mnt" || :
+            printf '%s\n' "$flags"
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+    try_slot=
+    case " $state " in
+        *" trya "*) try_slot=a ;;
+        *" tryb "*) try_slot=b ;;
+    esac
+    has_att=
+    case " $state " in
+        *" att "*) has_att=yes ;;
+    esac
+    has_cur=
+    case " $state " in
+        *" cura "* | *" curb "*) has_cur=yes ;;
+    esac
+
+    if [ -z "$try_slot" ] && [ -z "$has_att" ]; then
+        if [ "$cur_slot" = factory ] && [ -z "$has_cur" ]; then
+            rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/pending-tag"
+        fi
+        return 0
+    fi
+
+    # If a trial flag exists without att, the trial has not run yet (e.g. charger wake
+    # or custom boot.ini before next reboot): leave p1 flags intact.
+    if [ -n "$try_slot" ] && [ -z "$has_att" ]; then
+        return 0
+    fi
+
+    # att is present while not in os_trial -> either rolled back or leftover from a
+    # commit interrupted between step 1 and step 3.
+    (
+        flock 9
+        if /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw 2>/dev/null; then
+            rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" "$boot_mnt/ota_att.flg"
+            sync -f "$boot_mnt"
+            umount "$boot_mnt" || :
+        fi
+    ) 9> /run/gizlet-bootfs.lock
+
+    if [ -n "$try_slot" ] && [ "$try_slot" != "$cur_slot" ]; then
+        failed_tag=
+        if [ -r "$os_store/pending-tag" ]; then
+            IFS= read -r failed_tag < "$os_store/pending-tag" || failed_tag=
+        fi
+        if ! valid_tag "$failed_tag"; then
+            pend=$(pointer pending || :)
+            failed_tag=${pend%.*}
+        fi
+        if valid_tag "$failed_tag"; then
+            mkdir -p "$store"
+            printf '%s\n' "$failed_tag" > "$store/failed.new"
+            mv -fT "$store/failed.new" "$store/failed"
+            printf 'Gizlet OS: system update %s rolled back\n' "$failed_tag"
+        fi
+        rm -f "$store/pending" "$store/attempt" "$os_store/pending-tag"
+        rm -rf "$os_store/slot_${try_slot}"
+        sync -f "$store" 2>/dev/null || :
+    else
+        rm -f "$os_store/pending-tag"
+    fi
 }
 
 # Warms the Launcher's hot runtime libraries into the page cache across 4 cores
@@ -117,6 +261,10 @@ leave_dev() {
 restore() {
     legacy_version=$1
     rm -f "$launcher" "$runtime" "$restored_stamp"
+    if os_trial_active; then
+        return 0
+    fi
+    reconcile_os_boot || :
     leave_dev
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
@@ -148,17 +296,25 @@ restore() {
 
 confirm() {
     candidate=$(readlink "$trial")
-    [ "$(pointer pending)" = "$candidate" ]
-    [ "$(pointer attempt)" = "$candidate" ]
-    current=$(pointer current || :)
-    mark_confirmed "$candidate"
-    if [ -n "$current" ] && [ "$current" != "$candidate" ]; then
-        mark_confirmed "$current"
-        set_pointer previous "$current"
+    if os_trial_active; then
+        commit_os_slot || return 1
     fi
-    set_pointer current "$candidate"
-    rm -f "$store/pending" "$store/attempt" "$store/failed"
-    sync -f "$store"
+    if [ "$candidate" != os-only ]; then
+        [ "$(pointer pending)" = "$candidate" ]
+        [ "$(pointer attempt)" = "$candidate" ]
+        current=$(pointer current || :)
+        mark_confirmed "$candidate"
+        if [ -n "$current" ] && [ "$current" != "$candidate" ]; then
+            mark_confirmed "$current"
+            set_pointer previous "$current"
+        fi
+        set_pointer current "$candidate"
+        rm -f "$store/pending" "$store/attempt" "$store/failed"
+        sync -f "$store"
+    else
+        rm -f "$store/failed"
+        sync -f "$store" 2>/dev/null || :
+    fi
     : > "$healthy"
     rm -f "$trial"
 }
@@ -181,12 +337,42 @@ supervise() {
     return "$status"
 }
 
+reboot_for_os_rollback() {
+    printf 'Gizlet OS: OS update trial failed; rebooting to roll back\n'
+    sync || :
+    systemctl reboot --no-block 2>/dev/null || reboot -f 2>/dev/null || :
+    sleep 5
+    reboot -f 2>/dev/null || :
+    exit 1
+}
+
 run() {
     legacy=$1
     legacy_version=$2
     rm -f "$trial" "$healthy"
     current=$(pointer current || :)
     pending=$(pointer pending || :)
+    if os_trial_active; then
+        if [ -n "$pending" ]; then
+            set_pointer attempt "$pending"
+            if mount_candidate "$pending" trial; then
+                ln -sfnT -- "$pending" "$trial"
+                status=0
+                "$launcher/start" || status=$?
+                if [ -f "$healthy" ]; then return "$status"; fi
+                rm -f "$trial" "$launcher" "$runtime"
+                "$runtime_helper" umount "$store/$pending" || :
+            fi
+            rollback "$pending"
+        else
+            ln -sfnT -- os-only "$trial"
+            status=0
+            "$legacy/start" || status=$?
+            if [ -f "$healthy" ]; then return "$status"; fi
+            rm -f "$trial"
+        fi
+        reboot_for_os_rollback
+    fi
     if [ -n "$pending" ]; then
         attempt=$(pointer attempt || :)
         pending_version=${pending%.*}

@@ -11,19 +11,71 @@ if test "${gizlet_select_mode}" = 'manual' && test -e mmc 1:1 dtbs/${gizlet_sele
 @MANUAL_BOARDS@
 @DETECT@
 fi
+gizlet_boot_reason
+# A/B OS slot selection (p1 holds Image for slot a/factory and slot_b/Image for slot b).
+setenv gizlet_slot factory
+setenv gizlet_os_trial 0
+if test -e mmc 1:1 ota_curb.flg; then
+    setenv gizlet_slot b
+elif test -e mmc 1:1 ota_cura.flg; then
+    setenv gizlet_slot a
+fi
+if test "${gizlet_boot_reason}" != 'charger'; then
+    if test -e mmc 1:1 ota_tryb.flg; then
+        if test -e mmc 1:1 ota_att.flg; then
+            setenv gizlet_os_rb b
+        elif fatload mmc 1:1 0x01f00000 ota_tryb.flg; then
+            if save mmc 1:1 0x01f00000 ota_att.flg ${filesize}; then
+                setenv gizlet_slot b
+                setenv gizlet_os_trial 1
+            fi
+        fi
+    elif test -e mmc 1:1 ota_trya.flg; then
+        if test -e mmc 1:1 ota_att.flg; then
+            setenv gizlet_os_rb a
+        elif fatload mmc 1:1 0x01f00000 ota_trya.flg; then
+            if save mmc 1:1 0x01f00000 ota_att.flg ${filesize}; then
+                setenv gizlet_slot a
+                setenv gizlet_os_trial 1
+            fi
+        fi
+    fi
+fi
+setenv gizlet_img Image
+setenv gizlet_slot_dtb ${gizlet_dtb}
+if test "${gizlet_slot}" = 'b'; then
+    if test -e mmc 1:1 slot_b/Image; then
+        setenv gizlet_img slot_b/Image
+        if test -e mmc 1:1 slot_b/${gizlet_dtb}; then
+            setenv gizlet_slot_dtb slot_b/${gizlet_dtb}
+        fi
+    else
+        setenv gizlet_slot factory
+        setenv gizlet_os_trial 0
+        if test -e mmc 1:1 ota_cura.flg; then
+            setenv gizlet_slot a
+            if test -e mmc 1:1 slot_a/${gizlet_dtb}; then
+                setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+            fi
+        fi
+    fi
+elif test "${gizlet_slot}" = 'a'; then
+    if test -e mmc 1:1 slot_a/${gizlet_dtb}; then
+        setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+    fi
+fi
 # The kernel prints on UART2 only, and the LCD's console has no cursor, so the
 # boot splash (gizlet-splash) starts on a black screen. fbcon still binds fb0:
 # fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
 # Power down RK817's audio path 150 ms after PCM close (Linux defaults to 5 s)
 # so idle DAC/amp noise stops quickly after short UI sounds or game exit.
-gizlet_boot_reason
-setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} cpufreq.default_governor=powersave"
+setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=${gizlet_os_trial} cpufreq.default_governor=powersave"
 # Without a serial cable, uboot.log on this partition shows the last stage reached.
 setenv gizlet_log 0x08000000
 gizlet_log ${gizlet_log} script
 save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
 gizlet_save_emmc
-if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb}; then
+if fatload mmc 1:1 0x09000000 ${gizlet_img} && fatload mmc 1:1 0x01f00000 ${gizlet_slot_dtb}; then
     if test "${gizlet_freq_managed}" = '1'; then
         fdt addr 0x01f00000
         fdt resize 4096
@@ -33,6 +85,43 @@ if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_dtb};
     save mmc 1:1 ${gizlet_log} uboot.log ${filesize}
     booti 0x09000000 - 0x01f00000
     gizlet_log ${gizlet_log} booti-returned
+elif test "${gizlet_img}" != 'Image'; then
+    setenv gizlet_slot factory
+    setenv gizlet_os_trial 0
+    setenv gizlet_slot_dtb ${gizlet_dtb}
+    if test -e mmc 1:1 ota_cura.flg; then
+        setenv gizlet_slot a
+        if test -e mmc 1:1 slot_a/${gizlet_dtb}; then
+            setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
+        fi
+    fi
+    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    if fatload mmc 1:1 0x09000000 Image && fatload mmc 1:1 0x01f00000 ${gizlet_slot_dtb}; then
+        if test "${gizlet_freq_managed}" = '1'; then
+            fdt addr 0x01f00000
+            fdt resize 4096
+            gizlet_freq 0x01f00000
+        fi
+        booti 0x09000000 - 0x01f00000
+    fi
+    gizlet_log ${gizlet_log} load-failed
+elif test -e mmc 1:1 ota_curb.flg && test -e mmc 1:1 slot_b/Image; then
+    setenv gizlet_slot b
+    setenv gizlet_os_trial 0
+    setenv gizlet_slot_dtb ${gizlet_dtb}
+    if test -e mmc 1:1 slot_b/${gizlet_dtb}; then
+        setenv gizlet_slot_dtb slot_b/${gizlet_dtb}
+    fi
+    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=b gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    if fatload mmc 1:1 0x09000000 slot_b/Image && fatload mmc 1:1 0x01f00000 ${gizlet_slot_dtb}; then
+        if test "${gizlet_freq_managed}" = '1'; then
+            fdt addr 0x01f00000
+            fdt resize 4096
+            gizlet_freq 0x01f00000
+        fi
+        booti 0x09000000 - 0x01f00000
+    fi
+    gizlet_log ${gizlet_log} load-failed
 else
     gizlet_log ${gizlet_log} load-failed
 fi

@@ -280,7 +280,7 @@ else
     case ${1-} in
         select)
             select_release
-            if [ -L /var/lib/gizlet/device/ota/current ]; then
+            if [ -L /var/lib/gizlet/device/ota/current ] || [ -f /run/gizlet-os-trial ] || [ -d /var/lib/gizlet/device/os ]; then
                 exec /usr/lib/gizlet/gizlet-ota-boot restore "$(legacy_version)"
             fi
             ;;
@@ -291,7 +291,7 @@ else
         start)
             shift
             if [ "$#" -eq 0 ]; then
-                if [ -d /var/lib/gizlet/device/ota ]; then
+                if [ -d /var/lib/gizlet/device/ota ] || [ -f /run/gizlet-os-trial ]; then
                     exec /usr/lib/gizlet/gizlet-ota-boot run "$(legacy_dir)" "$(legacy_version)"
                 fi
                 dir=$(legacy_dir)

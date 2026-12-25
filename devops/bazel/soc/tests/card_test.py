@@ -120,7 +120,8 @@ def check_script(script, commands):
     assert zlib.crc32(header[:4] + bytes(4) + header[8:]) == hcrc, "script header CRC"
     assert zlib.crc32(payload) == dcrc, "script data CRC"
     assert struct.unpack_from(">II", payload) == (len(commands), 0) and payload[8:] == commands, "boot.cmd contents"
-    # U-Boot defaults to CONFIG_SYS_MAXARGS=16; verify no simple command exceeds it.
+    # U-Boot defaults to CONFIG_SYS_MAXARGS=16; verify no simple command exceeds it,
+    # and forbid commands missing from shipped SoC U-Boot builds (fatrm, setexpr, ext4load).
     import shlex
     for line in commands.decode().splitlines():
         stripped = line.strip()
@@ -133,6 +134,9 @@ def check_script(script, commands):
             if tokens and tokens[-1] == "then":
                 tokens = tokens[:-1]
             assert len(tokens) <= 16, f"U-Boot command exceeds CONFIG_SYS_MAXARGS=16 ({len(tokens)} args): {segment!r}"
+            assert not (tokens and tokens[0] in ("fatrm", "setexpr", "ext4load")), (
+                f"Forbidden U-Boot command in boot.cmd: {segment!r}"
+            )
 
 
 def check_regressions(trust, segments, golden, script, commands):
@@ -399,14 +403,28 @@ gizlet_log() { [ "$#" -eq 2 ] && [ "$1" = "$gizlet_log" ] || exit 1; export "giz
 gizlet_save_emmc() { echo "save-emmc"; }
 gizlet_freq() { [ "$#" -eq 1 ] && [ "$1" = "0x01f00000" ] || exit 1; echo "gizlet_freq $1"; }
 fdt() { echo "fdt $*"; }
-save() { [ "$1 $2" = "mmc 1:1" ] && [ -n "$5" ] || exit 1; }
+save() {
+    [ "$1 $2" = "mmc 1:1" ] && [ -n "$5" ] || exit 1
+    if [ "$4" != "uboot.log" ]; then
+        printf 'saved' > "$4"
+        echo "save $4"
+    fi
+}
 available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
 test() {
     if [ "$1" != -e ]; then [ "$@" ]; return; fi
     [ "$2 $3" = "mmc 1:1" ] || exit 1
     available "$4"
 }
-fatload() { [ "$1 $2" = "mmc 1:1" ] || exit 1; available "$4" || return 1; echo "load $3 $4"; }
+fatload() {
+    [ "$1 $2" = "mmc 1:1" ] || exit 1
+    available "$4" || return 1
+    export filesize=7
+    case "$4" in
+        ota_*.flg) ;;
+        *) echo "load $3 $4" ;;
+    esac
+}
 booti() { echo "boot $gizlet_selection $bootargs"; exit 0; }
 missing=$1
 """
@@ -471,9 +489,81 @@ missing=$1
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
             *expected_freq_fdt(managed=managed),
-            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=button cpufreq.default_governor=powersave",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=button gizlet.os_slot=factory gizlet.os_trial=0 cpufreq.default_governor=powersave",
         ], (signals, sel_mode, sel_file, result.stdout)
     custom_dtb.unlink()
+
+    # Exercise A/B OS slot selection, try-once ota_att.flg write, rollback, charger bypass, and fallbacks.
+    ab_dir = Path(tempfile.mkdtemp(prefix="rk3326-ab-"))
+    (ab_dir / "dtbs").mkdir()
+    (ab_dir / "slot_a" / "dtbs").mkdir(parents=True)
+    (ab_dir / "slot_b" / "dtbs").mkdir(parents=True)
+    (ab_dir / "Image").write_bytes(b"k")
+    (ab_dir / "slot_b" / "Image").write_bytes(b"kb")
+    (ab_dir / fallback["dtb"]).write_bytes(b"d")
+    (ab_dir / "slot_a" / fallback["dtb"]).write_bytes(b"da")
+    (ab_dir / "slot_b" / fallback["dtb"]).write_bytes(b"db")
+
+    def run_ab(flags, reason="button", missing_path=""):
+        for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg"):
+            p = ab_dir / f
+            if p.exists():
+                p.unlink()
+        for f in flags:
+            (ab_dir / f).write_text("slot=x\n")
+        env = {"hwrev": "v00", "TEST_BOOT_REASON": reason}
+        return subprocess.run(
+            ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing_path],
+            cwd=ab_dir, env=env, check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+
+    def ab_boot(slot, trial, reason="button"):
+        return (
+            f"boot fallback console=ttyS2,1500000n8 vt.global_cursor_default=0 "
+            f"root={fallback['root']} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 "
+            f"gizlet.boot_reason={reason} gizlet.os_slot={slot} gizlet.os_trial={trial} cpufreq.default_governor=powersave"
+        )
+
+    assert run_ab(["ota_curb.flg"]) == [
+        "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("b", 0),
+    ]
+    assert run_ab(["ota_cura.flg"]) == [
+        "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 slot_a/{fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("a", 0),
+    ]
+    # First boot with ota_tryb.flg writes ota_att.flg and enters trial on slot b.
+    assert run_ab(["ota_tryb.flg"]) == [
+        "save ota_att.flg", "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("b", 1),
+    ]
+    assert (ab_dir / "ota_att.flg").is_file()
+    # Second boot with ota_tryb.flg + ota_att.flg rolls back to factory (Image + p2).
+    assert run_ab(["ota_tryb.flg", "ota_att.flg"]) == [
+        "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("factory", 0),
+    ]
+    # Failed slot a trial while slot b is confirmed rolls back to slot b.
+    assert run_ab(["ota_curb.flg", "ota_trya.flg", "ota_att.flg"]) == [
+        "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("b", 0),
+    ]
+    # Offline charger wake never burns ota_att.flg or starts an OS trial.
+    assert run_ab(["ota_tryb.flg"], reason="charger") == [
+        "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("factory", 0, reason="charger"),
+    ]
+    assert not (ab_dir / "ota_att.flg").exists()
+    # Missing slot_b/Image falls back in the same boot to Image.
+    assert run_ab(["ota_curb.flg"], missing_path="slot_b/Image") == [
+        "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("factory", 0),
+    ]
+    # Symmetric fallback: failed Image while ota_curb.flg + slot_b/Image exist boots slot_b.
+    assert run_ab(["ota_curb.flg", "ota_trya.flg"], missing_path="Image") == [
+        "save ota_att.flg", "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("b", 0),
+    ]
 
 
 def main():
@@ -558,6 +648,8 @@ def main():
     run("dumpimage", "-l", work / files["script"])
     kernel = (work / files["kernel"]).read_bytes()
     assert kernel[56:60] == b"ARM\x64", "AArch64 Linux Image magic"
+    # Ensure dual-bank A/B kernel + DTBs leave ample headroom on 64 MiB FAT16 GIZLETBOOT.
+    assert 2 * len(kernel) <= 56 * MIB, f"Dual-bank kernel ({2 * len(kernel)} B) exceeds 56 MiB p1 budget"
 
     segments = elf_segments(bl31.read_bytes())
     golden = trust_pin.read_text().split()[0]

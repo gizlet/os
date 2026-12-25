@@ -29,13 +29,14 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
         **kwargs
     )
 
-def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing = False, inbox = False, migrate_v2 = False, **kwargs):
+def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, os_ota = False, printing = False, inbox = False, migrate_v2 = False, **kwargs):
     """Boots the card on QEMU virt: recovery, installation, persistence, invalid entries and ssh.
 
     The card is written as `flash`, the card writer, writes it. `ota` runs the
-    system update scenarios instead, `printing` the printing scenarios,
-    `inbox` the changes a computer leaves in device/inbox/, and `migrate_v2`
-    the 4-partition first-boot, offline 3->4 migration, and crash recovery suite.
+    system update scenarios instead, `os_ota` runs whole-system A/B OS OTA
+    scenarios, `printing` the printing scenarios, `inbox` the changes a
+    computer leaves in device/inbox/, and `migrate_v2` the 4-partition
+    first-boot, offline 3->4 migration, and crash recovery suite.
     """
     vm_test(
         name = name,
@@ -60,7 +61,7 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, printing
             "$(rootpath %s)" % Label("//launcher:pack_release.sh"),
             "--bun",
             "$(rootpath @bun//:bun)",
-        ] + (["$(rootpath %s)" % Label(":ota_fixture.sh")] if ota else []) + (["print"] if printing else []) + (["inbox"] if inbox else []) + (["migrate_v2"] if migrate_v2 else []),
+        ] + (["$(rootpath %s)" % Label(":ota_fixture.sh")] if ota else []) + (["os_ota"] if os_ota else []) + (["print"] if printing else []) + (["inbox"] if inbox else []) + (["migrate_v2"] if migrate_v2 else []),
         **kwargs
     )
 

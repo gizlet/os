@@ -1,5 +1,17 @@
 #!/bin/sh
 # Print the FAT boot partition (partition 1 of the disk that holds the root).
+if [ -r /run/gizlet-boot-disk ]; then
+    IFS= read -r boot_disk < /run/gizlet-boot-disk || boot_disk=
+    case "$boot_disk" in
+        /dev/*[0-9]) part="${boot_disk}p1" ;;
+        /dev/*) part="${boot_disk}1" ;;
+        *) part= ;;
+    esac
+    if [ -n "$part" ] && [ -b "$part" ]; then
+        echo "$part"
+        exit 0
+    fi
+fi
 root_device=
 while read -r id parent device fsroot target rest; do
     if [ "$target" = / ]; then root_device=$device; break; fi
