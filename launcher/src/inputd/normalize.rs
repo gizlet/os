@@ -530,6 +530,37 @@ impl PhysicalDeviceState {
         }
     }
 
+    /// Clears all cached button flags before re-seeding live kernel state after `SYN_DROPPED`.
+    pub fn reset_buttons(&mut self) {
+        self.south = false;
+        self.east = false;
+        self.north = false;
+        self.west = false;
+        self.l1 = false;
+        self.r1 = false;
+        self.l2_btn = false;
+        self.r2_btn = false;
+        self.select = false;
+        self.start = false;
+        self.mode = false;
+        self.homepage = false;
+        self.l3 = false;
+        self.r3 = false;
+        self.dpad_up = false;
+        self.dpad_down = false;
+        self.dpad_left = false;
+        self.dpad_right = false;
+        self.f1 = false;
+        self.f2 = false;
+    }
+
+    /// Updates a tracked axis value during `SYN_DROPPED` resynchronization.
+    pub fn resync_abs(&mut self, code: u16, value: i32) {
+        if let Some(ax) = self.abs.get_mut(&code) {
+            ax.value = value;
+        }
+    }
+
     pub fn fn_switch_state(&self) -> Option<bool> {
         self.fn_switch
     }
@@ -977,5 +1008,31 @@ mod tests {
         let moved_y = dev.resolve(&prof, false);
         assert_eq!(moved_y.rx, 0);
         assert_eq!(moved_y.ry, -32767);
+    }
+
+    #[test]
+    fn syn_dropped_resync_clears_stuck_buttons_and_axes() {
+        let mut abs = BTreeMap::new();
+        abs.insert(ABS_X, AbsAxis { value: 0, min: -32768, max: 32767, flat: 128 });
+        abs.insert(ABS_Y, AbsAxis { value: 0, min: -32768, max: 32767, flat: 128 });
+        let mut dev = PhysicalDeviceState::new(
+            mk_info("builtin", "r36s_Gamepad", Transport::Builtin, BUS_HOST, 0, 0),
+            abs,
+        );
+        dev.apply_event(EV_KEY, BTN_SOUTH, 1);
+        dev.apply_event(EV_ABS, ABS_X, 32767);
+        let held = dev.resolve(&DeviceProfile::default(), false);
+        assert!(held.south);
+        assert_eq!(held.lx, 32767);
+
+        // Simulate SYN_DROPPED resynchronization after physical button & stick returned to rest
+        // while BTN_START is now held.
+        dev.reset_buttons();
+        dev.seed_keys(&[BTN_START]);
+        dev.resync_abs(ABS_X, 0);
+        let recovered = dev.resolve(&DeviceProfile::default(), false);
+        assert!(!recovered.south, "dropped release must not leave south stuck");
+        assert!(recovered.start, "currently held button must be preserved");
+        assert_eq!(recovered.lx, 0, "dropped axis return must recenter stick");
     }
 }

@@ -3584,6 +3584,7 @@ mod tests {
         Device {
             file: File::open("/dev/null").unwrap(),
             path: PathBuf::from("/dev/input/event9"),
+            is_vpad: false,
             gamepad: true,
             keyboard: false,
             switch: false,

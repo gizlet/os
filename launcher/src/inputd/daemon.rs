@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const EV_SYN: u16 = 0x00;
 const SYN_REPORT: u16 = 0x00;
+const SYN_DROPPED: u16 = 0x03;
 const EV_FF: u16 = 0x15;
 const FF_RUMBLE: usize = 0x50;
 const EV_CNT: usize = 0x20;
@@ -74,10 +75,10 @@ fn install_shutdown_signals() {
 
 const RUNTIME_UDEV_RULE: &str = "\
 # Installed at runtime by gizlet-inputd: expose canonical gizlet-vpad/* nodes to
-# the input group and keep raw physical gamepads root-only so unprivileged apps
-# and containers never see duplicate or unconfigured SoC/BT gamepads.
+# the input group. Physical gamepads actually managed by gizlet-inputd are
+# grabbed and tightened to 0600 root:root directly by the daemon so unmanaged
+# legacy joysticks (e.g. BTN_TRIGGER/BTN_BASE flightsticks) remain accessible.
 SUBSYSTEM==\"input\", KERNEL==\"event*|js*\", ATTRS{phys}==\"gizlet-vpad/*\", MODE=\"0660\", OWNER=\"root\", GROUP=\"input\"
-SUBSYSTEM==\"input\", KERNEL==\"event*|js*\", ENV{ID_INPUT_JOYSTICK}==\"1\", ATTRS{phys}!=\"gizlet-vpad/*\", ATTRS{phys}!=\"gizlet-uinput-broker\", MODE=\"0600\", OWNER=\"root\", GROUP=\"root\"
 ";
 
 fn install_runtime_udev_rule() {
@@ -196,6 +197,7 @@ struct OpenPhysicalNode {
     group_id: String,
     kind: NodeKind,
     grabbed: bool,
+    dropping: bool,
     has_rumble: bool,
     ff_effect_id: Option<i16>,
 }
@@ -624,6 +626,7 @@ impl Daemon {
                         group_id,
                         kind: probed.kind,
                         grabbed,
+                        dropping: false,
                         has_rumble: probed.info.has_rumble,
                         ff_effect_id: None,
                     },
@@ -682,11 +685,75 @@ impl Daemon {
         }
     }
 
+    fn resync_group_from_kernel(&mut self, group_id: &str) {
+        let node_fds: Vec<libc::c_int> = self
+            .nodes
+            .values()
+            .filter(|n| n.group_id == group_id)
+            .map(|n| n.file.as_raw_fd())
+            .collect();
+        let Some(dev) = self.router.device_mut(group_id) else {
+            return;
+        };
+        dev.reset_buttons();
+        let tracked_axes: Vec<u16> = dev.abs.keys().copied().collect();
+        for fd in node_fds {
+            let mut ev_bits = [0u8; EV_CNT / 8];
+            if unsafe { libc::ioctl(fd, eviocg(0x20, ev_bits.len()) as _, ev_bits.as_mut_ptr()) } < 0 {
+                continue;
+            }
+            if bit(&ev_bits, EV_KEY as usize) {
+                let mut key_state = [0u8; KEY_CNT / 8];
+                if unsafe { libc::ioctl(fd, eviocg(0x18, key_state.len()) as _, key_state.as_mut_ptr()) } >= 0 {
+                    let mut held = Vec::new();
+                    for code in 0..KEY_CNT {
+                        if bit(&key_state, code) {
+                            held.push(code as u16);
+                        }
+                    }
+                    dev.seed_keys(&held);
+                }
+            }
+            if bit(&ev_bits, EV_ABS as usize) {
+                let mut abs_bits = [0u8; ABS_CNT / 8];
+                if unsafe { libc::ioctl(fd, eviocg(0x20 + EV_ABS as u64, abs_bits.len()) as _, abs_bits.as_mut_ptr()) } >= 0 {
+                    for &code in &tracked_axes {
+                        if !bit(&abs_bits, code as usize) {
+                            continue;
+                        }
+                        let mut info: libc::input_absinfo = unsafe { std::mem::zeroed() };
+                        if unsafe {
+                            libc::ioctl(
+                                fd,
+                                eviocg(0x40 + code as u64, std::mem::size_of::<libc::input_absinfo>()) as _,
+                                &mut info,
+                            )
+                        } == 0
+                        {
+                            dev.resync_abs(code, info.value);
+                        }
+                    }
+                }
+            }
+            if dev.info.has_fn_switch && bit(&ev_bits, EV_SW as usize) {
+                let mut sw_bits = [0u8; SW_CNT / 8];
+                if unsafe { libc::ioctl(fd, eviocg(0x20 + EV_SW as u64, sw_bits.len()) as _, sw_bits.as_mut_ptr()) } >= 0
+                    && bit(&sw_bits, SW_KEYPAD_SLIDE as usize)
+                {
+                    let mut sw_state = [0u8; SW_CNT / 8];
+                    if unsafe { libc::ioctl(fd, eviocg(0x1b, sw_state.len()) as _, sw_state.as_mut_ptr()) } >= 0 {
+                        dev.seed_fn_switch(bit(&sw_state, SW_KEYPAD_SLIDE as usize));
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_physical_readable(&mut self, path: &Path) {
-        let Some((fd, group_id)) = self
+        let Some((fd, group_id, mut dropping)) = self
             .nodes
             .get(path)
-            .map(|n| (n.file.as_raw_fd(), n.group_id.clone()))
+            .map(|n| (n.file.as_raw_fd(), n.group_id.clone(), n.dropping))
         else {
             return;
         };
@@ -717,11 +784,24 @@ impl Daemon {
             }
             let count = n as usize / std::mem::size_of::<libc::input_event>();
             for ev in &buf[..count] {
+                if ev.type_ == EV_SYN && ev.code == SYN_DROPPED {
+                    dropping = true;
+                    dirty = false;
+                    continue;
+                }
                 if ev.type_ == EV_SYN && ev.code == SYN_REPORT {
-                    if dirty {
+                    if dropping {
+                        dropping = false;
+                        self.resync_group_from_kernel(&group_id);
+                        self.reconcile_vpads();
+                        dirty = false;
+                    } else if dirty {
                         self.reconcile_vpads();
                         dirty = false;
                     }
+                    continue;
+                }
+                if dropping {
                     continue;
                 }
                 if let Some(dev) = self.router.device_mut(&group_id) {
@@ -747,8 +827,19 @@ impl Daemon {
             return;
         }
 
-        if dirty {
+        // If SYN_DROPPED arrived at the tail of a burst with no trailing SYN_REPORT,
+        // resynchronize immediately so a lost button release never stays stuck.
+        if dropping {
+            dropping = false;
+            self.resync_group_from_kernel(&group_id);
             self.reconcile_vpads();
+            dirty = false;
+        } else if dirty {
+            self.reconcile_vpads();
+        }
+
+        if let Some(node) = self.nodes.get_mut(path) {
+            node.dropping = dropping;
         }
 
         for (code, pressed) in raw_events {
