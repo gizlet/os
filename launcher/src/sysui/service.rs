@@ -2090,17 +2090,26 @@ impl Service {
             }
             Action::Brightness(level) => {
                 let clamped = level.min(100);
+                let prev = self.menu.as_ref().and_then(|open| open.ctx.brightness);
+                let direction = match prev {
+                    Some(p) if clamped > p => 1,
+                    Some(p) if clamped < p => -1,
+                    _ => 0,
+                };
+                let mut shown = clamped;
                 if let Some(backlight) = self.backlight.as_mut() {
-                    match backlight.set(f32::from(clamped) / 100.0) {
-                        Ok(()) => {
-                            self.persister.save_brightness_percent(clamped);
+                    match backlight.set_toward(f32::from(clamped) / 100.0, direction) {
+                        Ok(actual) => {
+                            let actual_pct = (actual * 100.0).round().clamp(0.0, 100.0) as u8;
+                            shown = actual_pct;
+                            self.persister.save_brightness_percent(actual_pct);
                             self.pending_boot_brightness = None;
                         }
                         Err(error) => eprintln!("system ui: {error}"),
                     }
                 }
                 if let Some(open) = self.menu.as_mut() {
-                    open.ctx.brightness = Some(clamped);
+                    open.ctx.brightness = Some(shown);
                 }
                 self.redraw_menu();
             }

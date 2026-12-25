@@ -2566,8 +2566,7 @@ impl App {
                 let d = if a == Action::Left { -1 } else { 1 };
                 match self.quick_focus_id() {
                     QUICK_BRIGHTNESS if row >= tile_rows => {
-                        let v = (self.system_brightness() + d as f32 * 0.1).clamp(0.1, 1.0);
-                        self.slide(&ItemId::Brightness, v);
+                        self.step_brightness(d as f32 * 0.1, 0.1);
                     }
                     QUICK_VOLUME if row >= tile_rows => {
                         let v = (self.system_volume() + d as f32 * 0.1).clamp(0.0, 1.0);

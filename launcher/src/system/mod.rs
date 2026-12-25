@@ -310,6 +310,7 @@ pub enum Request {
     BtDisconnect(String),
     BtForget(String),
     SetBrightness(f32),
+    StepBrightness { delta: f32, min: f32 },
     SetVolume(f32),
     SetAudioTuning(AudioTuning),
     SetAudioTuningAt { tuning: AudioTuning, volume: Option<f32> },
@@ -487,6 +488,20 @@ pub trait BatterySource: Send {
 pub trait Level: Send {
     fn get(&mut self) -> Option<f32>;
     fn set(&mut self, value: f32) -> Result<(), String>;
+    /// Adjusts the level relatively by `delta` (`±0.05` or `±0.10`) with floor `min`.
+    /// Coarse hardware controls override this so stepping moves by at least one hardware tick.
+    fn step(&mut self, delta: f32, min: f32) -> Result<(), String> {
+        if !delta.is_finite() || delta == 0.0 {
+            return Ok(());
+        }
+        let min = min.clamp(0.0, 1.0);
+        let current = self.get().unwrap_or(0.5);
+        if (delta < 0.0 && current <= min) || (delta > 0.0 && current >= 1.0) {
+            return Ok(());
+        }
+        let target = (((current + delta) * 20.0).round() / 20.0).clamp(min, 1.0);
+        self.set(target)
+    }
     fn apply_audio_tuning(
         &mut self,
         _tuning: AudioTuning,
@@ -626,6 +641,7 @@ impl Devices {
 
 enum FastCmd {
     SetBrightness(f32),
+    StepBrightness { delta: f32, min: f32 },
     SetVolume(f32),
     ApplyAudioTuning { tuning: AudioTuning, write_hardware: bool, logical_volume: Option<f32> },
     /// Records an out-of-process volume change (e.g. hardware volume keys) in
@@ -950,6 +966,10 @@ impl System {
                 Request::SetBrightness(v) => {
                     self.fast_dirty.store(true, Ordering::Release);
                     let _ = fast.send(FastCmd::SetBrightness(v));
+                }
+                Request::StepBrightness { delta, min } => {
+                    self.fast_dirty.store(true, Ordering::Release);
+                    let _ = fast.send(FastCmd::StepBrightness { delta, min });
                 }
                 Request::SetVolume(v) => {
                     self.fast_dirty.store(true, Ordering::Release);
@@ -1580,9 +1600,15 @@ fn fast_worker(
         let Ok(first) = rx.recv() else { return };
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
-        let last_brightness = batch.iter().rposition(|r| matches!(r, FastCmd::SetBrightness(_)));
+        let last_brightness = batch.iter().rposition(|r| {
+            matches!(r, FastCmd::SetBrightness(_) | FastCmd::StepBrightness { .. })
+        });
+        let last_abs_brightness = batch.iter().rposition(|r| matches!(r, FastCmd::SetBrightness(_)));
         let last_volume = batch.iter().rposition(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_)));
-        let b_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetBrightness(_))).count() as u64;
+        let b_inc = batch
+            .iter()
+            .filter(|r| matches!(r, FastCmd::SetBrightness(_) | FastCmd::StepBrightness { .. }))
+            .count() as u64;
         let v_inc = batch.iter().filter(|r| matches!(r, FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_))).count() as u64;
         let (b_sets, v_sets) = {
             let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
@@ -1590,33 +1616,94 @@ fn fast_worker(
             g.volume_sets += v_inc;
             (g.brightness_sets, g.volume_sets)
         };
+        let mut brightness_ok = false;
+        let mut brightness_err: Option<String> = None;
+        let mut brightness_fallback: Option<f32> = None;
         for (i, cmd) in batch.into_iter().enumerate() {
             match cmd {
-                FastCmd::SetBrightness(v) if Some(i) == last_brightness => {
+                FastCmd::SetBrightness(v) if Some(i) == last_abs_brightness => {
                     let v = v.clamp(0.0, 1.0);
                     let set_res = match dev.backlight.as_mut() {
                         Ok(l) => Some(l.set(v)),
                         Err(_) => None,
                     };
-                    if matches!(set_res, Some(Ok(()))) {
-                        if let Some(p) = &persister {
-                            p.save_brightness(v);
+                    match set_res {
+                        Some(Ok(())) => {
+                            brightness_ok = true;
+                            brightness_err = None;
+                            brightness_fallback = Some(v);
                         }
+                        Some(Err(msg)) => {
+                            brightness_ok = false;
+                            brightness_err = Some(msg);
+                            brightness_fallback = None;
+                        }
+                        None => {}
                     }
-                    let err = set_res.and_then(Result::err);
-                    let actual = level(&mut dev.backlight);
-                    let report = if err.is_none() { actual.clone().or(Ok(v)) } else { actual };
-                    {
-                        let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
-                        g.brightness = report.clone();
-                    }
-                    if let Some(msg) = err {
-                        if !send_plain(Event::Failed(msg)) {
+                    if Some(i) == last_brightness {
+                        let actual = level(&mut dev.backlight);
+                        let report = match (&brightness_err, brightness_fallback) {
+                            (None, Some(fb)) => actual.clone().or(Ok(fb)),
+                            _ => actual,
+                        };
+                        if brightness_ok {
+                            if let (Some(p), Ok(val)) = (&persister, &report) {
+                                p.save_brightness(*val);
+                            }
+                        }
+                        {
+                            let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                            g.brightness = report.clone();
+                        }
+                        if let Some(msg) = brightness_err.take() {
+                            if !send_plain(Event::Failed(msg)) {
+                                return;
+                            }
+                        }
+                        if !send_plain(Event::Brightness { value: report, sets: b_sets }) {
                             return;
                         }
                     }
-                    if !send_plain(Event::Brightness { value: report, sets: b_sets }) {
-                        return;
+                }
+                FastCmd::StepBrightness { delta, min }
+                    if last_abs_brightness.is_none_or(|abs_i| i > abs_i) =>
+                {
+                    let set_res = match dev.backlight.as_mut() {
+                        Ok(l) => Some(l.step(delta, min)),
+                        Err(_) => None,
+                    };
+                    match set_res {
+                        Some(Ok(())) => {
+                            brightness_ok = true;
+                            brightness_err = None;
+                            brightness_fallback = None;
+                        }
+                        Some(Err(msg)) => {
+                            brightness_ok = false;
+                            brightness_err = Some(msg);
+                            brightness_fallback = None;
+                        }
+                        None => {}
+                    }
+                    if Some(i) == last_brightness {
+                        let report = level(&mut dev.backlight);
+                        if brightness_ok {
+                            if let (Some(p), Ok(val)) = (&persister, &report) {
+                                p.save_brightness(*val);
+                            }
+                        }
+                        {
+                            let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
+                            g.brightness = report.clone();
+                        }
+                        if let Some(msg) = brightness_err.take() {
+                            if !send_plain(Event::Failed(msg)) {
+                                return;
+                            }
+                        }
+                        if !send_plain(Event::Brightness { value: report, sets: b_sets }) {
+                            return;
+                        }
                     }
                 }
                 FastCmd::SetVolume(v) if Some(i) == last_volume => {
@@ -1671,7 +1758,10 @@ fn fast_worker(
                         }
                     }
                 }
-                FastCmd::SetBrightness(_) | FastCmd::SetVolume(_) | FastCmd::ExternalVolume(_) => {}
+                FastCmd::SetBrightness(_)
+                | FastCmd::StepBrightness { .. }
+                | FastCmd::SetVolume(_)
+                | FastCmd::ExternalVolume(_) => {}
                 FastCmd::SyncVolume => {
                     let actual = level(&mut dev.volume);
                     let sets = {
@@ -1842,7 +1932,10 @@ fn slow_worker(
                     }
                     None
                 }
-                Request::SetBrightness(_) | Request::SetVolume(_) | Request::Power(_) => None,
+                Request::SetBrightness(_)
+                | Request::StepBrightness { .. }
+                | Request::SetVolume(_)
+                | Request::Power(_) => None,
                 Request::WifiPower(on) => {
                     refresh = true;
                     match &mut dev.wifi {
@@ -2227,6 +2320,101 @@ mod tests {
         drop(fast_tx);
         drop(slow_tx);
         sys_thread.join().unwrap();
+    }
+
+    #[test]
+    fn fast_worker_steps_coarse_12_level_backlight_without_deadlock_and_persists_actual() {
+        struct TestBacklight(gizlet_launcher::backlight::Backlight);
+        impl Level for TestBacklight {
+            fn get(&mut self) -> Option<f32> {
+                self.0.get()
+            }
+            fn set(&mut self, value: f32) -> Result<(), String> {
+                self.0.set(value)
+            }
+            fn step(&mut self, delta: f32, min: f32) -> Result<(), String> {
+                self.0.step(delta, min)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gizlet-coarse-bl-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bl_dir = dir.join("sys/backlight");
+        std::fs::create_dir_all(&bl_dir).unwrap();
+        std::fs::write(bl_dir.join("max_brightness"), "11\n").unwrap();
+        std::fs::write(bl_dir.join("brightness"), "8\n").unwrap(); // 73% (old A133 Brick Pro default)
+
+        let bl = gizlet_launcher::backlight::Backlight::detect_in(&dir.join("sys")).unwrap();
+        let mut dev = fake::devices();
+        dev.backlight = Ok(Box::new(TestBacklight(bl)));
+        let writer = Arc::new(BgWriter::start());
+        let persister = LevelPersister::with_stamps(
+            dir.clone(),
+            Arc::clone(&writer),
+            dir.join("b.restored"),
+            dir.join("v.restored"),
+        );
+        let sys = System::start_with_devices_and_persister(
+            dev,
+            dir.clone(),
+            Arc::clone(&writer),
+            persister,
+        );
+
+        // Wait for initial snapshot at 8/11 (~73%).
+        let mut initial = None;
+        for _ in 0..500 {
+            for ev in sys.poll() {
+                if let Event::Snapshot(s) = ev {
+                    initial = s.brightness.ok();
+                }
+            }
+            if initial.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!((initial.unwrap() - 8.0 / 11.0).abs() < 1e-4);
+
+        let wait_brightness = |sys: &System, want_sets: u64| -> f32 {
+            for _ in 0..500 {
+                for ev in sys.poll() {
+                    if let Event::Brightness { value: Ok(v), sets } = ev {
+                        if sets >= want_sets {
+                            return v;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for brightness sets={want_sets}");
+        };
+
+        // Step down from 8/11 -> must reach 7/11 (not deadlock at 8/11).
+        sys.send(Request::StepBrightness { delta: -0.05, min: 0.05 });
+        let down = wait_brightness(&sys, 1);
+        assert!((down - 7.0 / 11.0).abs() < 1e-4, "expected 7/11, got {down}");
+
+        // Step up 4 times from 7/11 -> 8, 9, 10, 11 (100%), never stalling at 9/11 (82%).
+        for (i, expected) in [(2, 8.0 / 11.0), (3, 9.0 / 11.0), (4, 10.0 / 11.0), (5, 1.0)] {
+            sys.send(Request::StepBrightness { delta: 0.05, min: 0.05 });
+            let v = wait_brightness(&sys, i);
+            assert!((v - expected).abs() < 1e-4, "step {i}: expected {expected}, got {v}");
+        }
+
+        // Verify persisted brightness reflects actual hardware level (100%), not raw snapped target.
+        writer.flush();
+        assert_eq!(gizlet_launcher::device_levels::load_brightness(&dir), Some(100));
+
+        // Step down to 10/11 (91%) and verify persisted value is 91 (not 95).
+        sys.send(Request::StepBrightness { delta: -0.05, min: 0.05 });
+        let v = wait_brightness(&sys, 6);
+        assert!((v - 10.0 / 11.0).abs() < 1e-4);
+        writer.flush();
+        assert_eq!(gizlet_launcher::device_levels::load_brightness(&dir), Some(91));
+
+        drop(sys);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

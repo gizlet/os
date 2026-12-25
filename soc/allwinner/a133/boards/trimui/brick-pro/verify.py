@@ -86,6 +86,9 @@ def check(dtb, fdt, check_device_tree):
     pwms = fdt(dtb, "/backlight", "pwms", "u").split()
     assert pwms[0] == fdt(dtb, "/soc/pwm@300a000", "phandle", "u"), pwms
     assert pwms[1:] == ["0", "20000", "0"], pwms
+    levels = [int(v) for v in fdt(dtb, "/backlight", "brightness-levels", "u").split()]
+    assert levels == list(range(256)), f"unexpected backlight levels count={len(levels)}"
+    assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "160"
 
     # Built-in gamepad and volume controls (TG4040 s_key_io pinout).
     expected_gamepad_codes = {
