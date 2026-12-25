@@ -469,14 +469,52 @@ done
         assert st["ports"][0]["quiesce_wifi"] is True
         assert st["ports"][0]["internal_role"] == "wifi"
 
-        # Wi-Fi-less board sharing r36s-v30.dtb (onboard_device=none) hides shared-Wi-Fi UI hints.
+        # Wi-Fi-less board sharing r36s-v30.dtb (onboard_device=none) hides shared-Wi-Fi UI hints
+        # and persists .onboard-absent so cable-attached reboots can restore saved Device mode.
+        v30_persisted_absent = v30_mode.parent / "persisted_absent"
+        v30_persisted_absent.write_text("0\n")
         v30_onboard.write_text("none\n")
         st = json.loads(run_script("status").stdout)
         assert st["ports"][0]["onboard_device"] == "none"
         assert st["ports"][0]["internal_role"] is None
         assert st["ports"][0]["quiesce_wifi"] is False
+        absent_persist = root / "data/device/settings/usb-modes/port-otg.onboard-absent"
+        assert absent_persist.exists(), "status/sync must persist verified onboard-absent marker"
+        assert v30_persisted_absent.read_text().strip() == "1"
+
+        # Cold boot with persisted device mode and kernel onboard_device=unknown (e.g. PC cable
+        # attached at boot) primes persisted_absent=1 before calling set_v30_mode device.
+        v30_fail_flag.unlink()
+        res = run_script("set", "port-otg", "device")
+        assert res.returncode == 0, res.stderr
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        v30_mode.write_text("disabled\n")
+        v30_onboard.write_text("unknown\n")
+        v30_persisted_absent.write_text("0\n")
+        assert run_script("boot").returncode == 0
+        assert v30_persisted_absent.read_text().strip() == "1"
+        assert v30_mode.read_text().strip() == "device"
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "device"
+        assert st["ports"][0]["internal_role"] is None
+        assert st["ports"][0]["quiesce_wifi"] is False
+
+        # If the card is later moved to a board with real onboard Wi-Fi, observing rtl8xxxu clears
+        # the stale persisted .onboard-absent marker and resets persisted_absent to 0.
+        v30_onboard.write_text("rtl8xxxu 0bda:0179\n")
+        st = json.loads(run_script("status").stdout)
+        assert not absent_persist.exists(), "real onboard device must clear stale onboard-absent marker"
+        assert v30_persisted_absent.read_text().strip() == "0"
+        assert st["ports"][0]["internal_role"] == "wifi"
+        assert st["ports"][0]["quiesce_wifi"] is True
+
         v30_onboard.unlink()
         v30_last_error.unlink()
+        v30_persisted_absent.unlink()
+        v30_mode.write_text("disabled\n")
+        persist_file.unlink()
+        shutil.rmtree(root / "run/gizlet/usb-modes")
+        v30_fail_flag.write_text("")
 
         # Retry with bus idle succeeds, waits for root hub, binds gadget, and persists device mode.
         v30_fail_flag.unlink()

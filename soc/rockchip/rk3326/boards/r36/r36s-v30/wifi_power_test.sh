@@ -129,21 +129,29 @@ int main(void)
 
 	/* No-child Device-mode decision truth table */
 	expect_err("no-wifi-v12-idle-vbus0-allowed",
-		   r36_no_child_decision(0, 1, false, false), R36_ERR_NONE);
-	expect_err("pc-cable-vbus1-blocked",
-		   r36_no_child_decision(1, 1, false, false), R36_ERR_CABLE_ATTACHED);
+		   r36_no_child_decision(0, 1, false, false, false), R36_ERR_NONE);
+	expect_err("pc-cable-vbus1-unvalidated-blocked",
+		   r36_no_child_decision(1, 1, false, false, false), R36_ERR_CABLE_ATTACHED);
+	expect_err("pc-cable-vbus1-persisted-absent-idle-allowed",
+		   r36_no_child_decision(1, 1, false, false, true), R36_ERR_NONE);
+	expect_err("pc-cable-vbus1-persisted-absent-collision-blocked",
+		   r36_no_child_decision(1, 0, false, false, true), R36_ERR_CABLE_ATTACHED);
+	expect_err("pc-cable-vbus1-persisted-absent-seen-onboard-blocked",
+		   r36_no_child_decision(1, 1, false, true, true), R36_ERR_CABLE_ATTACHED);
 	expect_err("port1-busy-collision-blocked",
-		   r36_no_child_decision(0, 0, false, false), R36_ERR_CABLE_ATTACHED);
+		   r36_no_child_decision(0, 0, false, false, false), R36_ERR_CABLE_ATTACHED);
 	expect_err("seen-onboard-passive-clamp-blocked",
-		   r36_no_child_decision(0, 1, false, true), R36_ERR_QUIESCE_FAILED);
+		   r36_no_child_decision(0, 1, false, true, false), R36_ERR_QUIESCE_FAILED);
 	expect_err("unconfigured-child-blocked",
-		   r36_no_child_decision(0, 1, true, false), R36_ERR_QUIESCE_FAILED);
+		   r36_no_child_decision(0, 1, true, false, false), R36_ERR_QUIESCE_FAILED);
 	expect_err("extcon-unavailable-conservative",
-		   r36_no_child_decision(-19, 1, false, false), R36_ERR_QUIESCE_FAILED);
+		   r36_no_child_decision(-19, 1, false, false, false), R36_ERR_QUIESCE_FAILED);
+	expect_err("extcon-unavailable-even-persisted-absent-conservative",
+		   r36_no_child_decision(-19, 1, false, false, true), R36_ERR_QUIESCE_FAILED);
 	expect_err("root-hub-status-error-conservative",
-		   r36_no_child_decision(0, -113, false, false), R36_ERR_QUIESCE_FAILED);
+		   r36_no_child_decision(0, -113, false, false, false), R36_ERR_QUIESCE_FAILED);
 
-	/* Non-Realtek direct OTG child decision truth table */
+	/* Non-Realtek direct OTG child decision & onboard latching truth table */
 	expect_err("onboard-hub-vbus0",
 		   r36_non_rtl_child_decision(R36_ONBOARD_HUB, 0), R36_ERR_USB_HUB);
 	expect_err("external-powered-hub-vbus1",
@@ -154,6 +162,32 @@ int main(void)
 	expect_err("external-powered-other-vbus1",
 		   r36_non_rtl_child_decision(R36_ONBOARD_UNSUPPORTED, 1),
 		   R36_ERR_CABLE_ATTACHED);
+
+	/* Attach external powered hub (VBUS=1) -> unplug (VBUS=0) -> Device mode recovery */
+	expect_bool("latch-external-powered-hub-false",
+		    r36_should_latch_onboard(R36_ONBOARD_HUB, 1), false);
+	expect_bool("latch-external-powered-other-false",
+		    r36_should_latch_onboard(R36_ONBOARD_UNSUPPORTED, 1), false);
+	expect_bool("latch-onboard-hub-vbus0-true",
+		    r36_should_latch_onboard(R36_ONBOARD_HUB, 0), true);
+	expect_bool("latch-onboard-rtl-true",
+		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 0), true);
+	expect_bool("latch-onboard-rtl-even-vbus1-true",
+		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 1), true);
+	{
+		bool seen_onboard = false;
+		/* 1. External powered hub attached while VBUS=1: does not latch seen_onboard. */
+		if (r36_should_latch_onboard(R36_ONBOARD_HUB, 1))
+			seen_onboard = true;
+		expect_bool("ext-hub-does-not-latch", seen_onboard, false);
+		expect_err("ext-hub-attached-returns-cable",
+			   r36_non_rtl_child_decision(R36_ONBOARD_HUB, 1),
+			   R36_ERR_CABLE_ATTACHED);
+		/* 2. External powered hub unplugged (VBUS=0, port1 idle): Device mode succeeds. */
+		expect_err("ext-hub-unplugged-device-succeeds",
+			   r36_no_child_decision(0, 1, false, seen_onboard, false),
+			   R36_ERR_NONE);
+	}
 
 	printf("wifi_power_test: all cases passed\n");
 	return 0;
