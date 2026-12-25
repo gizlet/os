@@ -788,6 +788,8 @@ impl App {
             if !self.roms.loaded {
                 self.reload_roms_from_disk();
             }
+            // Zero-icon dense search list needs no cover downloads.
+            self.store.want_external_art(Vec::new());
             let cur_id = self.roms.focused_game().map(|g| g.id.clone());
             self.redesign.search.roms_platform = None;
             self.redesign.search.roms_az_sort = false;
@@ -1952,6 +1954,8 @@ impl App {
         }
         if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
             self.store.leave();
+        } else if self.pages.contains(&Page::Roms) && target != NavModule::Store {
+            self.store.want_shown();
         }
         self.pages.truncate(1);
         match target {
@@ -2308,6 +2312,8 @@ impl App {
         if self.page() != Page::Settings {
             if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
                 self.store.leave();
+            } else if self.pages.contains(&Page::Roms) {
+                self.store.want_shown();
             }
             self.pages.truncate(1);
             self.push(Page::Settings);
@@ -3059,6 +3065,7 @@ impl App {
                     self.roms.cols_pref = cols;
                     self.roms.grid_cols.set(cols);
                     self.roms.revision = self.roms.revision.wrapping_add(1);
+                    self.want_visible_rom_icons();
                     Sfx::Confirm
                 } else {
                     self.roms.filter_tags = 0;

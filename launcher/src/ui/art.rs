@@ -395,6 +395,27 @@ impl DecodePool {
         let mut state = lock.lock().unwrap();
         state.low.drain(..).collect()
     }
+
+    fn clear_remote(&self, pending: &HashMap<ArtKey, Pending>) -> Vec<ArtKey> {
+        let (lock, _) = &*self.queue;
+        let mut state = lock.lock().unwrap();
+        let mut removed = Vec::new();
+        state.high.retain(|key| {
+            let keep = pending.get(key).is_some_and(|p| p.local);
+            if !keep {
+                removed.push(key.clone());
+            }
+            keep
+        });
+        state.low.retain(|key| {
+            let keep = pending.get(key).is_some_and(|p| p.local);
+            if !keep {
+                removed.push(key.clone());
+            }
+            keep
+        });
+        removed
+    }
 }
 
 impl Drop for DecodePool {
@@ -748,12 +769,10 @@ impl ArtCache {
             }
             let decoded = if let Some(item) = self.ready_high.pop_front() {
                 item
+            } else if defer_low_frames {
+                break;
             } else {
                 let Some(item) = self.ready_low.pop_front() else { break };
-                if defer_low_frames && item.key.shape == Shape::Frame {
-                    deferred_low.push_back(item);
-                    continue;
-                }
                 item
             };
             if decoded.key.shape == Shape::Frame && uploaded_frames >= MAX_FRAME_UPLOADS_PER_FRAME {
@@ -838,6 +857,21 @@ impl ArtCache {
                 self.pending.remove(&decoded.key);
             }
         }
+    }
+
+    /// Drops queued and ready remote artwork decodes (both low-priority prefetches and
+    /// stale off-screen visible requests) when switching pages, cards, or platform tabs,
+    /// while preserving local app icons. Any remote icon still visible on the next frame
+    /// is immediately re-enqueued cleanly during `draw()`.
+    pub fn clear_pending_remote(&mut self) {
+        if let Some(pool) = &self.pool {
+            let _ = pool.clear_remote(&self.pending);
+        }
+        self.ready_high
+            .retain(|d| self.pending.get(&d.key).is_some_and(|p| p.local));
+        self.ready_low
+            .retain(|d| self.pending.get(&d.key).is_some_and(|p| p.local));
+        self.pending.retain(|_, p| p.local);
     }
 
     fn evict_lru(&mut self, now: f64) {
@@ -1383,5 +1417,33 @@ mod tests {
         assert_eq!(old_path, cache_file_path(dir, &old));
         assert_ne!(old_path, cache_file_path(dir, &new));
         assert_eq!(icon, cache.remote_key(path, Shape::Icon));
+    }
+
+    #[test]
+    fn clear_pending_remote_drops_remote_high_and_low_but_preserves_local_icons() {
+        let mut cache = ArtCache::with_cache_dir(None);
+        let remote_hi = cache.remote_key(Path::new("/remote-hi.png"), Shape::Icon);
+        let remote_lo = cache.remote_key(Path::new("/remote-lo.png"), Shape::Icon);
+        let local_hi = ArtKey {
+            path: PathBuf::from("/local-icon.png"),
+            stamp: None,
+            shape: Shape::Icon,
+            max_dim: 256,
+        };
+        cache.pending.insert(remote_hi.clone(), Pending { visible: true, local: false });
+        cache.pending.insert(remote_lo.clone(), Pending { visible: false, local: false });
+        cache.pending.insert(local_hi.clone(), Pending { visible: true, local: true });
+        cache.ready_high.push_back(Decoded { key: remote_hi.clone(), result: DecodeResult::Invalid });
+        cache.ready_high.push_back(Decoded { key: local_hi.clone(), result: DecodeResult::Invalid });
+        cache.ready_low.push_back(Decoded { key: remote_lo.clone(), result: DecodeResult::Invalid });
+
+        cache.clear_pending_remote();
+
+        assert!(!cache.pending.contains_key(&remote_hi));
+        assert!(!cache.pending.contains_key(&remote_lo));
+        assert!(cache.pending.contains_key(&local_hi));
+        assert!(cache.ready_low.is_empty());
+        assert_eq!(cache.ready_high.len(), 1);
+        assert_eq!(cache.ready_high[0].key, local_hi);
     }
 }

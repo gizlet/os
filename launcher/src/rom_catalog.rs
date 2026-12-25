@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ROM_RULES_SCHEMA: u32 = 1;
@@ -1024,7 +1025,9 @@ pub struct RomGameRow {
     pub args: Vec<String>,
     pub entry: Option<String>,
     pub can_direct_launch: bool,
-    pub slots: Vec<RomRuleEntry>,
+    /// Shared across `all_playable_games` / `scope_games` / `games` clones so filtering
+    /// or switching platforms never deep-clones every `DetectRule` vector.
+    pub slots: Arc<[RomRuleEntry]>,
     pub state: RomGameState,
     pub installed: bool,
     pub runtime_installed: bool,
@@ -1113,6 +1116,12 @@ pub fn build_rom_games(
     )
 }
 
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 /// Pure in-memory variant of [`build_rom_games`] that avoids scanning `packages/runtimes`
 /// or `origins.json` on disk (used by the UI thread with pre-cached `App.runtimes` and
 /// `App.store.origins`).
@@ -1136,11 +1145,12 @@ pub fn build_rom_games_with_runtimes(
         .collect();
     let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
 
-    // Build `(repo_lower, id, asset) -> Vec<(&RomCard, &StatelessMatch)>` across ALL cards so
-    // required assets (e.g. BIOS on TF1 + ROM on TF2) resolve even when viewing a single card,
-    // while keeping repositories strictly separate when multiple repos share an app ID.
-    let mut hits_by_slot: HashMap<(String, &str, &str), Vec<(&RomCard, &StatelessMatch)>> =
+    // Build `(id, asset) -> Vec<(repo, &RomCard, &StatelessMatch)>` across ALL cards with
+    // zero per-entry String allocations so required assets (e.g. BIOS on TF1 + ROM on TF2)
+    // resolve even when viewing a single card, while keeping repositories strictly separate.
+    let mut hits_by_slot: HashMap<(&str, &str), Vec<(&str, &RomCard, &StatelessMatch)>> =
         HashMap::new();
+    let mut matched_ids: HashSet<&str> = HashSet::new();
     for card in cards {
         let Some(mc) = match_caches.get(&card.volume_key) else {
             continue;
@@ -1149,15 +1159,12 @@ pub fn build_rom_games_with_runtimes(
             if res.matches.is_empty() {
                 continue;
             }
+            matched_ids.insert(res.id.as_str());
             let list = hits_by_slot
-                .entry((
-                    res.repo.to_ascii_lowercase(),
-                    res.id.as_str(),
-                    res.asset.as_str(),
-                ))
+                .entry((res.id.as_str(), res.asset.as_str()))
                 .or_default();
             for m in &res.matches {
-                list.push((card, m));
+                list.push((res.repo.as_str(), card, m));
             }
         }
     }
@@ -1165,22 +1172,29 @@ pub fn build_rom_games_with_runtimes(
         return Vec::new();
     }
 
-    // Group rules by `(app_id -> repo_lower -> complete slot list)` so two repositories
-    // publishing the same app ID are evaluated separately and never merge asset slots.
-    let mut grouped: BTreeMap<&str, BTreeMap<String, Vec<&RomRuleEntry>>> = BTreeMap::new();
+    // Group ONLY rules whose app ID has at least one hit, skipping unmatched catalog rules
+    // with zero allocations while keeping repositories strictly separate per app ID.
+    let mut grouped: HashMap<&str, Vec<(&str, Vec<&RomRuleEntry>)>> =
+        HashMap::with_capacity(matched_ids.len());
     for entry in &rules.entries {
-        grouped
-            .entry(entry.id.as_str())
-            .or_default()
-            .entry(entry.repo.to_ascii_lowercase())
-            .or_default()
-            .push(entry);
+        if !matched_ids.contains(entry.id.as_str()) {
+            continue;
+        }
+        let repos = grouped.entry(entry.id.as_str()).or_default();
+        if let Some((_, list)) = repos
+            .iter_mut()
+            .find(|(repo, _)| repo.eq_ignore_ascii_case(&entry.repo))
+        {
+            list.push(entry);
+        } else {
+            repos.push((entry.repo.as_str(), vec![entry]));
+        }
     }
 
-    let mut rows: Vec<RomGameRow> = Vec::new();
+    let mut rows: Vec<RomGameRow> = Vec::with_capacity(grouped.len());
     for (id, repos) in grouped {
         let mut best_row: Option<RomGameRow> = None;
-        for (repo_lower, slots) in repos {
+        for (repo, slots) in repos {
             let Some(first) = slots.first().copied() else {
                 continue;
             };
@@ -1190,9 +1204,9 @@ pub fn build_rom_games_with_runtimes(
             let mut matched_required_online = 0usize;
             let mut matched_required_any = 0usize;
             let mut missing_slot_names = Vec::new();
-            let mut matched_volumes: BTreeSet<String> = BTreeSet::new();
-            let mut primary_card_name = String::new();
-            let mut primary_path = String::new();
+            let mut matched_volumes: BTreeSet<&str> = BTreeSet::new();
+            let mut primary_card_name = "";
+            let mut primary_path = "";
             let mut primary_is_online = false;
             let mut primary_is_selected = false;
 
@@ -1200,11 +1214,41 @@ pub fn build_rom_games_with_runtimes(
                 if slot.required {
                     required_slots += 1;
                 }
-                let slot_hits = hits_by_slot
-                    .get(&(repo_lower.clone(), id, slot.asset.as_str()))
-                    .or_else(|| hits_by_slot.get(&(String::new(), id, slot.asset.as_str())));
-                let has_any = slot_hits.is_some_and(|h| !h.is_empty());
-                let has_online = slot_hits.is_some_and(|h| h.iter().any(|(c, _)| c.online));
+                let all_hits = hits_by_slot.get(&(id, slot.asset.as_str()));
+                let use_exact = all_hits.is_some_and(|h| {
+                    h.iter().any(|(r, _, _)| r.eq_ignore_ascii_case(repo))
+                });
+                let mut has_any = false;
+                let mut has_online = false;
+                if let Some(hits) = all_hits {
+                    for &(hit_repo, card, m) in hits {
+                        let matched_repo = if use_exact {
+                            hit_repo.eq_ignore_ascii_case(repo)
+                        } else {
+                            hit_repo.is_empty()
+                        };
+                        if !matched_repo {
+                            continue;
+                        }
+                        has_any = true;
+                        if card.online {
+                            has_online = true;
+                        }
+                        matched_volumes.insert(card.volume_key.as_str());
+                        let is_sel = selected_volume_key == Some(card.volume_key.as_str());
+                        let take = primary_path.is_empty()
+                            || (is_sel && !primary_is_selected)
+                            || (is_sel == primary_is_selected
+                                && card.online
+                                && !primary_is_online);
+                        if take {
+                            primary_card_name = card.display_name.as_str();
+                            primary_path = m.display_path.as_str();
+                            primary_is_online = card.online;
+                            primary_is_selected = is_sel;
+                        }
+                    }
+                }
                 if has_any {
                     any_match = true;
                 }
@@ -1219,23 +1263,6 @@ pub fn build_rom_games_with_runtimes(
                     }
                     if has_online {
                         matched_required_online += 1;
-                    }
-                }
-                if let Some(h) = slot_hits {
-                    for &(card, m) in h {
-                        matched_volumes.insert(card.volume_key.clone());
-                        let is_sel = selected_volume_key == Some(card.volume_key.as_str());
-                        let take = primary_path.is_empty()
-                            || (is_sel && !primary_is_selected)
-                            || (is_sel == primary_is_selected
-                                && card.online
-                                && !primary_is_online);
-                        if take {
-                            primary_card_name = card.display_name.clone();
-                            primary_path = m.display_path.clone();
-                            primary_is_online = card.online;
-                            primary_is_selected = is_sel;
-                        }
                     }
                 }
             }
@@ -1287,9 +1314,9 @@ pub fn build_rom_games_with_runtimes(
 
             // Ensure card name reflects latest card label if primary_card_name somehow empty.
             if primary_card_name.is_empty() {
-                if let Some(vk) = matched_volumes.iter().next() {
-                    if let Some(card) = card_map.get(vk.as_str()) {
-                        primary_card_name = card.display_name.clone();
+                if let Some(&vk) = matched_volumes.iter().next() {
+                    if let Some(card) = card_map.get(vk) {
+                        primary_card_name = card.display_name.as_str();
                     }
                 }
             }
@@ -1307,16 +1334,16 @@ pub fn build_rom_games_with_runtimes(
                 args: first.args.clone(),
                 entry: first.entry.clone(),
                 can_direct_launch,
-                slots: slots.into_iter().cloned().collect(),
+                slots: Arc::from(slots.into_iter().cloned().collect::<Vec<_>>()),
                 state,
                 installed,
                 runtime_installed,
                 matched_slots: matched_required_any,
                 required_slots,
                 missing_slot_names,
-                volume_keys: matched_volumes.into_iter().collect(),
-                primary_card_name,
-                primary_path,
+                volume_keys: matched_volumes.into_iter().map(ToOwned::to_owned).collect(),
+                primary_card_name: primary_card_name.to_owned(),
+                primary_path: primary_path.to_owned(),
                 online: all_required_online && any_online_match,
             };
 
@@ -1325,7 +1352,7 @@ pub fn build_rom_games_with_runtimes(
                 Some(best) => {
                     cand.state < best.state
                         || (cand.state == best.state
-                            && cand.repo.to_ascii_lowercase() < best.repo.to_ascii_lowercase())
+                            && cmp_ignore_ascii_case(&cand.repo, &best.repo).is_lt())
                 }
             };
             if replace {
@@ -1340,11 +1367,7 @@ pub fn build_rom_games_with_runtimes(
     rows.sort_by(|a, b| {
         a.state
             .cmp(&b.state)
-            .then_with(|| {
-                a.name_for(lang)
-                    .to_ascii_lowercase()
-                    .cmp(&b.name_for(lang).to_ascii_lowercase())
-            })
+            .then_with(|| cmp_ignore_ascii_case(a.name_for(lang), b.name_for(lang)))
             .then_with(|| a.id.cmp(&b.id))
     });
     rows
@@ -1823,7 +1846,7 @@ mod tests {
             args: Vec::new(),
             entry: None,
             can_direct_launch: false,
-            slots: Vec::new(),
+            slots: Arc::from([]),
             state: RomGameState::NeedPrepare,
             installed: false,
             runtime_installed: false,
@@ -2008,7 +2031,7 @@ mod tests {
             args: Vec::new(),
             entry: Some("bin/run".into()),
             can_direct_launch: true,
-            slots: vec![sample_nes_rule()],
+            slots: Arc::from([sample_nes_rule()]),
             state: RomGameState::ReadyDirectLaunch,
             installed: false,
             runtime_installed: true,
@@ -2310,5 +2333,67 @@ mod tests {
         assert!(!platform_folder_plausible(Some("MegaDrive"), "roms/snes/cmd.zip"));
         assert!(platform_folder_plausible(None, "roms/anything/game.zip"));
         assert!(platform_folder_plausible(Some("future_console"), "roms/anything/game.zip"));
+    }
+
+    #[test]
+    fn build_rom_games_skips_unmatched_rules_and_matches_case_insensitively() {
+        let mut rules = RomRulesCache::default();
+        let mut matched = sample_nes_rule();
+        matched.repo = "GitHub.com/Gizlet/Contra".into();
+        rules.entries.push(matched);
+        // Add 200 unmatched catalog rules to verify unmatched entries are skipped cleanly.
+        for i in 0..200 {
+            let mut r = sample_nes_rule();
+            r.id = format!("io.gizlet.unmatched.{i}");
+            r.repo = format!("github.com/gizlet/unmatched-{i}");
+            rules.entries.push(r);
+        }
+        let card = RomCard {
+            volume_key: "tf2".into(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 1,
+            zips_count: 0,
+            mount_root: None,
+            matched_games: 1,
+        };
+        let mut caches = HashMap::new();
+        caches.insert(
+            "tf2".into(),
+            VolumeMatchCache {
+                volume_key: "tf2".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.contra".into(),
+                    asset: "rom".into(),
+                    repo: "github.com/gizlet/contra".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "tf2".into(),
+                        label: "TF2".into(),
+                        display_path: "roms/nes/contra.nes".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        let rows = build_rom_games_with_runtimes(
+            &rules,
+            &[card],
+            &caches,
+            None,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            "zh-CN",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "io.gizlet.contra");
+        assert_eq!(rows[0].slots.len(), 1);
+        let cloned = rows[0].clone();
+        assert!(Arc::ptr_eq(&rows[0].slots, &cloned.slots), "cloning RomGameRow must share slots via Arc");
     }
 }

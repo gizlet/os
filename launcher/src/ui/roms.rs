@@ -59,6 +59,10 @@ pub struct RomsUi {
 }
 
 impl RomsUi {
+    pub fn scrolling(&self) -> bool {
+        (self.list_scroll - self.list_target).abs() > 2.0
+    }
+
     pub fn moving(&self, now: f64, app: &App) -> bool {
         if app.in_roms_list() {
             (self.dense_list_y - self.dense_list_target).abs() > 0.25
@@ -72,6 +76,16 @@ impl RomsUi {
                 || app.roms_welcome_animating()
         }
     }
+}
+
+fn grid_tile_size(p_w: f32, cols: usize) -> f32 {
+    let pane_w = (p_w - (LEFT_W + 1.0)).max(160.0);
+    let avail_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
+    let cols = cols.clamp(3, 5);
+    ((avail_w - (cols - 1) as f32 * GRID_GAP) / cols as f32)
+        .floor()
+        .min(148.0)
+        .max(64.0)
 }
 
 pub fn prewarm(p: &mut Painter, app: &App) {
@@ -139,21 +153,27 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             p.prewarm_text(tok.get(l), SMALL, Weight::Regular);
         }
     } else if !app.roms.games.is_empty() {
-        let sel = app.roms.game_sel.min(app.roms.games.len().saturating_sub(1));
-        if let Some(g) = app.roms.games.get(sel) {
-            p.prewarm_text(g.name_for(lc), super::glyphs::TITLE, Weight::Bold);
-            p.prewarm_text(&g.primary_card_name, CAPTION, Weight::Regular);
-        }
-        // Prewarm visible placeholder initials so fast scrolling never hits a cold glyph rebuild.
-        let cols = app.roms.grid_cols.get().max(1);
-        let tile = (((p.w - LEFT_W - LIST_PAD_X * 2.0) - GRID_GAP * (cols.saturating_sub(1) as f32))
-            / cols as f32)
-            .max(56.0);
+        // Prewarm visible placeholder initials at the exact tile font bucket so scrolling
+        // while covers download never triggers cold glyph rebuilds (caption HEADLINE/LABEL
+        // text is already prewarmed by `prewarm_visible_text`).
+        let cols = app.roms.cols_pref.clamp(3, 5);
+        let tile = grid_tile_size(p.w, cols);
         let init_sz = initial_font_size(tile);
-        let start = sel.saturating_sub(cols);
-        let end = (sel + cols * 2).min(app.roms.games.len());
+        let len = app.roms.games.len();
+        let sel = app.roms.game_sel.min(len - 1);
+        let focus_row = sel / cols;
+        let start = focus_row.saturating_sub(1) * cols;
+        let end = ((focus_row + 4) * cols).min(len);
         for g in &app.roms.games[start..end] {
-            if g.device_icon_url.is_none() || app.store.art_path(g.device_icon_url.as_deref()).is_none() {
+            let has_local_icon = g.installed
+                && app
+                    .apps
+                    .iter()
+                    .any(|pkg| pkg.id() == g.id && pkg.icon_ref().is_some());
+            if !has_local_icon
+                && (g.device_icon_url.is_none()
+                    || app.store.art_path(g.device_icon_url.as_deref()).is_none())
+            {
                 p.prewarm_text(&initial_char(g.name_for(lc)), init_sz, Weight::Bold);
             }
         }
@@ -239,6 +259,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         ui.roms_ui.last_showing_tools = showing_tools;
         ui.roms_ui.list_scroll = 0.0;
         ui.roms_ui.list_target = 0.0;
+        ui.art.clear_pending_remote();
     }
     ui.roms_ui.last_moved = app.roms.moved;
 
@@ -565,13 +586,10 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         draw_empty_hero(p, app, pane_x, pane_w, list_top, list_h, panel_none, in_pane, pop);
     } else {
         let count = app.roms.games.len();
-        let avail_w = (pane_w - LIST_PAD_X * 2.0).max(120.0);
         let cols = app.roms.cols_pref.clamp(3, 5);
         app.roms.grid_cols.set(cols);
-        let tile = ((avail_w - (cols - 1) as f32 * GRID_GAP) / cols as f32)
-            .floor()
-            .min(148.0)
-            .max(64.0);
+        let tile = grid_tile_size(w, cols);
+        let init_sz = initial_font_size(tile);
         let stride = tile + GRID_GAP;
         let grid_w = cols as f32 * tile + (cols - 1) as f32 * GRID_GAP;
         let x0 = (pane_x + (pane_w - grid_w) * 0.5).round();
@@ -602,12 +620,17 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         );
         let scroll = ui.roms_ui.list_scroll;
 
-        let apps_by_id: std::collections::HashMap<&str, &crate::apps::App> =
-            app.apps.iter().map(|a| (a.id(), a)).collect();
+        let local_icon_ref = |game: &RomGameRow| {
+            game.installed.then(|| {
+                app.apps
+                    .iter()
+                    .find(|pkg| pkg.id() == game.id)
+                    .and_then(|pkg| pkg.icon_ref())
+            })
+            .flatten()
+        };
         let tile_tex = |ui: &mut Ui, game: &RomGameRow| -> Option<Texture2D> {
-            apps_by_id
-                .get(game.id.as_str())
-                .and_then(|pkg| pkg.icon_ref())
+            local_icon_ref(game)
                 .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time))
                 .or_else(|| {
                     app.store
@@ -622,7 +645,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             let bot_c = mix(base, BLACK, 0.22);
             rounded_gradient(p, x, y, s, s, TILE_R, top_c, bot_c);
             let init = initial_char(game.name_for(lc));
-            p.text_center(&init, x + s * 0.5, y + s * 0.5, initial_font_size(s), Weight::Bold, WHITE);
+            p.text_center(&init, x + s * 0.5, y + s * 0.5, init_sz, Weight::Bold, WHITE);
         };
 
         let draw_overlays = |p: &mut Painter, game: &RomGameRow, x: f32, y: f32, s: f32| {
@@ -666,13 +689,29 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
 
         p.push_clip(Rect::new(pane_x, list_top, pane_w, (h - list_top).max(1.0)));
 
-        for (i, game) in app.roms.games.iter().enumerate() {
-            if show_ring && i == sel {
-                continue;
-            }
+        // Visit only visible rows plus a 1-above / 2-below prefetch band instead of
+        // scanning the entire library every frame.
+        let vis_first_row = (((list_top + scroll - grid_top - tile) / stride).floor().max(0.0) as usize)
+            .min(total_rows);
+        let vis_last_row = (((h + scroll - grid_top) / stride).ceil().max(0.0) as usize).min(total_rows);
+        let pref_first_row = vis_first_row.saturating_sub(1);
+        let pref_last_row = (vis_last_row + 2).min(total_rows);
+        let range_start = (pref_first_row * cols).min(count);
+        let range_end = (pref_last_row * cols).min(count);
+
+        for i in range_start..range_end {
+            let game = &app.roms.games[i];
             let x = x0 + (i % cols) as f32 * stride;
             let y = grid_top + (i / cols) as f32 * stride - scroll;
             if y >= h || y + tile <= list_top {
+                if let Some((path, stamp)) = local_icon_ref(game) {
+                    let _ = ui.art.request_icon(path, stamp, false, app.time);
+                } else if let Some(path) = app.store.art_path(game.device_icon_url.as_deref()) {
+                    ui.art.prefetch(path, Shape::Icon, app.time);
+                }
+                continue;
+            }
+            if show_ring && i == sel {
                 continue;
             }
             let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
