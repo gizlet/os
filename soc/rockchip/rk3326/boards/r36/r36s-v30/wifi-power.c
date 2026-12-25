@@ -139,10 +139,10 @@ static enum r36_wifi_error r36_no_child_decision(int vbus_state, int port_idle,
 
 static bool r36_should_latch_onboard(enum r36_onboard_kind kind, int vbus_state)
 {
-	if (kind == R36_ONBOARD_RTL_SOFTDISCON)
-		return true;
-	if (kind == R36_ONBOARD_HUB || kind == R36_ONBOARD_UNSUPPORTED)
-		return vbus_state <= 0;
+	if (kind == R36_ONBOARD_RTL_SOFTDISCON ||
+	    kind == R36_ONBOARD_HUB ||
+	    kind == R36_ONBOARD_UNSUPPORTED)
+		return vbus_state == 0;
 	return false;
 }
 
@@ -1168,37 +1168,44 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 		goto err_restore;
 	}
 
-	if (kind != R36_ONBOARD_RTL_SOFTDISCON) {
+	{
 		int vbus_state = r36_extcon_vbus_state(pwr);
-		enum r36_wifi_error err = r36_non_rtl_child_decision(kind, vbus_state);
 
-		usb_put_dev(udev);
-		if (err == R36_ERR_CABLE_ATTACHED) {
-			dev_warn(pwr->dev,
-				 "refusing USB device mode: external powered USB device %04x:%04x attached (VBUS=1); unplug OTG cable and retry\n",
-				 vid, pid);
-			r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
-			ret = -EBUSY;
+		if (kind != R36_ONBOARD_RTL_SOFTDISCON) {
+			enum r36_wifi_error err = r36_non_rtl_child_decision(kind, vbus_state);
+
+			usb_put_dev(udev);
+			if (err == R36_ERR_CABLE_ATTACHED) {
+				dev_warn(pwr->dev,
+					 "refusing USB device mode: external powered USB device %04x:%04x attached (VBUS=1); unplug OTG cable and retry\n",
+					 vid, pid);
+				r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
+				ret = -EBUSY;
+				goto err_restore;
+			}
+			if (r36_should_latch_onboard(kind, vbus_state)) {
+				WRITE_ONCE(pwr->seen_onboard, true);
+				r36_record_onboard(pwr, kind, vid, pid);
+			}
+			if (err == R36_ERR_USB_HUB) {
+				dev_warn(pwr->dev,
+					 "refusing USB device mode: onboard USB hub %04x:%04x occupies OTG bus\n",
+					 vid, pid);
+			} else {
+				dev_warn(pwr->dev,
+					 "refusing USB device mode: onboard USB device %04x:%04x on OTG bus does not support soft-disconnect\n",
+					 vid, pid);
+			}
+			r36_set_error(pwr, err);
+			ret = -EOPNOTSUPP;
 			goto err_restore;
 		}
-		WRITE_ONCE(pwr->seen_onboard, true);
-		r36_record_onboard(pwr, kind, vid, pid);
-		if (err == R36_ERR_USB_HUB) {
-			dev_warn(pwr->dev,
-				 "refusing USB device mode: onboard USB hub %04x:%04x occupies OTG bus\n",
-				 vid, pid);
-		} else {
-			dev_warn(pwr->dev,
-				 "refusing USB device mode: onboard USB device %04x:%04x on OTG bus does not support soft-disconnect\n",
-				 vid, pid);
-		}
-		r36_set_error(pwr, err);
-		ret = -EOPNOTSUPP;
-		goto err_restore;
-	}
 
-	WRITE_ONCE(pwr->seen_onboard, true);
-	r36_record_onboard(pwr, kind, vid, pid);
+		if (r36_should_latch_onboard(kind, vbus_state)) {
+			WRITE_ONCE(pwr->seen_onboard, true);
+			r36_record_onboard(pwr, kind, vid, pid);
+		}
+	}
 
 	for (attempt = 0; attempt < 2; attempt++) {
 		ktime_t disc_deadline;
@@ -1219,7 +1226,9 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 		usb_put_dev(udev);
 		udev = NULL;
 		if (ret == -EOPNOTSUPP) {
-			r36_record_onboard(pwr, R36_ONBOARD_UNSUPPORTED, vid, pid);
+			if (r36_should_latch_onboard(R36_ONBOARD_UNSUPPORTED,
+						     r36_extcon_vbus_state(pwr)))
+				r36_record_onboard(pwr, R36_ONBOARD_UNSUPPORTED, vid, pid);
 			r36_set_error(pwr, R36_ERR_UNSUPPORTED_DEVICE);
 			goto err_restore;
 		}

@@ -163,17 +163,19 @@ int main(void)
 		   r36_non_rtl_child_decision(R36_ONBOARD_UNSUPPORTED, 1),
 		   R36_ERR_CABLE_ATTACHED);
 
-	/* Attach external powered hub (VBUS=1) -> unplug (VBUS=0) -> Device mode recovery */
+	/* Attach external powered hub/Realtek (VBUS=1) -> unplug (VBUS=0) -> Device mode recovery */
 	expect_bool("latch-external-powered-hub-false",
 		    r36_should_latch_onboard(R36_ONBOARD_HUB, 1), false);
 	expect_bool("latch-external-powered-other-false",
 		    r36_should_latch_onboard(R36_ONBOARD_UNSUPPORTED, 1), false);
+	expect_bool("latch-external-powered-rtl-false",
+		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 1), false);
+	expect_bool("latch-extcon-unavail-false",
+		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, -19), false);
 	expect_bool("latch-onboard-hub-vbus0-true",
 		    r36_should_latch_onboard(R36_ONBOARD_HUB, 0), true);
-	expect_bool("latch-onboard-rtl-true",
+	expect_bool("latch-onboard-rtl-vbus0-true",
 		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 0), true);
-	expect_bool("latch-onboard-rtl-even-vbus1-true",
-		    r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 1), true);
 	{
 		bool seen_onboard = false;
 		/* 1. External powered hub attached while VBUS=1: does not latch seen_onboard. */
@@ -183,8 +185,12 @@ int main(void)
 		expect_err("ext-hub-attached-returns-cable",
 			   r36_non_rtl_child_decision(R36_ONBOARD_HUB, 1),
 			   R36_ERR_CABLE_ATTACHED);
-		/* 2. External powered hub unplugged (VBUS=0, port1 idle): Device mode succeeds. */
-		expect_err("ext-hub-unplugged-device-succeeds",
+		/* 2. External powered Realtek adapter attached while VBUS=1: also does not latch. */
+		if (r36_should_latch_onboard(R36_ONBOARD_RTL_SOFTDISCON, 1))
+			seen_onboard = true;
+		expect_bool("ext-rtl-does-not-latch", seen_onboard, false);
+		/* 3. Unplugged (VBUS=0, port1 idle): Device mode succeeds cleanly. */
+		expect_err("ext-devices-unplugged-device-succeeds",
 			   r36_no_child_decision(0, 1, false, seen_onboard, false),
 			   R36_ERR_NONE);
 	}
