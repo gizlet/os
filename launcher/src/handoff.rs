@@ -639,22 +639,220 @@ impl System {
     fn running_runtime(runner: &Path) -> PathBuf {
         runner.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default()
     }
+
+    fn build_builtin_command(&self, runner: &Path, args: &[String], force_mesa: bool) -> std::process::Command {
+        let mut cmd = if fs::symlink_metadata("/run/gizlet-ota-trial").is_ok_and(|m| m.file_type().is_symlink()) {
+            let mut cmd = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
+            cmd.arg("supervise").arg(runner).arg(&self.launcher);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(runner);
+            cmd.arg(&self.launcher);
+            cmd
+        };
+        cmd.args(args).env("GIZLET_RUNNING_RUNTIME", Self::running_runtime(runner));
+        if force_mesa {
+            cmd.env_remove("GIZLET_GPU_DRIVER");
+        }
+        cmd
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum G31LaunchOutcome {
+    /// G31 confirmed a visible, fault-free frame and later exited with `code`.
+    Healthy(i32),
+    /// Launcher cleanly handed off to a profile launcher or app before display init.
+    CleanHandoff(i32),
+    /// Launcher crashed, exited non-zero, or hung before confirming its first frame.
+    Failed(String),
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn controlling_tty_fd() -> Option<libc::c_int> {
+    [0, 1, 2].into_iter().find(|&fd| unsafe { libc::isatty(fd) == 1 })
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn set_terminal_pgrp(tty_fd: libc::c_int, pgrp: libc::pid_t) {
+    unsafe {
+        let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::tcsetpgrp(tty_fd, pgrp);
+        libc::signal(libc::SIGTTOU, old);
+    }
+}
+
+/// Restores this process's group as the controlling terminal's foreground group
+/// on every return path (healthy exit, handoff, failure, timeout, or spawn error).
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+struct TerminalGuard {
+    tty_fd: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+impl TerminalGuard {
+    fn capture() -> Self {
+        Self { tty_fd: controlling_tty_fd() }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.tty_fd {
+            set_terminal_pgrp(fd, unsafe { libc::getpgrp() });
+        }
+    }
+}
+
+/// Runs `cmd` in its own foreground process group (transferring terminal
+/// ownership before exec and restoring it on exit) and waits for `healthy_path`
+/// to appear within `timeout`. If `cmd` crashes or hangs before confirming
+/// health (and did not request a clean handoff), returns `G31LaunchOutcome::Failed`.
+#[cfg(unix)]
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn supervise_g31_command(
+    cmd: &mut std::process::Command,
+    healthy_path: &Path,
+    paths: &Paths,
+    timeout: Duration,
+) -> G31LaunchOutcome {
+    use std::os::unix::process::CommandExt;
+
+    let terminal = TerminalGuard::capture();
+    let tty_fd = terminal.tty_fd;
+    // Match `supervise::spawn`: put the child in its own process group and make
+    // it the terminal's foreground group before exec so raylib's DRM terminal
+    // setup (tcsetattr) never stops Launcher with SIGTTOU under boot-session's PTY.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if let Some(fd) = tty_fd {
+                let old = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                libc::tcsetpgrp(fd, libc::getpid());
+                libc::signal(libc::SIGTTOU, old);
+            }
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            eprintln!("gizlet session: failed to spawn G31 launcher: {err}");
+            return G31LaunchOutcome::Failed("spawn_error".into());
+        }
+    };
+    let pgid = child.id() as libc::pid_t;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if crate::gpu_driver::is_regular_file(healthy_path) {
+            return G31LaunchOutcome::Healthy(status_of(child.wait()));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let code = status_of(Ok(status));
+                if crate::gpu_driver::is_regular_file(healthy_path) {
+                    return G31LaunchOutcome::Healthy(code);
+                }
+                if code == 0 && (paths.read_state().next.is_some() || paths.request.is_file()) {
+                    return G31LaunchOutcome::CleanHandoff(0);
+                }
+                return G31LaunchOutcome::Failed(format!("exit_{code}"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("gizlet session: failed waiting on G31 launcher: {err}");
+                return G31LaunchOutcome::Failed("wait_error".into());
+            }
+        }
+        if Instant::now() >= deadline {
+            if pgid > 0 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+            }
+            let grace = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < grace {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return G31LaunchOutcome::Failed("startup_timeout".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if pgid > 0 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.wait();
+            return G31LaunchOutcome::Failed("startup_timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+fn restart_system_ui_for_mesa() {
+    let active = std::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", "gizlet-system-ui.service"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if active {
+        let _ = std::process::Command::new("systemctl")
+            .args(["restart", "--no-block", "gizlet-system-ui.service"])
+            .status();
+    }
 }
 
 impl Runner for System {
     fn builtin(&mut self, args: &[String]) -> i32 {
         let runner = Self::runtime_runner();
-        let mut cmd = if fs::symlink_metadata("/run/gizlet-ota-trial").is_ok_and(|m| m.file_type().is_symlink()) {
-            let mut cmd = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
-            cmd.arg("supervise").arg(&runner).arg(&self.launcher);
-            cmd
-        } else {
-            let mut cmd = std::process::Command::new(&runner);
-            cmd.arg(&self.launcher);
-            cmd
-        };
-        cmd.args(args).env("GIZLET_RUNNING_RUNTIME", Self::running_runtime(&runner));
-        status_of(cmd.status())
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        {
+            let runtime_root = Self::running_runtime(&runner);
+            let healthy_path = Path::new(crate::gpu_driver::GPU_DRIVER_HEALTHY_PATH);
+            let latch_path = Path::new(crate::gpu_driver::GPU_DRIVER_LATCH_PATH);
+            let fallback_path = Path::new(crate::gpu_driver::GPU_DRIVER_FALLBACK_PATH);
+            if !crate::gpu_driver::is_regular_file(healthy_path)
+                && crate::gpu_driver::g31_will_be_active(&self.prefix, &runtime_root, latch_path)
+            {
+                if crate::hold_select::held() {
+                    println!("Gizlet session: SELECT held at boot; reverting graphics driver from G31 to Mesa");
+                    crate::gpu_driver::fallback_to_mesa(&self.prefix, latch_path, fallback_path, "select_held");
+                    crate::gpu_driver::sync_legacy_config_to_mesa();
+                    restart_system_ui_for_mesa();
+                    return status_of(self.build_builtin_command(&runner, args, true).status());
+                }
+                let mut cmd = self.build_builtin_command(&runner, args, false);
+                match supervise_g31_command(
+                    &mut cmd,
+                    healthy_path,
+                    &Paths::system(),
+                    crate::gpu_driver::G31_STARTUP_TIMEOUT,
+                ) {
+                    G31LaunchOutcome::Healthy(code) | G31LaunchOutcome::CleanHandoff(code) => {
+                        return code;
+                    }
+                    G31LaunchOutcome::Failed(reason) => {
+                        eprintln!(
+                            "Gizlet session: G31 failed initial display check ({reason}); reverting to Mesa and retrying Launcher"
+                        );
+                        crate::gpu_driver::fallback_to_mesa(&self.prefix, latch_path, fallback_path, &reason);
+                        crate::gpu_driver::sync_legacy_config_to_mesa();
+                        restart_system_ui_for_mesa();
+                        return status_of(self.build_builtin_command(&runner, args, true).status());
+                    }
+                }
+            }
+        }
+        status_of(self.build_builtin_command(&runner, args, false).status())
     }
 
     fn cli(&mut self, args: &[String]) -> i32 {
@@ -1170,5 +1368,160 @@ mod tests {
         parental.save(&crate::parental::Parental::path_in(&root)).unwrap();
         assert_eq!(auto_launcher(&root, &p, false, false).as_deref(), Some(HALL));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g31_supervision_distinguishes_healthy_handoff_crash_and_hang() {
+        let p = paths("g31-supervise");
+        let root = p.state.parent().unwrap().to_path_buf();
+        let healthy = root.join("gpu-driver-healthy");
+
+        // 1. Non-zero exit without healthy marker triggers fallback.
+        let mut crash = std::process::Command::new("/bin/sh");
+        crash.args(["-c", "exit 1"]);
+        assert_eq!(
+            supervise_g31_command(&mut crash, &healthy, &p, Duration::from_secs(2)),
+            G31LaunchOutcome::Failed("exit_1".into())
+        );
+
+        // 2. Startup hang past timeout kills the child group and triggers fallback.
+        let mut hang = std::process::Command::new("/bin/sh");
+        hang.args(["-c", "sleep 30"]);
+        assert_eq!(
+            supervise_g31_command(&mut hang, &healthy, &p, Duration::from_millis(250)),
+            G31LaunchOutcome::Failed("startup_timeout".into())
+        );
+
+        // 3. Clean exit with a handoff target does NOT falsely fall back.
+        p.write_state(&State {
+            next: Some(Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher }),
+            ..State::default()
+        })
+        .unwrap();
+        let mut handoff = std::process::Command::new("/bin/sh");
+        handoff.args(["-c", "exit 0"]);
+        assert_eq!(
+            supervise_g31_command(&mut handoff, &healthy, &p, Duration::from_secs(2)),
+            G31LaunchOutcome::CleanHandoff(0)
+        );
+        let _ = remove(&p.state);
+
+        // 4. Creating the healthy marker marks the session healthy.
+        let mut ok = std::process::Command::new("/bin/sh");
+        ok.args(["-c", &format!("touch '{}' && exit 0", healthy.display())]);
+        assert_eq!(
+            supervise_g31_command(&mut ok, &healthy, &p, Duration::from_secs(2)),
+            G31LaunchOutcome::Healthy(0)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn g31_supervision_transfers_and_restores_pty_ownership() {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        if std::env::var_os("GIZLET_PTY_SUPERVISE_INNER").is_some() {
+            assert_eq!(unsafe { libc::isatty(0) }, 1, "inner test must run on a controlling PTY");
+            let self_pgrp = unsafe { libc::getpgrp() };
+            assert_eq!(unsafe { libc::tcgetpgrp(0) }, self_pgrp);
+
+            let p = paths("g31-pty-inner");
+            let root = p.state.parent().unwrap().to_path_buf();
+            let healthy = root.join("gpu-driver-healthy");
+
+            // Modifying terminal attributes (stty -echo, analogous to raylib's
+            // DRM tcsetattr) stops a background process group with SIGTTOU if
+            // foreground terminal ownership was not transferred.
+            let mut ok = std::process::Command::new("/bin/sh");
+            ok.args([
+                "-c",
+                &format!("stty -echo && stty echo && touch '{}' && exit 0", healthy.display()),
+            ]);
+            assert_eq!(
+                supervise_g31_command(&mut ok, &healthy, &p, Duration::from_secs(3)),
+                G31LaunchOutcome::Healthy(0)
+            );
+            assert_eq!(
+                unsafe { libc::tcgetpgrp(0) },
+                self_pgrp,
+                "terminal ownership must be restored after healthy exit"
+            );
+
+            // A hung child that also took the PTY must be terminated on timeout
+            // and terminal ownership restored to the session group.
+            let _ = fs::remove_file(&healthy);
+            let mut hang = std::process::Command::new("/bin/sh");
+            hang.args(["-c", "stty -echo && sleep 30"]);
+            assert_eq!(
+                supervise_g31_command(&mut hang, &healthy, &p, Duration::from_millis(300)),
+                G31LaunchOutcome::Failed("startup_timeout".into())
+            );
+            assert_eq!(
+                unsafe { libc::tcgetpgrp(0) },
+                self_pgrp,
+                "terminal ownership must be restored after startup timeout"
+            );
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master_fd >= 0, "posix_openpt failed");
+        assert_eq!(unsafe { libc::grantpt(master_fd) }, 0, "grantpt failed");
+        assert_eq!(unsafe { libc::unlockpt(master_fd) }, 0, "unlockpt failed");
+        let slave_name = unsafe {
+            let ptr = libc::ptsname(master_fd);
+            assert!(!ptr.is_null(), "ptsname failed");
+            CStr::from_ptr(ptr).to_owned()
+        };
+        let slave_fd = unsafe { libc::open(slave_name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(slave_fd >= 0, "opening PTY slave failed");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child_cmd = std::process::Command::new(exe);
+        child_cmd
+            .args([
+                "--exact",
+                "handoff::tests::g31_supervision_transfers_and_restores_pty_ownership",
+                "--nocapture",
+            ])
+            .env("GIZLET_PTY_SUPERVISE_INNER", "1");
+        unsafe {
+            child_cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for target in [0, 1, 2] {
+                    if libc::dup2(slave_fd, target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if slave_fd > 2 {
+                    libc::close(slave_fd);
+                }
+                libc::close(master_fd);
+                Ok(())
+            });
+        }
+        let mut child = child_cmd.spawn().expect("spawn PTY test helper");
+        unsafe {
+            libc::close(slave_fd);
+        }
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut master, &mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let status = child.wait().expect("wait PTY test helper");
+        let output = reader.join().unwrap_or_default();
+        assert!(status.success(), "PTY supervision test failed ({status}):\n{output}");
     }
 }
