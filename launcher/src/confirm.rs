@@ -1360,7 +1360,10 @@ pub(crate) fn pad_of(pressed: &[bool; KEYS.len()]) -> gizlet_device_input::Pad {
     pad
 }
 
-/// `ABS_HAT0X` and `ABS_HAT0Y`: a D-pad reported as an axis, as Xbox and many other gamepads do.
+/// `ABS_X`/`ABS_Y` (left stick, including stickless D-Pad-as-Left-Stick emulation)
+/// and `ABS_HAT0X`/`ABS_HAT0Y` (a D-pad reported as a hat axis).
+pub(crate) const ABS_X: u16 = 0x00;
+pub(crate) const ABS_Y: u16 = 0x01;
 pub(crate) const ABS_HAT0X: u16 = 0x10;
 pub(crate) const ABS_HAT0Y: u16 = 0x11;
 
@@ -1376,12 +1379,38 @@ pub(crate) fn hat_keys(code: u16, value: i32) -> Option<[(usize, bool); 2]> {
     Some([(low, value < 0), (high, value > 0)])
 }
 
+/// The D-pad positions of [`KEYS`] a left-stick axis `code` at `value` within `[min, max]` holds
+/// down past 50% deflection (so `gizlet-inputd`'s D-Pad-as-Left-Stick emulation works in install
+/// confirmations). None for any other axis or degenerate range.
+pub(crate) fn stick_keys(code: u16, value: i32, min: i32, max: i32) -> Option<[(usize, bool); 2]> {
+    let index = |name: &str| KEYS.iter().position(|(_, n)| *n == name);
+    let (low, high) = match code {
+        ABS_X => (index("dpad_left")?, index("dpad_right")?),
+        ABS_Y => (index("dpad_up")?, index("dpad_down")?),
+        _ => return None,
+    };
+    let span = (max as i64) - (min as i64);
+    if span <= 0 {
+        return None;
+    }
+    let mid = (min as f64) + (span as f64) * 0.5;
+    let threshold = (span as f64) * 0.25; // 50% of half-span
+    let delta = (value as f64) - mid;
+    Some([(low, delta <= -threshold), (high, delta >= threshold)])
+}
+
 /// Which of [`KEYS`] a controller holds, and which may count as a press: one seen up since the bar
 /// showed, so a button held when it appeared, or still held from an earlier press, answers nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Presses {
     /// Down at the last look at the controller's state.
     down: [bool; KEYS.len()],
+    /// Per-source held bits so analog stick centering never cancels a held physical D-pad button/hat.
+    key_down: [bool; KEYS.len()],
+    hat_down: [bool; KEYS.len()],
+    stick_down: [bool; KEYS.len()],
+    /// Left-stick `[ABS_X, ABS_Y]` `(min, max)` bounds used by [`stick_keys`].
+    stick_bounds: [Option<(i32, i32)>; 2],
     /// Seen up since the bar showed.
     armed: [bool; KEYS.len()],
     /// Held by an event already counted: a hat axis repeats its value, and a key its press.
@@ -1395,17 +1424,64 @@ const EV_ABS: u16 = 0x03;
 impl Presses {
     /// As the bar shows, with `down` held now: nothing held counts until it is let go.
     fn arm(down: [bool; KEYS.len()]) -> Presses {
-        Presses { down, armed: down.map(|d| !d), held: down }
+        Self::arm_with_sticks(down, [Some((-32768, 32767)), Some((-32768, 32767))])
+    }
+
+    fn arm_with_sticks(down: [bool; KEYS.len()], stick_bounds: [Option<(i32, i32)>; 2]) -> Presses {
+        Presses {
+            down,
+            key_down: down,
+            hat_down: [false; KEYS.len()],
+            stick_down: [false; KEYS.len()],
+            stick_bounds,
+            armed: down.map(|d| !d),
+            held: down,
+        }
     }
 
     /// One evdev event; adds what it presses, by index in [`KEYS`], to `pressed`.
     fn event(&mut self, kind: u16, code: u16, value: i32, pressed: &mut Vec<usize>) {
-        let changes: Vec<(usize, bool)> = match kind {
-            EV_KEY if value != 2 => KEYS.iter().position(|(c, _)| *c == code).map(|i| (i, value == 1)).into_iter().collect(),
-            EV_ABS => hat_keys(code, value).map(Vec::from).unwrap_or_default(),
+        let touched: Vec<usize> = match kind {
+            EV_KEY if value != 2 => {
+                if let Some(i) = KEYS.iter().position(|(c, _)| *c == code) {
+                    self.key_down[i] = value == 1;
+                    vec![i]
+                } else {
+                    Vec::new()
+                }
+            }
+            EV_ABS => {
+                if let Some(pairs) = hat_keys(code, value) {
+                    let mut out = Vec::with_capacity(2);
+                    for (i, d) in pairs {
+                        self.hat_down[i] = d;
+                        out.push(i);
+                    }
+                    out
+                } else if matches!(code, ABS_X | ABS_Y) {
+                    let slot = usize::from(code == ABS_Y);
+                    if let Some((min, max)) = self.stick_bounds[slot] {
+                        if let Some(pairs) = stick_keys(code, value, min, max) {
+                            let mut out = Vec::with_capacity(2);
+                            for (i, d) in pairs {
+                                self.stick_down[i] = d;
+                                out.push(i);
+                            }
+                            out
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
             _ => Vec::new(),
         };
-        for (i, down) in changes {
+        for i in touched {
+            let down = self.key_down[i] || self.hat_down[i] || self.stick_down[i];
             if down && self.armed[i] && !self.held[i] {
                 pressed.push(i);
                 self.held[i] = true;
@@ -1423,6 +1499,9 @@ impl Presses {
         self.down = now;
         for i in 0..KEYS.len() {
             if !now[i] {
+                self.key_down[i] = false;
+                self.hat_down[i] = false;
+                self.stick_down[i] = false;
                 self.armed[i] = true;
                 self.held[i] = false;
             } else if !before[i] && self.armed[i] && !self.held[i] {
@@ -1658,13 +1737,33 @@ mod overlay {
                     }
                     let mut axes = [0u8; 8];
                     let has_axes = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_ABS as _, axes.as_mut_ptr()) } >= 0;
+                    let mut stick_bounds = [None, None];
+                    if has_axes {
+                        for (slot, axis) in [(0, ABS_X), (1, ABS_Y)] {
+                            if bit(&axes, axis) {
+                                let mut info = [0i32; 6];
+                                if unsafe { libc::ioctl(file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0
+                                    && info[2] > info[1]
+                                {
+                                    stick_bounds[slot] = Some((info[1], info[2]));
+                                }
+                            }
+                        }
+                    }
                     let directions = DPAD.iter().any(|&code| bit(&caps, code))
-                        || (has_axes && [ABS_HAT0X, ABS_HAT0Y].iter().any(|&axis| bit(&axes, axis)));
+                        || (has_axes && [ABS_HAT0X, ABS_HAT0Y].iter().any(|&axis| bit(&axes, axis)))
+                        || (stick_bounds[0].is_some() && stick_bounds[1].is_some());
                     let grabbed = unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } == 0;
-                    let mut device = Device { path, file, grabbed, directions, presses: Presses::arm([false; N]) };
+                    let mut device = Device {
+                        path,
+                        file,
+                        grabbed,
+                        directions,
+                        presses: Presses::arm_with_sticks([false; N], stick_bounds),
+                    };
                     device.drain();
                     let Some(down) = device.look() else { continue };
-                    device.presses = Presses::arm(down);
+                    device.presses = Presses::arm_with_sticks(down, stick_bounds);
                     self.devices.push(device);
                 }
             }
@@ -1674,7 +1773,7 @@ mod overlay {
                 for device in &mut self.devices {
                     device.drain();
                     if let Some(down) = device.look() {
-                        device.presses = Presses::arm(down);
+                        device.presses = Presses::arm_with_sticks(down, device.presses.stick_bounds);
                     }
                 }
             }
@@ -1722,6 +1821,17 @@ mod overlay {
                     let mut info = [0i32; 6];
                     if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
                         for (i, held) in hat_keys(axis, info[0]).into_iter().flatten() {
+                            down[i] |= held;
+                        }
+                    }
+                }
+                for (slot, axis) in [(0, ABS_X), (1, ABS_Y)] {
+                    if self.presses.stick_bounds[slot].is_none() {
+                        continue;
+                    }
+                    let mut info = [0i32; 6];
+                    if unsafe { libc::ioctl(self.file.as_raw_fd(), eviocgabs(axis) as _, info.as_mut_ptr()) } >= 0 {
+                        for (i, held) in stick_keys(axis, info[0], info[1], info[2]).into_iter().flatten() {
                             down[i] |= held;
                         }
                     }
@@ -2238,6 +2348,35 @@ mod tests {
         assert_eq!(size_text(1536), "1.5 KB");
         assert_eq!(size_text(52 << 20), "52.0 MB");
         assert_eq!(size_text(300 << 20), "300 MB");
+    }
+
+    #[test]
+    fn left_stick_emulated_dpad_completes_install_sequence_and_ignores_jitter() {
+        let cfg = gizlet_device_input::InputConfig::default();
+        let mut presses = Presses::arm([false; KEYS.len()]);
+        let mut seq = Sequence::of([Direction::Up, Direction::Right, Direction::Down]);
+        let mut out = Vec::new();
+
+        // Small jitter around center does not register as a press.
+        presses.event(EV_ABS, ABS_X, 4000, &mut out);
+        presses.event(EV_ABS, ABS_Y, -4000, &mut out);
+        assert!(out.is_empty());
+
+        // Full left-stick deflections (matching gizlet-inputd dpad_as_left_stick output) + BTN_EAST (A).
+        for &(kind, code, val) in &[
+            (EV_ABS, ABS_Y, -32767),
+            (EV_ABS, ABS_Y, 0),
+            (EV_ABS, ABS_X, 32767),
+            (EV_ABS, ABS_X, 0),
+            (EV_ABS, ABS_Y, 32767),
+            (EV_ABS, ABS_Y, 0),
+            (EV_KEY, 0x131, 1), // BTN_EAST = default Gizlet A
+            (EV_KEY, 0x131, 0),
+        ] {
+            presses.event(kind, code, val, &mut out);
+        }
+        let steps: Vec<Step> = out.into_iter().map(|i| step_for(&mut seq, key_of(&cfg, i), true)).collect();
+        assert_eq!(steps, [Step::Next, Step::Next, Step::Next, Step::Accepted]);
     }
 
     /// With the Runtime's fonts (`GIZLET_FONT_DIR`), real text fits as the stand-in does; with

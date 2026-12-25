@@ -10,11 +10,12 @@
 
 use super::config::{ExtAction, InputdConfig};
 use super::normalize::{
-    classify_physical_group, AbsAxis, ExtEvent, PhysicalDeviceInfo, PhysicalDeviceState,
-    RawPhysicalEvent, SlotRouter, ABS_BRAKE, ABS_GAS, ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY,
-    ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP,
-    BTN_SOUTH, BTN_THUMBR, BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY,
-    EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
+    classify_physical_group, detect_right_stick_layout, AbsAxis, ExtEvent, PhysicalDeviceInfo,
+    PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter, ABS_BRAKE, ABS_GAS,
+    ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_DOWN,
+    BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2,
+    BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE,
+    SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
 use super::{InputdCommand, InputdEvent, InputdSnapshot, RUNTIME_UDEV_RULE_PATH, SOCKET_PATH};
@@ -436,8 +437,9 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
     };
 
     let has_sticks = abs.contains_key(&ABS_X) && abs.contains_key(&ABS_Y);
+    let has_digital_triggers = bit(&key_bits, BTN_TL2 as usize) || bit(&key_bits, BTN_TR2 as usize);
     let has_right_stick = (abs.contains_key(&ABS_RX) && abs.contains_key(&ABS_RY))
-        || (abs.contains_key(&ABS_Z) && abs.contains_key(&ABS_RZ) && abs.contains_key(&ABS_BRAKE));
+        || detect_right_stick_layout(&abs, has_digital_triggers) != RightStickLayout::Standard;
     let has_dpad = (BTN_DPAD_UP..=BTN_DPAD_RIGHT).any(|b| bit(&key_bits, b as usize))
         || (abs.contains_key(&ABS_HAT0X) && abs.contains_key(&ABS_HAT0Y));
 
@@ -597,6 +599,7 @@ impl Daemon {
                     for (code, ax) in probed.abs {
                         dev.abs.entry(code).or_insert(ax);
                     }
+                    dev.refresh_layout();
                     dev.seed_keys(&probed.initial_keys);
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);

@@ -1066,8 +1066,9 @@ def main():
     ):
         assert setting in bt_main_conf, f"/etc/bluetooth/main.conf lacks {setting}"
     bt_input_conf = (root / "etc/bluetooth/input.conf").read_text()
-    for setting in ("UserspaceHID = true", "ClassicBondedOnly = false", "IdleTimeout = 0"):
+    for setting in ("UserspaceHID = true", "ClassicBondedOnly = true", "IdleTimeout = 0"):
         assert setting in bt_input_conf, f"/etc/bluetooth/input.conf lacks {setting}"
+    assert "ClassicBondedOnly = false" not in bt_input_conf, "ClassicBondedOnly must stay true (CVE-2023-45866)"
     bt_remote_unit = (units / "gizlet-bt-remote.service").read_text()
     assert "ExecStart=/usr/bin/gizlet bt-remote serve" in bt_remote_unit, bt_remote_unit
     assert (systemd / "multi-user.target.wants/gizlet-inputd.service").is_symlink(), "gizlet-inputd.service is enabled"

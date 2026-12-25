@@ -206,6 +206,51 @@ impl AbsAxis {
         let norm = ((self.value - self.min) as f32 / span).clamp(0.0, 1.0);
         (norm * 255.0).round() as u8
     }
+
+    /// Whether the axis currently rests near the midpoint of `[min, max]`
+    /// (characteristic of unsigned centered sticks such as `0..255` at `127/128`,
+    /// unlike 0-resting analog triggers).
+    pub fn looks_centered(self) -> bool {
+        let half = (self.max - self.min) as f32 / 2.0;
+        if half <= 0.0 {
+            return false;
+        }
+        let mid = self.min as f32 + half;
+        (self.value as f32 - mid).abs() <= (half * 0.25).max(self.flat as f32)
+    }
+}
+
+/// How a physical controller maps its right stick and analog triggers across `EV_ABS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightStickLayout {
+    /// Standard Linux gamepad (`ABS_RX`/`ABS_RY` right stick, `ABS_Z`/`ABS_RZ` analog triggers).
+    Standard,
+    /// Xbox One/Series BLE HID (`ABS_Z`/`ABS_RZ` right stick, `ABS_BRAKE`/`ABS_GAS` analog triggers).
+    BrakeGas,
+    /// DirectInput / Logitech Dual Action (`ABS_Z`/`ABS_RZ` right stick, digital `BTN_TL2`/`BTN_TR2` triggers only).
+    ZrzNoAnalogTriggers,
+}
+
+pub fn detect_right_stick_layout(
+    abs: &BTreeMap<u16, AbsAxis>,
+    has_digital_or_declared_right_stick: bool,
+) -> RightStickLayout {
+    if abs.contains_key(&ABS_RX) || abs.contains_key(&ABS_RY) {
+        return RightStickLayout::Standard;
+    }
+    if abs.contains_key(&ABS_BRAKE) && abs.contains_key(&ABS_GAS) {
+        return RightStickLayout::BrakeGas;
+    }
+    if let (Some(z), Some(rz)) = (abs.get(&ABS_Z), abs.get(&ABS_RZ)) {
+        if has_digital_or_declared_right_stick
+            || z.min < 0
+            || rz.min < 0
+            || (z.looks_centered() && rz.looks_centered())
+        {
+            return RightStickLayout::ZrzNoAnalogTriggers;
+        }
+    }
+    RightStickLayout::Standard
 }
 
 fn apply_radial_deadzone(x: f32, y: f32, deadzone: f32) -> (i16, i16) {
@@ -286,7 +331,7 @@ pub fn has_xpad_xy_quirk(bustype: u16, vendor: u16, name: &str) -> bool {
 pub struct PhysicalDeviceState {
     pub info: PhysicalDeviceInfo,
     pub xpad_xy_quirk: bool,
-    pub brake_gas_triggers: bool,
+    pub right_stick_layout: RightStickLayout,
     // Raw button flags
     south: bool,
     east: bool,
@@ -316,14 +361,11 @@ pub struct PhysicalDeviceState {
 impl PhysicalDeviceState {
     pub fn new(info: PhysicalDeviceInfo, abs: BTreeMap<u16, AbsAxis>) -> Self {
         let xpad_xy_quirk = has_xpad_xy_quirk(info.bustype, info.vendor, &info.name);
-        let brake_gas_triggers = abs.contains_key(&ABS_BRAKE)
-            && abs.contains_key(&ABS_GAS)
-            && !abs.contains_key(&ABS_RX)
-            && !abs.contains_key(&ABS_RY);
+        let right_stick_layout = detect_right_stick_layout(&abs, info.has_right_stick);
         Self {
             info,
             xpad_xy_quirk,
-            brake_gas_triggers,
+            right_stick_layout,
             south: false,
             east: false,
             north: false,
@@ -492,6 +534,11 @@ impl PhysicalDeviceState {
         self.fn_switch
     }
 
+    /// Recomputes axis layout after sibling nodes merge additional `EV_ABS` axes.
+    pub fn refresh_layout(&mut self) {
+        self.right_stick_layout = detect_right_stick_layout(&self.abs, self.info.has_right_stick);
+    }
+
     /// Resolves this physical device's current state into a canonical Xbox 360 state,
     /// applying its `DeviceProfile` and the system's `dpad_as_left_stick` toggle.
     pub fn resolve(&self, profile: &DeviceProfile, dpad_as_left_stick: bool) -> CanonicalState {
@@ -528,11 +575,11 @@ impl PhysicalDeviceState {
             hy = (hy + ay.value.signum() as i8).clamp(-1, 1);
         }
 
-        // Sticks (handling Xbox BLE Z/RZ right stick quirk).
-        let (rx_code, ry_code, lt_code, rt_code) = if self.brake_gas_triggers {
-            (ABS_Z, ABS_RZ, ABS_BRAKE, ABS_GAS)
-        } else {
-            (ABS_RX, ABS_RY, ABS_Z, ABS_RZ)
+        // Sticks & triggers (handling Standard, Xbox BLE BRAKE/GAS, and DirectInput Z/RZ right sticks).
+        let (rx_code, ry_code, lt_code, rt_code) = match self.right_stick_layout {
+            RightStickLayout::Standard => (ABS_RX, ABS_RY, Some(ABS_Z), Some(ABS_RZ)),
+            RightStickLayout::BrakeGas => (ABS_Z, ABS_RZ, Some(ABS_BRAKE), Some(ABS_GAS)),
+            RightStickLayout::ZrzNoAnalogTriggers => (ABS_Z, ABS_RZ, None, None),
         };
         let raw_lx = self.abs.get(&ABS_X).map_or(0.0, |a| a.centered_f32());
         let raw_ly = self.abs.get(&ABS_Y).map_or(0.0, |a| a.centered_f32());
@@ -554,8 +601,8 @@ impl PhysicalDeviceState {
         };
 
         // Triggers: digital L2/R2 maps to 255; analog trigger preserves smooth 0..255.
-        let lt_analog = self.abs.get(&lt_code).map_or(0, |a| a.ranged_u8());
-        let rt_analog = self.abs.get(&rt_code).map_or(0, |a| a.ranged_u8());
+        let lt_analog = lt_code.and_then(|c| self.abs.get(&c)).map_or(0, |a| a.ranged_u8());
+        let rt_analog = rt_code.and_then(|c| self.abs.get(&c)).map_or(0, |a| a.ranged_u8());
         let lt = if self.l2_btn { 255 } else { lt_analog };
         let rt = if self.r2_btn { 255 } else { rt_analog };
 
@@ -789,7 +836,7 @@ mod tests {
         }
         let info = mk_info("bt:AA:BB:CC:11:22:33", "Xbox Wireless Controller", Transport::Bluetooth, BUS_BLUETOOTH, 0x045e, 0x02fd);
         let mut dev = PhysicalDeviceState::new(info, abs);
-        assert!(dev.brake_gas_triggers);
+        assert_eq!(dev.right_stick_layout, RightStickLayout::BrakeGas);
         dev.apply_event(EV_ABS, ABS_Z, 65535);
         dev.apply_event(EV_ABS, ABS_GAS, 1023);
         let st = dev.resolve(&DeviceProfile::default(), false);
@@ -876,5 +923,59 @@ mod tests {
         // Releasing SELECT clears it cleanly.
         router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_SELECT, 0);
         assert!(!router.compute_slots(&cfg)[&0].select);
+    }
+
+    #[test]
+    fn z_rz_right_stick_without_brake_gas_maps_right_stick_and_keeps_triggers_zero() {
+        // Logitech Dual Action / DirectInput USB pad: ABS_X/Y + centered ABS_Z/RZ (0..255),
+        // digital BTN_TL2/BTN_TR2 triggers, NO ABS_RX/RY and NO ABS_BRAKE/GAS.
+        let mut abs = BTreeMap::new();
+        abs.insert(ABS_X, AbsAxis { value: 128, min: 0, max: 255, flat: 15 });
+        abs.insert(ABS_Y, AbsAxis { value: 128, min: 0, max: 255, flat: 15 });
+        abs.insert(ABS_Z, AbsAxis { value: 128, min: 0, max: 255, flat: 15 });
+        abs.insert(ABS_RZ, AbsAxis { value: 128, min: 0, max: 255, flat: 15 });
+        let mut dev = PhysicalDeviceState::new(
+            PhysicalDeviceInfo {
+                id: "usb:046d:c216:1-1".into(),
+                name: "Logitech Logitech Dual Action".into(),
+                transport: Transport::Usb,
+                bustype: BUS_USB,
+                vendor: 0x046d,
+                product: 0xc216,
+                version: 0x0110,
+                has_sticks: true,
+                has_right_stick: true,
+                has_dpad: true,
+                has_rumble: false,
+                has_f1: false,
+                has_f2: false,
+                has_fn_switch: false,
+                connected: true,
+            },
+            abs,
+        );
+        assert_eq!(dev.right_stick_layout, RightStickLayout::ZrzNoAnalogTriggers);
+
+        let prof = DeviceProfile::default_for(&dev.info.id, &dev.info.name);
+        // At rest (128/255), right stick is centered and triggers are 0 (NOT half-pressed ~128!).
+        let rest = dev.resolve(&prof, false);
+        assert_eq!((rest.rx, rest.ry), (0, 0));
+        assert_eq!((rest.lt, rest.rt), (0, 0));
+
+        // Moving ABS_Z/ABS_RZ drives canonical right stick; digital BTN_TL2/BTN_TR2 drive LT/RT.
+        dev.apply_event(EV_ABS, ABS_Z, 255);
+        dev.apply_event(EV_ABS, ABS_RZ, 128);
+        dev.apply_event(EV_KEY, BTN_TL2, 1);
+        let moved_x = dev.resolve(&prof, false);
+        assert_eq!(moved_x.rx, 32767);
+        assert_eq!(moved_x.ry, 0);
+        assert_eq!(moved_x.lt, 255);
+        assert_eq!(moved_x.rt, 0);
+
+        dev.apply_event(EV_ABS, ABS_Z, 128);
+        dev.apply_event(EV_ABS, ABS_RZ, 0);
+        let moved_y = dev.resolve(&prof, false);
+        assert_eq!(moved_y.rx, 0);
+        assert_eq!(moved_y.ry, -32767);
     }
 }
