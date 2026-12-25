@@ -6144,6 +6144,24 @@ impl App {
                             opened: self.time,
                         });
                     }
+                    crate::system::UsbModeError::UsbHubConflict => {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbErrHubConflict).into(),
+                            warning: None,
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                    }
+                    crate::system::UsbModeError::UnsupportedOnboardDevice => {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbErrUnsupportedOnboard).into(),
+                            warning: None,
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                    }
                     crate::system::UsbModeError::StorageBusy => {
                         self.toast(self.t(T::UsbErrStorageBusy).to_string());
                     }
@@ -11766,6 +11784,8 @@ impl App {
                 if let Some(err) = &port.error {
                     let msg = match err.as_str() {
                         "wifi_quiesce_failed" => t(T::UsbErrQuiesceFailed),
+                        "usb_hub_conflict" => t(T::UsbErrHubConflict),
+                        "unsupported_onboard_device" => t(T::UsbErrUnsupportedOnboard),
                         "storage_busy" => t(T::UsbErrStorageBusy),
                         "cable_attached" => t(T::UsbErrCableAttached),
                         _ => err.clone(),
@@ -19333,6 +19353,31 @@ mod tests {
         assert_eq!(app.usb_port_switching, None);
         let err_dlg = app.dialog.take().expect("quiesce failure dialog");
         assert_eq!(err_dlg.title, app.t(T::UsbErrQuiesceFailed));
+
+        // Onboard USB hub and unsupported onboard device open distinct dialogs
+        // and render matching inline notices instead of blaming the OTG cable.
+        for (err_enum, err_code, expected_key) in [
+            (UsbModeError::UsbHubConflict, "usb_hub_conflict", T::UsbErrHubConflict),
+            (
+                UsbModeError::UnsupportedOnboardDevice,
+                "unsupported_onboard_device",
+                T::UsbErrUnsupportedOnboard,
+            ),
+        ] {
+            let mut conflict_snap = snap.clone();
+            conflict_snap.usb_ports.as_mut().unwrap()[0].error = Some(err_code.into());
+            app.snapshot = Some(conflict_snap);
+            app.on_event(Event::UsbPortError {
+                port_id: "port-otg".into(),
+                error: err_enum,
+            });
+            assert_eq!(app.usb_port_switching, None);
+            let dlg = app.dialog.take().expect("onboard conflict dialog");
+            assert_eq!(dlg.title, app.t(expected_key));
+            assert!(app
+                .settings_items(Category::Usb)
+                .contains(&Item::notice(app.t(expected_key), "")));
+        }
 
         // A mounted drive keeps the port in Host mode and explains how to proceed.
         let mut busy_snap = snap.clone();

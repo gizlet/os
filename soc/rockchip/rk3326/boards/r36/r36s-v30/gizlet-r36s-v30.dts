@@ -32,6 +32,7 @@
 		compatible = "gameconsole,r36s-v30-wifi-power";
 		wifi-supply = <&r36s_vcc_wifi>;
 		vbus-supply = <&otg_switch>;
+		extcon = <&u2phy>;
 	};
 };
 
@@ -59,12 +60,16 @@
 
 /*
  * The stock V30 tree names LDO9 vcc_wifi at 3.3 V; ROCKNIX leaves it unused.
- * Because the onboard RTL8188EU shares usb20_otg with the external OTG port,
- * r36s-v30-wifi-power owns both vcc_wifi and otg_switch under explicit modes:
- * disabled (LDO9 on, VBUS off -> onboard Wi-Fi), host (LDO9 off, VBUS on ->
- * external peripherals), and device (LDO9 on with RTL8188EU PHY soft-disconnected,
- * VBUS off -> USB gadget). Keep LDO9 on in suspend so waking from sleep in
- * device mode does not power-cycle RTL8188EU back onto D+/D-.
+ * Because an onboard Realtek USB Wi-Fi IC (when populated) shares usb20_otg
+ * with the external OTG port without a mux, r36s-v30-wifi-power owns both
+ * vcc_wifi and otg_switch under explicit modes: disabled (LDO9 on, VBUS off ->
+ * onboard Wi-Fi / background OTG topology probe), host (LDO9 off, VBUS on ->
+ * external peripherals), and device (VBUS off; cuts LDO9 on Wi-Fi-less boards
+ * confirmed idle at VBUS=0, or keeps LDO9 at 3.3 V while soft-disconnecting a
+ * supported Realtek Wi-Fi chip via REG_SYS_FUNC read-modify-write, and refuses
+ * with an explicit reason when a USB Hub or unsupported device occupies OTG).
+ * Keep LDO9 on in suspend so waking from sleep in device mode does not
+ * power-cycle a soft-disconnected onboard Wi-Fi chip back onto D+/D-.
  */
 &rk817 {
 	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;

@@ -1,37 +1,158 @@
-#include <drm/bridge/dw_mipi_dsi.h>
+#include <linux/atomic.h>
+#include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
+#include <linux/extcon.h>
 #include <linux/ktime.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/usb.h>
+#include <linux/usb/ch9.h>
 #include <linux/usb/ch11.h>
 #include <linux/usb/role.h>
+#include <linux/workqueue.h>
 
-#define RTL8188EU_VID			0x0bda
-#define RTL8188EU_PID			0x0179
-#define RTL8188EU_REQ_SET_REGS		0x05
-#define RTL8188EU_REG_SYS_FUNC		0x0002
+/* GIZLET_WIFI_POWER_LOGIC_BEGIN */
+#define REALTEK_VID			0x0bda
+#define REALTEK_PID_ZEROCD		0x1a2b
+#define REALTEK_PID_RTL8150		0x8150
+#define REALTEK_PID_RTL8152		0x8152
+#define REALTEK_PID_RTL8153		0x8153
+#define REALTEK_PID_RTL8156		0x8156
+
 /*
- * Clear SYS_FUNC_USBD (0x04) and SYS_FUNC_USBA (0x10) while keeping BBRSTB and
- * BB_GLB_RSTN (0x03) set and leaving 0x0003 (HWPDN/MREGEN) untouched. The
- * onboard RTL8188EU immediately releases D+/D- to Hi-Z while LDO9 stays at
- * 3.3 V so its internal ESD clamp diodes remain reverse-biased and do not pull
- * the shared usb20_otg D+ pull-up down in USB Device mode.
+ * Realtek rtl8xxxu/rtw88 REG_SYS_FUNC (0x0002) bit layout:
+ *   BIT(0): SYS_FUNC_BBRSTB
+ *   BIT(1): SYS_FUNC_BB_GLB_RSTN
+ *   BIT(2): SYS_FUNC_USBA  (0x04, USB analog PHY)
+ *   BIT(3): SYS_FUNC_UPLL  (0x08, USB PLL)
+ *   BIT(4): SYS_FUNC_USBD  (0x10, USB digital core)
+ * Clearing SYS_FUNC_USBD | SYS_FUNC_USBA via read-modify-write releases D+/D-
+ * to Hi-Z while LDO9 stays at 3.3 V so internal ESD clamp diodes remain
+ * reverse-biased and do not pull the shared usb20_otg D+ pull-up down in USB
+ * Device mode.
  */
-#define RTL8188EU_SYS_FUNC_QUIESCE	0x03
+#define RTL_SYS_FUNC_USBA		(1U << 2)
+#define RTL_SYS_FUNC_UPLL		(1U << 3)
+#define RTL_SYS_FUNC_USBD		(1U << 4)
+#define RTL_SYS_FUNC_USB_MASK		(RTL_SYS_FUNC_USBD | RTL_SYS_FUNC_USBA)
+
+enum r36_onboard_kind {
+	R36_ONBOARD_UNKNOWN = 0,
+	R36_ONBOARD_NONE,
+	R36_ONBOARD_RTL_SOFTDISCON,
+	R36_ONBOARD_HUB,
+	R36_ONBOARD_UNSUPPORTED,
+};
+
+enum r36_wifi_error {
+	R36_ERR_NONE = 0,
+	R36_ERR_NOT_HOST,
+	R36_ERR_CABLE_ATTACHED,
+	R36_ERR_USB_HUB,
+	R36_ERR_UNSUPPORTED_DEVICE,
+	R36_ERR_QUIESCE_FAILED,
+};
+
+static bool r36_rtl_sys_func_supported(u8 val)
+{
+	return val != 0xff && (val & RTL_SYS_FUNC_USB_MASK) == RTL_SYS_FUNC_USB_MASK;
+}
+
+static u8 r36_rtl_sys_func_quiesce_val(u8 orig, bool also_clear_upll)
+{
+	u8 target = orig & (u8)~RTL_SYS_FUNC_USB_MASK;
+
+	if (also_clear_upll)
+		target &= (u8)~RTL_SYS_FUNC_UPLL;
+	return target;
+}
+
+static bool r36_realtek_pid_excluded(u16 pid)
+{
+	return pid == REALTEK_PID_ZEROCD ||
+	       pid == REALTEK_PID_RTL8150 ||
+	       pid == REALTEK_PID_RTL8152 ||
+	       pid == REALTEK_PID_RTL8153 ||
+	       pid == REALTEK_PID_RTL8156;
+}
+
+static bool r36_is_known_non_wifi_driver(const char *name)
+{
+	return !strcmp(name, "r8152") ||
+	       !strcmp(name, "rtl8150") ||
+	       !strcmp(name, "usb-storage") ||
+	       !strcmp(name, "uas") ||
+	       !strcmp(name, "cdc_ether") ||
+	       !strcmp(name, "cdc_ncm") ||
+	       !strcmp(name, "rndis_host") ||
+	       !strcmp(name, "usbhid") ||
+	       !strcmp(name, "snd-usb-audio") ||
+	       !strcmp(name, "hub");
+}
+
+static bool r36_is_realtek_wifi_driver(const char *name)
+{
+	return !strcmp(name, "rtl8xxxu") ||
+	       !strcmp(name, "r8188eu") ||
+	       !strncmp(name, "rtw88", 5);
+}
+
+static bool r36_realtek_candidate_decide(bool has_wifi_driver,
+					 bool has_non_wifi_driver,
+					 bool has_vendor_if,
+					 bool has_non_wifi_class)
+{
+	if (has_non_wifi_driver)
+		return false;
+	if (has_wifi_driver)
+		return true;
+	if (has_non_wifi_class)
+		return false;
+	return has_vendor_if;
+}
+
+static enum r36_wifi_error r36_no_child_decision(int vbus_state, int port_idle,
+						 bool any_child, bool seen_onboard)
+{
+	if (vbus_state == 0 && port_idle == 1 && !any_child && !seen_onboard)
+		return R36_ERR_NONE;
+	if (vbus_state > 0 || port_idle == 0)
+		return R36_ERR_CABLE_ATTACHED;
+	return R36_ERR_QUIESCE_FAILED;
+}
+
+static enum r36_wifi_error r36_non_rtl_child_decision(enum r36_onboard_kind kind,
+						      int vbus_state)
+{
+	if (vbus_state > 0)
+		return R36_ERR_CABLE_ATTACHED;
+	if (kind == R36_ONBOARD_HUB)
+		return R36_ERR_USB_HUB;
+	return R36_ERR_UNSUPPORTED_DEVICE;
+}
+/* GIZLET_WIFI_POWER_LOGIC_END */
+
+#define RTL_USB_CMD_REQ			0x05
+#define RTL_USB_READ			(USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE)
+#define RTL_USB_WRITE			(USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE)
+#define RTL_REG_SYS_FUNC		0x0002
 
 #define R36_WIFI_POWER_CYCLE_MS		300
+#define R36_WIFI_HOST_DROP_TIMEOUT_MS	1500
 #define R36_WIFI_ENUM_TIMEOUT_MS	2500
 #define R36_WIFI_RECHECK_TIMEOUT_MS	500
+#define R36_WIFI_VBUS_SETTLE_MS		2200
 #define R36_WIFI_DISCONNECT_TIMEOUT_MS	1000
 #define R36_WIFI_POLL_STEP_MS		50
 #define R36_WIFI_CTRL_TIMEOUT_MS	1000
@@ -46,20 +167,35 @@ struct r36_wifi_power {
 	struct device *dev;
 	struct regulator *wifi;
 	struct regulator *vbus;
+	struct extcon_dev *edev;
 	struct notifier_block usb_nb;
-	struct mutex lock;
+	/*
+	 * Lock order: mode_lock -> cancel_work_sync(probe_work) -> state_lock.
+	 * probe_work never acquires mode_lock and never holds state_lock across
+	 * sleeps or USB control transfers.
+	 */
+	struct mutex mode_lock;
+	struct mutex state_lock;
+	struct work_struct probe_work;
+	atomic_t probe_cancel;
+	bool probe_allow_retry;
 	enum r36_wifi_mode mode;
+	enum r36_onboard_kind onboard;
+	enum r36_wifi_error last_error;
+	u16 onboard_vid;
+	u16 onboard_pid;
 	bool wifi_on;
 	bool vbus_on;
 	bool ever_disabled;
-	bool seen_rtl8188eu;
+	bool seen_onboard;
+	bool hotplug_seen;
 	ktime_t enabled_at;
 	ktime_t disabled_at;
 };
 
 struct r36_usb_find {
 	struct usb_device *udev;
-	bool any_state;
+	bool ready_only;
 	bool take_ref;
 	bool root_hub;
 	bool found;
@@ -74,6 +210,25 @@ static const char *r36_wifi_mode_name(enum r36_wifi_mode mode)
 		return "host";
 	case R36_WIFI_DEVICE:
 		return "device";
+	}
+	return "unknown";
+}
+
+static const char *r36_wifi_error_name(enum r36_wifi_error err)
+{
+	switch (err) {
+	case R36_ERR_NONE:
+		return "none";
+	case R36_ERR_NOT_HOST:
+		return "not_host";
+	case R36_ERR_CABLE_ATTACHED:
+		return "cable_attached";
+	case R36_ERR_USB_HUB:
+		return "usb_hub_conflict";
+	case R36_ERR_UNSUPPORTED_DEVICE:
+		return "unsupported_onboard_device";
+	case R36_ERR_QUIESCE_FAILED:
+		return "wifi_quiesce_failed";
 	}
 	return "unknown";
 }
@@ -93,30 +248,111 @@ static bool r36_is_otg_bus(struct usb_bus *bus)
 	return !strcmp(dev_name(ctrl), "ff300000.usb");
 }
 
-static bool r36_is_panel0_st7703(void)
+static void r36_set_error(struct r36_wifi_power *pwr, enum r36_wifi_error err)
 {
-	const char *profile = gizlet_r36s_panel_profile_name();
+	guard(mutex)(&pwr->state_lock);
+	pwr->last_error = err;
+}
 
-	return profile && !strcmp(profile, "st7703");
+static void r36_record_onboard(struct r36_wifi_power *pwr,
+			       enum r36_onboard_kind kind, u16 vid, u16 pid)
+{
+	guard(mutex)(&pwr->state_lock);
+	pwr->onboard = kind;
+	pwr->onboard_vid = vid;
+	pwr->onboard_pid = pid;
+	WRITE_ONCE(pwr->hotplug_seen, false);
+}
+
+static struct extcon_dev *r36_get_extcon(struct r36_wifi_power *pwr)
+{
+	struct extcon_dev *edev;
+	struct device_node *np, *phy_np, *u2phy_np;
+
+	{
+		guard(mutex)(&pwr->state_lock);
+		edev = pwr->edev;
+	}
+	if (edev)
+		return edev;
+
+	/*
+	 * Fallback for older DTBs that omit extcon = <&u2phy> on r36-wifi-power:
+	 * walk from the OTG controller's phys phandle (otg-port) to its parent
+	 * usb2phy node, which registers the Rockchip USB2 PHY extcon device.
+	 */
+	for_each_node_with_property(np, "usb-role-switch") {
+		if (!of_device_is_available(np))
+			continue;
+		phy_np = of_parse_phandle(np, "phys", 0);
+		if (!phy_np)
+			continue;
+		u2phy_np = of_get_parent(phy_np);
+		of_node_put(phy_np);
+		if (!u2phy_np)
+			continue;
+		edev = extcon_find_edev_by_node(u2phy_np);
+		of_node_put(u2phy_np);
+		if (!IS_ERR(edev)) {
+			of_node_put(np);
+			guard(mutex)(&pwr->state_lock);
+			if (!pwr->edev)
+				pwr->edev = edev;
+			return pwr->edev;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Returns:
+ *   1 if external VBUS (computer / powered hub) is detected on OTG
+ *   0 if extcon confirms VBUS is absent
+ *  -ENODEV if extcon is unavailable
+ */
+static int r36_extcon_vbus_state(struct r36_wifi_power *pwr)
+{
+	struct extcon_dev *edev = r36_get_extcon(pwr);
+
+	if (!edev)
+		return -ENODEV;
+
+	if (extcon_get_state(edev, EXTCON_USB) > 0 ||
+	    extcon_get_state(edev, EXTCON_CHG_USB_SDP) > 0 ||
+	    extcon_get_state(edev, EXTCON_CHG_USB_CDP) > 0)
+		return 1;
+
+	return 0;
 }
 
 static int r36_wifi_regulator_enable(struct r36_wifi_power *pwr)
 {
+	bool ever_disabled;
+	ktime_t disabled_at;
 	int ret;
 
-	if (pwr->wifi_on)
-		return 0;
+	{
+		guard(mutex)(&pwr->state_lock);
+		if (pwr->wifi_on)
+			return 0;
+		ever_disabled = pwr->ever_disabled;
+		disabled_at = pwr->disabled_at;
+	}
 
-	if (pwr->ever_disabled) {
-		s64 elapsed = ktime_ms_delta(ktime_get_boottime(), pwr->disabled_at);
+	if (ever_disabled) {
+		s64 elapsed = ktime_ms_delta(ktime_get_boottime(), disabled_at);
 
 		if (elapsed >= 0 && elapsed < R36_WIFI_POWER_CYCLE_MS)
 			msleep(R36_WIFI_POWER_CYCLE_MS - elapsed);
 	}
 
+	guard(mutex)(&pwr->state_lock);
+	if (pwr->wifi_on)
+		return 0;
 	ret = regulator_enable(pwr->wifi);
 	if (!ret) {
-		pwr->wifi_on = true;
+		WRITE_ONCE(pwr->wifi_on, true);
 		pwr->enabled_at = ktime_get_boottime();
 	}
 	return ret;
@@ -126,12 +362,13 @@ static int r36_wifi_regulator_disable(struct r36_wifi_power *pwr)
 {
 	int ret;
 
+	guard(mutex)(&pwr->state_lock);
 	if (!pwr->wifi_on)
 		return 0;
 
 	ret = regulator_disable(pwr->wifi);
 	if (!ret) {
-		pwr->wifi_on = false;
+		WRITE_ONCE(pwr->wifi_on, false);
 		pwr->ever_disabled = true;
 		pwr->disabled_at = ktime_get_boottime();
 	}
@@ -142,12 +379,13 @@ static int r36_vbus_enable(struct r36_wifi_power *pwr)
 {
 	int ret;
 
+	guard(mutex)(&pwr->state_lock);
 	if (pwr->vbus_on)
 		return 0;
 
 	ret = regulator_enable(pwr->vbus);
 	if (!ret)
-		pwr->vbus_on = true;
+		WRITE_ONCE(pwr->vbus_on, true);
 	return ret;
 }
 
@@ -155,12 +393,13 @@ static int r36_vbus_disable(struct r36_wifi_power *pwr)
 {
 	int ret;
 
+	guard(mutex)(&pwr->state_lock);
 	if (!pwr->vbus_on)
 		return 0;
 
 	ret = regulator_disable(pwr->vbus);
 	if (!ret)
-		pwr->vbus_on = false;
+		WRITE_ONCE(pwr->vbus_on, false);
 	return ret;
 }
 
@@ -200,13 +439,14 @@ static int r36_match_usb_dev(struct usb_device *udev, void *data)
 		return 1;
 	}
 
-	/* Only match a direct child of the OTG root hub (onboard RTL8188EU). */
+	/* Match any direct child of the OTG root hub (port 1). */
 	if (!udev->parent || udev->parent->parent)
 		return 0;
-	if (le16_to_cpu(udev->descriptor.idVendor) != RTL8188EU_VID ||
-	    le16_to_cpu(udev->descriptor.idProduct) != RTL8188EU_PID)
+	if (udev->state == USB_STATE_NOTATTACHED)
 		return 0;
-	if (!find->any_state && udev->state != USB_STATE_CONFIGURED)
+	if (find->ready_only &&
+	    udev->state != USB_STATE_CONFIGURED &&
+	    udev->state != USB_STATE_SUSPENDED)
 		return 0;
 
 	if (find->take_ref)
@@ -215,10 +455,10 @@ static int r36_match_usb_dev(struct usb_device *udev, void *data)
 	return 1;
 }
 
-static struct usb_device *r36_find_rtl8188eu(void)
+static struct usb_device *r36_find_otg_root_hub(void)
 {
 	struct r36_usb_find find = {
-		.any_state = false,
+		.root_hub = true,
 		.take_ref = true,
 	};
 
@@ -226,10 +466,21 @@ static struct usb_device *r36_find_rtl8188eu(void)
 	return find.udev;
 }
 
-static bool r36_rtl8188eu_present(void)
+static struct usb_device *r36_find_otg_child(bool ready_only)
 {
 	struct r36_usb_find find = {
-		.any_state = true,
+		.ready_only = ready_only,
+		.take_ref = true,
+	};
+
+	usb_for_each_dev(&find, r36_match_usb_dev);
+	return find.udev;
+}
+
+static bool r36_otg_child_present(void)
+{
+	struct r36_usb_find find = {
+		.ready_only = false,
 		.take_ref = false,
 	};
 
@@ -239,40 +490,58 @@ static bool r36_rtl8188eu_present(void)
 
 /*
  * Check whether the OTG root hub Port 1 shows neither a connected device nor a
- * pending connection change. Returns false conservatively if the root hub is
- * unavailable or status cannot be read.
+ * pending connection change. Wakes an autosuspended root hub via runtime PM so
+ * idle ports do not fail with -EHOSTUNREACH (-113).
+ *
+ * Returns:
+ *   1 if Port 1 is genuinely idle
+ *   0 if Port 1 reports a connection or pending connection change
+ *  <0 if the root hub could not be queried
  */
-static bool r36_otg_port1_idle(struct r36_wifi_power *pwr)
+static int r36_otg_port1_idle(struct r36_wifi_power *pwr)
 {
-	struct r36_usb_find find = {
-		.root_hub = true,
-		.take_ref = true,
-	};
+	struct usb_device *rhdev = r36_find_otg_root_hub();
 	struct usb_port_status *ps;
 	u16 status, change;
-	int ret;
+	int pm_ret, ret;
 
-	usb_for_each_dev(&find, r36_match_usb_dev);
-	if (!find.udev)
-		return false;
+	if (!rhdev)
+		return -ENODEV;
 
 	ps = kmalloc(sizeof(*ps), GFP_KERNEL);
 	if (!ps) {
-		usb_put_dev(find.udev);
-		return false;
+		usb_put_dev(rhdev);
+		return -ENOMEM;
 	}
 
-	usb_lock_device(find.udev);
-	ret = usb_control_msg(find.udev, usb_rcvctrlpipe(find.udev, 0),
+	usb_lock_device(rhdev);
+	if (rhdev->state == USB_STATE_NOTATTACHED) {
+		usb_unlock_device(rhdev);
+		kfree(ps);
+		usb_put_dev(rhdev);
+		return -ENODEV;
+	}
+	pm_ret = pm_runtime_resume_and_get(&rhdev->dev);
+	if (pm_ret < 0) {
+		usb_unlock_device(rhdev);
+		dev_warn(pwr->dev, "failed to autoresume OTG root hub (%d)\n", pm_ret);
+		kfree(ps);
+		usb_put_dev(rhdev);
+		return pm_ret;
+	}
+
+	ret = usb_control_msg(rhdev, usb_rcvctrlpipe(rhdev, 0),
 			      USB_REQ_GET_STATUS, USB_DIR_IN | USB_RT_PORT,
 			      0, 1, ps, sizeof(*ps), R36_WIFI_CTRL_TIMEOUT_MS);
-	usb_unlock_device(find.udev);
-	usb_put_dev(find.udev);
+	usb_mark_last_busy(rhdev);
+	pm_runtime_put_sync_autosuspend(&rhdev->dev);
+	usb_unlock_device(rhdev);
+	usb_put_dev(rhdev);
 
 	if (ret != sizeof(*ps)) {
 		dev_warn(pwr->dev, "failed to read OTG root hub port 1 status (%d)\n", ret);
 		kfree(ps);
-		return false;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	status = le16_to_cpu(ps->wPortStatus);
@@ -283,6 +552,181 @@ static bool r36_otg_port1_idle(struct r36_wifi_power *pwr)
 	       !(change & USB_PORT_STAT_C_CONNECTION);
 }
 
+static bool r36_is_usb_hub(struct usb_device *udev)
+{
+	struct usb_host_config *cfg;
+	bool is_hub = false;
+	int i;
+
+	usb_lock_device(udev);
+	if (udev->descriptor.bDeviceClass == USB_CLASS_HUB) {
+		is_hub = true;
+		goto out;
+	}
+	cfg = udev->actconfig;
+	if (!cfg)
+		goto out;
+	for (i = 0; i < cfg->desc.bNumInterfaces; i++) {
+		struct usb_interface *intf = cfg->interface[i];
+
+		if (intf && intf->cur_altsetting &&
+		    intf->cur_altsetting->desc.bInterfaceClass == USB_CLASS_HUB) {
+			is_hub = true;
+			break;
+		}
+	}
+out:
+	usb_unlock_device(udev);
+	return is_hub;
+}
+
+/*
+ * Filter out hubs, Realtek Ethernet NICs (which also use vendor req 0x05),
+ * ZeroCD mass storage, and non-Wi-Fi standard classes before issuing even a
+ * read-only Realtek vendor register read. Works both before and after udev
+ * loads rtl8xxxu.ko (e.g. cold boot into persisted device mode).
+ */
+static bool r36_is_realtek_wifi_candidate(struct usb_device *udev)
+{
+	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
+	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
+	struct usb_host_config *cfg;
+	bool has_wifi_driver = false;
+	bool has_non_wifi_driver = false;
+	bool has_vendor_if = false;
+	bool has_non_wifi_class = false;
+	int i;
+
+	if (vid != REALTEK_VID || r36_realtek_pid_excluded(pid))
+		return false;
+
+	usb_lock_device(udev);
+	if (udev->state == USB_STATE_NOTATTACHED ||
+	    udev->descriptor.bDeviceClass == USB_CLASS_HUB) {
+		usb_unlock_device(udev);
+		return false;
+	}
+	cfg = udev->actconfig;
+	if (!cfg) {
+		usb_unlock_device(udev);
+		return false;
+	}
+	for (i = 0; i < cfg->desc.bNumInterfaces; i++) {
+		struct usb_interface *intf = cfg->interface[i];
+		const char *drv;
+		u8 cls;
+
+		if (!intf)
+			continue;
+		drv = intf->dev.driver ? intf->dev.driver->name : NULL;
+		if (drv) {
+			if (r36_is_realtek_wifi_driver(drv))
+				has_wifi_driver = true;
+			else if (r36_is_known_non_wifi_driver(drv))
+				has_non_wifi_driver = true;
+		}
+		if (!intf->cur_altsetting)
+			continue;
+		cls = intf->cur_altsetting->desc.bInterfaceClass;
+		if (cls == USB_CLASS_VENDOR_SPEC) {
+			has_vendor_if = true;
+		} else if (cls == USB_CLASS_HUB ||
+			   cls == USB_CLASS_MASS_STORAGE ||
+			   cls == USB_CLASS_HID ||
+			   cls == USB_CLASS_AUDIO ||
+			   cls == USB_CLASS_COMM ||
+			   cls == USB_CLASS_CDC_DATA) {
+			has_non_wifi_class = true;
+		}
+	}
+	usb_unlock_device(udev);
+
+	return r36_realtek_candidate_decide(has_wifi_driver, has_non_wifi_driver,
+					    has_vendor_if, has_non_wifi_class);
+}
+
+/*
+ * Side-effect-free read-only probe of Realtek REG_SYS_FUNC (0x0002) to confirm
+ * that the chip responds to vendor request 0x05 and currently has both
+ * SYS_FUNC_USBD and SYS_FUNC_USBA enabled (rejecting 0xff bus/unmapped reads).
+ */
+static int r36_probe_rtl_sys_func(struct r36_wifi_power *pwr,
+				  struct usb_device *udev, u8 *out_val)
+{
+	u8 *val;
+	int pm_ret, ret;
+
+	val = kmalloc(1, GFP_KERNEL);
+	if (!val)
+		return -ENOMEM;
+
+	usb_lock_device(udev);
+	if (udev->state == USB_STATE_NOTATTACHED) {
+		usb_unlock_device(udev);
+		kfree(val);
+		return -ENODEV;
+	}
+	pm_ret = pm_runtime_resume_and_get(&udev->dev);
+	if (pm_ret < 0) {
+		usb_unlock_device(udev);
+		kfree(val);
+		return pm_ret;
+	}
+
+	ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
+			      RTL_USB_CMD_REQ, RTL_USB_READ,
+			      RTL_REG_SYS_FUNC, 0, val, 1,
+			      R36_WIFI_CTRL_TIMEOUT_MS);
+	usb_mark_last_busy(udev);
+	pm_runtime_put_sync_autosuspend(&udev->dev);
+	usb_unlock_device(udev);
+
+	if (ret != 1) {
+		dev_dbg(pwr->dev, "Realtek REG_SYS_FUNC probe failed (%d)\n", ret);
+		kfree(val);
+		return ret == -ENODEV ? -ENODEV : -EOPNOTSUPP;
+	}
+
+	if (!r36_rtl_sys_func_supported(*val)) {
+		dev_dbg(pwr->dev, "Realtek REG_SYS_FUNC unexpected value 0x%02x\n", *val);
+		kfree(val);
+		return -EOPNOTSUPP;
+	}
+
+	if (out_val)
+		*out_val = *val;
+	kfree(val);
+	return 0;
+}
+
+static enum r36_onboard_kind r36_classify_otg_child(struct r36_wifi_power *pwr,
+						    struct usb_device *udev,
+						    u16 *out_vid, u16 *out_pid)
+{
+	u16 vid = le16_to_cpu(udev->descriptor.idVendor);
+	u16 pid = le16_to_cpu(udev->descriptor.idProduct);
+	u8 sys_func = 0;
+	int ret;
+
+	if (out_vid)
+		*out_vid = vid;
+	if (out_pid)
+		*out_pid = pid;
+
+	if (r36_is_usb_hub(udev))
+		return R36_ONBOARD_HUB;
+
+	if (r36_is_realtek_wifi_candidate(udev)) {
+		ret = r36_probe_rtl_sys_func(pwr, udev, &sys_func);
+		if (ret == 0)
+			return R36_ONBOARD_RTL_SOFTDISCON;
+		if (ret == -ENODEV)
+			return R36_ONBOARD_UNKNOWN;
+	}
+
+	return R36_ONBOARD_UNSUPPORTED;
+}
+
 static int r36_usb_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
 	struct r36_wifi_power *pwr = container_of(nb, struct r36_wifi_power, usb_nb);
@@ -290,22 +734,25 @@ static int r36_usb_notify(struct notifier_block *nb, unsigned long action, void 
 
 	if (action == USB_DEVICE_ADD && udev && udev->parent && !udev->parent->parent &&
 	    r36_is_otg_bus(udev->bus) &&
-	    le16_to_cpu(udev->descriptor.idVendor) == RTL8188EU_VID &&
-	    le16_to_cpu(udev->descriptor.idProduct) == RTL8188EU_PID)
-		WRITE_ONCE(pwr->seen_rtl8188eu, true);
+	    READ_ONCE(pwr->mode) == R36_WIFI_DISABLED &&
+	    READ_ONCE(pwr->wifi_on) && !READ_ONCE(pwr->vbus_on)) {
+		WRITE_ONCE(pwr->seen_onboard, true);
+		WRITE_ONCE(pwr->hotplug_seen, true);
+	}
 
 	return NOTIFY_OK;
 }
 
-static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev)
+static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev,
+			    bool also_clear_upll)
 {
 	u8 *val;
-	int ret;
+	u8 orig, target;
+	int pm_ret, ret;
 
 	val = kmalloc(1, GFP_KERNEL);
 	if (!val)
 		return -ENOMEM;
-	*val = RTL8188EU_SYS_FUNC_QUIESCE;
 
 	usb_lock_device(udev);
 	if (udev->state == USB_STATE_NOTATTACHED) {
@@ -313,16 +760,48 @@ static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev)
 		kfree(val);
 		return 0;
 	}
-	ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-			      RTL8188EU_REQ_SET_REGS,
-			      USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
-			      RTL8188EU_REG_SYS_FUNC, 0, val, 1,
+	pm_ret = pm_runtime_resume_and_get(&udev->dev);
+	if (pm_ret < 0) {
+		usb_unlock_device(udev);
+		kfree(val);
+		return pm_ret;
+	}
+
+	ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
+			      RTL_USB_CMD_REQ, RTL_USB_READ,
+			      RTL_REG_SYS_FUNC, 0, val, 1,
 			      R36_WIFI_CTRL_TIMEOUT_MS);
+	if (ret != 1) {
+		usb_mark_last_busy(udev);
+		pm_runtime_put_sync_autosuspend(&udev->dev);
+		usb_unlock_device(udev);
+		kfree(val);
+		return ret < 0 ? ret : -EIO;
+	}
+
+	orig = *val;
+	if (orig == 0xff || (!also_clear_upll && !r36_rtl_sys_func_supported(orig))) {
+		usb_mark_last_busy(udev);
+		pm_runtime_put_sync_autosuspend(&udev->dev);
+		usb_unlock_device(udev);
+		kfree(val);
+		return -EOPNOTSUPP;
+	}
+
+	target = r36_rtl_sys_func_quiesce_val(orig, also_clear_upll);
+	*val = target;
+
+	ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
+			      RTL_USB_CMD_REQ, RTL_USB_WRITE,
+			      RTL_REG_SYS_FUNC, 0, val, 1,
+			      R36_WIFI_CTRL_TIMEOUT_MS);
+	usb_mark_last_busy(udev);
+	pm_runtime_put_sync_autosuspend(&udev->dev);
 	usb_unlock_device(udev);
 	kfree(val);
 
 	/*
-	 * Clearing SYS_FUNC_USBD|SYS_FUNC_USBA drops RTL8188EU's D+ pull-up
+	 * Clearing SYS_FUNC_USBD|SYS_FUNC_USBA drops the chip's D+ pull-up
 	 * immediately, so the status stage commonly fails with a disconnect or
 	 * bus error. Actual disconnect is verified afterwards by polling the
 	 * USB bus.
@@ -330,34 +809,235 @@ static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev)
 	if (ret < 0 && ret != -ECONNRESET && ret != -EPROTO &&
 	    ret != -ESHUTDOWN && ret != -ENOENT && ret != -EPIPE &&
 	    ret != -ENODEV && ret != -EILSEQ && ret != -ETIMEDOUT)
-		dev_warn(pwr->dev, "RTL8188EU quiesce transfer returned %d\n", ret);
+		dev_warn(pwr->dev,
+			 "Realtek quiesce transfer (0x%02x -> 0x%02x) returned %d\n",
+			 orig, target, ret);
 
 	return 0;
 }
 
+static bool r36_probe_sleep_ms(struct r36_wifi_power *pwr, unsigned int ms)
+{
+	unsigned int remaining = ms;
+
+	while (remaining > 0) {
+		unsigned int step = min(remaining, (unsigned int)R36_WIFI_POLL_STEP_MS);
+
+		if (atomic_read(&pwr->probe_cancel))
+			return false;
+		msleep(step);
+		remaining -= step;
+	}
+	return !atomic_read(&pwr->probe_cancel);
+}
+
+static struct usb_device *r36_probe_wait_for_child(struct r36_wifi_power *pwr,
+						   ktime_t deadline)
+{
+	for (;;) {
+		struct usb_device *udev;
+
+		if (atomic_read(&pwr->probe_cancel) || !r36_otg_in_host_mode())
+			return NULL;
+
+		udev = r36_find_otg_child(true);
+		if (udev)
+			return udev;
+
+		if (!ktime_before(ktime_get_boottime(), deadline))
+			return NULL;
+
+		if (!r36_probe_sleep_ms(pwr, R36_WIFI_POLL_STEP_MS))
+			return NULL;
+	}
+}
+
+static void r36_wifi_probe_work(struct work_struct *work)
+{
+	struct r36_wifi_power *pwr = container_of(work, struct r36_wifi_power, probe_work);
+	struct usb_device *udev;
+	ktime_t enabled_at, deadline;
+	bool allow_retry;
+	int vbus_state, port_idle;
+	bool any_child;
+	u16 vid = 0, pid = 0;
+	enum r36_onboard_kind kind;
+
+	{
+		guard(mutex)(&pwr->state_lock);
+		if (pwr->mode != R36_WIFI_DISABLED || !pwr->wifi_on)
+			return;
+		enabled_at = pwr->enabled_at;
+		allow_retry = pwr->probe_allow_retry;
+	}
+
+	deadline = ktime_add_ms(enabled_at, R36_WIFI_ENUM_TIMEOUT_MS);
+	udev = r36_probe_wait_for_child(pwr, deadline);
+
+	if (!udev && allow_retry && !atomic_read(&pwr->probe_cancel) &&
+	    r36_otg_in_host_mode() && !r36_otg_child_present()) {
+		vbus_state = r36_extcon_vbus_state(pwr);
+		if (vbus_state <= 0) {
+			int ret;
+
+			dev_info(pwr->dev,
+				 "no OTG onboard device after initial LDO9 enable; power-cycling once to retry\n");
+			ret = r36_wifi_regulator_disable(pwr);
+			if (!ret && r36_probe_sleep_ms(pwr, R36_WIFI_POWER_CYCLE_MS)) {
+				ret = r36_wifi_regulator_enable(pwr);
+				if (!ret) {
+					{
+						guard(mutex)(&pwr->state_lock);
+						enabled_at = pwr->enabled_at;
+					}
+					deadline = ktime_add_ms(enabled_at,
+								R36_WIFI_ENUM_TIMEOUT_MS);
+					udev = r36_probe_wait_for_child(pwr, deadline);
+				} else {
+					dev_warn(pwr->dev,
+						 "failed to re-enable LDO9 after retry (%d)\n",
+						 ret);
+					return;
+				}
+			} else if (ret) {
+				dev_warn(pwr->dev,
+					 "failed to disable LDO9 for retry (%d)\n", ret);
+			}
+		}
+	}
+
+	if (atomic_read(&pwr->probe_cancel)) {
+		if (udev)
+			usb_put_dev(udev);
+		return;
+	}
+
+	if (udev) {
+		vbus_state = r36_extcon_vbus_state(pwr);
+		kind = r36_classify_otg_child(pwr, udev, &vid, &pid);
+		usb_put_dev(udev);
+		if (kind != R36_ONBOARD_UNKNOWN && !atomic_read(&pwr->probe_cancel)) {
+			/*
+			 * If external 5 V VBUS is present and the attached
+			 * device is a hub or non-Realtek device, it may be an
+			 * externally powered OTG hub/peripheral rather than a
+			 * permanent onboard device; avoid latching it.
+			 */
+			if (kind == R36_ONBOARD_RTL_SOFTDISCON || vbus_state <= 0) {
+				WRITE_ONCE(pwr->seen_onboard, true);
+				r36_record_onboard(pwr, kind, vid, pid);
+				dev_info(pwr->dev,
+					 "detected OTG onboard device %04x:%04x (kind=%d)\n",
+					 vid, pid, kind);
+			}
+		}
+		return;
+	}
+
+	if (!r36_otg_in_host_mode())
+		return;
+
+	any_child = r36_otg_child_present();
+	if (any_child)
+		WRITE_ONCE(pwr->seen_onboard, true);
+	vbus_state = r36_extcon_vbus_state(pwr);
+	port_idle = r36_otg_port1_idle(pwr);
+
+	if (vbus_state == 0 && port_idle == 1 && !any_child &&
+	    !READ_ONCE(pwr->seen_onboard) && !atomic_read(&pwr->probe_cancel)) {
+		r36_record_onboard(pwr, R36_ONBOARD_NONE, 0, 0);
+		dev_info(pwr->dev,
+			 "no onboard USB device on OTG bus (VBUS=0, port1 idle)\n");
+	}
+}
+
+static void r36_cancel_probe_work(struct r36_wifi_power *pwr)
+{
+	atomic_set(&pwr->probe_cancel, 1);
+	cancel_work_sync(&pwr->probe_work);
+}
+
+/*
+ * After dropping external 5 V VBUS (leaving Host mode), wait briefly for
+ * external bus-powered peripherals to disconnect before enabling LDO9 or
+ * probing the OTG bus so a discharging external device is never misclassified
+ * as onboard hardware.
+ */
+static void r36_wait_for_host_drop(void)
+{
+	ktime_t drop_deadline = ktime_add_ms(ktime_get_boottime(),
+					     R36_WIFI_HOST_DROP_TIMEOUT_MS);
+
+	while (r36_otg_child_present() &&
+	       ktime_before(ktime_get_boottime(), drop_deadline))
+		msleep(R36_WIFI_POLL_STEP_MS);
+}
+
 static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 {
-	bool was_wifi_on = pwr->wifi_on;
+	enum r36_wifi_mode prev_mode;
+	enum r36_onboard_kind cached_kind, kind;
+	bool was_wifi_on, was_vbus_on;
 	struct usb_device *udev = NULL;
-	ktime_t deadline;
+	ktime_t entry_time = ktime_get_boottime();
+	ktime_t enabled_at, deadline, vbus_deadline;
+	u16 vid = 0, pid = 0;
 	int ret, attempt;
 
-	/* Always cut external 5 V VBUS before quiescing for device mode. */
+	{
+		guard(mutex)(&pwr->state_lock);
+		prev_mode = pwr->mode;
+		was_wifi_on = pwr->wifi_on;
+		was_vbus_on = pwr->vbus_on;
+		cached_kind = pwr->onboard;
+	}
+
+	/* Always cut external 5 V VBUS before probing/quiescing for device mode. */
 	ret = r36_vbus_disable(pwr);
 	if (ret)
 		return ret;
 
-	if (pwr->mode == R36_WIFI_DEVICE)
+	if (prev_mode == R36_WIFI_DEVICE) {
+		r36_set_error(pwr, R36_ERR_NONE);
 		return 0;
+	}
+
+	if (was_vbus_on && !was_wifi_on)
+		r36_wait_for_host_drop();
 
 	/*
-	 * Onboard RTL8188EU sits on usb20_otg, so it can only enumerate and
-	 * receive the soft-disconnect control transfer while the OTG controller
-	 * is in host mode.
+	 * Fast path: if we already proved under VBUS=0 that no onboard USB
+	 * device sits on OTG (and nothing subsequently hot-enumerated while
+	 * LDO9 was on), allow USB Device mode immediately even if the user
+	 * already plugged in the computer cable.
+	 */
+	if (cached_kind == R36_ONBOARD_NONE &&
+	    !READ_ONCE(pwr->seen_onboard) &&
+	    !r36_otg_child_present()) {
+		ret = r36_wifi_regulator_disable(pwr);
+		if (ret) {
+			guard(mutex)(&pwr->state_lock);
+			WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+			return ret;
+		}
+		{
+			guard(mutex)(&pwr->state_lock);
+			WRITE_ONCE(pwr->mode, R36_WIFI_DEVICE);
+			pwr->last_error = R36_ERR_NONE;
+		}
+		dev_info(pwr->dev,
+			 "no shared-OTG onboard USB device (cached): entered USB device mode\n");
+		return 0;
+	}
+
+	/*
+	 * Any onboard USB device wired onto usb20_otg can only enumerate and
+	 * be inspected/soft-disconnected while the OTG controller is in host mode.
 	 */
 	if (!r36_otg_in_host_mode()) {
 		dev_warn(pwr->dev,
-			 "cannot quiesce onboard RTL8188EU while OTG controller is not in host mode\n");
+			 "cannot inspect OTG bus for device mode while OTG controller is not in host mode\n");
+		r36_set_error(pwr, R36_ERR_NOT_HOST);
 		return -EAGAIN;
 	}
 
@@ -365,7 +1045,12 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	if (ret)
 		return ret;
 
-	deadline = ktime_add_ms(pwr->enabled_at, R36_WIFI_ENUM_TIMEOUT_MS);
+	{
+		guard(mutex)(&pwr->state_lock);
+		enabled_at = pwr->enabled_at;
+	}
+
+	deadline = ktime_add_ms(enabled_at, R36_WIFI_ENUM_TIMEOUT_MS);
 	if (was_wifi_on) {
 		ktime_t min_deadline = ktime_add_ms(ktime_get_boottime(),
 						    R36_WIFI_RECHECK_TIMEOUT_MS);
@@ -373,166 +1058,190 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 		if (ktime_after(min_deadline, deadline))
 			deadline = min_deadline;
 	}
+	/*
+	 * Rockchip usb2phy polls falling VBUS (unplug) on a 2 s cadence; if
+	 * extcon still reports VBUS=1 after a recent unplug, allow up to
+	 * R36_WIFI_VBUS_SETTLE_MS for extcon to refresh before refusing.
+	 */
+	vbus_deadline = ktime_add_ms(entry_time, R36_WIFI_VBUS_SETTLE_MS);
 
 	for (;;) {
-		udev = r36_find_rtl8188eu();
+		udev = r36_find_otg_child(true);
 		if (udev)
 			break;
-		if (!ktime_before(ktime_get_boottime(), deadline))
+		if (!ktime_before(ktime_get_boottime(), deadline)) {
+			if (r36_extcon_vbus_state(pwr) > 0 &&
+			    ktime_before(ktime_get_boottime(), vbus_deadline)) {
+				msleep(R36_WIFI_POLL_STEP_MS);
+				continue;
+			}
 			break;
+		}
 		msleep(R36_WIFI_POLL_STEP_MS);
 	}
 
 	if (!udev) {
 		bool still_host = r36_otg_in_host_mode();
-		bool port_idle;
+		bool any_child = r36_otg_child_present();
+		int vbus_state, port_idle;
 
-		if (r36_rtl8188eu_present())
-			WRITE_ONCE(pwr->seen_rtl8188eu, true);
+		if (any_child)
+			WRITE_ONCE(pwr->seen_onboard, true);
 
 		if (!still_host) {
+			r36_set_error(pwr, R36_ERR_NOT_HOST);
 			ret = -EAGAIN;
 			goto err_restore;
 		}
 
+		vbus_state = r36_extcon_vbus_state(pwr);
 		port_idle = r36_otg_port1_idle(pwr);
 
 		/*
-		 * Only an original Panel 0 ST7703 R36S sharing r36s-v30.dtb has
-		 * no onboard RTL8188EU. Require all three conditions before
-		 * accepting absence of 0bda:0179; otherwise a cable attached to
-		 * OTG likely collided with enumeration (error -71) and cutting
-		 * LDO9 would let its ESD clamps hold D+/D- low.
+		 * With external 5 V VBUS confirmed absent (VBUS=0), LDO9
+		 * powered, no child present, and OTG root hub Port 1 idle, no
+		 * onboard USB device shares usb20_otg; cut LDO9 and enter
+		 * Device mode cleanly.
 		 */
-		if (!READ_ONCE(pwr->seen_rtl8188eu) && port_idle && r36_is_panel0_st7703()) {
+		switch (r36_no_child_decision(vbus_state, port_idle, any_child,
+					      READ_ONCE(pwr->seen_onboard))) {
+		case R36_ERR_NONE:
+			r36_record_onboard(pwr, R36_ONBOARD_NONE, 0, 0);
 			ret = r36_wifi_regulator_disable(pwr);
 			if (ret) {
-				pwr->mode = R36_WIFI_DISABLED;
+				guard(mutex)(&pwr->state_lock);
+				WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
 				return ret;
 			}
-			pwr->mode = R36_WIFI_DEVICE;
+			{
+				guard(mutex)(&pwr->state_lock);
+				WRITE_ONCE(pwr->mode, R36_WIFI_DEVICE);
+				pwr->last_error = R36_ERR_NONE;
+			}
 			dev_info(pwr->dev,
-				 "Panel 0 ST7703 without onboard RTL8188EU: entered USB device mode\n");
+				 "no shared-OTG onboard USB device (VBUS=0, port1 idle): entered USB device mode\n");
 			return 0;
+		case R36_ERR_CABLE_ATTACHED:
+			dev_warn(pwr->dev,
+				 "refusing USB device mode: OTG bus not ready for quiesce (vbus=%d port1_idle=%d seen=%d any_child=%d); unplug OTG cable and retry\n",
+				 vbus_state, port_idle, READ_ONCE(pwr->seen_onboard), any_child);
+			r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
+			ret = -EBUSY;
+			goto err_restore;
+		default:
+			dev_warn(pwr->dev,
+				 "refusing USB device mode: OTG bus not ready for quiesce (vbus=%d port1_idle=%d seen=%d any_child=%d); unplug OTG cable and retry\n",
+				 vbus_state, port_idle, READ_ONCE(pwr->seen_onboard), any_child);
+			r36_set_error(pwr, R36_ERR_QUIESCE_FAILED);
+			ret = -ETIMEDOUT;
+			goto err_restore;
 		}
+	}
 
-		dev_warn(pwr->dev,
-			 "refusing USB device mode: onboard RTL8188EU did not reach configured state (seen=%d port1_idle=%d panel0=%d); unplug OTG cable and retry\n",
-			 READ_ONCE(pwr->seen_rtl8188eu), port_idle, r36_is_panel0_st7703());
-		ret = port_idle ? -ETIMEDOUT : -EBUSY;
+	kind = r36_classify_otg_child(pwr, udev, &vid, &pid);
+	if (kind == R36_ONBOARD_UNKNOWN) {
+		usb_put_dev(udev);
+		r36_set_error(pwr, R36_ERR_QUIESCE_FAILED);
+		ret = -EAGAIN;
 		goto err_restore;
 	}
 
-	WRITE_ONCE(pwr->seen_rtl8188eu, true);
+	if (kind != R36_ONBOARD_RTL_SOFTDISCON) {
+		int vbus_state = r36_extcon_vbus_state(pwr);
+		enum r36_wifi_error err = r36_non_rtl_child_decision(kind, vbus_state);
+
+		usb_put_dev(udev);
+		if (err == R36_ERR_CABLE_ATTACHED) {
+			dev_warn(pwr->dev,
+				 "refusing USB device mode: external powered USB device %04x:%04x attached (VBUS=1); unplug OTG cable and retry\n",
+				 vid, pid);
+			r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
+			ret = -EBUSY;
+			goto err_restore;
+		}
+		WRITE_ONCE(pwr->seen_onboard, true);
+		r36_record_onboard(pwr, kind, vid, pid);
+		if (err == R36_ERR_USB_HUB) {
+			dev_warn(pwr->dev,
+				 "refusing USB device mode: onboard USB hub %04x:%04x occupies OTG bus\n",
+				 vid, pid);
+		} else {
+			dev_warn(pwr->dev,
+				 "refusing USB device mode: onboard USB device %04x:%04x on OTG bus does not support soft-disconnect\n",
+				 vid, pid);
+		}
+		r36_set_error(pwr, err);
+		ret = -EOPNOTSUPP;
+		goto err_restore;
+	}
+
+	WRITE_ONCE(pwr->seen_onboard, true);
+	r36_record_onboard(pwr, kind, vid, pid);
 
 	for (attempt = 0; attempt < 2; attempt++) {
 		ktime_t disc_deadline;
 
 		if (attempt > 0) {
-			udev = r36_find_rtl8188eu();
+			udev = r36_find_otg_child(true);
 			if (!udev) {
 				disc_deadline = ktime_add_ms(ktime_get_boottime(),
 							     R36_WIFI_DISCONNECT_TIMEOUT_MS);
-				while (r36_rtl8188eu_present() &&
+				while (r36_otg_child_present() &&
 				       ktime_before(ktime_get_boottime(), disc_deadline))
 					msleep(R36_WIFI_POLL_STEP_MS);
 				break;
 			}
 		}
 
-		ret = r36_send_quiesce(pwr, udev);
+		ret = r36_send_quiesce(pwr, udev, attempt > 0);
 		usb_put_dev(udev);
 		udev = NULL;
-		if (ret)
+		if (ret == -EOPNOTSUPP) {
+			r36_record_onboard(pwr, R36_ONBOARD_UNSUPPORTED, vid, pid);
+			r36_set_error(pwr, R36_ERR_UNSUPPORTED_DEVICE);
 			goto err_restore;
+		}
+		if (ret) {
+			r36_set_error(pwr, R36_ERR_QUIESCE_FAILED);
+			goto err_restore;
+		}
 
 		disc_deadline = ktime_add_ms(ktime_get_boottime(),
 					     R36_WIFI_DISCONNECT_TIMEOUT_MS);
-		while (r36_rtl8188eu_present() &&
+		while (r36_otg_child_present() &&
 		       ktime_before(ktime_get_boottime(), disc_deadline))
 			msleep(R36_WIFI_POLL_STEP_MS);
 
-		if (!r36_rtl8188eu_present())
+		if (!r36_otg_child_present())
 			break;
 	}
 
-	if (r36_rtl8188eu_present()) {
-		dev_warn(pwr->dev, "onboard RTL8188EU did not disconnect after soft-disconnect\n");
+	if (r36_otg_child_present()) {
+		dev_warn(pwr->dev,
+			 "onboard Realtek %04x:%04x did not disconnect after soft-disconnect\n",
+			 vid, pid);
+		r36_set_error(pwr, R36_ERR_QUIESCE_FAILED);
 		ret = -EIO;
 		goto err_restore;
 	}
 
 	msleep(R36_WIFI_POLL_STEP_MS);
-	pwr->mode = R36_WIFI_DEVICE;
-	dev_info(pwr->dev, "quiesced onboard RTL8188EU for USB device mode\n");
+	{
+		guard(mutex)(&pwr->state_lock);
+		WRITE_ONCE(pwr->mode, R36_WIFI_DEVICE);
+		pwr->last_error = R36_ERR_NONE;
+	}
+	dev_info(pwr->dev, "quiesced onboard Realtek %04x:%04x for USB device mode\n",
+		 vid, pid);
 	return 0;
 
 err_restore:
 	/* Keep external 5 V VBUS off and keep LDO9 powered (safe disabled state). */
-	pwr->mode = R36_WIFI_DISABLED;
+	{
+		guard(mutex)(&pwr->state_lock);
+		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+	}
 	return ret;
-}
-
-static bool r36_wait_for_rtl8188eu(struct r36_wifi_power *pwr)
-{
-	ktime_t deadline = ktime_add_ms(pwr->enabled_at, R36_WIFI_ENUM_TIMEOUT_MS);
-
-	for (;;) {
-		struct usb_device *udev = r36_find_rtl8188eu();
-
-		if (udev) {
-			WRITE_ONCE(pwr->seen_rtl8188eu, true);
-			usb_put_dev(udev);
-			return true;
-		}
-		if (!r36_otg_in_host_mode())
-			return false;
-		if (!ktime_before(ktime_get_boottime(), deadline))
-			break;
-		msleep(R36_WIFI_POLL_STEP_MS);
-	}
-
-	if (r36_rtl8188eu_present()) {
-		WRITE_ONCE(pwr->seen_rtl8188eu, true);
-		return true;
-	}
-	return false;
-}
-
-static int r36_wifi_wait_and_retry(struct r36_wifi_power *pwr, bool allow_retry)
-{
-	int ret;
-
-	if (r36_wait_for_rtl8188eu(pwr))
-		return 0;
-	if (!allow_retry) {
-		if (r36_otg_in_host_mode())
-			dev_warn(pwr->dev,
-				 "onboard RTL8188EU still absent after initial LDO9 power-cycle\n");
-		return 0;
-	}
-	if (!r36_otg_in_host_mode())
-		return 0;
-
-	dev_warn(pwr->dev,
-		 "onboard RTL8188EU did not enumerate after enabling LDO9; power-cycling once to retry\n");
-	ret = r36_wifi_regulator_disable(pwr);
-	if (ret) {
-		dev_warn(pwr->dev, "failed to disable LDO9 for retry (%d)\n", ret);
-		return 0;
-	}
-	ret = r36_wifi_regulator_enable(pwr);
-	if (ret) {
-		dev_warn(pwr->dev, "failed to re-enable LDO9 after retry (%d)\n", ret);
-		return ret;
-	}
-	if (r36_wait_for_rtl8188eu(pwr))
-		dev_info(pwr->dev,
-			 "onboard RTL8188EU enumerated after LDO9 power-cycle retry\n");
-	else if (r36_otg_in_host_mode())
-		dev_warn(pwr->dev,
-			 "onboard RTL8188EU still absent after LDO9 power-cycle retry\n");
-	return 0;
 }
 
 static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode target)
@@ -541,92 +1250,145 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 
 	switch (target) {
 	case R36_WIFI_DISABLED: {
-		bool was_wifi_on = pwr->wifi_on;
-		enum r36_wifi_mode prev_mode = pwr->mode;
-		bool check_enum = READ_ONCE(pwr->seen_rtl8188eu) ||
-				  !r36_is_panel0_st7703();
+		enum r36_wifi_mode prev_mode;
+		enum r36_onboard_kind cached_kind;
+		bool was_wifi_on, was_vbus_on, ever_disabled;
 		bool cold_cycled = false;
+
+		{
+			guard(mutex)(&pwr->state_lock);
+			prev_mode = pwr->mode;
+			cached_kind = pwr->onboard;
+			was_wifi_on = pwr->wifi_on;
+			was_vbus_on = pwr->vbus_on;
+			ever_disabled = pwr->ever_disabled;
+			pwr->last_error = R36_ERR_NONE;
+		}
 
 		ret = r36_vbus_disable(pwr);
 		if (ret)
 			return ret;
+
+		if (was_vbus_on && !was_wifi_on)
+			r36_wait_for_host_drop();
+
 		if (prev_mode == R36_WIFI_DISABLED && was_wifi_on) {
 			/*
-			 * If a previous transition happened while a computer
-			 * cable was still attached, RTL8188EU may have failed
-			 * enumeration (-71) and left root-hub Port 1 disabled.
-			 * Power-cycle LDO9 when re-entering disabled without
-			 * RTL8188EU present so unplugging + re-selecting recovers
-			 * Wi-Fi cleanly without a reboot.
+			 * If an onboard device is already enumerated, classify
+			 * it if still unknown and keep LDO9 undisturbed. If
+			 * this board was already proven Wi-Fi-less (no late
+			 * hotplug), leave LDO9 untouched as well. Otherwise,
+			 * power-cycle LDO9 so re-selecting Disabled recovers
+			 * onboard Wi-Fi after a prior cable collision.
 			 */
-			if (r36_rtl8188eu_present() ||
-			    (!READ_ONCE(pwr->seen_rtl8188eu) && r36_is_panel0_st7703()))
+			struct usb_device *udev = r36_find_otg_child(true);
+
+			if (udev) {
+				WRITE_ONCE(pwr->seen_onboard, true);
+				if (cached_kind == R36_ONBOARD_UNKNOWN ||
+				    cached_kind == R36_ONBOARD_NONE ||
+				    READ_ONCE(pwr->hotplug_seen)) {
+					u16 vid = 0, pid = 0;
+					enum r36_onboard_kind kind =
+						r36_classify_otg_child(pwr, udev, &vid, &pid);
+					if (kind != R36_ONBOARD_UNKNOWN)
+						r36_record_onboard(pwr, kind, vid, pid);
+				}
+				usb_put_dev(udev);
 				return 0;
+			}
+			if (cached_kind == R36_ONBOARD_NONE &&
+			    !READ_ONCE(pwr->seen_onboard) &&
+			    !r36_otg_child_present())
+				return 0;
+
 			ret = r36_wifi_regulator_disable(pwr);
 			if (ret)
 				return ret;
 		}
+
 		/*
-		 * A quiesced RTL8188EU only leaves soft-disconnect after a
-		 * power cycle; drop LDO9 first so r36_wifi_regulator_enable()
-		 * enforces the minimum 300 ms off-time before powering it back on.
+		 * A soft-disconnected Realtek chip only leaves quiesced state
+		 * after a power cycle; drop LDO9 first so enable enforces the
+		 * minimum 300 ms discharge off-time.
 		 */
 		if (prev_mode == R36_WIFI_DEVICE && was_wifi_on) {
 			ret = r36_wifi_regulator_disable(pwr);
 			if (ret)
 				return ret;
 		}
+
 		/*
 		 * If the bootloader or PMIC left LDO9 physically enabled before
-		 * our very first enable and RTL8188EU is not already enumerated,
-		 * balance-enable and drop it so the first boot gets a full
-		 * 300 ms discharge reset.
+		 * our very first enable and nothing is enumerated on OTG yet,
+		 * balance-enable and drop it so first boot gets a clean 300 ms
+		 * discharge reset.
 		 */
-		if (!was_wifi_on && !pwr->ever_disabled && check_enum &&
-		    r36_otg_in_host_mode() && !r36_rtl8188eu_present() &&
+		if (!was_wifi_on && !ever_disabled &&
+		    r36_otg_in_host_mode() && !r36_otg_child_present() &&
 		    regulator_is_enabled(pwr->wifi) > 0) {
 			dev_info(pwr->dev,
-				 "vcc_wifi (LDO9) already enabled before first enable without RTL8188EU; power-cycling\n");
-			ret = regulator_enable(pwr->wifi);
-			if (ret)
-				return ret;
-			pwr->wifi_on = true;
-			pwr->mode = R36_WIFI_DISABLED;
+				 "vcc_wifi (LDO9) already enabled before first enable without OTG device; power-cycling\n");
+			{
+				guard(mutex)(&pwr->state_lock);
+				ret = regulator_enable(pwr->wifi);
+				if (ret)
+					return ret;
+				WRITE_ONCE(pwr->wifi_on, true);
+				WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+			}
 			ret = r36_wifi_regulator_disable(pwr);
 			if (ret)
 				return ret;
 			cold_cycled = true;
 		}
+
 		ret = r36_wifi_regulator_enable(pwr);
 		if (ret)
 			return ret;
-		pwr->mode = R36_WIFI_DISABLED;
+		{
+			guard(mutex)(&pwr->state_lock);
+			WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+			pwr->probe_allow_retry = !was_wifi_on && !cold_cycled &&
+						 cached_kind != R36_ONBOARD_NONE;
+		}
+
 		/*
-		 * On initial enable (or after host mode), verify the onboard
-		 * RTL8188EU enumerates on usb20_otg; if it does not (e.g.
-		 * cold-boot rail residual or transient -71 collision), perform
-		 * one clean 300 ms LDO9 power-cycle retry. Panel 0 ST7703
-		 * boards without onboard Wi-Fi skip the wait entirely.
+		 * Probe/classify the OTG bus (and perform one cold-boot LDO9
+		 * power-cycle retry if needed) asynchronously so boot never
+		 * stalls on Wi-Fi-less boards while V30 cold-boot Wi-Fi stays
+		 * reliable.
 		 */
-		if (!was_wifi_on && check_enum && r36_otg_in_host_mode()) {
-			ret = r36_wifi_wait_and_retry(pwr, !cold_cycled);
-			if (ret)
-				return ret;
+		if (r36_otg_in_host_mode()) {
+			atomic_set(&pwr->probe_cancel, 0);
+			schedule_work(&pwr->probe_work);
 		}
 		return 0;
 	}
 
-	case R36_WIFI_HOST:
-		if (pwr->mode == R36_WIFI_DISABLED && r36_rtl8188eu_present())
-			WRITE_ONCE(pwr->seen_rtl8188eu, true);
+	case R36_WIFI_HOST: {
+		enum r36_wifi_mode prev_mode;
+
+		{
+			guard(mutex)(&pwr->state_lock);
+			prev_mode = pwr->mode;
+			pwr->last_error = R36_ERR_NONE;
+		}
+		if (prev_mode == R36_WIFI_DISABLED && r36_otg_child_present())
+			WRITE_ONCE(pwr->seen_onboard, true);
+
 		ret = r36_wifi_regulator_disable(pwr);
 		if (ret)
 			return ret;
 		ret = r36_vbus_enable(pwr);
 		if (ret)
 			return ret;
-		pwr->mode = R36_WIFI_HOST;
+		{
+			guard(mutex)(&pwr->state_lock);
+			WRITE_ONCE(pwr->mode, R36_WIFI_HOST);
+		}
 		return 0;
+	}
 
 	case R36_WIFI_DEVICE:
 		return r36_wifi_quiesce(pwr);
@@ -638,7 +1400,7 @@ static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char
 {
 	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
 
-	guard(mutex)(&pwr->lock);
+	guard(mutex)(&pwr->state_lock);
 	return sysfs_emit(buf, "%s\n", r36_wifi_mode_name(pwr->mode));
 }
 
@@ -658,11 +1420,63 @@ static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
 	else
 		return -EINVAL;
 
-	guard(mutex)(&pwr->lock);
+	guard(mutex)(&pwr->mode_lock);
+	r36_cancel_probe_work(pwr);
 	ret = r36_wifi_set_mode(pwr, target);
 	return ret ? ret : (ssize_t)count;
 }
 static DEVICE_ATTR_RW(mode);
+
+static ssize_t onboard_device_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
+	enum r36_onboard_kind kind;
+	u16 vid, pid;
+
+	{
+		guard(mutex)(&pwr->state_lock);
+		kind = pwr->onboard;
+		vid = pwr->onboard_vid;
+		pid = pwr->onboard_pid;
+	}
+
+	if (kind == R36_ONBOARD_NONE && READ_ONCE(pwr->hotplug_seen))
+		kind = R36_ONBOARD_UNKNOWN;
+
+	switch (kind) {
+	case R36_ONBOARD_UNKNOWN:
+		return sysfs_emit(buf, "unknown\n");
+	case R36_ONBOARD_NONE:
+		return sysfs_emit(buf, "none\n");
+	case R36_ONBOARD_RTL_SOFTDISCON:
+		return sysfs_emit(buf, "rtl8xxxu %04x:%04x\n", vid, pid);
+	case R36_ONBOARD_HUB:
+		return sysfs_emit(buf, "hub %04x:%04x\n", vid, pid);
+	case R36_ONBOARD_UNSUPPORTED:
+		return sysfs_emit(buf, "unsupported %04x:%04x\n", vid, pid);
+	}
+	return sysfs_emit(buf, "unknown\n");
+}
+static DEVICE_ATTR_RO(onboard_device);
+
+static ssize_t last_error_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
+
+	guard(mutex)(&pwr->state_lock);
+	return sysfs_emit(buf, "%s\n", r36_wifi_error_name(pwr->last_error));
+}
+static DEVICE_ATTR_RO(last_error);
+
+static struct attribute *r36_wifi_attrs[] = {
+	&dev_attr_mode.attr,
+	&dev_attr_onboard_device.attr,
+	&dev_attr_last_error.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(r36_wifi);
 
 static void r36_wifi_unregister_notify(void *data)
 {
@@ -675,10 +1489,14 @@ static void r36_wifi_shutdown_rails(void *data)
 {
 	struct r36_wifi_power *pwr = data;
 
-	guard(mutex)(&pwr->lock);
+	guard(mutex)(&pwr->mode_lock);
+	r36_cancel_probe_work(pwr);
 	r36_vbus_disable(pwr);
 	r36_wifi_regulator_disable(pwr);
-	pwr->mode = R36_WIFI_DISABLED;
+	{
+		guard(mutex)(&pwr->state_lock);
+		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+	}
 }
 
 static int r36_wifi_probe(struct platform_device *pdev)
@@ -698,12 +1516,29 @@ static int r36_wifi_probe(struct platform_device *pdev)
 	pwr->vbus = devm_regulator_get(dev, "vbus");
 	if (IS_ERR(pwr->vbus))
 		return dev_err_probe(dev, PTR_ERR(pwr->vbus), "external VBUS supply\n");
+	if (of_property_read_bool(dev->of_node, "extcon")) {
+		pwr->edev = extcon_get_edev_by_phandle(dev, 0);
+		if (IS_ERR(pwr->edev)) {
+			if (PTR_ERR(pwr->edev) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "extcon unavailable (%ld), will fall back to PHY lookup\n",
+				 PTR_ERR(pwr->edev));
+			pwr->edev = NULL;
+		}
+	}
+
 	ldo9_enabled = regulator_is_enabled(pwr->wifi);
 	if (ldo9_enabled > 0)
 		dev_info(dev, "vcc_wifi (LDO9) enabled at probe\n");
-	mutex_init(&pwr->lock);
+
+	mutex_init(&pwr->mode_lock);
+	mutex_init(&pwr->state_lock);
+	INIT_WORK(&pwr->probe_work, r36_wifi_probe_work);
+	atomic_set(&pwr->probe_cancel, 0);
 	/* Keep both rails off at probe until gizlet-usb-mode boot applies persisted mode. */
 	pwr->mode = R36_WIFI_DISABLED;
+	pwr->onboard = R36_ONBOARD_UNKNOWN;
+	pwr->last_error = R36_ERR_NONE;
 	platform_set_drvdata(pdev, pwr);
 
 	pwr->usb_nb.notifier_call = r36_usb_notify;
@@ -711,18 +1546,12 @@ static int r36_wifi_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, r36_wifi_unregister_notify, pwr);
 	if (ret)
 		return ret;
-	if (r36_rtl8188eu_present())
-		WRITE_ONCE(pwr->seen_rtl8188eu, true);
 
 	ret = devm_add_action_or_reset(dev, r36_wifi_shutdown_rails, pwr);
 	if (ret)
 		return ret;
-	return device_create_file(dev, &dev_attr_mode);
-}
 
-static void r36_wifi_remove(struct platform_device *pdev)
-{
-	device_remove_file(&pdev->dev, &dev_attr_mode);
+	return 0;
 }
 
 static void r36_wifi_shutdown(struct platform_device *pdev)
@@ -740,11 +1569,11 @@ static const struct of_device_id r36_wifi_ids[] = {
 
 static struct platform_driver r36_wifi_driver = {
 	.probe = r36_wifi_probe,
-	.remove = r36_wifi_remove,
 	.shutdown = r36_wifi_shutdown,
 	.driver = {
 		.name = "r36s-v30-wifi-power",
 		.of_match_table = r36_wifi_ids,
+		.dev_groups = r36_wifi_groups,
 	},
 };
 builtin_platform_driver(r36_wifi_driver);

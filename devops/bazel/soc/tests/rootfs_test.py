@@ -420,8 +420,8 @@ done
             assert not persist_file.exists()
         block.unlink()
 
-        # Quiesce failure (simulated -EBUSY via flag) returns 6, does not persist,
-        # leaves mode=disabled and records error (even if root hub is absent on set).
+        # Quiesce failure (simulated -EBUSY via flag, legacy kernel without last_error) returns 6,
+        # does not persist, leaves mode=disabled and records error (even if root hub is absent on set).
         shutil.rmtree(root / "sys/bus/usb/devices")
         v30_fail_flag.write_text("")
         res = run_script("set", "port-otg", "device")
@@ -432,7 +432,51 @@ done
         assert st["ports"][0]["mode"] == "disabled"
         assert st["ports"][0]["error"] == "wifi_quiesce_failed"
         assert st["ports"][0]["quiesce_wifi"] is True
+        assert st["ports"][0]["internal_role"] == "wifi"
         add_root_hub("ff300000.usb", "1")
+
+        # Distinct onboard conflict errors (USB Hub / unsupported onboard device) propagate
+        # without blaming the OTG cable.
+        v30_last_error = v30_mode.parent / "last_error"
+        v30_onboard = v30_mode.parent / "onboard_device"
+        v30_onboard.write_text("hub 1a40:0101\n")
+        v30_last_error.write_text("usb_hub_conflict\n")
+        res = run_script("set", "port-otg", "device")
+        assert res.returncode == 9 and res.stderr.strip() == "usb_hub_conflict", res
+        assert not persist_file.exists()
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["mode"] == "disabled"
+        assert st["ports"][0]["error"] == "usb_hub_conflict"
+        assert st["ports"][0]["onboard_device"] == "hub 1a40:0101"
+        assert st["ports"][0]["internal_role"] == "wifi"
+
+        v30_onboard.write_text("unsupported 1234:5678\n")
+        v30_last_error.write_text("unsupported_onboard_device\n")
+        res = run_script("set", "port-otg", "device")
+        assert res.returncode == 10 and res.stderr.strip() == "unsupported_onboard_device", res
+        assert not persist_file.exists()
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["error"] == "unsupported_onboard_device"
+        assert st["ports"][0]["onboard_device"] == "unsupported 1234:5678"
+
+        # Cable conflict maps to exit 6 (wifi_quiesce_failed) for backward compatibility.
+        v30_onboard.write_text("rtl8xxxu 0bda:8179\n")
+        v30_last_error.write_text("cable_attached\n")
+        res = run_script("set", "port-otg", "device")
+        assert res.returncode == 6 and res.stderr.strip() == "wifi_quiesce_failed", res
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["error"] == "wifi_quiesce_failed"
+        assert st["ports"][0]["quiesce_wifi"] is True
+        assert st["ports"][0]["internal_role"] == "wifi"
+
+        # Wi-Fi-less board sharing r36s-v30.dtb (onboard_device=none) hides shared-Wi-Fi UI hints.
+        v30_onboard.write_text("none\n")
+        st = json.loads(run_script("status").stdout)
+        assert st["ports"][0]["onboard_device"] == "none"
+        assert st["ports"][0]["internal_role"] is None
+        assert st["ports"][0]["quiesce_wifi"] is False
+        v30_onboard.unlink()
+        v30_last_error.unlink()
 
         # Retry with bus idle succeeds, waits for root hub, binds gadget, and persists device mode.
         v30_fail_flag.unlink()

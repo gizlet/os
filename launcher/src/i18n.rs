@@ -398,6 +398,8 @@ strings! {
     UsbHostHoldHint => "长按 2 秒", "Hold 2s";
     UsbErrCableAttached => "检测到已连接电脑数据线：为避免 5V 供电冲突，已拒绝开启主机模式并保持外口断电，请拔线后重试。", "Computer cable detected: Host mode was blocked to avoid a 5V power conflict. Unplug the cable and try again.";
     UsbErrQuiesceFailed => "板载 Wi-Fi 总线冲突：请先拔掉 OTG 线再重试切换到设备模式（已保持外口 0 V，未断电板载 Wi-Fi）。", "Onboard Wi-Fi bus conflict: unplug the OTG cable and retry Device mode (external 5V kept off; Wi-Fi rail preserved).";
+    UsbErrHubConflict => "检测到内置 USB Hub 占用 OTG 总线：硬件拓扑不支持切换到 USB 设备模式（已保持外口 0 V）。", "Onboard USB hub detected on the OTG bus: USB Device mode is not supported by this hardware topology (external 5V kept off).";
+    UsbErrUnsupportedOnboard => "检测到不支持软断开的板载 USB 设备占用 OTG 总线，无法切换到 USB 设备模式（已保持外口 0 V）。", "An onboard USB device on the OTG bus does not support soft-disconnect; USB Device mode is unavailable (external 5V kept off).";
     UsbErrStorageBusy => "请先安全弹出 U 盘再切换模式。", "Eject the USB drive before switching modes.";
     UsbErrUnsupported => "该端口不支持此模式", "This port does not support that mode";
     UsbErrNoHardware => "未检测到可切换的 USB 硬件", "No switchable USB hardware detected";
