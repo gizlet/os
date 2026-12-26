@@ -163,6 +163,35 @@ pub fn format_sh(config: &InputConfig) -> String {
 
 const SDL_R36S_HEADER: &str = "19000000010000008811000088010000,r36s_Gamepad,";
 const SDL_R36S_TAIL: &str = "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,";
+const SDL_VPAD_TAIL: &str = "guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,";
+
+/// SDL2 2.24+ reflected CRC-16/IBM (polynomial `0xA001`, init `0`) matching
+/// `SDL_crc16()` in `src/stdlib/SDL_crc16.c`.
+pub fn sdl_crc16(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in bytes {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Formats an SDL2 Linux evdev joystick GUID (`bustype`, `crc16`, `vendor`, `product`, `version`).
+pub fn format_sdl_guid(bustype: u16, crc16: u16, vendor: u16, product: u16, version: u16) -> String {
+    let words: [u16; 8] = [bustype, crc16, vendor, 0, product, 0, version, 0];
+    let mut out = String::with_capacity(32);
+    for w in words {
+        let [lo, hi] = w.to_le_bytes();
+        let _ = write!(out, "{lo:02x}{hi:02x}");
+    }
+    out
+}
 
 const SDL_BUTTONS: [(&str, Button); BUTTONS] = [
     ("a", Button::A),
@@ -182,6 +211,29 @@ const SDL_BUTTONS: [(&str, Button); BUTTONS] = [
     ("dpleft", Button::Left),
     ("dpright", Button::Right),
 ];
+
+fn sdl_vpad_code(position: &str) -> Option<&'static str> {
+    match position {
+        "south" => Some("b0"),
+        "east" => Some("b1"),
+        "north" => Some("b2"),
+        "west" => Some("b3"),
+        "left_shoulder" => Some("b4"),
+        "right_shoulder" => Some("b5"),
+        "left_trigger" => Some("a2"),
+        "right_trigger" => Some("a5"),
+        "back" => Some("b6"),
+        "start" => Some("b7"),
+        "guide" => Some("b8"),
+        "left_stick" => Some("b9"),
+        "right_stick" => Some("b10"),
+        "dpad_up" => Some("h0.1"),
+        "dpad_down" => Some("h0.4"),
+        "dpad_left" => Some("h0.8"),
+        "dpad_right" => Some("h0.2"),
+        _ => None,
+    }
+}
 
 fn sdl_button_code(position: &str) -> Option<&'static str> {
     match position {
@@ -206,21 +258,52 @@ fn sdl_button_code(position: &str) -> Option<&'static str> {
     }
 }
 
-/// Formats `config` as an SDL2 `SDL_GAMECONTROLLERCONFIG` mapping string for
-/// the R36S joypad (`19000000010000008811000088010000,r36s_Gamepad`).
+/// Formats `config` as newline-separated SDL2/SDL3 `SDL_GAMECONTROLLERCONFIG`
+/// mapping entries covering:
+/// 1. `gizlet-inputd`'s canonical Xbox 360 virtual gamepad (`045e:028e` v0x0110)
+///    with SDL2 2.24+/SDL3 CRC16 GUID (`030081b85e0400008e02000010010000`),
+/// 2. the same virtual gamepad with zero-CRC GUID (`030000005e0400008e02000010010000`)
+///    for older SDL2 binaries, and
+/// 3. legacy `19000000010000008811000088010000,r36s_Gamepad` fallback when
+///    `gizlet-inputd` is not active.
 pub fn format_sdl_gamecontrollerconfig(config: &InputConfig) -> String {
-    let mut out = String::with_capacity(256);
-    out.push_str(SDL_R36S_HEADER);
+    let mut vpad_body = String::with_capacity(200);
+    let mut r36s_body = String::with_capacity(200);
     for (sdl, button) in SDL_BUTTONS {
         for &pos_idx in &config.gamepad[button as usize] {
+            if let Some(code) = sdl_vpad_code(POSITIONS[pos_idx]) {
+                let _ = write!(vpad_body, "{sdl}:{code},");
+                break;
+            }
+        }
+        for &pos_idx in &config.gamepad[button as usize] {
             if let Some(code) = sdl_button_code(POSITIONS[pos_idx]) {
-                let _ = write!(out, "{sdl}:{code},");
+                let _ = write!(r36s_body, "{sdl}:{code},");
                 break;
             }
         }
     }
-    out.push_str(SDL_R36S_TAIL);
-    out
+    let crc = sdl_crc16(crate::inputd::VPAD_NAME.as_bytes());
+    let guid_crc = format_sdl_guid(
+        crate::inputd::VPAD_BUS,
+        crc,
+        crate::inputd::VPAD_VENDOR,
+        crate::inputd::VPAD_PRODUCT,
+        crate::inputd::VPAD_VERSION,
+    );
+    let guid_zero = format_sdl_guid(
+        crate::inputd::VPAD_BUS,
+        0,
+        crate::inputd::VPAD_VENDOR,
+        crate::inputd::VPAD_PRODUCT,
+        crate::inputd::VPAD_VERSION,
+    );
+    let name = crate::inputd::VPAD_NAME;
+    format!(
+        "{guid_crc},{name},{vpad_body}{SDL_VPAD_TAIL}\n\
+         {guid_zero},{name},{vpad_body}{SDL_VPAD_TAIL}\n\
+         {SDL_R36S_HEADER}{r36s_body}{SDL_R36S_TAIL}"
+    )
 }
 
 /// Loads `GIZLET_INPUT_CONFIG` (without reading `GIZLET_SWAP_AB`), applies
@@ -416,16 +499,28 @@ mod tests {
 
     #[test]
     fn sdl_gamecontrollerconfig_formats_default_swapped_and_custom() {
+        assert_eq!(sdl_crc16(b"Microsoft X-Box 360 pad"), 0xb881);
         let default_cfg = InputConfig::default();
+        let formatted = format_sdl_gamecontrollerconfig(&default_cfg);
+        let lines: Vec<&str> = formatted.lines().collect();
+        assert_eq!(lines.len(), 3);
         assert_eq!(
-            format_sdl_gamecontrollerconfig(&default_cfg),
+            lines[0],
+            "030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
+        );
+        assert_eq!(
+            lines[1],
+            "030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
+        );
+        assert_eq!(
+            lines[2],
             "19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
         );
 
         let mut swapped = InputConfig::default();
         swapped.swap_ab(true);
         let swapped_str = format_sdl_gamecontrollerconfig(&swapped);
-        assert!(swapped_str.contains(",a:b0,b:b1,"));
+        assert_eq!(swapped_str.lines().filter(|l| l.contains(",a:b0,b:b1,")).count(), 3);
 
         // Multi-binding picks the first valid position; unbound buttons are omitted.
         let custom = InputConfig::parse(
@@ -433,8 +528,10 @@ mod tests {
         )
         .unwrap();
         let custom_str = format_sdl_gamecontrollerconfig(&custom);
-        assert!(custom_str.contains(",a:b3,b:b2,"));
-        assert!(!custom_str.contains("leftstick:"));
-        assert_eq!(custom_str.matches(",a:").count(), 1);
+        for line in custom_str.lines() {
+            assert!(line.contains(",a:b3,b:b2,"), "{line}");
+            assert!(!line.contains("leftstick:"), "{line}");
+            assert_eq!(line.matches(",a:").count(), 1, "{line}");
+        }
     }
 }

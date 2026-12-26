@@ -946,7 +946,7 @@ impl Ui {
             }
             Page::Roms => roms::draw(self, p, app, dt),
             Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig | Page::GamepadConfig => {
                 settings::details(self, p, app, dt);
             }
             Page::StoreDetail => store::detail(self, p, app, dt),
@@ -1257,6 +1257,7 @@ fn uses_top_bar(page: Page) -> bool {
             | Page::StoreSearch
             | Page::ProfileDetails
             | Page::BtRemoteConfig
+            | Page::GamepadConfig
     )
 }
 
@@ -1303,7 +1304,7 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
             p.prewarm_text(&item.label, glyphs::CAPTION, wt);
         }
         ItemValue::Toggle(_) => {
-            let wt = if item.id == ItemId::SwapAb { Weight::Bold } else { Weight::Regular };
+            let wt = if matches!(item.id, ItemId::SwapAb | ItemId::DpadAsLeftStick) { Weight::Bold } else { Weight::Regular };
             p.prewarm_text(&item.label, glyphs::CAPTION, wt);
         }
         ItemValue::Slider(_) | ItemValue::Busy => {
@@ -1630,7 +1631,7 @@ fn prewarm_visible_text(
                 prewarm_settings_item(p, item);
             }
         }
-        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+        Page::AppDetails | Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig | Page::GamepadConfig => {
             for item in app.detail_items().iter().take(24) {
                 prewarm_settings_item(p, item);
             }

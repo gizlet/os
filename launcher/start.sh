@@ -67,6 +67,7 @@ runtime_runner() {
 # Launcher's program, as --system-ui is.
 case ${1-} in
     --castd) exec "$(runtime_runner)" "$cli" "$@" ;;
+    --inputd) exec "$cli" inputd serve ;;
 esac
 # Options such as --probe pass straight through.
 [ $# -eq 0 ] || exec "$(runtime_runner)" "$launcher" "$@"
@@ -75,7 +76,7 @@ esac
 # system update runs a newer Launcher, chosen after that service started:
 # restart it once to run this release, whose sockets and lines match this
 # Launcher's. It tells which release it runs in its environment.
-for unit in gizlet-system-ui.service gizlet-ota-volume-keys.service \
+for unit in gizlet-system-ui.service gizlet-inputd.service gizlet-ota-volume-keys.service \
     $(systemctl list-units --plain --no-legend --type=service 'gizlet-volume-keys@*' 2>/dev/null | cut -d ' ' -f 1); do
     pid=$(systemctl show -P MainPID "$unit" 2>/dev/null) || continue
     [ "${pid:-0}" -gt 0 ] 2>/dev/null && [ -r "/proc/$pid/environ" ] || continue
@@ -110,6 +111,9 @@ if [ ! -S /run/gizlet-splash.sock ]; then
     printf '\033[2J\033[H\033[?25l' 2>/dev/null > /dev/tty1 || :
 fi
 rm -f /run/gizlet-launcher-return.json
+# Pure OTA compatibility: on older cards without baked gizlet-inputd.service in rootfs,
+# start gizlet-inputd via transient systemd-run before the Launcher/session launches.
+"$cli" inputd ensure || :
 # The CLI's session takes the loop from here (launcher/src/handoff.rs): each turn it
 # resolves gizlet-run again (an update's trial runtime first) and, while a system update
 # is on trial, runs the Launcher under gizlet-ota-boot supervise, as this script did.

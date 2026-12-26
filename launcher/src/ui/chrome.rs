@@ -1804,6 +1804,7 @@ mod tests {
             Page::StoreSearch,
             Page::ProfileDetails,
             Page::BtRemoteConfig,
+            Page::GamepadConfig,
             Page::ButtonTest,
             Page::UsbGamepad,
             Page::DisplayTest,

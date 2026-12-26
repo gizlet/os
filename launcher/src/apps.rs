@@ -6183,7 +6183,8 @@ pub(crate) mod tests {
         assert_eq!(rt_json[0]["id"], "io.gizlet.runtime-frt");
         assert_eq!(rt_json[0]["mount_names"], serde_json::json!(["frt"]));
         assert_eq!(rt_json[0]["path"], rt_mnt.to_string_lossy().as_ref());
-        assert!(envs["SDL_GAMECONTROLLERCONFIG"].starts_with("19000000010000008811000088010000,r36s_Gamepad,"));
+        assert!(envs["SDL_GAMECONTROLLERCONFIG"].starts_with("030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,"));
+        assert!(envs["SDL_GAMECONTROLLERCONFIG"].contains("\n19000000010000008811000088010000,r36s_Gamepad,"));
 
         // Native app command exports GIZLET_RUNTIME_1, GIZLET_RUNTIMES_JSON, and SDL_GAMECONTROLLERCONFIG.
         let native_manifest = serde_json::json!({

@@ -279,15 +279,49 @@ fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32, draw_backdro
         p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
     }
 
-    let name = pad.name.clone().unwrap_or_else(|| app.t(T::TestNoPad).to_string());
+    let name = if !app.inputd_snapshot.devices.is_empty() {
+        app.inputd_snapshot
+            .devices
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    } else {
+        pad.name.clone().unwrap_or_else(|| app.t(T::TestNoPad).to_string())
+    };
     let lines = p.wrap(&name, w - 48.0, 19.0, Weight::Regular);
     let lines = &lines[..lines.len().min(3)];
+    let extra_h = if app.inputd_snapshot.has_extra_controls { 34.0 } else { 0.0 };
     let (logo, gap, line_h) = (46.0, 20.0, 26.0);
-    let top = y + (h - logo - gap - line_h * lines.len() as f32) / 2.0;
+    let top = y + (h - extra_h - logo - gap - line_h * lines.len() as f32) / 2.0;
     icons::logo(p, x + w / 2.0, top + logo / 2.0, logo, pal.primary, pal.on_primary);
     for (i, line) in lines.iter().enumerate() {
         let ly = top + logo + gap + line_h * (i as f32 + 0.5);
         p.text_center(line, x + w / 2.0, ly, 19.0, Weight::Regular, rgb(0xe6eaf0));
+    }
+    if app.inputd_snapshot.has_extra_controls {
+        let badges: [(&str, bool); 3] = [
+            ("F1", app.inputd_extra_active.contains("f1")),
+            ("F2", app.inputd_extra_active.contains("f2")),
+            (
+                "FN SW",
+                app.inputd_extra_active.contains("fn_switch")
+                    || app.inputd_snapshot.fn_switch_state == Some(true),
+            ),
+        ];
+        let bw = 72.0;
+        let bh = 22.0;
+        let bgap = 10.0;
+        let total = bw * 3.0 + bgap * 2.0;
+        let bx0 = x + (w - total) * 0.5;
+        let by0 = y + h - bh - 12.0;
+        for (idx, (tag, active)) in badges.into_iter().enumerate() {
+            let bx = bx0 + idx as f32 * (bw + bgap);
+            let fill = if active { pal.primary } else { alpha(rgb(0xffffff), 0.12) };
+            let fg = if active { pal.on_primary } else { rgb(0xb8c2d1) };
+            p.rect(bx, by0, bw, bh, 11.0, fill);
+            p.text_center(tag, bx + bw * 0.5, by0 + bh * 0.5, 13.0, Weight::Bold, fg);
+        }
     }
 }
 

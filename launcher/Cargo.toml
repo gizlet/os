@@ -25,14 +25,14 @@ base64 = "0.23"
 bytes = "1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false }
-gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.1.0" }
+gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.2.0" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-graceful", "http1"] }
 qrcodegen = "1.8"
 # Enable JPEG decoding on desktop builds (Gizlet OS runtime 1 builds raylib with SUPPORT_FILEFORMAT_JPG=1).
 raylib-sys = { version = "6.0", features = ["SUPPORT_FILEFORMAT_JPG"] }
-rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.10.0" }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.10.1" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -311,6 +311,7 @@ struct LaunchSession {
 struct Device {
     file: File,
     path: PathBuf,
+    is_vpad: bool,
     gamepad: bool,
     keyboard: bool,
     switch: bool,
@@ -1654,6 +1655,16 @@ impl Service {
         }
         self.devices_scanned = Some((Instant::now(), mtime));
         self.devices.retain(|d| d.path.exists());
+        // If gizlet-inputd is active with canonical virtual gamepads, drop any previously
+        // opened raw physical gamepad nodes so we never contend with inputd's EVIOCGRAB.
+        if gizlet_launcher::inputd::has_active_vpad() {
+            for d in &mut self.devices {
+                if d.gamepad && !d.is_vpad && d.grabbed {
+                    d.grab(false);
+                }
+            }
+            self.devices.retain(|d| !(d.gamepad && !d.is_vpad));
+        }
         let Ok(dir) = fs::read_dir("/dev/input") else { return };
         let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect();
         paths.sort();
@@ -2113,6 +2124,16 @@ impl Service {
                 }
                 self.redraw_menu();
             }
+            Action::ToggleDpadStick => {
+                if let Some(open) = self.menu.as_mut() {
+                    let next = !open.ctx.dpad_as_left_stick;
+                    open.ctx.dpad_as_left_stick = next;
+                    let _ = gizlet_launcher::inputd::send_command_oneshot(
+                        &gizlet_launcher::inputd::InputdCommand::SetDpadAsLeftStick { enabled: next },
+                    );
+                }
+                self.redraw_menu();
+            }
             Action::Power(menu::Power::Sleep) => {
                 self.close_menu();
                 println!("system ui: sleeping from the menu");
@@ -2257,6 +2278,11 @@ impl Service {
             }
         }
         let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let inputd_snap = gizlet_launcher::inputd::query_snapshot();
+        let dpad_as_left_stick = inputd_snap.as_ref().is_some_and(|s| s.config.dpad_as_left_stick);
+        let can_dpad_stick = inputd_snap
+            .as_ref()
+            .is_some_and(|s| s.builtin_stickless || s.config.dpad_as_left_stick);
         Context {
             foreground,
             launcher,
@@ -2274,6 +2300,8 @@ impl Service {
             kids: self.kids,
             dark: settings.theme == settings::Theme::Dark,
             swap_ab: gizlet_launcher::input_resolve::effective_swap_ab(&self.config, settings.swap_ab),
+            can_dpad_stick,
+            dpad_as_left_stick,
             power: power_actions(self.kids),
             update: update_state(&apps::prefix()),
         }
@@ -2690,7 +2718,11 @@ impl Device {
         let mut name = [0u8; 64];
         unsafe { libc::ioctl(fd, EVIOCGNAME, name.as_mut_ptr()) };
         let name = String::from_utf8_lossy(&name).trim_end_matches('\0').to_string();
+        let is_vpad = gizlet_launcher::inputd::is_vpad_fd(fd);
         let gamepad = (0x130..=0x13e).any(|b| has(&keys, b)) || (0x220..=0x223).any(|b| has(&keys, b));
+        if gamepad && !is_vpad && gizlet_launcher::inputd::has_active_vpad() {
+            return None;
+        }
         let keyboard = !gamepad && (has(&keys, 28) || has(&keys, 103) || has(&keys, 1));
         let switch = has(&types, EV_SW as usize);
         let canonical = fs::canonicalize(path).ok();
@@ -2724,6 +2756,7 @@ impl Device {
         Some(Device {
             file,
             path: path.to_path_buf(),
+            is_vpad,
             gamepad,
             keyboard,
             switch,
@@ -3551,6 +3584,7 @@ mod tests {
         Device {
             file: File::open("/dev/null").unwrap(),
             path: PathBuf::from("/dev/input/event9"),
+            is_vpad: false,
             gamepad: true,
             keyboard: false,
             switch: false,

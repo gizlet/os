@@ -30,6 +30,10 @@ use gizlet_launcher::bt_remote::{
 use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
 use gizlet_launcher::confirm;
 use gizlet_launcher::inbox;
+use gizlet_launcher::inputd::{
+    DeviceProfile, ExtAction, InputdClient, InputdCommand, InputdConfig, InputdEvent,
+    InputdSnapshot, SlotMode, Transport,
+};
 use gizlet_launcher::network::{self, Kind as LinkKind};
 use gizlet_launcher::ota::{self, jobs};
 use gizlet_launcher::parental::{self, Parental};
@@ -127,6 +131,7 @@ pub enum Page {
     Power,
     ProfileDetails,
     BtRemoteConfig,
+    GamepadConfig,
     ButtonTest,
     UsbGamepad,
     DisplayTest,
@@ -156,6 +161,7 @@ impl Page {
             Page::Power => "Power",
             Page::ProfileDetails => "ProfileDetails",
             Page::BtRemoteConfig => "BtRemoteConfig",
+            Page::GamepadConfig => "GamepadConfig",
             Page::ButtonTest => "ButtonTest",
             Page::UsbGamepad => "UsbGamepad",
             Page::DisplayTest => "DisplayTest",
@@ -853,6 +859,19 @@ pub enum ItemId {
     PerfSave,
     RestartPerf,
     SwapAb,
+    DpadAsLeftStick,
+    RumbleEnabled,
+    ExtraKeyF1,
+    ExtraKeyF2,
+    ExtraFnSwitchOn,
+    ExtraFnSwitchOff,
+    GamepadDevice(String),
+    GamepadSwapAb,
+    GamepadSwapXy,
+    GamepadSlot,
+    GamepadDeadzoneLeft,
+    GamepadDeadzoneRight,
+    GamepadReset,
     RgbLedMode,
     RgbLedColor,
     RgbLedBrightness,
@@ -2252,6 +2271,11 @@ pub struct App {
     pub bt_remotes: RemoteConfig,
     pub bt_remote_mac: Option<String>,
     pub bt_remote_ipc: BtRemoteClient,
+    pub inputd_ipc: InputdClient,
+    pub inputd_snapshot: InputdSnapshot,
+    inputd_raw_subscribed: bool,
+    pub inputd_extra_active: std::collections::BTreeSet<String>,
+    pub gamepad_config_id: Option<String>,
     bt_adapter_seen: bool,
     bt_text_session: Option<u64>,
     pub bt_voice: BtVoiceUi,
@@ -2366,6 +2390,7 @@ impl App {
                             | Page::Power
                             | Page::ProfileDetails
                             | Page::BtRemoteConfig
+                            | Page::GamepadConfig
                             | Page::NowPlaying
                             | Page::DisplayTest
                             | Page::AudioTest
@@ -2527,6 +2552,9 @@ impl App {
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp, runtimes_stamp);
         let bt_device_dir = library.device_dir();
         let bt_remotes = RemoteConfig::load(&bt_device_dir);
+        let inputd_cfg = InputdConfig::load(&InputdConfig::config_path(&bt_device_dir));
+        let inputd_snapshot = InputdSnapshot { config: inputd_cfg, ..InputdSnapshot::default() };
+        let inputd_ipc = InputdClient::connect_background();
         let rgb_leds_path = prefix.join("device/settings/rgb-leds.ini");
         let rgb_leds = RgbLedConfig::load(&rgb_leds_path);
         let rgb_leds_available = rgb_leds::is_available();
@@ -2633,6 +2661,11 @@ impl App {
             bt_remotes,
             bt_remote_mac: None,
             bt_remote_ipc,
+            inputd_ipc,
+            inputd_snapshot,
+            inputd_raw_subscribed: false,
+            inputd_extra_active: std::collections::BTreeSet::new(),
+            gamepad_config_id: None,
             bt_adapter_seen: gizlet_launcher::bluetooth::has_adapter(),
             bt_text_session: None,
             bt_voice: BtVoiceUi::Idle,
@@ -4291,6 +4324,7 @@ impl App {
         self.update_ai();
         self.update_remote();
         self.update_bt_remote();
+        self.update_inputd();
         self.update_audio_test();
         self.sync_diagnostics();
         if let (Some(action), false) = (self.power_after_update, self.installing_update()) {
@@ -5333,7 +5367,7 @@ impl App {
                     };
                     norm.held = input.held.clone();
                     match self.page() {
-                        Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+                        Page::ServiceDetails | Page::ProfileDetails | Page::BtRemoteConfig | Page::GamepadConfig => {
                             self.details_input(&norm)
                         }
                         Page::StoreDetail => {
@@ -5360,7 +5394,7 @@ impl App {
             Page::Library | Page::Services => self.grid_input(input),
             Page::Settings | Page::RuntimeDetails => self.settings_input(input),
             Page::Power => self.power_page_input(&input.pressed),
-            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig => {
+            Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig | Page::GamepadConfig => {
                 self.details_input(input)
             }
             Page::Store => self.store_input(input),
@@ -6550,6 +6584,198 @@ impl App {
                 self.revision += 1;
             }
         }
+    }
+
+    pub fn gamepad_config_title(&self) -> String {
+        if let Some(id) = self.gamepad_config_id.as_deref() {
+            if let Some(dev) = self.inputd_snapshot.devices.iter().find(|d| d.id == id) {
+                if !dev.name.is_empty() {
+                    return dev.name.clone();
+                }
+            }
+            if let Some(prof) = self.inputd_snapshot.config.devices.get(id) {
+                if !prof.name.is_empty() {
+                    return prof.name.clone();
+                }
+            }
+        }
+        self.t(T::Gamepads).to_string()
+    }
+
+    fn open_gamepad_config(&mut self, id: &str) {
+        self.gamepad_config_id = Some(id.to_string());
+        self.focus.item = 0;
+        self.push(Page::GamepadConfig);
+    }
+
+    fn gamepad_config_details(&self) -> Vec<Item> {
+        let mut items = Vec::new();
+        let Some(id) = self.gamepad_config_id.as_deref() else { return items };
+        let dev = self.inputd_snapshot.devices.iter().find(|d| d.id == id);
+        let name = dev.map(|d| d.name.as_str()).unwrap_or("");
+        let prof = self.inputd_snapshot.config.effective_profile(id, name);
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+
+        items.push(Item::new(ItemId::GamepadSwapAb, t(T::GamepadSwapAb), ItemValue::Toggle(prof.swap_ab)));
+        items.push(Item::new(ItemId::GamepadSwapXy, t(T::GamepadSwapXy), ItemValue::Toggle(prof.swap_xy)));
+        if id != "builtin" {
+            items.push(Item::new(
+                ItemId::GamepadSlot,
+                t(T::GamepadSlot),
+                ItemValue::Choice(self.slot_mode_label(prof.slot_mode)),
+            ));
+        }
+        if dev.is_none_or(|d| d.has_sticks) {
+            items.push(Item::new(
+                ItemId::GamepadDeadzoneLeft,
+                t(T::GamepadDeadzoneLeft),
+                ItemValue::Choice(format!("{}%", (prof.deadzone_left * 100.0).round() as i32)),
+            ));
+        }
+        if dev.is_none_or(|d| d.has_right_stick) {
+            items.push(Item::new(
+                ItemId::GamepadDeadzoneRight,
+                t(T::GamepadDeadzoneRight),
+                ItemValue::Choice(format!("{}%", (prof.deadzone_right * 100.0).round() as i32)),
+            ));
+        }
+        items.push(Item::new(ItemId::GamepadReset, t(T::GamepadReset), ItemValue::Button));
+        items
+    }
+
+    fn cycle_gamepad_config_item(&mut self, item_id: &ItemId, step: i32) {
+        const DEADZONE_STEPS: [f32; 9] = [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50];
+        let step_deadzone = |cur: f32, delta: i32| -> f32 {
+            let idx = DEADZONE_STEPS
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| ((*a - cur).abs()).total_cmp(&((*b - cur).abs())))
+                .map(|(i, _)| i as i32)
+                .unwrap_or(2);
+            let next = (idx + delta).rem_euclid(DEADZONE_STEPS.len() as i32) as usize;
+            DEADZONE_STEPS[next]
+        };
+        let Some(dev_id) = self.gamepad_config_id.clone() else { return };
+        let name = self
+            .inputd_snapshot
+            .devices
+            .iter()
+            .find(|d| d.id == dev_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let mut prof: DeviceProfile = self.inputd_snapshot.config.effective_profile(&dev_id, &name);
+        match item_id {
+            ItemId::GamepadSwapAb => prof.swap_ab = !prof.swap_ab,
+            ItemId::GamepadSwapXy => prof.swap_xy = !prof.swap_xy,
+            ItemId::GamepadSlot if dev_id != "builtin" => prof.slot_mode = prof.slot_mode.cycle(step),
+            ItemId::GamepadDeadzoneLeft => prof.deadzone_left = step_deadzone(prof.deadzone_left, step),
+            ItemId::GamepadDeadzoneRight => prof.deadzone_right = step_deadzone(prof.deadzone_right, step),
+            _ => return,
+        }
+        let prof = prof.sanitized();
+        self.inputd_snapshot.config.upsert_profile(prof.clone());
+        if let Err(err) = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir())) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err.to_string()]));
+            return;
+        }
+        self.inputd_ipc.send(InputdCommand::UpdateDevice { profile: prof });
+        self.revision += 1;
+    }
+
+    fn reset_gamepad_config(&mut self) {
+        let Some(dev_id) = self.gamepad_config_id.clone() else { return };
+        self.inputd_snapshot.config.reset_profile(&dev_id);
+        if let Err(err) = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir())) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err.to_string()]));
+            return;
+        }
+        self.inputd_ipc.send(InputdCommand::ResetDevice { id: dev_id });
+        self.toast(self.t(T::GamepadResetDone));
+        self.revision += 1;
+    }
+
+    fn cycle_extra_binding(&mut self, item_id: &ItemId, step: i32) {
+        let eb = &mut self.inputd_snapshot.config.extra_bindings;
+        match item_id {
+            ItemId::ExtraKeyF1 => eb.f1 = eb.f1.cycle(step),
+            ItemId::ExtraKeyF2 => eb.f2 = eb.f2.cycle(step),
+            ItemId::ExtraFnSwitchOn => eb.fn_switch_on = eb.fn_switch_on.cycle(step),
+            ItemId::ExtraFnSwitchOff => eb.fn_switch_off = eb.fn_switch_off.cycle(step),
+            _ => return,
+        }
+        let bindings = self.inputd_snapshot.config.extra_bindings;
+        if let Err(err) = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir())) {
+            self.toast(T::Failed.fmt(self.lang(), &[&err.to_string()]));
+            return;
+        }
+        self.inputd_ipc.send(InputdCommand::SetExtraBindings { bindings });
+        self.revision += 1;
+    }
+
+    fn update_inputd(&mut self) {
+        let want_raw = self.page() == Page::ButtonTest;
+        if want_raw != self.inputd_raw_subscribed {
+            self.inputd_raw_subscribed = want_raw;
+            self.inputd_ipc.send(InputdCommand::SubscribeRaw { active: want_raw });
+            if !want_raw && !self.inputd_extra_active.is_empty() {
+                self.inputd_extra_active.clear();
+                self.revision += 1;
+            }
+        }
+        for ev in self.inputd_ipc.drain() {
+            match ev {
+                InputdEvent::State(snap) => {
+                    if self.inputd_snapshot != snap {
+                        self.inputd_snapshot = snap;
+                        self.revision += 1;
+                    }
+                }
+                InputdEvent::Raw(raw) => {
+                    let changed = if raw.pressed {
+                        self.inputd_extra_active.insert(raw.code)
+                    } else {
+                        self.inputd_extra_active.remove(&raw.code)
+                    };
+                    if changed {
+                        self.revision += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn ext_action_label(&self, action: ExtAction) -> String {
+        let key = match action {
+            ExtAction::None => T::ExtActionNone,
+            ExtAction::MuteToggle => T::ExtActionMute,
+            ExtAction::DpadStickToggle => T::ExtActionDpadStick,
+            ExtAction::PerfCycle => T::ExtActionPerf,
+            ExtAction::BrightnessStep => T::ExtActionBrightness,
+            ExtAction::QuickMenu => T::ExtActionQuickMenu,
+        };
+        self.t(key).to_string()
+    }
+
+    fn slot_mode_label(&self, mode: SlotMode) -> String {
+        let key = match mode {
+            SlotMode::MirrorP1 | SlotMode::Slot(0) => T::GamepadSlotMirror,
+            SlotMode::Slot(1) => T::GamepadSlotP2,
+            SlotMode::Slot(2) => T::GamepadSlotP3,
+            SlotMode::Slot(_) => T::GamepadSlotP4,
+            SlotMode::Disabled => T::GamepadSlotDisabled,
+        };
+        self.t(key).to_string()
+    }
+
+    fn transport_label(&self, transport: Transport) -> String {
+        let key = match transport {
+            Transport::Builtin => T::GamepadTransportBuiltin,
+            Transport::Bluetooth => T::GamepadTransportBluetooth,
+            Transport::Usb => T::GamepadTransportUsb,
+            Transport::Remote | Transport::Other => T::GamepadTransportOther,
+        };
+        self.t(key).to_string()
     }
 
     fn bt_guided_input(&mut self, input: &Input) {
@@ -8046,6 +8272,7 @@ impl App {
         match self.page() {
             Page::ProfileDetails => self.profile_details(),
             Page::BtRemoteConfig => self.bt_remote_details(),
+            Page::GamepadConfig => self.gamepad_config_details(),
             Page::AppDetails => self.app_items(),
             _ => self.service_items(),
         }
@@ -8172,11 +8399,24 @@ impl App {
                     self.focus.item = 0;
                     return;
                 }
+                Action::B if self.page() == Page::GamepadConfig => {
+                    self.pages.pop();
+                    self.gamepad_config_id = None;
+                    self.focus.item = 0;
+                    return;
+                }
                 Action::B => return self.close_details(),
                 Action::Left | Action::Right if self.page() == Page::BtRemoteConfig => {
                     let step = if action == Action::Right { 1 } else { -1 };
                     if let Some(item) = items.get(self.focus.item) {
                         self.cycle_bt_remote_item(&item.id, step);
+                    }
+                    return;
+                }
+                Action::Left | Action::Right if self.page() == Page::GamepadConfig => {
+                    let step = if action == Action::Right { 1 } else { -1 };
+                    if let Some(item) = items.get(self.focus.item) {
+                        self.cycle_gamepad_config_item(&item.id, step);
                     }
                     return;
                 }
@@ -8350,6 +8590,11 @@ impl App {
                         }
                         Some((ItemId::RgbLedColor, _)) => {
                             self.cycle_rgb_led_color(step as i32);
+                            self.ui_sound(Sfx::Move);
+                        }
+                        Some((id @ (ItemId::ExtraKeyF1 | ItemId::ExtraKeyF2 | ItemId::ExtraFnSwitchOn | ItemId::ExtraFnSwitchOff), _)) => {
+                            let id = id.clone();
+                            self.cycle_extra_binding(&id, step as i32);
                             self.ui_sound(Sfx::Move);
                         }
                         Some((ItemId::AudioBoostMax, _))
@@ -9926,6 +10171,37 @@ impl App {
                 self.sync_resolved_swap_ab(resolved);
                 self.save();
             }
+            ItemId::DpadAsLeftStick => {
+                let next = !self.inputd_snapshot.config.dpad_as_left_stick;
+                self.inputd_snapshot.config.dpad_as_left_stick = next;
+                let _ = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir()));
+                self.inputd_ipc.send(InputdCommand::SetDpadAsLeftStick { enabled: next });
+                self.revision += 1;
+            }
+            ItemId::RumbleEnabled => {
+                let next = !self.inputd_snapshot.config.rumble_enabled;
+                self.inputd_snapshot.config.rumble_enabled = next;
+                let _ = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir()));
+                self.inputd_ipc.send(InputdCommand::SetRumbleEnabled { enabled: next });
+                self.revision += 1;
+            }
+            ItemId::ExtraKeyF1 | ItemId::ExtraKeyF2 | ItemId::ExtraFnSwitchOn | ItemId::ExtraFnSwitchOff => {
+                self.cycle_extra_binding(&item.id, 1);
+            }
+            ItemId::GamepadDevice(id) => {
+                let id = id.clone();
+                self.open_gamepad_config(&id);
+            }
+            ItemId::GamepadSwapAb
+            | ItemId::GamepadSwapXy
+            | ItemId::GamepadSlot
+            | ItemId::GamepadDeadzoneLeft
+            | ItemId::GamepadDeadzoneRight => {
+                self.cycle_gamepad_config_item(&item.id, 1);
+            }
+            ItemId::GamepadReset => {
+                self.reset_gamepad_config();
+            }
             ItemId::RgbLedMode => self.cycle_rgb_led_mode(1),
             ItemId::RgbLedColor => self.cycle_rgb_led_color(1),
             ItemId::Language(lang) => {
@@ -10855,6 +11131,34 @@ impl App {
         let mut items = Vec::new();
         if cat == Category::Controls {
             items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
+            items.push(Item::new(
+                ItemId::RumbleEnabled,
+                t(T::RumbleEnabled),
+                ItemValue::Toggle(self.inputd_snapshot.config.rumble_enabled),
+            ));
+            if self.inputd_snapshot.builtin_stickless || self.inputd_snapshot.config.dpad_as_left_stick {
+                items.push(Item::new(
+                    ItemId::DpadAsLeftStick,
+                    t(T::DpadAsLeftStick),
+                    ItemValue::Toggle(self.inputd_snapshot.config.dpad_as_left_stick),
+                ));
+            }
+            if self.inputd_snapshot.has_extra_controls {
+                items.push(Item::section(t(T::ExtraKeysSection)));
+                let eb = &self.inputd_snapshot.config.extra_bindings;
+                items.push(Item::new(ItemId::ExtraKeyF1, t(T::ExtraKeyF1), ItemValue::Choice(self.ext_action_label(eb.f1))));
+                items.push(Item::new(ItemId::ExtraKeyF2, t(T::ExtraKeyF2), ItemValue::Choice(self.ext_action_label(eb.f2))));
+                items.push(Item::new(
+                    ItemId::ExtraFnSwitchOn,
+                    t(T::ExtraFnSwitchOn),
+                    ItemValue::Choice(self.ext_action_label(eb.fn_switch_on)),
+                ));
+                items.push(Item::new(
+                    ItemId::ExtraFnSwitchOff,
+                    t(T::ExtraFnSwitchOff),
+                    ItemValue::Choice(self.ext_action_label(eb.fn_switch_off)),
+                ));
+            }
             if self.rgb_leds_available {
                 items.push(Item::section(t(T::RgbLedsSection)));
                 items.push(Item::new(
@@ -10878,11 +11182,22 @@ impl App {
                 }
             }
             items.push(Item::section(t(T::Gamepads)));
-            if self.gamepads.is_empty() {
+            if !self.inputd_snapshot.devices.is_empty() {
+                for dev in &self.inputd_snapshot.devices {
+                    let prof = self.inputd_snapshot.config.effective_profile(&dev.id, &dev.name);
+                    let badge = format!("{} · {}", self.transport_label(dev.transport), self.slot_mode_label(prof.slot_mode));
+                    items.push(Item::new(
+                        ItemId::GamepadDevice(dev.id.clone()),
+                        format!("{} · {badge}", dev.name),
+                        ItemValue::Button,
+                    ));
+                }
+            } else if self.gamepads.is_empty() {
                 items.push(Item::notice(t(T::NoGamepads), ""));
-            }
-            for (i, name) in self.gamepads.iter().enumerate() {
-                items.push(Item::info(format!("#{}", i + 1), name.clone()));
+            } else {
+                for (i, name) in self.gamepads.iter().enumerate() {
+                    items.push(Item::info(format!("#{}", i + 1), name.clone()));
+                }
             }
             return items;
         }
@@ -21814,5 +22129,102 @@ mod tests {
             store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_plain)),
             "Failed: download failed (curl 28)"
         );
+    }
+
+    #[test]
+    fn controls_settings_and_gamepad_config_manage_inputd_profiles() {
+        use gizlet_launcher::inputd::{ExtAction, InputdConfig, PhysicalDeviceInfo, SlotMode, Transport};
+
+        let prefix = test_prefix("controls-inputd");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.inputd_snapshot.builtin_stickless = true;
+        app.inputd_snapshot.has_extra_controls = true;
+        app.inputd_snapshot.devices = vec![
+            PhysicalDeviceInfo {
+                id: "builtin".into(),
+                name: "TRIMUI Brick Pro".into(),
+                transport: Transport::Builtin,
+                bustype: 0x19,
+                vendor: 0,
+                product: 0,
+                version: 0,
+                has_sticks: false,
+                has_right_stick: false,
+                has_dpad: true,
+                has_rumble: true,
+                has_f1: true,
+                has_f2: true,
+                has_fn_switch: true,
+                connected: true,
+            },
+            PhysicalDeviceInfo {
+                id: "bt:AA:BB:CC:DD:EE:FF".into(),
+                name: "Pro Controller".into(),
+                transport: Transport::Bluetooth,
+                bustype: 0x05,
+                vendor: 0x057e,
+                product: 0x2009,
+                version: 0x0001,
+                has_sticks: true,
+                has_right_stick: true,
+                has_dpad: true,
+                has_rumble: true,
+                has_f1: false,
+                has_f2: false,
+                has_fn_switch: false,
+                connected: true,
+            },
+        ];
+
+        // Controls category exposes rumble, stickless toggle, Brick Pro extra keys, and both pads.
+        let items = app.settings_items(Category::Controls);
+        assert!(items.iter().any(|i| i.id == ItemId::RumbleEnabled));
+        assert!(items.iter().any(|i| i.id == ItemId::DpadAsLeftStick));
+        assert!(items.iter().any(|i| i.id == ItemId::ExtraKeyF1));
+        assert!(items.iter().any(|i| i.id == ItemId::ExtraFnSwitchOn));
+        assert!(items.iter().any(|i| i.id == ItemId::GamepadDevice("builtin".into())));
+        assert!(items.iter().any(|i| i.id == ItemId::GamepadDevice("bt:AA:BB:CC:DD:EE:FF".into())));
+
+        // Toggle stickless mode and cycle F1 binding -> persisted to input-devices.json.
+        app.activate(&Item::new(ItemId::DpadAsLeftStick, "", ItemValue::Toggle(false)));
+        assert!(app.inputd_snapshot.config.dpad_as_left_stick);
+        let prev_f1 = app.inputd_snapshot.config.extra_bindings.f1;
+        app.cycle_extra_binding(&ItemId::ExtraKeyF1, 1);
+        assert_ne!(app.inputd_snapshot.config.extra_bindings.f1, prev_f1);
+
+        // Open built-in pad config: hides slot selector and deadzones for stickless pad.
+        app.open_gamepad_config("builtin");
+        assert_eq!(app.page(), Page::GamepadConfig);
+        assert_eq!(app.gamepad_config_title(), "TRIMUI Brick Pro");
+        let builtin_items = app.detail_items();
+        assert!(!builtin_items.iter().any(|i| i.id == ItemId::GamepadSlot));
+        assert!(!builtin_items.iter().any(|i| i.id == ItemId::GamepadDeadzoneLeft));
+        app.update(&press(Action::B), 0.016);
+        assert_ne!(app.page(), Page::GamepadConfig);
+
+        // Open Bluetooth Pro Controller config: exposes slot + both deadzones, saves & resets.
+        app.open_gamepad_config("bt:AA:BB:CC:DD:EE:FF");
+        assert_eq!(app.gamepad_config_title(), "Pro Controller");
+        let bt_items = app.detail_items();
+        assert!(bt_items.iter().any(|i| i.id == ItemId::GamepadSlot));
+        assert!(bt_items.iter().any(|i| i.id == ItemId::GamepadDeadzoneLeft));
+        assert!(bt_items.iter().any(|i| i.id == ItemId::GamepadDeadzoneRight));
+
+        app.cycle_gamepad_config_item(&ItemId::GamepadSwapXy, 1);
+        app.cycle_gamepad_config_item(&ItemId::GamepadSlot, 1);
+        app.cycle_gamepad_config_item(&ItemId::GamepadDeadzoneLeft, 1);
+        let saved = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
+        assert!(saved.dpad_as_left_stick);
+        assert_eq!(saved.extra_bindings.f1, ExtAction::DpadStickToggle);
+        let prof = saved.effective_profile("bt:AA:BB:CC:DD:EE:FF", "Pro Controller");
+        assert!(prof.swap_xy);
+        assert_eq!(prof.slot_mode, SlotMode::Slot(1));
+        assert!((prof.deadzone_left - 0.20).abs() < 0.005);
+
+        app.reset_gamepad_config();
+        let after_reset = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
+        assert!(!after_reset.devices.contains_key("bt:AA:BB:CC:DD:EE:FF"));
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }

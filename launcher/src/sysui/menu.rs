@@ -66,6 +66,10 @@ pub struct Context {
     pub dark: bool,
     /// The confirm button is the right one, as the Launcher's hints say.
     pub swap_ab: bool,
+    /// Offer the D-Pad <-> Left Stick toggle (on stickless handhelds or when active).
+    pub can_dpad_stick: bool,
+    /// Current D-Pad <-> Left Stick emulation state from `gizlet-inputd`.
+    pub dpad_as_left_stick: bool,
     /// What the power row offers, left to right; none hides it. A child's
     /// profile is offered Sleep only.
     pub power: Vec<Power>,
@@ -104,6 +108,8 @@ pub enum Row {
     Home,
     /// 退出〈app〉: end the innermost foreground app. With a foreground app.
     Exit,
+    /// 十字键模拟左摇杆: toggle D-pad -> Left Stick emulation on stickless handhelds.
+    DpadStick,
     /// 正在播放: the session's cover, title and [`Button`]s. With a session.
     NowPlaying,
     /// 后台下载: the current download or the first visible queued job.
@@ -143,6 +149,7 @@ impl Context {
             (Row::Continue, app),
             (Row::Home, self.can_home),
             (Row::Exit, app),
+            (Row::DpadStick, self.can_dpad_stick),
             (Row::NowPlaying, session),
             (Row::Download, self.download.is_some()),
             (Row::Volume, true),
@@ -222,6 +229,8 @@ pub enum Action {
     Volume(i8),
     /// Set the backlight, 0–100.
     Brightness(u8),
+    /// Toggle D-Pad as Left Stick mode in `gizlet-inputd`.
+    ToggleDpadStick,
     /// Sleep now, or restart or power off once the person said yes.
     Power(Power),
 }
@@ -447,6 +456,7 @@ impl Menu {
                 self.power = next;
                 Action::Redraw
             }
+            Row::DpadStick => Action::ToggleDpadStick,
             Row::Continue | Row::Home | Row::Exit | Row::Download => Action::None,
         }
     }
@@ -456,6 +466,7 @@ impl Menu {
             Row::Continue => Action::Close,
             Row::Home => Action::Home,
             Row::Exit => Action::Exit,
+            Row::DpadStick => Action::ToggleDpadStick,
             Row::NowPlaying => {
                 let playing = ctx.now_playing.as_ref().is_some_and(|np| np.playing);
                 match self.button() {
@@ -972,5 +983,19 @@ pub(crate) mod tests {
         // A default menu (never opened) still finds a row.
         let mut menu = Menu::default();
         assert_eq!(menu.input(&ctx, Input::A), Action::Close);
+    }
+
+    #[test]
+    fn stickless_dpad_row_appears_when_available_and_toggles_on_a_or_lr() {
+        let mut ctx = game_with_music();
+        assert!(!ctx.rows().contains(&Row::DpadStick));
+
+        ctx.can_dpad_stick = true;
+        ctx.dpad_as_left_stick = false;
+        assert!(ctx.rows().contains(&Row::DpadStick));
+        let mut menu = at(&ctx, Row::DpadStick);
+        assert_eq!(menu.input(&ctx, Input::A), Action::ToggleDpadStick);
+        assert_eq!(menu.input(&ctx, Input::Left), Action::ToggleDpadStick);
+        assert_eq!(menu.input(&ctx, Input::Right), Action::ToggleDpadStick);
     }
 }
