@@ -833,7 +833,6 @@ impl Daemon {
             dropping = false;
             self.resync_group_from_kernel(&group_id);
             self.reconcile_vpads();
-            dirty = false;
         } else if dirty {
             self.reconcile_vpads();
         }
@@ -1041,7 +1040,13 @@ fn create_inotify_input_watch() -> Option<libc::c_int> {
         return None;
     }
     let dir = CString::new("/dev/input").ok()?;
-    let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM | libc::IN_ATTRIB;
+    let mask = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_ATTRIB
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
     if unsafe { libc::inotify_add_watch(fd, dir.as_ptr(), mask) } < 0 {
         unsafe { libc::close(fd) };
         return None;
@@ -1066,7 +1071,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
 
-    let inotify_fd = create_inotify_input_watch();
+    let mut inotify_fd = create_inotify_input_watch();
     let mut daemon = Daemon::new(device_dir);
     daemon.scan_input_dir();
 
@@ -1079,6 +1084,17 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
     }
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        // `/dev/input` may not exist yet at early boot on devices without built-in
+        // input nodes (e.g. QEMU virt or docked setups before the first USB/BT pad).
+        // Retry attaching inotify until it exists, then scan immediately.
+        if inotify_fd.is_none() {
+            if let Some(ifd) = create_inotify_input_watch() {
+                inotify_fd = Some(ifd);
+                daemon.scan_input_dir();
+                daemon.ensure_managed_permissions();
+            }
+        }
+
         let mut pfds: Vec<libc::pollfd> = Vec::new();
         let mut tags: Vec<FdTag> = Vec::new();
 
@@ -1108,7 +1124,8 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             tags.push(FdTag::Client(client.id));
         }
 
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+        let timeout_ms = if inotify_fd.is_none() { 100 } else { 500 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -1154,9 +1171,32 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                     }
                 },
                 FdTag::Inotify => {
+                    let mut watch_dropped = false;
                     if let Some(ifd) = inotify_fd {
                         let mut ibuf = [0u8; 4096];
-                        while unsafe { libc::read(ifd, ibuf.as_mut_ptr().cast(), ibuf.len()) } > 0 {}
+                        loop {
+                            let n = unsafe { libc::read(ifd, ibuf.as_mut_ptr().cast(), ibuf.len()) };
+                            if n <= 0 {
+                                break;
+                            }
+                            let mut off = 0usize;
+                            let total = n as usize;
+                            let hdr_len = std::mem::size_of::<libc::inotify_event>();
+                            while off + hdr_len <= total {
+                                let ev = unsafe {
+                                    std::ptr::read_unaligned(ibuf.as_ptr().add(off).cast::<libc::inotify_event>())
+                                };
+                                if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
+                                    watch_dropped = true;
+                                }
+                                off += hdr_len + ev.len as usize;
+                            }
+                        }
+                    }
+                    if watch_dropped {
+                        if let Some(ifd) = inotify_fd.take() {
+                            unsafe { libc::close(ifd) };
+                        }
                     }
                     need_rescan = true;
                 }

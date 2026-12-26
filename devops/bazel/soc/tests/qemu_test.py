@@ -1657,7 +1657,7 @@ def check_inputd(console):
     send(console, script, "/tmp/inputd-e2e.pl")
     expect_lines(
         console,
-        "perl /tmp/inputd-e2e.pl; rm -f /tmp/inputd-e2e.pl",
+        "perl /tmp/inputd-e2e.pl || journalctl -b -n 30 --no-pager -u gizlet-inputd.service; rm -f /tmp/inputd-e2e.pl",
         b"inputd-perms-ok",
         b"inputd-forward-ok",
         b"inputd-status-ok",
