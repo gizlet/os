@@ -10,7 +10,14 @@ import build_scope as scope
 class BuildScopeTest(unittest.TestCase):
     def test_docs_do_not_include_packaged_markdown(self):
         self.assertEqual(
-            scope.select(["AGENTS.md", "launcher/README.md", "docs/screenshots/launcher.png"]),
+            scope.select([
+                "AGENTS.md",
+                "CONTRIBUTING.md",
+                "CONTRIBUTING.zh-CN.md",
+                ".github/pull_request_template.md",
+                "launcher/README.md",
+                "docs/screenshots/launcher.png",
+            ]),
             ("docs", [("docs", False)]),
         )
         self.assertEqual(

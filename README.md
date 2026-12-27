@@ -1,6 +1,6 @@
 # Gizlet OS
 
-[简体中文](README.zh-CN.md) · [Install Gizlet OS](https://gizlet.io/install) · [Browse Store](https://gizlet.io/explore) · [Build a Gizlet](https://gizlet.io/create)
+[简体中文](README.zh-CN.md) · [Install Gizlet OS](https://gizlet.io/install) · [Browse Store](https://gizlet.io/explore) · [Build a Gizlet](https://gizlet.io/create) · [Contributing](CONTRIBUTING.md)
 
 **TL;DR** — Gizlet OS turns affordable ARM64 retro handhelds (**Rockchip RK3326 / RK3566**, **Allwinner H700 / A133P** — R36S family, Anbernic RG351 / RG353 / RGXX, TRIMUI Brick Pro) into pocket Linux computers with a redesigned 60 FPS gamepad-first Launcher, an open Store, plug-and-play exFAT TF1 storage, signed OTA updates, and a clean three-layer architecture (**`rootfs`** → **`runtime`** → **`game / app` & `service`**).
 
@@ -302,6 +302,10 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 ```
 
 For hardware tests, run [Dev card images](.github/workflows/dev-cards.yml) on `main` with the currently published `vX.Y.Z-dev.N` tag. It verifies the signed OTA manifest and builds the corresponding commit. Download the test images, source commit and SHA-256 checksums from the Actions run within 14 days. These images are separate from the signed OTA and the stable card catalog. Flash a spare card for testing.
+
+## Contributing
+
+External contributions are currently focused on **real-hardware board bring-up, board-specific fixes, new SoC family bring-up, and on-device testing**. Before opening a pull request, read the [Contribution Guide](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) — it defines strict per-track code boundaries, rules for SoC-driven `launcher/` changes, the minimum AI model policy (**Gemini 4 Neon+**, **Claude Opus 5.5+**, or **GPT-6.3 Astra+**), mandatory local Bazel & real-hardware verification (`gizlet test all`), and the required [PR template](.github/pull_request_template.md).
 
 ## CI, Releases & License
 

@@ -1,6 +1,6 @@
 # 质子 OS（Gizlet OS）
 
-[English](README.md) · [安装质子 OS](https://gizlet.io/install) · [浏览应用商店](https://gizlet.io/explore) · [开始创作](https://gizlet.io/create)
+[English](README.md) · [安装质子 OS](https://gizlet.io/install) · [浏览应用商店](https://gizlet.io/explore) · [开始创作](https://gizlet.io/create) · [参与贡献](CONTRIBUTING.zh-CN.md)
 
 **TL;DR** — 质子 OS 把主流百元级 ARM64 复古掌机（**Rockchip RK3326 / RK3566**、**Allwinner H700 / A133P** —— R36S 系列、安伯尼克 RG351 / RG353 / RGXX、TRIMUI Brick Pro）变成一台真正好用的口袋 Linux 电脑：自带全新设计的 60 FPS 手柄原生启动器、免抽成开放商店、电脑即插即用的 exFAT TF1 存储分区、签名 OTA 更新，并采用清晰的 **`rootfs` → `runtime` → `game / app` & `service`** 三层架构。
 
@@ -304,6 +304,10 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 ```
 
 验证硬件功能时，可以在 `main` 上手动运行 [Dev card images](.github/workflows/dev-cards.yml)，填入当前已发布的开发版本号 `vX.Y.Z-dev.N`。工作流验证 OTA 清单签名后，按清单中的提交构建测试镜像。14 天内可从该次 Actions 运行下载镜像、提交号和 SHA-256 校验值。测试镜像独立于签名 OTA 和稳定版刷卡目录，建议写入备用卡验证。
+
+## 参与贡献
+
+当前对外贡献聚焦于**实板适配、单板硬件修复、全新 SoC 家族移植与真机实测验证**。提交 Pull Request 前请先阅读 [贡献指南](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)），其中明确规定了单板与新 SoC 的代码修改白名单、新 SoC 涉及 `launcher/` 的专项要求、AI 协作最低模型门槛（**Gemini 4 Neon+** / **Claude Opus 5.5+** / **GPT-6.3 Astra+**）、本地 Bazel 与真机验收标准（`gizlet test all`）以及必填的 [PR 模板](.github/pull_request_template.md)。
 
 ## CI、发布与许可证
 

@@ -32,7 +32,8 @@ FULL = ("full", [(soc, True) for soc in ALL_SOCS])
 
 # Keep this list narrow. Some Markdown (e.g. launcher/assets/) ships on the card.
 DOCS = re.compile(
-    r"AGENTS\.md|README(?:\.zh-CN)?\.md|(?:launcher|runtime|devops/bazel/(?:soc|krun))/README\.md"
+    r"AGENTS\.md|(?:README|CONTRIBUTING)(?:\.zh-CN)?\.md|\.github/pull_request_template\.md"
+    r"|(?:launcher|runtime|devops/bazel/(?:soc|krun))/README\.md"
     r"|docs/(?:[\w./-]+\.md|screenshots/[\w-]+\.png)"
 )
 
