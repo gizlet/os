@@ -90,6 +90,8 @@ rollback() {
 #   2) remove ota_trya.flg / ota_tryb.flg + sync
 #   3) remove ota_att.flg + sync
 # Then reclaims the inactive OS slot on p3 to keep steady-state storage lean.
+# NOTE: callers invoke this under `||`, which disables `set -e` in POSIX sh, so
+# every critical operation is checked explicitly before touching recovery state.
 commit_os_slot() {
     slot=$(os_slot)
     case "$slot" in
@@ -97,29 +99,35 @@ commit_os_slot() {
         b) other=a ;;
         *) return 0 ;;
     esac
-    mkdir -p "$boot_mnt"
+    mkdir -p "$boot_mnt" || return 1
     (
-        flock 9
+        flock 9 || exit 1
         /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw || exit 1
-        printf 'slot=%s\n' "$slot" > "$boot_mnt/ota_cur${slot}.flg.new"
-        mv -f "$boot_mnt/ota_cur${slot}.flg.new" "$boot_mnt/ota_cur${slot}.flg"
-        rm -f "$boot_mnt/ota_cur${other}.flg"
-        sync -f "$boot_mnt"
-        rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg"
-        sync -f "$boot_mnt"
-        rm -f "$boot_mnt/ota_att.flg"
-        sync -f "$boot_mnt"
-        if [ -f "$boot_mnt/slot_${slot}/dtbs/boards.json" ] && [ -d "$boot_mnt/dtbs" ]; then
-            cp "$boot_mnt/slot_${slot}/dtbs/boards.json" "$boot_mnt/dtbs/boards.json.new" &&
-                mv -f "$boot_mnt/dtbs/boards.json.new" "$boot_mnt/dtbs/boards.json" || rm -f "$boot_mnt/dtbs/boards.json.new"
+        ok=yes
+        if ! printf 'slot=%s\n' "$slot" > "$boot_mnt/ota_cur${slot}.flg.new" ||
+            ! mv -f "$boot_mnt/ota_cur${slot}.flg.new" "$boot_mnt/ota_cur${slot}.flg" ||
+            ! rm -f "$boot_mnt/ota_cur${other}.flg" ||
+            ! sync -f "$boot_mnt" ||
+            ! rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" ||
+            ! sync -f "$boot_mnt" ||
+            ! rm -f "$boot_mnt/ota_att.flg" ||
+            ! sync -f "$boot_mnt"; then
+            rm -f "$boot_mnt/ota_cur${slot}.flg.new" 2>/dev/null || :
+            ok=
+        else
+            if [ -f "$boot_mnt/slot_${slot}/dtbs/boards.json" ] && [ -d "$boot_mnt/dtbs" ]; then
+                cp "$boot_mnt/slot_${slot}/dtbs/boards.json" "$boot_mnt/dtbs/boards.json.new" &&
+                    mv -f "$boot_mnt/dtbs/boards.json.new" "$boot_mnt/dtbs/boards.json" || rm -f "$boot_mnt/dtbs/boards.json.new"
+            fi
+            if [ -f "$boot_mnt/slot_${slot}/features" ]; then
+                cp "$boot_mnt/slot_${slot}/features" "$boot_mnt/features.new" &&
+                    mv -f "$boot_mnt/features.new" "$boot_mnt/features" || rm -f "$boot_mnt/features.new"
+            fi
+            sync -f "$boot_mnt" || :
         fi
-        if [ -f "$boot_mnt/slot_${slot}/features" ]; then
-            cp "$boot_mnt/slot_${slot}/features" "$boot_mnt/features.new" &&
-                mv -f "$boot_mnt/features.new" "$boot_mnt/features" || rm -f "$boot_mnt/features.new"
-        fi
-        sync -f "$boot_mnt"
         umount "$boot_mnt" || :
-    ) 9> /run/gizlet-bootfs.lock
+        [ "$ok" = yes ] || exit 1
+    ) 9> /run/gizlet-bootfs.lock || return 1
     rm -f "$os_trial_file" "$os_store/pending-tag"
     rm -rf "$os_store/slot_${other}"
     sync -f "$os_store" 2>/dev/null || :
@@ -175,13 +183,16 @@ reconcile_os_boot() {
     # att is present while not in os_trial -> either rolled back or leftover from a
     # commit interrupted between step 1 and step 3.
     (
-        flock 9
-        if /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw 2>/dev/null; then
-            rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" "$boot_mnt/ota_att.flg"
-            sync -f "$boot_mnt"
-            umount "$boot_mnt" || :
+        flock 9 || exit 1
+        /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw 2>/dev/null || exit 1
+        ok=yes
+        if ! rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" "$boot_mnt/ota_att.flg" ||
+            ! sync -f "$boot_mnt"; then
+            ok=
         fi
-    ) 9> /run/gizlet-bootfs.lock
+        umount "$boot_mnt" || :
+        [ "$ok" = yes ] || exit 1
+    ) 9> /run/gizlet-bootfs.lock || return 1
 
     if [ -n "$try_slot" ] && [ "$try_slot" != "$cur_slot" ]; then
         failed_tag=

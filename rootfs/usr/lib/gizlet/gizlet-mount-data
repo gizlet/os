@@ -515,20 +515,30 @@ if mountpoint -q /run/gizlet-os-backing && [ -r /run/gizlet-boot-disk ]; then
     mount --bind /run/gizlet-os-backing "$store"
     step mounted
 else
-# Locate partition 3 (and partition 4 if present) on the very disk that supplied
-# the mounted SquashFS (p2).
-root_device=
-while read -r id parent device fsroot target rest; do
-    if [ "$target" = / ]; then root_device=$device; break; fi
-done < /proc/self/mountinfo
-cd -P "/sys/dev/block/$root_device"
-sysroot=$PWD
-cd /
-attr "$sysroot/partition"
-[ "$a" = 2 ] || { say 'unexpected system partition'; exit 1; }
+# Locate partition 3 (and partition 4 if present) on the boot disk.
+# On an A/B ramroot boot (pending storage-v2 migration) / is a tmpfs loop mount
+# and /run/gizlet-boot-disk names the boot disk while p3 remains unmounted so
+# Path B/C can run offline e2fsck/resize2fs identically to a factory p2 boot.
+if [ -r /run/gizlet-boot-disk ]; then
+    IFS= read -r disk < /run/gizlet-boot-disk || disk=
+    disk_sys=/sys/block/${disk##*/}
+    [ -d "$disk_sys" ] || { say 'boot disk sysfs missing'; exit 1; }
+else
+    root_device=
+    while read -r id parent device fsroot target rest; do
+        if [ "$target" = / ]; then root_device=$device; break; fi
+    done < /proc/self/mountinfo
+    cd -P "/sys/dev/block/$root_device"
+    sysroot=$PWD
+    cd /
+    attr "$sysroot/partition"
+    [ "$a" = 2 ] || { say 'unexpected system partition'; exit 1; }
+    disk_sys=${sysroot%/*}
+    disk=/dev/${disk_sys##*/}
+fi
 data_dev=
 p4_dev=
-for sibling in "${sysroot%/*}"/*; do
+for sibling in "$disk_sys"/*; do
     attr "$sibling/partition"
     case "$a" in
         3) data_dev=/dev/${sibling##*/} ;;
@@ -561,8 +571,6 @@ if [ $(( 0x$state & 3 )) -ne 1 ]; then
     say "data filesystem checked after an unfinished write or errors (e2fsck -p exit $status, state 0x$state)"
 fi
 
-disk_sys=${sysroot%/*}
-disk=/dev/${disk_sys##*/}
 part_sys=/sys/class/block/${data_dev##*/}
 attr "$part_sys/start"; p3_start=$a
 attr "$part_sys/size"; p3_size=$a

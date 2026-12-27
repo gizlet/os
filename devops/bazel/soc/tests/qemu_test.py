@@ -3186,7 +3186,10 @@ def sim_uboot_boot_ab(disk, boot_offset, work, tag):
     img_path = "::slot_b/Image" if slot == "b" else "::Image"
     boot_kernel = work / f"boot-kernel-{tag}"
     subprocess.run(["mcopy", "-o", "-i", boot_ref, img_path, boot_kernel], check=True)
-    return boot_kernel, slot, trial, f"gizlet.os_slot={slot} gizlet.os_trial={trial}"
+    cmdline = f"gizlet.os_slot={slot} gizlet.os_trial={trial}"
+    if "gizlet-migrate-v2.req" in files:
+        cmdline += " gizlet.os_mig=1"
+    return boot_kernel, slot, trial, cmdline
 
 
 def check_p1_fat_clean(disk, boot_offset, boot_size, work):
@@ -3344,32 +3347,44 @@ JS
 
 
 def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, work):
-    """End-to-end A/B whole-system OTA on a 4-partition card:
-    1. factory (p2) -> slot b (p3) full OS-base + Launcher OTA via embedded initramfs
-    2. Clean unmount verification (p3 ext4 EXT2_VALID_FS) + Launcher-only release skips OS-base
-    3. slot b -> slot a second full OS-base OTA round-trip + inactive slot pruning
-    4. Failing OS-base trial -> automatic reboot & U-Boot rollback back to slot a + failed tag
-    5. PC flash.sh --update cleanly resets card back to factory (p2) and prunes stale p3 slots."""
+    """End-to-end A/B whole-system OTA including legacy 3-partition -> 4-partition migration:
+    1. Legacy 3-partition card: factory (p2) -> slot b (p3) full OS-base + Launcher OTA
+    2. Launcher-only release skips OS-base + schedule 3->4 migration while on A/B slot b
+    3. Pending gizlet-migrate-v2.req boots slot b via ramroot (gizlet.os_mig=1), shrinks p3,
+       creates p4 GIZLETDATA exFAT, finishes Stage 5, and stages slot a on the 4-partition card
+    4. slot b -> slot a second full OS-base OTA round-trip + inactive slot pruning
+    5. Failing OS-base trial -> automatic reboot & U-Boot rollback back to slot a + failed tag
+    6. PC flash.sh --update cleanly resets card back to factory (p2) while keeping p3+p4."""
     assets_img = build_os_ota_fixture_image(image, kernel_name, work)
     ab_card = work / "os-ota-ab.img"
-    # 4 GiB sparse card exercises full 4-partition storage-v2 (p3 GIZLETVAR + p4 GIZLETDATA) with A/B OS OTA.
-    subprocess.run(["bash", flash_card, flash, image, ab_card, str(4 << 30)], check=True)
+    # Start from a realistic 4 GiB legacy 3-partition card (p3 fills disk) updated with storage-v2
+    # p1+p2, so we exercise BOTH legacy 3-part A/B OTA and offline 3->4 migration while on slot b.
+    legacy_img = work / "os-ota-legacy-src.img"
+    shutil.copyfile(image, legacy_img)
+    legacy_feat = work / "os-ota-legacy-features"
+    legacy_feat.write_text("card-inbox\ncard-install\n")
+    src_boot_off = card.partitions(image)[0]["boot"][1]
+    subprocess.run(["mcopy", "-o", "-i", f"{legacy_img}@@{src_boot_off}", legacy_feat, "::features"], check=True)
+    subprocess.run(["bash", flash_card, flash, legacy_img, ab_card, str(4 << 30)], check=True)
+    legacy_img.unlink()
+    subprocess.run(["bash", flash_card, "--update", flash, image, ab_card], check=True)
     parts, signature = card.partitions(ab_card)
+    assert "tf1" not in parts, f"expected legacy 3-part starting card, got {parts}"
     _, boot_off, boot_sz = parts["boot"]
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
     factory_kernel = work / "os-ab-factory-kernel"
     subprocess.run(["mcopy", "-i", f"{ab_card}@@{boot_off}", "::" + kernel_name, factory_kernel], check=True)
     factory_image_sha = hashlib.sha256(factory_kernel.read_bytes()).hexdigest()
 
-    # Boot 1: factory (p2) -> stage v2.1.0 into slot b.
+    # Boot 1: factory (p2) on 3-partition legacy card -> stage v2.1.0 into slot b.
     assets_drive = (assets_img, "os-ota-assets")
     with boot(ab_card, factory_kernel, root, other=assets_drive, extra_cmdline="gizlet.os_slot=factory gizlet.os_trial=0") as console:
         console.expect(PROMPT, timeout=CARD_EXPANSION_TIMEOUT_SECONDS)
         expect_lines(
             console,
-            "cat /run/gizlet-os-slot; test -f /run/gizlet-tf1.ready && echo tf1-ready; "
+            "cat /run/gizlet-os-slot; test ! -e /run/gizlet-tf1.ready && echo legacy-3part; "
             "echo persistent-ab-user > /home/check && cat /home/check",
-            b"factory", b"tf1-ready", b"persistent-ab-user",
+            b"factory", b"legacy-3part", b"persistent-ab-user",
         )
         start_os_ota_server(console, pack_release, "v2.1.0")
         console.enter("gizlet system ota check")
@@ -3400,9 +3415,9 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
             "cat /usr/lib/gizlet/os-ota-marker; cat /run/gizlet-os-slot; "
             "test ! -e /run/gizlet-os-trial && echo trial-cleared; "
             "bdev=$(/usr/lib/gizlet/gizlet-boot-device) && test -b \"$bdev\" && test \"$bdev\" = \"$(cat /run/gizlet-boot-disk)1\" && echo boot-dev-ok; "
-            "mountpoint -q /media/tf1 && echo tf1-mounted; "
+            "mountpoint -q /run/gizlet-os-backing && ! mountpoint -q /run/gizlet-os-ramroot && echo backing-ok; "
             "cat /home/check",
-            b"slot-b-v2.1.0", b"b", b"trial-cleared", b"boot-dev-ok", b"tf1-mounted", b"persistent-ab-user",
+            b"slot-b-v2.1.0", b"b", b"trial-cleared", b"boot-dev-ok", b"backing-ok", b"persistent-ab-user",
         )
         console.enter("gizlet system ota status")
         st = console.expect(PROMPT)
@@ -3412,31 +3427,64 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
         console.enter("gizlet system ota check")
         chk_minor = console.expect(PROMPT)
         assert b"Available: v2.1.1 (Runtime: false, Launcher: true," in chk_minor and b"System: true" not in chk_minor, chk_minor.decode(errors="replace")
-        # Now switch to v2.2.0 (new os_base_id b1-33333333) -> stages slot a!
-        console.command("echo v2.2.0 > /tmp/os-ota-srv/latest")
-        console.enter("gizlet system ota install v2.2.0 || cat /tmp/os-ota-srv.log")
-        out = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
-        assert b"\r\nRestart to finish installing v2.2.0\r\n" in out, out.decode(errors="replace")
         console.command("umount /usr/lib/gizlet/launcher/allowed_signers")
         console.stop(clean=True)
 
     # Verify clean ext4 unmount on p3 (despite loop0 backing /) and p1 flags!
     check_p3_ext4_clean(ab_card)
     check_p1_fat_clean(ab_card, boot_off, boot_sz, work)
+
+    # Boot 2b: Schedule 3->4 storage-v2 migration while running A/B slot b -> U-Boot appends
+    # gizlet.os_mig=1, initramfs copies slot_b/rootfs.sqfs into ramroot and unmounts p3 so
+    # gizlet-mount-data runs offline e2fsck/resize2fs + mkfs.exfat + Stage 5 on slot b!
+    mig_req = work / "os-ota-mig.req"
+    mig_req.write_text("version=1\ntarget_p3_mib=2048\nuuid=cef58f4f-a7a3-40ac-9cb3-bd8d89aab65f\n")
+    subprocess.run(["mcopy", "-o", "-i", f"{ab_card}@@{boot_off}", mig_req, "::gizlet-migrate-v2.req"], check=True)
+    boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot2b-mig")
+    assert (slot, trial) == ("b", 0) and "gizlet.os_mig=1" in cmdline, (slot, trial, cmdline)
+    with boot(ab_card, boot_k, root, other=assets_drive, extra_cmdline=cmdline) as console:
+        console.expect(b"\r\nota-confirmed\r\n", timeout=300)
+        console.expect(PROMPT, timeout=300)
+        expect_lines(
+            console,
+            "cat /usr/lib/gizlet/os-ota-marker; cat /run/gizlet-os-slot; "
+            "mountpoint -q /run/gizlet-os-ramroot && ! mountpoint -q /run/gizlet-os-backing && echo ramroot-ok; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo mig-done; "
+            "mountpoint -q /media/tf1 && echo tf1-mounted; "
+            "cat /home/check",
+            b"slot-b-v2.1.0", b"b", b"ramroot-ok", b"mig-done", b"tf1-mounted", b"persistent-ab-user",
+        )
+        # Now stage v2.2.0 (new os_base_id b1-33333333) into slot a on the migrated 4-partition card!
+        start_os_ota_server(console, pack_release, "v2.2.0")
+        console.enter("gizlet system ota install v2.2.0 || cat /tmp/os-ota-srv.log")
+        out = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
+        assert b"\r\nRestart to finish installing v2.2.0\r\n" in out, out.decode(errors="replace")
+        console.command("umount /usr/lib/gizlet/launcher/allowed_signers")
+        console.stop(clean=True)
+
+    check_4part_host_fs(ab_card, work, 2048)
+    check_p3_ext4_clean(ab_card)
+    check_p1_fat_clean(ab_card, boot_off, boot_sz, work)
     files_after_stage_a = p1_root_files(ab_card, boot_off)
+    assert "gizlet-migrate-v2.req" not in files_after_stage_a, files_after_stage_a
+    mig_log = subprocess.run(["mtype", "-i", f"{ab_card}@@{boot_off}", "::gizlet-migrate-v2.log"],
+                             check=True, capture_output=True, text=True).stdout
+    assert "status=ok" in mig_log, mig_log
     assert {"ota_curb.flg", "ota_trya.flg"} <= files_after_stage_a and "ota_att.flg" not in files_after_stage_a, files_after_stage_a
 
-    # Boot 3: simulated U-Boot boots slot a trial -> commits ota_cura.flg and prunes p3/device/os/slot_b.
+    # Boot 3: simulated U-Boot boots slot a trial (back to normal p3 loop mount, no ramroot) -> commits ota_cura.flg and prunes slot_b.
     boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot3")
-    assert (slot, trial) == ("a", 1), (slot, trial)
+    assert (slot, trial) == ("a", 1) and "gizlet.os_mig=1" not in cmdline, (slot, trial, cmdline)
     with boot(ab_card, boot_k, root, other=assets_drive, extra_cmdline=cmdline) as console:
         console.expect(b"\r\nota-confirmed\r\n")
         console.expect(PROMPT)
         expect_lines(
             console,
             "cat /usr/lib/gizlet/os-ota-marker; cat /run/gizlet-os-slot; "
+            "mountpoint -q /run/gizlet-os-backing && ! mountpoint -q /run/gizlet-os-ramroot && echo normal-loop-ok; "
+            "mountpoint -q /media/tf1 && echo tf1-mounted; "
             "test ! -e /data/device/os/slot_b && echo slot-b-pruned; cat /home/check",
-            b"slot-a-v2.2.0", b"a", b"slot-b-pruned", b"persistent-ab-user",
+            b"slot-a-v2.2.0", b"a", b"normal-loop-ok", b"tf1-mounted", b"slot-b-pruned", b"persistent-ab-user",
         )
         console.enter("gizlet system ota status")
         st = console.expect(PROMPT)

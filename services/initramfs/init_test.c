@@ -25,6 +25,15 @@ static void test_parse_cmdline(void) {
 
     gizlet_parse_cmdline("root=/dev/vda2 gizlet.os_slot=../evil", &args);
     assert(args.slot == OS_SLOT_FACTORY);
+    assert(!args.mig);
+
+    gizlet_parse_cmdline("root=/dev/mmcblk0p2 gizlet.os_slot=b gizlet.os_trial=0 gizlet.os_mig=1", &args);
+    assert(args.slot == OS_SLOT_B);
+    assert(!args.trial);
+    assert(args.mig);
+
+    gizlet_parse_cmdline("root=/dev/mmcblk0p2 gizlet.os_slot=b gizlet.os_mig=1 gizlet.os_mig=0", &args);
+    assert(!args.mig);
 }
 
 static void test_partuuid_and_dev_paths(void) {

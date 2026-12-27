@@ -1275,6 +1275,7 @@ def main():
     assert 0 < launcher_readme.stat().st_size < 4096, "launcher-audio-readme.md fits in one 4 KiB exFAT cluster"
     assert "GIZLETDATA/shared/launcher/" in launcher_readme.read_text(), "launcher-audio-readme.md names shared/launcher"
     check_release_rules(root)
+    check_ota_boot_commit_failure(root)
     # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
     # runtime warmers it leaves in the background must not keep it.
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
@@ -1594,6 +1595,133 @@ def check_release_rules(root):
             assert sh("system_channel", setting).stdout == channel + "\n", f"{written!r} means {channel}"
             assert (sh("dev_channel", setting).returncode == 0) == (channel == "dev"), f"{written!r}"
     print(f"release-rules: {len(order)} ordered, {len(vectors['invalid'])} invalid, {len(vectors['channel'])} channel settings")
+
+
+def check_ota_boot_commit_failure(root):
+    """Verifies gizlet-ota-boot confirm preserves the previous OS slot and OTA pointers
+    when committing boot flags on GIZLETBOOT (p1) fails (POSIX sh set -e inside ||),
+    and prunes the previous slot only after p1 flags are written and synced."""
+    src = (root / "usr/lib/gizlet/gizlet-ota-boot").read_text()
+    rules = root / "usr/lib/gizlet/release-rules"
+    with tempfile.TemporaryDirectory(prefix="ota-boot-test-") as tmp:
+        work = Path(tmp)
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        var_gizlet = work / "var"
+        run_dir = work / "run"
+        boot_mnt = run_dir / "gizlet-bootfs"
+        mount_mode = work / "mount-mode"
+        umount_log = work / "umount.log"
+
+        def write_exec(path, content):
+            path.write_text(content)
+            path.chmod(0o755)
+
+        write_exec(bin_dir / "flock", "#!/bin/sh\nexit 0\n")
+        sync_fail = work / "sync-fail"
+        write_exec(bin_dir / "sync", f'#!/bin/sh\n[ ! -e "{sync_fail}" ]\n')
+        write_exec(bin_dir / "umount", f'#!/bin/sh\necho "$1" >> "{umount_log}"\nexit 0\n')
+        mock_mount_boot = work / "mock-mount-boot"
+        write_exec(
+            mock_mount_boot,
+            f"""#!/bin/sh
+mode=$(cat "{mount_mode}")
+case "$mode" in
+    fail) exit 1 ;;
+    ok) exit 0 ;;
+    *) exit 1 ;;
+esac
+""",
+        )
+
+        script = work / "gizlet-ota-boot"
+        patched = (
+            src.replace(". /usr/lib/gizlet/release-rules", f'. "{rules}"')
+            .replace("/var/lib/gizlet", str(var_gizlet))
+            .replace("/run/", f"{run_dir}/")
+            .replace("/usr/lib/gizlet/gizlet-mount-boot", str(mock_mount_boot))
+        )
+        write_exec(script, patched)
+
+        ota_store = var_gizlet / "device/ota"
+        os_store = var_gizlet / "device/os"
+        (ota_store / "v2.0.0.old123").mkdir(parents=True)
+        (ota_store / "v2.1.0.new456").mkdir(parents=True)
+        (ota_store / "current").symlink_to("v2.0.0.old123")
+        (ota_store / "pending").symlink_to("v2.1.0.new456")
+        (ota_store / "attempt").symlink_to("v2.1.0.new456")
+        (os_store / "slot_a").mkdir(parents=True)
+        (os_store / "slot_b").mkdir(parents=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-old-slot-a")
+        (os_store / "slot_b/rootfs.sqfs").write_bytes(b"hsqs-new-slot-b")
+        (os_store / "pending-tag").write_text("v2.1.0\n")
+        run_dir.mkdir(parents=True)
+        boot_mnt.mkdir(parents=True)
+        (boot_mnt / "ota_cura.flg").write_text("slot=a\n")
+        (boot_mnt / "ota_tryb.flg").write_text("slot=b\n")
+        (boot_mnt / "ota_att.flg").write_text("slot=b\n")
+        (run_dir / "gizlet-os-slot").write_text("b\n")
+        (run_dir / "gizlet-os-trial").write_text("1\n")
+        (run_dir / "gizlet-ota-trial").symlink_to("v2.1.0.new456")
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+        # 1) Mount failure: confirm must fail and preserve slot_a and all OTA pointers.
+        mount_mode.write_text("fail")
+        r1 = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
+        assert r1.returncode != 0, f"expected confirm failure on mount error: {r1.stdout}{r1.stderr}"
+        assert (os_store / "slot_a/rootfs.sqfs").read_bytes() == b"hsqs-old-slot-a"
+        assert (os_store / "pending-tag").is_file()
+        assert (run_dir / "gizlet-os-trial").is_file()
+        assert not (run_dir / "gizlet-ota-healthy").exists()
+        assert os.readlink(ota_store / "current") == "v2.0.0.old123"
+        assert os.readlink(ota_store / "pending") == "v2.1.0.new456"
+
+        # 2) Write failure on mounted bootfs (EISDIR, fails even as uid 0): must unmount, fail, and preserve slot_a.
+        mount_mode.write_text("ok")
+        blocking_dir = boot_mnt / "ota_curb.flg.new"
+        blocking_dir.mkdir()
+        r2 = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
+        blocking_dir.rmdir()
+        assert r2.returncode != 0, f"expected confirm failure on bootfs write error: {r2.stdout}{r2.stderr}"
+        assert str(boot_mnt) in umount_log.read_text(), "failed commit must still unmount bootfs"
+        assert (os_store / "slot_a/rootfs.sqfs").read_bytes() == b"hsqs-old-slot-a"
+        assert (os_store / "pending-tag").is_file()
+        assert (run_dir / "gizlet-os-trial").is_file()
+        assert not (run_dir / "gizlet-ota-healthy").exists()
+        assert os.readlink(ota_store / "current") == "v2.0.0.old123"
+
+        # 3) Sync failure mid-commit: must unmount, fail, and preserve slot_a.
+        sync_fail.write_text("1")
+        r3_fail = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
+        sync_fail.unlink()
+        assert r3_fail.returncode != 0, f"expected confirm failure on sync error: {r3_fail.stdout}{r3_fail.stderr}"
+        assert (os_store / "slot_a/rootfs.sqfs").read_bytes() == b"hsqs-old-slot-a"
+        assert (run_dir / "gizlet-os-trial").is_file()
+        assert not (run_dir / "gizlet-ota-healthy").exists()
+        # Restore p1 flags for the final happy-path check.
+        (boot_mnt / "ota_cura.flg").write_text("slot=a\n")
+        (boot_mnt / "ota_tryb.flg").write_text("slot=b\n")
+        (boot_mnt / "ota_att.flg").write_text("slot=b\n")
+        if (boot_mnt / "ota_curb.flg").exists():
+            (boot_mnt / "ota_curb.flg").unlink()
+
+        # 4) Writable bootfs: confirm succeeds, updates flags, advances current, and prunes slot_a.
+        mount_mode.write_text("ok")
+        r4 = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
+        assert r4.returncode == 0, f"expected confirm success: {r4.stdout}{r4.stderr}"
+        assert (boot_mnt / "ota_curb.flg").read_text() == "slot=b\n"
+        assert not (boot_mnt / "ota_cura.flg").exists()
+        assert not (boot_mnt / "ota_tryb.flg").exists()
+        assert not (boot_mnt / "ota_att.flg").exists()
+        assert not (os_store / "slot_a").exists()
+        assert not (os_store / "pending-tag").exists()
+        assert not (run_dir / "gizlet-os-trial").exists()
+        assert (run_dir / "gizlet-ota-healthy").is_file()
+        assert os.readlink(ota_store / "current") == "v2.1.0.new456"
+        assert os.readlink(ota_store / "previous") == "v2.0.0.old123"
+    print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure")
 
 
 if __name__ == "__main__":

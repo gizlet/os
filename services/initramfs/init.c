@@ -168,7 +168,34 @@ static bool find_boot_disk(const char *root_spec, char *disk_out, size_t disk_ca
     return false;
 }
 
-static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot, bool trial) {
+static bool copy_fd_all(int src_fd, int dst_fd, off_t expected_size) {
+    uint8_t buf[65536];
+    off_t total = 0;
+    if (lseek(src_fd, 0, SEEK_SET) != 0) return false;
+    for (;;) {
+        ssize_t r = read(src_fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dst_fd, buf + off, (size_t)(r - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            off += w;
+        }
+        total += r;
+    }
+    return total == expected_size;
+}
+
+static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot, bool trial,
+                                  bool mig, bool *using_ramroot_out) {
+    *using_ramroot_out = false;
     const char *rel = gizlet_slot_rootfs_relpath(slot);
     if (!rel) return false;
 
@@ -220,11 +247,62 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
         return false;
     }
 
+    /* When an offline storage-v2 migration is pending (gizlet.os_mig=1), copy
+     * the slot rootfs into a temporary tmpfs and unmount p3 so gizlet-mount-data
+     * can run offline e2fsck/resize2fs while keeping this slot's kernel+rootfs pair. */
+    bool ramroot = false;
+    if (mig) {
+        struct stat st;
+        if (fstat(sqfs_fd, &st) != 0 || st.st_size <= 0 || st.st_size > (off_t)(256 * 1024 * 1024)) {
+            log_msg("invalid rootfs size for migration ramroot");
+            close(sqfs_fd);
+            umount2("/mnt/p3", 0);
+            return false;
+        }
+        mkdir("/mnt/ramroot", 0700);
+        char opts[64];
+        snprintf(opts, sizeof(opts), "mode=0700,size=%llu",
+                 (unsigned long long)st.st_size + (4ULL * 1024ULL * 1024ULL));
+        if (mount("tmpfs", "/mnt/ramroot", "tmpfs", MS_NOSUID | MS_NODEV, opts) != 0) {
+            log_msg("failed to mount ramroot tmpfs: %s", strerror(errno));
+            close(sqfs_fd);
+            umount2("/mnt/p3", 0);
+            return false;
+        }
+        int ram_fd = open("/mnt/ramroot/rootfs.sqfs", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0400);
+        if (ram_fd < 0 || !copy_fd_all(sqfs_fd, ram_fd, st.st_size)) {
+            log_msg("failed to copy rootfs to ramroot for migration: %s", strerror(errno));
+            if (ram_fd >= 0) close(ram_fd);
+            unlink("/mnt/ramroot/rootfs.sqfs");
+            umount2("/mnt/ramroot", 0);
+            close(sqfs_fd);
+            umount2("/mnt/p3", 0);
+            return false;
+        }
+        close(ram_fd);
+        close(sqfs_fd);
+        if (umount2("/mnt/p3", 0) != 0) {
+            log_msg("failed to unmount p3 after ramroot copy: %s", strerror(errno));
+            unlink("/mnt/ramroot/rootfs.sqfs");
+            umount2("/mnt/ramroot", 0);
+            return false;
+        }
+        sqfs_fd = open("/mnt/ramroot/rootfs.sqfs", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (sqfs_fd < 0) {
+            log_msg("cannot reopen ramroot sqfs: %s", strerror(errno));
+            unlink("/mnt/ramroot/rootfs.sqfs");
+            umount2("/mnt/ramroot", 0);
+            return false;
+        }
+        ramroot = true;
+    }
+
+    const char *backing_mnt = ramroot ? "/mnt/ramroot" : "/mnt/p3";
     int ctl = open("/dev/loop-control", O_RDWR | O_CLOEXEC);
     if (ctl < 0) {
         log_msg("cannot open /dev/loop-control: %s", strerror(errno));
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
     int loop_num = ioctl(ctl, LOOP_CTL_GET_FREE);
@@ -232,7 +310,7 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
     if (loop_num < 0) {
         log_msg("LOOP_CTL_GET_FREE failed: %s", strerror(errno));
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
 
@@ -244,7 +322,7 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
     if (loop_fd < 0) {
         log_msg("cannot open %s: %s", loop_dev, strerror(errno));
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
 
@@ -252,20 +330,24 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
         log_msg("LOOP_SET_FD failed on %s: %s", loop_dev, strerror(errno));
         close(loop_fd);
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
 
     struct loop_info64 li;
     memset(&li, 0, sizeof(li));
     li.lo_flags = LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR;
-    snprintf((char *)li.lo_file_name, LO_NAME_SIZE, "/run/gizlet-os-backing/%s", rel);
+    if (ramroot) {
+        snprintf((char *)li.lo_file_name, LO_NAME_SIZE, "/run/gizlet-os-ramroot/rootfs.sqfs");
+    } else {
+        snprintf((char *)li.lo_file_name, LO_NAME_SIZE, "/run/gizlet-os-backing/%s", rel);
+    }
     if (ioctl(loop_fd, LOOP_SET_STATUS64, &li) != 0) {
         log_msg("LOOP_SET_STATUS64 failed on %s: %s", loop_dev, strerror(errno));
         ioctl(loop_fd, LOOP_CLR_FD, 0);
         close(loop_fd);
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
 
@@ -275,7 +357,7 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
         ioctl(loop_fd, LOOP_CLR_FD, 0);
         close(loop_fd);
         close(sqfs_fd);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
     /* The squashfs mount holds its own reference on the loop device. */
@@ -287,7 +369,7 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
     struct utsname uts;
     if (uname(&uts) != 0) {
         umount2("/newroot", 0);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
     struct stat init_st;
@@ -300,11 +382,12 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
     if (!has_init || !has_systemd || access(mod_dep, R_OK) != 0) {
         log_msg("rootfs validation failed (init or %s missing)", mod_dep);
         umount2("/newroot", 0);
-        umount2("/mnt/p3", 0);
+        umount2(backing_mnt, 0);
         return false;
     }
 
-    log_msg("mounted OS slot %s from %s (%s)", gizlet_slot_name(slot), sqfs_path, uts.release);
+    *using_ramroot_out = ramroot;
+    log_msg("mounted OS slot %s%s (%s)", gizlet_slot_name(slot), ramroot ? " via ramroot" : "", uts.release);
     return true;
 }
 
@@ -384,8 +467,9 @@ int main(int argc, char **argv) {
 
     enum gizlet_os_slot active_slot = args.slot;
     bool using_p3 = false;
+    bool using_ramroot = false;
     if (active_slot == OS_SLOT_A || active_slot == OS_SLOT_B) {
-        if (mount_os_slot_from_p3(disk_dev, active_slot, args.trial)) {
+        if (mount_os_slot_from_p3(disk_dev, active_slot, args.trial, args.mig, &using_ramroot)) {
             using_p3 = true;
         } else if (args.trial) {
             reboot_now("OS OTA trial mount failed");
@@ -416,7 +500,13 @@ int main(int argc, char **argv) {
         (void)write_text_file("/newroot/run/gizlet-os-trial", "1\n", 0644);
     }
 
-    if (using_p3) {
+    if (using_p3 && using_ramroot) {
+        mkdir("/newroot/run/gizlet-os-ramroot", 0700);
+        if (mount("/mnt/ramroot", "/newroot/run/gizlet-os-ramroot", NULL, MS_MOVE, NULL) != 0) {
+            log_msg("failed to move ramroot into /newroot/run/gizlet-os-ramroot: %s", strerror(errno));
+            reboot_now("ramroot mount move failed");
+        }
+    } else if (using_p3) {
         mkdir("/newroot/run/gizlet-os-backing", 0700);
         if (mount("/mnt/p3", "/newroot/run/gizlet-os-backing", NULL, MS_MOVE, NULL) != 0) {
             log_msg("failed to move p3 mount into /newroot/run/gizlet-os-backing: %s", strerror(errno));

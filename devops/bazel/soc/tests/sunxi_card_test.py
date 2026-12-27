@@ -284,7 +284,7 @@ override=$1; missing=$2
     (ab_dir / "slot_b" / fallback["dtb"]).write_bytes(b"db")
 
     def run_ab(flags, reason="button", missing_path=""):
-        for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg"):
+        for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg", "gizlet-migrate-v2.req"):
             p = ab_dir / f
             if p.exists():
                 p.unlink()
@@ -296,11 +296,12 @@ override=$1; missing=$2
             cwd=ab_dir, env=env, check=True, capture_output=True, text=True,
         ).stdout.splitlines()
 
-    def ab_boot(slot, trial, reason="button"):
+    def ab_boot(slot, trial, reason="button", mig=False):
+        mig_suffix = " gizlet.os_mig=1" if mig else ""
         return (
             f"boot fallback console={console} vt.global_cursor_default=0 "
             f"root={fallback['root']} rootfstype=squashfs rootwait ro{suffix} "
-            f"gizlet.boot_reason={reason} gizlet.os_slot={slot} gizlet.os_trial={trial} cpufreq.default_governor=powersave"
+            f"gizlet.boot_reason={reason} gizlet.os_slot={slot} gizlet.os_trial={trial} cpufreq.default_governor=powersave{mig_suffix}"
         )
 
     assert run_ab(["ota_curb.flg"]) == [
@@ -328,6 +329,9 @@ override=$1; missing=$2
     ]
     assert run_ab(["ota_curb.flg", "ota_trya.flg"], missing_path="Image") == [
         "save ota_att.flg", "load $kernel_addr_r slot_b/Image", f"load $fdt_addr_r slot_b/{fallback['dtb']}", ab_boot("b", 0),
+    ]
+    assert run_ab(["ota_curb.flg", "gizlet-migrate-v2.req"]) == [
+        "load $kernel_addr_r slot_b/Image", f"load $fdt_addr_r slot_b/{fallback['dtb']}", ab_boot("b", 0, mig=True),
     ]
 
 

@@ -24,6 +24,7 @@ struct gizlet_init_args {
     char root_spec[128];
     enum gizlet_os_slot slot;
     bool trial;
+    bool mig;
 };
 
 static inline const char *gizlet_slot_name(enum gizlet_os_slot slot) {
@@ -48,12 +49,13 @@ static inline const char *gizlet_slot_rootfs_relpath(enum gizlet_os_slot slot) {
     }
 }
 
-/* Parses root=, gizlet.os_slot=, and gizlet.os_trial= from /proc/cmdline.
+/* Parses root=, gizlet.os_slot=, gizlet.os_trial=, and gizlet.os_mig= from /proc/cmdline.
  * Last occurrence wins for each key, matching Linux kernel semantics. */
 static inline void gizlet_parse_cmdline(const char *cmdline, struct gizlet_init_args *out) {
     memset(out, 0, sizeof(*out));
     out->slot = OS_SLOT_FACTORY;
     out->trial = false;
+    out->mig = false;
     if (!cmdline) return;
 
     const char *p = cmdline;
@@ -83,6 +85,10 @@ static inline void gizlet_parse_cmdline(const char *cmdline, struct gizlet_init_
             const char *val = start + 16;
             size_t vlen = len - 16;
             out->trial = (vlen == 1 && val[0] == '1');
+        } else if (len > 14 && memcmp(start, "gizlet.os_mig=", 14) == 0) {
+            const char *val = start + 14;
+            size_t vlen = len - 14;
+            out->mig = (vlen == 1 && val[0] == '1');
         }
     }
 }
