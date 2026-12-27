@@ -2,6 +2,8 @@ name: Build
 
 # /ci and /ci full run the workflow from main. The shared start job authorizes
 # the request and pins the head for both change detection and the build.
+# Fork PRs stay out of auto-triage, and manual /ci runs on them are isolated
+# onto ephemeral GitHub-hosted runners (never self-hosted or persistent caches).
 on:
   issue_comment:
     types: [created]
@@ -41,6 +43,7 @@ jobs:
     with:
       check-name: Bazel build and test (R36S)
       command: /ci
+      allow-forks: true
       pull_request_number: ${{ inputs.pull_request_number }}
       head_sha: ${{ inputs.head_sha }}
 
@@ -64,6 +67,11 @@ jobs:
           fetch-depth: 0
           sparse-checkout: .github/ci
           persist-credentials: false
+      - name: Fetch pull-request commit metadata
+        if: needs.start.outputs.run == 'true' && needs.start.outputs.is_fork != 'false'
+        env:
+          PR_NUMBER: ${{ needs.start.outputs.number }}
+        run: git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
       - name: Test the build selection rules
         run: python3 -m unittest discover -s .github/ci
       - name: Select required builds
@@ -82,7 +90,12 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: ${{ matrix.label }}
-    runs-on: ${{ matrix.target == 'docs' && 'ubuntu-24.04' || fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'ubuntu-24.04-arm' }}
+    # Fail closed: run fork PRs (and any run missing is_fork) on ephemeral GitHub-hosted runners.
+    runs-on: >-
+      ${{ matrix.target == 'docs' && 'ubuntu-24.04'
+          || (needs.start.outputs.run == 'true' && needs.start.outputs.is_fork != 'false') && 'ubuntu-24.04-arm'
+          || fromJSON(vars.RUNNERS || '{}')['linux-arm64']
+          || 'ubuntu-24.04-arm' }}
     timeout-minutes: 120
     # Only this read-only job executes PR code.
     permissions:
@@ -93,8 +106,20 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          ref: ${{ (needs.start.outputs.run == 'true' && needs.start.outputs.is_fork != 'false') && format('refs/pull/{0}/head', needs.start.outputs.number) || needs.start.outputs.head_sha || github.sha }}
           persist-credentials: false
+
+      - name: Verify checked-out pull-request commit
+        if: needs.start.outputs.run == 'true' && needs.start.outputs.is_fork != 'false'
+        env:
+          EXPECTED_SHA: ${{ needs.start.outputs.head_sha }}
+        run: |
+          set -eu
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::Pull request head moved from $EXPECTED_SHA to $actual; re-run /ci on the new head."
+            exit 1
+          fi
 
       # RK3326 release_tests already includes //devops/scripts:doc_links_test.
       - name: Check documentation links and build references
