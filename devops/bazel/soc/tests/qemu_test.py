@@ -3161,22 +3161,29 @@ def p1_root_files(disk, boot_offset):
     return {Path(line.strip().removeprefix("::/").removeprefix("::")).name.lower() for line in out.splitlines() if line.strip()}
 
 
+def p1_att_bytes(disk, boot_offset):
+    """Returns raw bytes of ::ota_att.flg on p1, or None if absent."""
+    res = subprocess.run(["mtype", "-i", f"{disk}@@{boot_offset}", "::ota_att.flg"], capture_output=True)
+    return res.stdout if res.returncode == 0 else None
+
+
 def sim_uboot_boot_ab(disk, boot_offset, work, tag):
-    """Mirrors boot.cmd.in A/B selection on p1 (writing ota_att.flg before entering a trial)
-    and extracts the chosen kernel Image for QEMU."""
+    """Mirrors boot.cmd.in A/B selection on p1 (overwriting pre-allocated 1-byte
+    ota_att.flg in place before entering a trial) and extracts the chosen kernel Image for QEMU."""
     files = p1_root_files(disk, boot_offset)
     boot_ref = f"{disk}@@{boot_offset}"
     slot = "b" if "ota_curb.flg" in files else ("a" if "ota_cura.flg" in files else "factory")
     trial = 0
+    att_bytes = p1_att_bytes(disk, boot_offset)
     if "ota_tryb.flg" in files:
-        if "ota_att.flg" not in files:
+        if att_bytes == b"0":
             att = work / "ota_att.flg"
             att.write_text("slot=b\n")
             subprocess.run(["mcopy", "-o", "-i", boot_ref, att, "::ota_att.flg"], check=True)
             slot = "b"
             trial = 1
     elif "ota_trya.flg" in files:
-        if "ota_att.flg" not in files:
+        if att_bytes == b"0":
             att = work / "ota_att.flg"
             att.write_text("slot=a\n")
             subprocess.run(["mcopy", "-o", "-i", boot_ref, att, "::ota_att.flg"], check=True)
@@ -3402,7 +3409,7 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
     subprocess.run(["mcopy", "-o", "-i", f"{ab_card}@@{boot_off}", "::Image", check_a], check=True)
     assert hashlib.sha256(check_a.read_bytes()).hexdigest() == factory_image_sha, "staging slot b modified bank A Image"
     files_after_stage_b = p1_root_files(ab_card, boot_off)
-    assert "ota_tryb.flg" in files_after_stage_b and "ota_att.flg" not in files_after_stage_b, files_after_stage_b
+    assert "ota_tryb.flg" in files_after_stage_b and p1_att_bytes(ab_card, boot_off) == b"0", files_after_stage_b
 
     # Boot 2: simulated U-Boot writes ota_att.flg and boots slot_b/Image with gizlet.os_slot=b gizlet.os_trial=1.
     boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot2")
@@ -3470,7 +3477,7 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
     mig_log = subprocess.run(["mtype", "-i", f"{ab_card}@@{boot_off}", "::gizlet-migrate-v2.log"],
                              check=True, capture_output=True, text=True).stdout
     assert "status=ok" in mig_log, mig_log
-    assert {"ota_curb.flg", "ota_trya.flg"} <= files_after_stage_a and "ota_att.flg" not in files_after_stage_a, files_after_stage_a
+    assert {"ota_curb.flg", "ota_trya.flg"} <= files_after_stage_a and p1_att_bytes(ab_card, boot_off) == b"0", files_after_stage_a
 
     # Boot 3: simulated U-Boot boots slot a trial (back to normal p3 loop mount, no ramroot) -> commits ota_cura.flg and prunes slot_b.
     boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot3")
@@ -3528,7 +3535,7 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
 
     check_p3_ext4_clean(ab_card)
     files_after_rb = p1_root_files(ab_card, boot_off)
-    assert "ota_cura.flg" in files_after_rb and not ({"ota_tryb.flg", "ota_trya.flg", "ota_att.flg"} & files_after_rb), files_after_rb
+    assert "ota_cura.flg" in files_after_rb and not ({"ota_tryb.flg", "ota_trya.flg"} & files_after_rb) and p1_att_bytes(ab_card, boot_off) == b"0", files_after_rb
 
     # Boot 6: PC flash.sh --update replaces p1+p2, clearing ota_cura.flg -> cleanly returns to factory p2 and prunes stale p3 slots!
     subprocess.run(["bash", flash_card, "--update", flash, image, ab_card], check=True)

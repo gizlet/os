@@ -73,6 +73,7 @@ soc_sd_image(
     name = "gizlet-os-h700-lpddr3",
     out = "gizlet-os-h700-lpddr3.img",
     inputs = {
+        "//targets/sd_image/soc:ota_att.flg": "ota_att.flg",
         _SOC + "u-boot-sunxi-with-spl-lpddr3.bin": "u-boot-sunxi-with-spl.bin",
         _SOC + "boot/selection.txt": "selection.txt",
         _SOC + "boot/boards-lpddr3.json": "boards.json",

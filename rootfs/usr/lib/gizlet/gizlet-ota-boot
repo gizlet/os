@@ -88,15 +88,15 @@ rollback() {
 # Commits the active A/B OS slot on GIZLETBOOT (p1) in crash-safe order:
 #   1) write ota_cur<slot>.flg + remove ota_cur<other>.flg + sync
 #   2) remove ota_trya.flg / ota_tryb.flg + sync
-#   3) remove ota_att.flg + sync
-# Then reclaims the inactive OS slot on p3 to keep steady-state storage lean.
+#   3) reset ota_att.flg in place to 1 byte ("0") + sync (never deleted/renamed
+#      so U-Boot 2017.09 fat_write.c always overwrites the existing lowercase 8.3 entry)
 # NOTE: callers invoke this under `||`, which disables `set -e` in POSIX sh, so
 # every critical operation is checked explicitly before touching recovery state.
 commit_os_slot() {
     slot=$(os_slot)
     case "$slot" in
-        a) other=b ;;
-        b) other=a ;;
+        a) cur_flag=ota_cura.flg cur_tmp=ota_cura.new other_flag=ota_curb.flg ;;
+        b) cur_flag=ota_curb.flg cur_tmp=ota_curb.new other_flag=ota_cura.flg ;;
         *) return 0 ;;
     esac
     mkdir -p "$boot_mnt" || return 1
@@ -104,15 +104,15 @@ commit_os_slot() {
         flock 9 || exit 1
         /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw || exit 1
         ok=yes
-        if ! printf 'slot=%s\n' "$slot" > "$boot_mnt/ota_cur${slot}.flg.new" ||
-            ! mv -f "$boot_mnt/ota_cur${slot}.flg.new" "$boot_mnt/ota_cur${slot}.flg" ||
-            ! rm -f "$boot_mnt/ota_cur${other}.flg" ||
+        if ! printf 'slot=%s\n' "$slot" > "$boot_mnt/$cur_tmp" ||
+            ! mv -f "$boot_mnt/$cur_tmp" "$boot_mnt/$cur_flag" ||
+            ! rm -f "$boot_mnt/$other_flag" ||
             ! sync -f "$boot_mnt" ||
             ! rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" ||
             ! sync -f "$boot_mnt" ||
-            ! rm -f "$boot_mnt/ota_att.flg" ||
+            ! printf '0' > "$boot_mnt/ota_att.flg" ||
             ! sync -f "$boot_mnt"; then
-            rm -f "$boot_mnt/ota_cur${slot}.flg.new" 2>/dev/null || :
+            rm -f "$boot_mnt/$cur_tmp" 2>/dev/null || :
             ok=
         else
             if [ -f "$boot_mnt/slot_${slot}/dtbs/boards.json" ] && [ -d "$boot_mnt/dtbs" ]; then
@@ -128,6 +128,17 @@ commit_os_slot() {
         umount "$boot_mnt" || :
         [ "$ok" = yes ] || exit 1
     ) 9> /run/gizlet-bootfs.lock || return 1
+}
+
+# Removes the trial marker and prunes the now-inactive OS slot on p3 once BOTH
+# p1 boot flags and the matching Launcher/Runtime pointers have committed.
+finish_os_slot_commit() {
+    slot=$(os_slot)
+    case "$slot" in
+        a) other=b ;;
+        b) other=a ;;
+        *) return 0 ;;
+    esac
     rm -f "$os_trial_file" "$os_store/pending-tag"
     rm -rf "$os_store/slot_${other}"
     sync -f "$os_store" 2>/dev/null || :
@@ -148,7 +159,12 @@ reconcile_os_boot() {
             [ -f "$boot_mnt/ota_curb.flg" ] && flags="${flags}curb "
             [ -f "$boot_mnt/ota_trya.flg" ] && flags="${flags}trya "
             [ -f "$boot_mnt/ota_tryb.flg" ] && flags="${flags}tryb "
-            [ -f "$boot_mnt/ota_att.flg" ] && flags="${flags}att "
+            if [ -f "$boot_mnt/ota_att.flg" ]; then
+                att_sz=$(wc -c < "$boot_mnt/ota_att.flg" 2>/dev/null | tr -d ' ')
+                [ "$att_sz" = 1 ] || flags="${flags}att "
+            elif [ -f "$boot_mnt/ota_trya.flg" ] || [ -f "$boot_mnt/ota_tryb.flg" ]; then
+                flags="${flags}att "
+            fi
             umount "$boot_mnt" || :
             printf '%s\n' "$flags"
         fi
@@ -186,7 +202,8 @@ reconcile_os_boot() {
         flock 9 || exit 1
         /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" rw 2>/dev/null || exit 1
         ok=yes
-        if ! rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" "$boot_mnt/ota_att.flg" ||
+        if ! rm -f "$boot_mnt/ota_trya.flg" "$boot_mnt/ota_tryb.flg" ||
+            ! printf '0' > "$boot_mnt/ota_att.flg" ||
             ! sync -f "$boot_mnt"; then
             ok=
         fi
@@ -307,7 +324,9 @@ restore() {
 
 confirm() {
     candidate=$(readlink "$trial")
+    was_os_trial=
     if os_trial_active; then
+        was_os_trial=yes
         commit_os_slot || return 1
     fi
     if [ "$candidate" != os-only ]; then
@@ -325,6 +344,9 @@ confirm() {
     else
         rm -f "$store/failed"
         sync -f "$store" 2>/dev/null || :
+    fi
+    if [ -n "$was_os_trial" ]; then
+        finish_os_slot_commit
     fi
     : > "$healthy"
     rm -f "$trial"

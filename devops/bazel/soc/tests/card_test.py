@@ -384,6 +384,49 @@ def check_fat16_selection_file(boot_vfat):
     assert boot_vfat[data_off:data_off + size] == b"auto\n", "dtbs/selection.txt raw cluster mismatch"
 
 
+def check_fat16_ota_att_file(boot_vfat):
+    """Verify ota_att.flg is pre-allocated as a single 32-byte lowercase 8.3 entry
+    (lcase=0x18, no LFN) within the first 64 FAT16 root entries, containing b'0',
+    so Hardkernel U-Boot 2017.09 fat_write.c always overwrites it in place."""
+    sector_size = struct.unpack_from("<H", boot_vfat, 11)[0]
+    cluster_sectors = boot_vfat[13]
+    reserved = struct.unpack_from("<H", boot_vfat, 14)[0]
+    fat_count = boot_vfat[16]
+    root_entries = struct.unpack_from("<H", boot_vfat, 17)[0]
+    fat_sectors = struct.unpack_from("<H", boot_vfat, 22)[0]
+    cluster_bytes = cluster_sectors * sector_size
+    root_start = (reserved + fat_count * fat_sectors) * sector_size
+    root_bytes = ((root_entries * 32 + sector_size - 1) // sector_size) * sector_size
+    data_start = root_start + root_bytes
+    root = boot_vfat[root_start:root_start + root_bytes]
+
+    found = None
+    prev_was_lfn = False
+    for idx in range(root_entries):
+        ent = root[idx * 32:(idx + 1) * 32]
+        if ent[0] == 0:
+            break
+        if ent[0] == 0xE5:
+            prev_was_lfn = False
+            continue
+        attr = ent[11]
+        if attr == 0x0F:
+            prev_was_lfn = True
+            continue
+        if ent[0:11] == b"OTA_ATT FLG" and not (attr & 0x18):
+            found = (idx, prev_was_lfn, ent[12], struct.unpack_from("<H", ent, 26)[0], struct.unpack_from("<I", ent, 28)[0])
+            break
+        prev_was_lfn = False
+    assert found is not None, "FAT16 rootdir missing pre-allocated ota_att.flg"
+    idx, has_lfn, lcase, cluster, size = found
+    assert idx < 64, f"ota_att.flg must sit in first FAT16 root cluster (<64), got index {idx}"
+    assert not has_lfn, "ota_att.flg must be a single 8.3 entry without LFN"
+    assert lcase == 0x18, f"ota_att.flg must have lcase=0x18 (CASE_LOWER_BASE|CASE_LOWER_EXT) for U-Boot 2017.09 fat_write, got {lcase:#x}"
+    assert 2 <= cluster < 0xFFF0 and size == 1, f"ota_att.flg bad cluster={cluster} size={size}"
+    data_off = data_start + (cluster - 2) * cluster_bytes
+    assert boot_vfat[data_off:data_off + 1] == b"0", "ota_att.flg must be armed with b'0'"
+
+
 def check_boot_selection(commands, work, files, profiles, root_option):
     assert b"force-" not in commands, "boot.cmd must not retain removed force-* overrides"
     assert b"diag-safe" not in commands, "boot.cmd must not retain removed diag-safe override (default fixed OPP is the safe baseline)"
@@ -406,7 +449,7 @@ fdt() { echo "fdt $*"; }
 save() {
     [ "$1 $2" = "mmc 1:1" ] && [ -n "$5" ] || exit 1
     if [ "$4" != "uboot.log" ]; then
-        printf 'saved' > "$4"
+        printf 'slot=x\n' > "$4"
         echo "save $4"
     fi
 }
@@ -419,7 +462,7 @@ test() {
 fatload() {
     [ "$1 $2" = "mmc 1:1" ] || exit 1
     available "$4" || return 1
-    export filesize=7
+    export filesize="${TEST_HEX_PREFIX:-}$(wc -c < "$4" | tr -d ' ')"
     case "$4" in
         ota_*.flg) ;;
         *) echo "load $3 $4" ;;
@@ -504,14 +547,16 @@ missing=$1
     (ab_dir / "slot_a" / fallback["dtb"]).write_bytes(b"da")
     (ab_dir / "slot_b" / fallback["dtb"]).write_bytes(b"db")
 
-    def run_ab(flags, reason="button", missing_path=""):
+    def run_ab(flags, reason="button", missing_path="", att="0", hex_prefix="0x"):
         for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg", "gizlet-migrate-v2.req"):
             p = ab_dir / f
             if p.exists():
                 p.unlink()
+        if att is not None:
+            (ab_dir / "ota_att.flg").write_text(att)
         for f in flags:
             (ab_dir / f).write_text("slot=x\n")
-        env = {"hwrev": "v00", "TEST_BOOT_REASON": reason}
+        env = {"hwrev": "v00", "TEST_BOOT_REASON": reason, "TEST_HEX_PREFIX": hex_prefix}
         return subprocess.run(
             ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing_path],
             cwd=ab_dir, env=env, check=True, capture_output=True, text=True,
@@ -533,19 +578,26 @@ missing=$1
         "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 slot_a/{fallback['dtb']}",
         *expected_freq_fdt(), ab_boot("a", 0),
     ]
-    # First boot with ota_tryb.flg writes ota_att.flg and enters trial on slot b.
-    assert run_ab(["ota_tryb.flg"]) == [
-        "save ota_att.flg", "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
-        *expected_freq_fdt(), ab_boot("b", 1),
+    # First boot with ota_tryb.flg + armed 1-byte ota_att.flg overwrites ota_att.flg in place
+    # and enters trial on slot b (for both U-Boot 2017.09 filesize=0x1 and mainline filesize=1).
+    for prefix in ("0x", ""):
+        assert run_ab(["ota_tryb.flg"], hex_prefix=prefix) == [
+            "save ota_att.flg", "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
+            *expected_freq_fdt(), ab_boot("b", 1),
+        ]
+        assert (ab_dir / "ota_att.flg").stat().st_size == 7
+    # Second boot with ota_tryb.flg + already-attempted 7-byte ota_att.flg rolls back to factory (Image + p2).
+    assert run_ab(["ota_tryb.flg"], att="slot=b\n") == [
+        "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
+        *expected_freq_fdt(), ab_boot("factory", 0),
     ]
-    assert (ab_dir / "ota_att.flg").is_file()
-    # Second boot with ota_tryb.flg + ota_att.flg rolls back to factory (Image + p2).
-    assert run_ab(["ota_tryb.flg", "ota_att.flg"]) == [
+    # Missing ota_att.flg safely rolls back instead of creating a new FAT16 root entry in U-Boot.
+    assert run_ab(["ota_tryb.flg"], att=None) == [
         "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
         *expected_freq_fdt(), ab_boot("factory", 0),
     ]
     # Failed slot a trial while slot b is confirmed rolls back to slot b.
-    assert run_ab(["ota_curb.flg", "ota_trya.flg", "ota_att.flg"]) == [
+    assert run_ab(["ota_curb.flg", "ota_trya.flg"], att="slot=a\n") == [
         "save-emmc", "load 0x09000000 slot_b/Image", f"load 0x01f00000 slot_b/{fallback['dtb']}",
         *expected_freq_fdt(), ab_boot("b", 0),
     ]
@@ -554,7 +606,7 @@ missing=$1
         "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
         *expected_freq_fdt(), ab_boot("factory", 0, reason="charger"),
     ]
-    assert not (ab_dir / "ota_att.flg").exists()
+    assert (ab_dir / "ota_att.flg").read_text() == "0"
     # Missing slot_b/Image falls back in the same boot to Image.
     assert run_ab(["ota_curb.flg"], missing_path="slot_b/Image") == [
         "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 {fallback['dtb']}",
@@ -628,6 +680,7 @@ def main():
     if "selection" in files:
         assert (work / files["selection"]).read_text("ascii") == "auto\n", "dtbs/selection.txt must default to auto"
         check_fat16_selection_file((work / "boot.vfat").read_bytes())
+    check_fat16_ota_att_file((work / "boot.vfat").read_bytes())
     if "boards_json" in files:
         manifest = json.loads((work / files["boards_json"]).read_text("utf-8"))
         assert manifest["schema_version"] == 1

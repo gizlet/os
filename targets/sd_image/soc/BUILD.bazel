@@ -1,3 +1,6 @@
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["pack_os_meta.py"])
+exports_files([
+    "ota_att.flg",
+    "pack_os_meta.py",
+])

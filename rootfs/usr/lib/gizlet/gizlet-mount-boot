@@ -43,7 +43,10 @@ if [ ! -e "$checked" ]; then
         : > "$checked"
     fi
 fi
-options=nodev,nosuid,noexec
+# shortname=winnt stores all-lowercase 8.3 names (boot.scr, ota_*.flg) as a single
+# 32-byte entry with lcase=0x18 and no LFN, matching mtools and Hardkernel U-Boot
+# 2017.09 fat_write.c's downcased lookup.
+options=nodev,nosuid,noexec,shortname=winnt
 [ "$mode" = rw ] && options=rw,$options,flush || options=ro,$options
 if ! mount -t vfat -o "$options" "$dev" "$dir"; then
     run_fsck

@@ -29,6 +29,7 @@ elif test "${gizlet_select_mode}" = 'manual' && test -e mmc ${gizlet_mmc}:1 dtbs
     setenv gizlet_selection manual-${gizlet_select_file}@MANUAL_BOARDS@
 fi
 
+setenv gizlet_boot_reason unknown
 gizlet_boot_reason ${gizlet_mmc}:1
 setenv gizlet_slot factory
 setenv gizlet_os_trial 0
@@ -39,22 +40,38 @@ elif test -e mmc ${gizlet_mmc}:1 ota_cura.flg; then
 fi
 if test "${gizlet_boot_reason}" != 'charger'; then
     if test -e mmc ${gizlet_mmc}:1 ota_tryb.flg; then
-        if test -e mmc ${gizlet_mmc}:1 ota_att.flg; then
-            setenv gizlet_os_rb b
-        elif fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_tryb.flg; then
-            if save mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg ${filesize}; then
-                setenv gizlet_slot b
-                setenv gizlet_os_trial 1
+        setenv gizlet_os_arm 0
+        if fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg; then
+            if test "${filesize}" = '1' -o "${filesize}" = '0x1'; then
+                setenv gizlet_os_arm 1
             fi
         fi
-    elif test -e mmc ${gizlet_mmc}:1 ota_trya.flg; then
-        if test -e mmc ${gizlet_mmc}:1 ota_att.flg; then
-            setenv gizlet_os_rb a
-        elif fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_trya.flg; then
-            if save mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg ${filesize}; then
-                setenv gizlet_slot a
-                setenv gizlet_os_trial 1
+        if test "${gizlet_os_arm}" = '1'; then
+            if fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_tryb.flg; then
+                if save mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg ${filesize}; then
+                    setenv gizlet_slot b
+                    setenv gizlet_os_trial 1
+                fi
             fi
+        else
+            setenv gizlet_os_rb b
+        fi
+    elif test -e mmc ${gizlet_mmc}:1 ota_trya.flg; then
+        setenv gizlet_os_arm 0
+        if fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg; then
+            if test "${filesize}" = '1' -o "${filesize}" = '0x1'; then
+                setenv gizlet_os_arm 1
+            fi
+        fi
+        if test "${gizlet_os_arm}" = '1'; then
+            if fatload mmc ${gizlet_mmc}:1 $fdt_addr_r ota_trya.flg; then
+                if save mmc ${gizlet_mmc}:1 $fdt_addr_r ota_att.flg ${filesize}; then
+                    setenv gizlet_slot a
+                    setenv gizlet_os_trial 1
+                fi
+            fi
+        else
+            setenv gizlet_os_rb a
         fi
     fi
 fi

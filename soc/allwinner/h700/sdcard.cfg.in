@@ -3,7 +3,7 @@ image boot.vfat {
     vfat {
         label = "GIZLETBOOT"
         extraargs = "--invariant -F 16 -i @DISK_SIGNATURE@ -h 32768"
-        files = { "boot.scr", "Image", "features" }
+        files = { "boot.scr", "ota_att.flg", "Image", "features" }
         file "dtbs/selection.txt" { image = "selection.txt" }
         file "dtbs/boards.json" { image = "boards.json" }
 @DTBS@

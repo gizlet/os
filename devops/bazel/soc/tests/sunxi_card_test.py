@@ -191,7 +191,7 @@ gizlet_select() {
 gizlet_boot_reason() { export gizlet_boot_reason="${TEST_BOOT_REASON:-button}"; }
 save() {
     [ "$1 $2" = "mmc 0:1" ] && [ -n "$5" ] || exit 1
-    printf 'saved' > "$4"
+    printf 'slot=x\n' > "$4"
     echo "save $4"
 }
 available() { [ "$1" != "$missing" ] && [ -f "$1" ]; }
@@ -206,7 +206,7 @@ test() {
 fatload() {
     [ "$1 $2" = "mmc 0:1" ] || exit 1
     available "$4" || return 1
-    export filesize=7
+    export filesize=$(wc -c < "$4" | tr -d ' ')
     case "$4" in
         ota_*.flg) ;;
         *) echo "load $3 $4" ;;
@@ -283,11 +283,13 @@ override=$1; missing=$2
     (ab_dir / "slot_a" / fallback["dtb"]).write_bytes(b"da")
     (ab_dir / "slot_b" / fallback["dtb"]).write_bytes(b"db")
 
-    def run_ab(flags, reason="button", missing_path=""):
+    def run_ab(flags, reason="button", missing_path="", att="0"):
         for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg", "gizlet-migrate-v2.req"):
             p = ab_dir / f
             if p.exists():
                 p.unlink()
+        if att is not None:
+            (ab_dir / "ota_att.flg").write_text(att)
         for f in flags:
             (ab_dir / f).write_text("slot=x\n")
         env = {"TEST_SELECT_MODE": "auto", "TEST_BOOT_REASON": reason}
@@ -313,17 +315,20 @@ override=$1; missing=$2
     assert run_ab(["ota_tryb.flg"]) == [
         "save ota_att.flg", "load $kernel_addr_r slot_b/Image", f"load $fdt_addr_r slot_b/{fallback['dtb']}", ab_boot("b", 1),
     ]
-    assert (ab_dir / "ota_att.flg").is_file()
-    assert run_ab(["ota_tryb.flg", "ota_att.flg"]) == [
+    assert (ab_dir / "ota_att.flg").stat().st_size == 7
+    assert run_ab(["ota_tryb.flg"], att="slot=b\n") == [
         "load $kernel_addr_r Image", f"load $fdt_addr_r {fallback['dtb']}", ab_boot("factory", 0),
     ]
-    assert run_ab(["ota_curb.flg", "ota_trya.flg", "ota_att.flg"]) == [
+    assert run_ab(["ota_tryb.flg"], att=None) == [
+        "load $kernel_addr_r Image", f"load $fdt_addr_r {fallback['dtb']}", ab_boot("factory", 0),
+    ]
+    assert run_ab(["ota_curb.flg", "ota_trya.flg"], att="slot=a\n") == [
         "load $kernel_addr_r slot_b/Image", f"load $fdt_addr_r slot_b/{fallback['dtb']}", ab_boot("b", 0),
     ]
     assert run_ab(["ota_tryb.flg"], reason="charger") == [
         "load $kernel_addr_r Image", f"load $fdt_addr_r {fallback['dtb']}", ab_boot("factory", 0, reason="charger"),
     ]
-    assert not (ab_dir / "ota_att.flg").exists()
+    assert (ab_dir / "ota_att.flg").read_text() == "0"
     assert run_ab(["ota_curb.flg"], missing_path="slot_b/Image") == [
         "load $kernel_addr_r Image", f"load $fdt_addr_r {fallback['dtb']}", ab_boot("factory", 0),
     ]

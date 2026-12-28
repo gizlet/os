@@ -1680,7 +1680,7 @@ esac
 
         # 2) Write failure on mounted bootfs (EISDIR, fails even as uid 0): must unmount, fail, and preserve slot_a.
         mount_mode.write_text("ok")
-        blocking_dir = boot_mnt / "ota_curb.flg.new"
+        blocking_dir = boot_mnt / "ota_curb.new"
         blocking_dir.mkdir()
         r2 = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
         blocking_dir.rmdir()
@@ -1707,14 +1707,14 @@ esac
         if (boot_mnt / "ota_curb.flg").exists():
             (boot_mnt / "ota_curb.flg").unlink()
 
-        # 4) Writable bootfs: confirm succeeds, updates flags, advances current, and prunes slot_a.
+        # 4) Writable bootfs: confirm succeeds, updates flags, resets ota_att.flg in place to "0", advances current, and prunes slot_a.
         mount_mode.write_text("ok")
         r4 = subprocess.run(["sh", str(script), "confirm"], env=env, capture_output=True, text=True)
         assert r4.returncode == 0, f"expected confirm success: {r4.stdout}{r4.stderr}"
         assert (boot_mnt / "ota_curb.flg").read_text() == "slot=b\n"
         assert not (boot_mnt / "ota_cura.flg").exists()
         assert not (boot_mnt / "ota_tryb.flg").exists()
-        assert not (boot_mnt / "ota_att.flg").exists()
+        assert (boot_mnt / "ota_att.flg").read_text() == "0"
         assert not (os_store / "slot_a").exists()
         assert not (os_store / "pending-tag").exists()
         assert not (run_dir / "gizlet-os-trial").exists()

@@ -565,6 +565,24 @@ pub(crate) fn running_runtime_sha256(prefix: &Path) -> Option<String> {
     runtime_hash_cached(prefix, &runtime_image_path(&root))
 }
 
+/// Writes `ota_att.flg` in place (1 byte `"0"`, lowercase 8.3, never unlinked or
+/// renamed) so Hardkernel U-Boot 2017.09 `fat_write.c` (which downcases lookup
+/// keys and compares against `get_name()` / LFN) always finds and overwrites an
+/// existing root entry without invoking `fill_dir_slot()` / `flush_dir_table()`.
+#[cfg(target_os = "linux")]
+fn write_ota_att_armed(boot: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(boot.join("ota_att.flg"))
+        .map_err(error)?;
+    f.write_all(b"0").map_err(error)?;
+    f.sync_all().map_err(error)?;
+    Ok(())
+}
+
 /// Reconciles an OS-base OTA rollback on pre-A/B factory cards (e.g. v0.35.0)
 /// whose base `/usr/lib/gizlet/gizlet-ota-boot` predates `reconcile_os_boot`.
 /// On all normal boots this exits after a single `stat` check.
@@ -583,7 +601,9 @@ fn reconcile_legacy_os_rollback() {
     }
     let try_slot = {
         let Ok(ro) = crate::bootfs::BootfsMountGuard::mount("ro") else { return };
-        if !ro.path().join("ota_att.flg").is_file() {
+        let att_attempted = fs::metadata(ro.path().join("ota_att.flg"))
+            .map_or(true, |m| m.len() != 1);
+        if !att_attempted {
             return;
         }
         if ro.path().join("ota_tryb.flg").is_file() {
@@ -595,9 +615,10 @@ fn reconcile_legacy_os_rollback() {
         }
     };
     if let Ok(rw) = crate::bootfs::BootfsMountGuard::mount("rw") {
-        for name in ["ota_trya.flg", "ota_tryb.flg", "ota_att.flg"] {
+        for name in ["ota_trya.flg", "ota_tryb.flg"] {
             let _ = fs::remove_file(rw.path().join(name));
         }
+        let _ = write_ota_att_armed(rw.path());
     }
     if let Ok(tag) = fs::read_to_string(&pending_tag_path) {
         let tag = tag.trim();
@@ -1561,7 +1582,8 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
         let _ = crate::freq::reset_boot_config(boot);
         persist(boot)?;
         let _ = fs::remove_file(boot.join(format!("ota_try{other_slot}.flg")));
-        let _ = fs::remove_file(boot.join("ota_att.flg"));
+        write_ota_att_armed(boot)?;
+        persist(boot)?;
         let try_flag = boot.join(format!("ota_try{target_slot}.flg"));
         let try_tmp = boot.join(format!("ota_try{target_slot}.new"));
         {

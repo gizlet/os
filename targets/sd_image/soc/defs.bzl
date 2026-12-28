@@ -137,6 +137,7 @@ def gizlet_soc_image(
         )
 
     common_card_files = boot_inputs | {
+        "//targets/sd_image/soc:ota_att.flg": "ota_att.flg",
         soc_pkg + "boot/features": "features",
         soc_pkg + "boot/update-models": "update-models",
         soc_pkg + "boot.scr": "boot.scr",
