@@ -322,7 +322,7 @@ void main() {
             0.76 + 0.05 * (time * 0.31).cos(),
             0.22 + 0.04 * (time * 0.37).sin(),
         ];
-        unsafe {
+        p.without_pass(|| unsafe {
             ffi::BeginShaderMode(self.shader);
             ffi::SetShaderValue(
                 self.shader,
@@ -350,7 +350,7 @@ void main() {
             );
             draw_shader_quad(p, 0.0, 0.0, w, h, WHITE);
             ffi::EndShaderMode();
-        }
+        });
     }
 }
 
@@ -984,7 +984,7 @@ impl WelcomeUi {
         let u_fx = [sheen, glow, 1.0 / px_vb, alpha_mul];
         let u_tint = [self.tint[0], self.tint[1], self.tint[2], 1.0];
         let u_tip = mark_pen_tip(ring, hook);
-        unsafe {
+        p.without_pass(|| unsafe {
             ffi::BeginShaderMode(shader.shader);
             ffi::SetShaderValue(
                 shader.shader,
@@ -1012,7 +1012,7 @@ impl WelcomeUi {
             );
             draw_shader_quad(p, x, y, quad_w, quad_h, WHITE);
             ffi::EndShaderMode();
-        }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

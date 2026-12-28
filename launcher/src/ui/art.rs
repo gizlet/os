@@ -996,7 +996,7 @@ impl ArtCache {
         let fx = [win_r, if draw.scrim { 1.0 } else { 0.0 }, border_a, border_luma];
         let fx2 = [grayscale.clamp(0.0, 1.0), 0.0f32, 0.0, 0.0];
         let opaque = tex_opaque && draw.radius <= 0.0 && win_r <= 0.0 && draw.tint.a == 255 && p.opacity >= 0.999;
-        unsafe {
+        p.without_pass(|| unsafe {
             ffi::BeginShaderMode(shader.shader);
             if opaque {
                 ffi::rlDisableColorBlend();
@@ -1040,7 +1040,7 @@ impl ArtCache {
             if opaque {
                 ffi::rlEnableColorBlend();
             }
-        }
+        });
     }
 
     /// Draws a batch of identically sized square icons under a single `FrameShader`
@@ -1095,17 +1095,10 @@ impl ArtCache {
         let border = if p.colors().dark { (0.09f32, 1.0f32) } else { (0.08f32, 0.0f32) };
         let fx = [0.0f32, 0.0, border.0, border.1];
         let fx2 = [gray, 0.0f32, 0.0, 0.0];
-        let mut began = false;
-        if let Some(shader) = self.frame_shader.as_ref() {
-            for &(tex, x, y) in tiles {
-                if tex.id == 0 {
-                    continue;
-                }
-                if tex.width != tex.height {
-                    non_square.push((tex, x, y));
-                    continue;
-                }
-                if !began {
+        let has_square = tiles.iter().any(|&(tex, _, _)| tex.id != 0 && tex.width == tex.height);
+        if has_square {
+            if let Some(shader) = self.frame_shader.as_ref() {
+                p.without_pass(|| {
                     unsafe {
                         ffi::BeginShaderMode(shader.shader);
                         ffi::SetShaderValue(
@@ -1143,12 +1136,24 @@ impl ArtCache {
                             );
                         }
                     }
-                    began = true;
-                }
-                p.texture(tex, x, y, side, side, tint);
+                    for &(tex, x, y) in tiles {
+                        if tex.id == 0 {
+                            continue;
+                        }
+                        if tex.width != tex.height {
+                            non_square.push((tex, x, y));
+                            continue;
+                        }
+                        p.texture(tex, x, y, side, side, tint);
+                    }
+                    unsafe { ffi::EndShaderMode() };
+                });
             }
-            if began {
-                unsafe { ffi::EndShaderMode() };
+        } else {
+            for &(tex, x, y) in tiles {
+                if tex.id != 0 {
+                    non_square.push((tex, x, y));
+                }
             }
         }
         for (tex, x, y) in non_square {

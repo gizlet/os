@@ -915,7 +915,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             ffi::BeginDrawing();
             ffi::ClearBackground(painter.theme.colors.background_bottom);
         }
-        settling = ui.draw(&mut painter, &app, &pad, draw_dt);
+        settling = painter.draw_pass(|p| ui.draw(p, &app, &pad, draw_dt));
         if boot_fade {
             let started = *boot_fade_started.get_or_insert(now);
             let left = 1.0 - ((now - started) / BOOT_FADE_SECONDS).clamp(0.0, 1.0);
