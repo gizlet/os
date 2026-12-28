@@ -1321,9 +1321,6 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
                         | ItemId::RuntimeInstall { .. }
                         | ItemId::RuntimeUpgrade(_)
                         | ItemId::RuntimeBack
-                        | ItemId::PerfSave
-                        | ItemId::RestartPerf
-                        | ItemId::RestartUpdate
                         | ItemId::WifiDisconnect
                         | ItemId::PackageUninstall(_)
                         | ItemId::ClearShared(_)
@@ -1367,7 +1364,7 @@ fn prewarm_settings_item(p: &mut Painter, item: &crate::app::Item) {
         ItemValue::AudioGainBar { summary, labels, .. } => {
             p.prewarm_text(&item.label, glyphs::CAPTION, Weight::Bold);
             if !summary.is_empty() {
-                p.prewarm_text(summary, glyphs::SMALL, Weight::Bold);
+                p.prewarm_text(&format!("‹ {summary} ›"), glyphs::SMALL, Weight::Bold);
             }
             for label in labels {
                 p.prewarm_text(label, glyphs::SMALL * 0.80, Weight::Regular);

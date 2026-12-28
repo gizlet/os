@@ -856,8 +856,6 @@ pub enum ItemId {
     Zram,
     WifiPowerSave,
     GpuDriver,
-    PerfSave,
-    RestartPerf,
     SwapAb,
     DpadAsLeftStick,
     RumbleEnabled,
@@ -891,7 +889,6 @@ pub enum ItemId {
     SystemChannel,
     InstallUpdate,
     CancelUpdate,
-    RestartUpdate,
     StoreCancel(String),
     /// Signs the device in to gizlet.io, so its downloads count toward the account's Fame.
     StoreSignIn,
@@ -1032,7 +1029,7 @@ pub enum ItemValue {
         stock_max_idx: usize,
         warn: bool,
     },
-    /// A stepped audio gain/level bar with an optional high-gain warning zone; not focusable.
+    /// A stepped audio gain/level bar with an optional high-gain warning zone; focusable when bound to an `ItemId`.
     AudioGainBar {
         summary: String,
         labels: Vec<String>,
@@ -1069,10 +1066,6 @@ impl Item {
         Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Info })
     }
 
-    fn warn_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
-        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Warn })
-    }
-
     fn danger_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
         Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Danger })
     }
@@ -1082,15 +1075,15 @@ impl Item {
         if matches!(self.id, ItemId::Tf2(_)) {
             return true;
         }
-        !matches!(
-            self.value,
+        match self.value {
+            ItemValue::AudioGainBar { .. } => self.id != ItemId::None,
             ItemValue::Section
-                | ItemValue::Notice { .. }
-                | ItemValue::Busy
-                | ItemValue::Bar { .. }
-                | ItemValue::FreqRange { .. }
-                | ItemValue::AudioGainBar { .. }
-        )
+            | ItemValue::Notice { .. }
+            | ItemValue::Busy
+            | ItemValue::Bar { .. }
+            | ItemValue::FreqRange { .. } => false,
+            _ => true,
+        }
     }
 }
 
@@ -1099,6 +1092,8 @@ pub struct SettingsFocus {
     pub category: usize,
     pub item: usize,
     pub in_content: bool,
+    #[serde(default)]
+    pub on_reboot: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1262,6 +1257,20 @@ impl NeedsUpdateUi {
 /// between the title and action buttons (e.g. black-screen recovery steps
 /// before rebooting into custom or overclocked frequencies).
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogDetail {
+    pub text: String,
+    pub danger: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRebootItem {
+    pub category: Category,
+    pub short_label: String,
+    pub detail: String,
+    pub danger: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialogWarning {
     pub title: String,
     pub body: String,
@@ -1269,6 +1278,7 @@ pub struct DialogWarning {
 
 pub struct Dialog {
     pub title: String,
+    pub details: Vec<DialogDetail>,
     pub warning: Option<DialogWarning>,
     pub buttons: Vec<(String, DialogAction)>,
     pub focus: usize,
@@ -1282,7 +1292,7 @@ impl Dialog {
         focus: usize,
         opened: f64,
     ) -> Self {
-        Self { title: title.into(), warning: None, buttons, focus, opened }
+        Self { title: title.into(), details: Vec::new(), warning: None, buttons, focus, opened }
     }
 }
 
@@ -2117,7 +2127,6 @@ pub struct PerfSaving {
     pub zram: Option<bool>,
     pub gpu_driver: Option<gizlet_launcher::gpu_driver::GpuDriver>,
     pub leave_after: bool,
-    pub focus_restart: bool,
 }
 
 pub struct App {
@@ -2975,6 +2984,213 @@ impl App {
         self.perf_freq_dirty() || self.perf_zram_dirty() || self.perf_gpu_driver_dirty()
     }
 
+    pub(super) fn perf_staged_overclock_now(&self) -> bool {
+        let freq = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).filter(|f| f.has_any());
+        self.perf_freq_dirty() && self.perf_staged_overclock(freq)
+    }
+
+    pub(super) fn perf_staged_needs_reboot_now(&self) -> bool {
+        let freq = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()).filter(|f| f.has_any());
+        self.perf_staged_needs_reboot(freq)
+    }
+
+    pub fn can_reboot(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.power.contains(&PowerAction::Reboot))
+    }
+
+    pub fn ota_pending_reboot_tag(&self) -> Option<&str> {
+        self.updates
+            .as_ref()
+            .and_then(|u| u.installed.as_ref())
+            .and_then(|i| i.pending.as_deref())
+    }
+
+    pub fn system_channel_pending_reboot(&self) -> bool {
+        let Some(updates) = self.updates.as_ref() else {
+            return false;
+        };
+        let Some(installed) = updates.installed.as_ref() else {
+            return false;
+        };
+        let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
+        updates.channel == Some(ota::Channel::Stable)
+            && running_dev
+            && installed.pending.is_none()
+            && !updates.action_in_flight()
+    }
+
+    pub fn perf_freq_pending_reboot(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.freq.as_ref())
+            .filter(|f| f.has_any())
+            .is_some_and(crate::system::FreqState::needs_reboot)
+    }
+
+    pub fn perf_freq_overclock_pending(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.freq.as_ref())
+            .filter(|f| f.has_any())
+            .is_some_and(|f| f.needs_reboot() && f.any_configured_overclock())
+    }
+
+    /// Returns `Some(is_danger)` when `cat` has saved changes waiting for a reboot.
+    pub fn category_pending_reboot(&self, cat: Category) -> Option<bool> {
+        match cat {
+            Category::Performance => {
+                let freq = self.perf_freq_pending_reboot();
+                let zram = self.zram.needs_reboot();
+                let gpu = self.gpu_driver.needs_reboot();
+                (freq || zram || gpu).then(|| self.perf_freq_overclock_pending())
+            }
+            Category::System => {
+                (self.ota_pending_reboot_tag().is_some() || self.system_channel_pending_reboot()).then_some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// All saved system/performance changes across Settings that require a reboot to take effect.
+    pub fn pending_reboot_items(&self) -> Vec<PendingRebootItem> {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let mut out = Vec::new();
+        if let Some(tag) = self.ota_pending_reboot_tag() {
+            out.push(PendingRebootItem {
+                category: Category::System,
+                short_label: t(T::RebootShortOta),
+                detail: T::RebootDetailOta.fmt(l, &[tag]),
+                danger: false,
+            });
+        } else if self.system_channel_pending_reboot() {
+            out.push(PendingRebootItem {
+                category: Category::System,
+                short_label: t(T::RebootShortChannel),
+                detail: t(T::RebootDetailChannel),
+                danger: false,
+            });
+        }
+        if self.perf_freq_pending_reboot() {
+            let danger = self.perf_freq_overclock_pending();
+            out.push(PendingRebootItem {
+                category: Category::Performance,
+                short_label: t(if danger { T::RebootShortOverclock } else { T::RebootShortFreq }),
+                detail: t(if danger { T::RebootDetailFreqOverclock } else { T::RebootDetailFreq }),
+                danger,
+            });
+        }
+        if self.zram.needs_reboot() {
+            out.push(PendingRebootItem {
+                category: Category::Performance,
+                short_label: t(T::RebootShortZram),
+                detail: t(if self.zram.configured { T::RebootDetailZramOn } else { T::RebootDetailZramOff }),
+                danger: false,
+            });
+        }
+        if self.gpu_driver.needs_reboot() {
+            let driver = match self.gpu_driver.configured {
+                gizlet_launcher::gpu_driver::GpuDriver::Mesa => T::GpuDriverMesa.get(l),
+                gizlet_launcher::gpu_driver::GpuDriver::G31 => T::GpuDriverG31.get(l),
+            };
+            out.push(PendingRebootItem {
+                category: Category::Performance,
+                short_label: t(T::RebootShortGpuDriver),
+                detail: T::RebootDetailGpuDriver.fmt(l, &[driver]),
+                danger: false,
+            });
+        }
+        out
+    }
+
+    pub fn has_unified_reboot_dock(&self) -> bool {
+        !self.kids && self.can_reboot() && !self.pending_reboot_items().is_empty()
+    }
+
+    /// True when pressing `Y` on Settings directly opens the unified reboot confirmation dialog.
+    pub fn y_triggers_unified_reboot(&self) -> bool {
+        if !self.has_unified_reboot_dock()
+            || self.page() != Page::Settings
+            || self.redesign.drawer != Drawer::None
+            || self.redesign.top_nav_focused
+            || self.redesign.runtime_detail_id.is_some()
+            || self.wifi.editor.is_some()
+            || self.time_editor.is_some()
+        {
+            return false;
+        }
+        if !self.focus.in_content {
+            return true;
+        }
+        match self.focused_category() {
+            Category::Performance => !self.perf_dirty() && !self.freq_saving(),
+            Category::System => self.category_pending_reboot(Category::System).is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn open_unified_reboot_dialog(&mut self) {
+        if self.freq_saving() {
+            self.toast(self.t(T::FreqWait));
+            return;
+        }
+        let downloading = self.updates.as_ref().is_some_and(Updates::downloading);
+        if self.installing_update() && !downloading {
+            self.toast(self.t(T::OtaWait));
+            return;
+        }
+        if self.perf_dirty() {
+            self.open_perf_leave_dialog();
+            return;
+        }
+        if !self.can_reboot() {
+            return;
+        }
+        let items = self.pending_reboot_items();
+        if items.is_empty() {
+            return;
+        }
+        let title_tok = if downloading {
+            T::OtaPowerCancels
+        } else if items.len() == 1 {
+            if self.ota_pending_reboot_tag().is_some() {
+                T::OtaRestart
+            } else if self.system_channel_pending_reboot() {
+                T::UnifiedRebootConfirm
+            } else if self.perf_freq_pending_reboot() {
+                if self.perf_freq_overclock_pending() {
+                    T::FreqRestartOverclockConfirm
+                } else {
+                    T::FreqRestartConfirm
+                }
+            } else if self.zram.needs_reboot() {
+                T::ZramRestartConfirm
+            } else if self.gpu_driver.needs_reboot() {
+                T::GpuDriverRestartConfirm
+            } else {
+                T::UnifiedRebootConfirm
+            }
+        } else {
+            T::UnifiedRebootConfirm
+        };
+        let details = items
+            .into_iter()
+            .map(|item| DialogDetail { text: item.detail, danger: item.danger })
+            .collect();
+        self.dialog = Some(Dialog {
+            title: self.t(title_tok).into(),
+            details,
+            warning: self.perf_reboot_warning(),
+            buttons: vec![
+                (self.t(T::Close).into(), DialogAction::Close),
+                (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
     pub fn switching_profile(&self) -> bool {
         self.profiles.switching.is_some()
     }
@@ -3814,7 +4030,7 @@ impl App {
             (self.t(T::Cancel).into(), DialogAction::ConfirmDecline(next.path)),
         ];
         // The sequence, then A, installs and B cancels, as on the bar above an app.
-        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
         self.ui_sound(Sfx::Confirm);
     }
 
@@ -3907,7 +4123,8 @@ impl App {
                     );
                     self.dialog = Some(Dialog {
                         title: msg,
-                        warning: None,
+                        details: Vec::new(),
+            warning: None,
                         buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
                         focus: 0,
                         opened: self.time,
@@ -3977,7 +4194,7 @@ impl App {
                     return;
                 }
             };
-            self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+            self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
             return;
         }
         self.hand_screen(id, &name);
@@ -4828,7 +5045,7 @@ impl App {
             ItemId::ProfileDelete if !self.kids => {
                 let title = T::ProfileDeleteConfirm.fmt(self.lang(), &[&self.profile_label_of(id)]);
                 let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (self.t(T::Delete).into(), DialogAction::ProfileDelete(id.clone()))];
-                self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+                self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
             }
             ItemId::ParentalEnabled if !self.parental.has_pin() => self.parent_pin(keyboard::Pin::New),
             ItemId::ParentalEnabled if editor.unlocked => self.toggle_profile_controls(),
@@ -5128,7 +5345,7 @@ impl App {
             (name, self.t(T::ProfileSwitch))
         };
         let buttons = vec![(self.t(T::Close).into(), DialogAction::Close), (go.into(), DialogAction::ProfileSwitch(id))];
-        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
     }
 
     /// This frame's input on the open page, menu or keyboard. False to quit.
@@ -6107,7 +6324,8 @@ impl App {
                     crate::system::UsbModeError::CableAttached => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrCableAttached).into(),
-                            warning: None,
+                            details: Vec::new(),
+            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -6116,7 +6334,8 @@ impl App {
                     crate::system::UsbModeError::WifiQuiesceFailed => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrQuiesceFailed).into(),
-                            warning: None,
+                            details: Vec::new(),
+            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -6125,7 +6344,8 @@ impl App {
                     crate::system::UsbModeError::UsbHubConflict => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrHubConflict).into(),
-                            warning: None,
+                            details: Vec::new(),
+            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -6134,7 +6354,8 @@ impl App {
                     crate::system::UsbModeError::UnsupportedOnboardDevice => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrUnsupportedOnboard).into(),
-                            warning: None,
+                            details: Vec::new(),
+            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -6193,20 +6414,9 @@ impl App {
                         let on_perf = self.page() == Page::Settings
                             && self.focused_category() == Category::Performance
                             && self.focus.in_content;
-                        if on_perf {
-                            if saving.is_some_and(|s| s.leave_after) {
-                                self.focus.in_content = false;
-                                self.perf_focus_applied = true;
-                            } else if saving.is_some_and(|s| s.focus_restart) {
-                                if let Some(idx) = self
-                                    .settings_items(Category::Performance)
-                                    .iter()
-                                    .position(|i| i.id == ItemId::RestartPerf)
-                                {
-                                    self.focus.item = idx;
-                                    self.perf_focus_applied = true;
-                                }
-                            }
+                        if on_perf && saving.is_some_and(|s| s.leave_after) {
+                            self.focus.in_content = false;
+                            self.perf_focus_applied = true;
                         }
                     }
                     Err(e) => {
@@ -6959,6 +7169,7 @@ impl App {
         });
         self.dialog = Some(Dialog {
             title: title.into(),
+            details: Vec::new(),
             warning: has_power_restart.then(|| self.perf_reboot_warning()).flatten(),
             buttons,
             focus: 0,
@@ -7913,6 +8124,7 @@ impl App {
         ];
         self.dialog = Some(Dialog {
             title: self.t(T::StoreLinkTitle).into(),
+            details: Vec::new(),
             warning: None,
             buttons,
             focus: usize::from(mode == keyboard::StoreLink::ShortId),
@@ -8122,7 +8334,7 @@ impl App {
                     (self.t(T::Cancel).into(), DialogAction::Close),
                 ];
                 let capabilities = crate::i18n::capabilities_text(l, summary.capabilities.as_deref());
-                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), warning: None, buttons, focus: 1, opened: self.time });
+                self.dialog = Some(Dialog { title: T::StoreServiceConfirm.fmt(l, &[&name, &capabilities]), details: Vec::new(), warning: None, buttons, focus: 1, opened: self.time });
             }
             Offer::Install(channel) => {
                 let result = self.store.install(&repo, &id, &name, kind, channel);
@@ -8164,7 +8376,7 @@ impl App {
                 ),
                 (self.t(T::Cancel).into(), DialogAction::Close),
             ];
-            self.dialog = Some(Dialog { title, warning: None, buttons, focus: 2, opened: self.time });
+            self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 2, opened: self.time });
             return;
         }
         let title = if service { T::StoreUninstallServiceConfirm } else { T::StoreUninstallConfirm };
@@ -8173,7 +8385,7 @@ impl App {
             (self.t(T::StoreUninstall).into(), DialogAction::StoreRemove { repo, id, name }),
             (self.t(T::Cancel).into(), DialogAction::Close),
         ];
-        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 1, opened: self.time });
+        self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 1, opened: self.time });
     }
 
     fn store_search_input(&mut self, input: &Input) {
@@ -8489,21 +8701,49 @@ impl App {
         self.revision += 1;
         for &a in &input.pressed {
             if !self.focus.in_content {
+                if !self.has_unified_reboot_dock() {
+                    self.focus.on_reboot = false;
+                }
                 let n = self.categories().len();
                 match a {
                     Action::Up => {
-                        if !self.kids && self.page() == Page::Settings && self.focus.category == 0 {
+                        if self.focus.on_reboot {
+                            self.focus.on_reboot = false;
+                            self.focus.category = n.saturating_sub(1);
+                            self.settings_cat_settled_at = Some(self.time + 0.25);
+                        } else if !self.kids && self.page() == Page::Settings && self.focus.category == 0 {
                             self.enter_top_nav_focus();
                             return;
+                        } else {
+                            self.focus.category = (self.focus.category + n - 1) % n;
+                            self.settings_cat_settled_at = Some(self.time + 0.25);
                         }
-                        self.focus.category = (self.focus.category + n - 1) % n;
-                        self.settings_cat_settled_at = Some(self.time + 0.25);
                     }
                     Action::Down => {
-                        self.focus.category = (self.focus.category + 1) % n;
-                        self.settings_cat_settled_at = Some(self.time + 0.25);
+                        if self.focus.on_reboot {
+                            self.focus.on_reboot = false;
+                            self.focus.category = 0;
+                            self.settings_cat_settled_at = Some(self.time + 0.25);
+                        } else if self.focus.category + 1 == n && self.has_unified_reboot_dock() {
+                            self.focus.on_reboot = true;
+                            self.settings_cat_settled_at = None;
+                        } else {
+                            self.focus.category = (self.focus.category + 1) % n;
+                            self.settings_cat_settled_at = Some(self.time + 0.25);
+                        }
+                    }
+                    Action::A if self.focus.on_reboot => {
+                        self.ui_sound(Sfx::Confirm);
+                        self.open_unified_reboot_dialog();
+                        return;
+                    }
+                    Action::Y if self.y_triggers_unified_reboot() => {
+                        self.ui_sound(Sfx::Confirm);
+                        self.open_unified_reboot_dialog();
+                        return;
                     }
                     Action::A | Action::Right => {
+                        self.focus.on_reboot = false;
                         // A category opens even with nothing to focus, to show what it says.
                         let items = self.settings_items(self.focused_category());
                         self.focus.item = items.iter().position(Item::focusable).unwrap_or(0);
@@ -8511,6 +8751,7 @@ impl App {
                         self.settings_cat_settled_at = None;
                     }
                     Action::B => {
+                        self.focus.on_reboot = false;
                         self.pages.pop();
                         return;
                     }
@@ -8727,9 +8968,14 @@ impl App {
                 }
                 Action::Y if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
                     let before = self.focused_item();
-                    self.save_perf_settings(false, false);
+                    self.save_perf_settings(false);
                     self.refocus(before);
                     self.ui_sound(Sfx::Confirm);
+                }
+                Action::Y if self.y_triggers_unified_reboot() => {
+                    self.ui_sound(Sfx::Confirm);
+                    self.open_unified_reboot_dialog();
+                    return;
                 }
                 Action::X if self.focused_category() == Category::Performance && self.perf_dirty() && !self.freq_saving() => {
                     let before = self.focused_item();
@@ -9216,6 +9462,7 @@ impl App {
     fn open_perf_leave_dialog(&mut self) {
         self.dialog = Some(Dialog {
             title: self.t(T::PerfLeaveConfirm).into(),
+            details: Vec::new(),
             warning: None,
             buttons: vec![
                 (self.t(T::PerfSave).into(), DialogAction::PerfSaveAndLeave),
@@ -9245,7 +9492,7 @@ impl App {
         self.toast(self.t(msg));
     }
 
-    fn save_perf_settings(&mut self, leave_after: bool, focus_restart: bool) {
+    fn save_perf_settings(&mut self, leave_after: bool) {
         if self.freq_saving() {
             self.toast(self.t(T::FreqWait));
             return;
@@ -9283,18 +9530,8 @@ impl App {
             let on_perf = self.page() == Page::Settings
                 && self.focused_category() == Category::Performance
                 && self.focus.in_content;
-            if on_perf {
-                if leave_after {
-                    self.focus.in_content = false;
-                } else if focus_restart {
-                    if let Some(idx) = self
-                        .settings_items(Category::Performance)
-                        .iter()
-                        .position(|i| i.id == ItemId::RestartPerf)
-                    {
-                        self.focus.item = idx;
-                    }
-                }
+            if on_perf && leave_after {
+                self.focus.in_content = false;
             }
             self.revision += 1;
             return;
@@ -9322,7 +9559,6 @@ impl App {
             zram: zram_next,
             gpu_driver: gpu_driver_next,
             leave_after,
-            focus_restart,
         });
         self.system.send(Request::SaveFreq(ranges));
         self.revision += 1;
@@ -9468,7 +9704,7 @@ impl App {
                 format!("+{cur} dB")
             };
             let summary = if bypassed {
-                bypass_label.clone()
+                format!("{choice_label} · {bypass_label}")
             } else if warn {
                 T::AudioBoostHigh.fmt(l, &[&cur.to_string()])
             } else {
@@ -9479,8 +9715,8 @@ impl App {
                 .map(|&db| if db == 0 { "0".into() } else { format!("+{db}") })
                 .collect();
             items.push(Item::new(
-                ItemId::None,
-                t(T::AudioBoostBar),
+                ItemId::AudioBoostMax,
+                t(T::AudioBoostMax),
                 ItemValue::AudioGainBar {
                     summary,
                     labels,
@@ -9490,11 +9726,6 @@ impl App {
                     bypassed,
                 },
             ));
-            items.push(Item::new(
-                ItemId::AudioBoostMax,
-                t(T::AudioBoostMax),
-                ItemValue::Choice(choice_label),
-            ));
         }
         if let Some(lo) = &tuning.caps.line_out {
             let cur = tuning.effective_line_out().unwrap_or(lo.default_level);
@@ -9502,15 +9733,15 @@ impl App {
             let warn = !bypassed && tuning.line_out_is_warn();
             let warn_from = (lo.stock_max < lo.max).then(|| lo.fraction(lo.stock_max));
             let summary = if bypassed {
-                bypass_label.clone()
+                format!("{choice_label} · {bypass_label}")
             } else if warn {
                 T::AudioLineOutHigh.fmt(l, &[&choice_label])
             } else {
                 choice_label.clone()
             };
             items.push(Item::new(
-                ItemId::None,
-                t(T::AudioLineOutBar),
+                ItemId::AudioLineOut,
+                t(T::AudioLineOut),
                 ItemValue::AudioGainBar {
                     summary,
                     labels: lo.tick_labels(),
@@ -9523,11 +9754,6 @@ impl App {
                     warn,
                     bypassed,
                 },
-            ));
-            items.push(Item::new(
-                ItemId::AudioLineOut,
-                t(T::AudioLineOut),
-                ItemValue::Choice(choice_label),
             ));
         } else if tuning.caps.has_headroom {
             let steps = tuning.caps.headroom_steps();
@@ -9555,7 +9781,7 @@ impl App {
                 format!("-{cur} dB")
             };
             let summary = if bypassed {
-                bypass_label
+                format!("{choice_label} · {bypass_label}")
             } else {
                 choice_label.clone()
             };
@@ -9564,8 +9790,8 @@ impl App {
                 .map(|&h| if h == 0 { "0 dB".into() } else { format!("-{h}") })
                 .collect();
             items.push(Item::new(
-                ItemId::None,
-                t(T::AudioHeadroomBar),
+                ItemId::AudioHeadroom,
+                t(T::AudioHeadroom),
                 ItemValue::AudioGainBar {
                     summary,
                     labels,
@@ -9574,11 +9800,6 @@ impl App {
                     warn,
                     bypassed,
                 },
-            ));
-            items.push(Item::new(
-                ItemId::AudioHeadroom,
-                t(T::AudioHeadroom),
-                ItemValue::Choice(choice_label),
             ));
         }
         if !tuning.is_default() {
@@ -9743,7 +9964,8 @@ impl App {
                     if port.mode != crate::system::UsbPortMode::Host && port.cable_connected {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrCableAttached).into(),
-                            warning: None,
+                            details: Vec::new(),
+            warning: None,
                             buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
                             focus: 0,
                             opened: self.time,
@@ -9756,7 +9978,8 @@ impl App {
                     let title = T::UsbConfirmHostTitle.fmt(l, &[port_name]);
                     self.dialog = Some(Dialog {
                         title,
-                        warning: None,
+                        details: Vec::new(),
+            warning: None,
                         buttons: vec![
                             (
                                 self.t(T::UsbConfirmHostHold).into(),
@@ -9790,7 +10013,7 @@ impl App {
                 if let Some(client) = self.remote.clients.iter().find(|c| c.id == *id) {
                     let title = T::RemoteDisconnectAsk.fmt(self.lang(), &[&client.label()]);
                     let buttons = vec![(self.t(T::RemoteDisconnect).into(), DialogAction::RemoteDisconnect(id.clone())), (self.t(T::Cancel).into(), DialogAction::Close)];
-                    self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+                    self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
                 }
             }
             ItemId::RemoteBrowsers => {
@@ -9834,7 +10057,7 @@ impl App {
                 if self.kids || self.shared_scan.is_some() { return; }
                 let title = format!("{}\n{id}", self.t(T::SharedConfirm));
                 let buttons = vec![(self.t(T::Cancel).into(), DialogAction::Close), (self.t(T::SharedClear).into(), DialogAction::ClearShared(id.clone()))];
-                self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+                self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
             }
             ItemId::UsbEject(drive) => self.confirm_usb_eject(drive),
             ItemId::StorageMigrateV2 => {
@@ -9969,7 +10192,8 @@ impl App {
                 }
                 self.dialog = Some(Dialog {
                     title: self.t(T::OtaConfirm).into(),
-                    warning: None,
+                    details: Vec::new(),
+            warning: None,
                     buttons: vec![
                         (self.t(T::Close).into(), DialogAction::Close),
                         (self.t(T::OtaDownload).into(), DialogAction::InstallUpdate),
@@ -9980,18 +10204,6 @@ impl App {
             }
             ItemId::CancelUpdate => {
                 if let Some(updates) = &mut self.updates { updates.cancel(); }
-            }
-            ItemId::RestartUpdate => {
-                self.dialog = Some(Dialog {
-                    title: self.t(T::OtaRestart).into(),
-                    warning: None,
-                    buttons: vec![
-                        (self.t(T::Close).into(), DialogAction::Close),
-                        (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
-                    ],
-                    focus: 0,
-                    opened: self.time,
-                });
             }
             ItemId::WifiScan => {
                 self.wifi.networks = None;
@@ -10127,37 +10339,6 @@ impl App {
             ItemId::GpuDriver => {
                 self.toggle_gpu_driver_draft();
             }
-            ItemId::PerfSave => {
-                self.save_perf_settings(false, true);
-            }
-            ItemId::RestartPerf => {
-                if self.freq_saving() {
-                    self.toast(self.t(T::FreqWait));
-                    return;
-                }
-                let freq = self.snapshot.as_ref().and_then(|s| s.freq.as_ref());
-                let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
-                let freq_overclock = freq.is_some_and(crate::system::FreqState::any_configured_overclock);
-                let zram_pending = self.zram.needs_reboot();
-                let gpu_driver_pending = self.gpu_driver.needs_reboot();
-                let confirm = match (freq_pending, zram_pending, gpu_driver_pending) {
-                    (false, true, false) => T::ZramRestartConfirm,
-                    (false, false, true) => T::GpuDriverRestartConfirm,
-                    (true, false, false) if freq_overclock => T::FreqRestartOverclockConfirm,
-                    (true, false, false) => T::FreqRestartConfirm,
-                    _ => T::PerfRestartConfirm,
-                };
-                self.dialog = Some(Dialog {
-                    title: self.t(confirm).into(),
-                    warning: self.perf_reboot_warning(),
-                    buttons: vec![
-                        (self.t(T::Close).into(), DialogAction::Close),
-                        (self.t(T::Reboot).into(), DialogAction::Power(PowerAction::Reboot)),
-                    ],
-                    focus: 0,
-                    opened: self.time,
-                });
-            }
             ItemId::UiSounds => {
                 self.settings.ui_sounds = !self.settings.ui_sounds;
                 self.save();
@@ -10262,7 +10443,7 @@ impl App {
         }
         buttons.push((self.t(T::WifiForget).into(), DialogAction::WifiForget(ssid.into())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: ssid.into(), warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title: ssid.into(), details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn connect(&mut self, ssid: &str, passphrase: Option<String>) {
@@ -10296,7 +10477,7 @@ impl App {
         }
         buttons.push((self.t(T::BtForget).into(), DialogAction::BtForget(dev.address.clone())));
         buttons.push((self.t(T::Close).into(), DialogAction::Close));
-        self.dialog = Some(Dialog { title, warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn dialog_input(&mut self, input: &Input) {
@@ -10560,7 +10741,7 @@ impl App {
                             self.start_usb_port_mode(port_id, crate::system::UsbPortMode::Host);
                         }
                         DialogAction::PerfSaveAndLeave => {
-                            self.save_perf_settings(true, false);
+                            self.save_perf_settings(true);
                         }
                         DialogAction::PerfDiscardAndLeave => {
                             self.discard_perf_draft(true);
@@ -10785,7 +10966,7 @@ impl App {
         }));
         let selected = DialogAction::SiteMirror(self.site_preferences.mirror.clone());
         let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
-        self.dialog = Some(Dialog { title: self.t(T::SiteMirror).into(), warning: None, buttons, focus, opened: self.time });
+        self.dialog = Some(Dialog { title: self.t(T::SiteMirror).into(), details: Vec::new(), warning: None, buttons, focus, opened: self.time });
     }
 
     fn region_name(&self, chinese: &'static str, english: &'static str) -> &'static str {
@@ -10802,7 +10983,7 @@ impl App {
         buttons.extend(regions);
         let selected = DialogAction::SiteRegion(self.site_preferences.region.clone());
         let focus = buttons.iter().position(|(_, action)| action == &selected).unwrap_or(0);
-        self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), warning: None, buttons, focus, opened: self.time });
+        self.dialog = Some(Dialog { title: self.t(T::SiteRegion).into(), details: Vec::new(), warning: None, buttons, focus, opened: self.time });
     }
 
     fn step_site_mirror(&mut self, delta: i32) {
@@ -11561,6 +11742,11 @@ impl App {
                     if !self.freq_saving() && any_non_default {
                         items.push(Item::new(ItemId::FreqReset, t(T::FreqReset), ItemValue::Button));
                     }
+                    if f.any_active_overclock() {
+                        items.push(Item::danger_notice(t(T::FreqActiveOverclockTitle), t(T::FreqActiveOverclockBody)));
+                    } else {
+                        items.push(Item::notice(t(T::FreqAbout), ""));
+                    }
                 }
                 items.push(Item::section(t(T::ZramSection)));
                 if self.zram.supported {
@@ -11583,48 +11769,6 @@ impl App {
                         t(T::GpuDriverChoice),
                         ItemValue::Choice(driver_label),
                     ));
-                }
-                let freq_pending = freq.is_some_and(crate::system::FreqState::needs_reboot);
-                let freq_custom_pending = freq.is_some_and(|f| f.needs_reboot() && !f.is_default());
-                let freq_overclock_pending = freq.is_some_and(|f| f.needs_reboot() && f.any_configured_overclock());
-                let zram_pending = self.zram.needs_reboot();
-                let gpu_driver_pending = self.gpu_driver.needs_reboot();
-                if self.freq_saving() {
-                    items.push(Item::new(ItemId::None, t(T::FreqSaving), ItemValue::Busy));
-                } else if self.perf_dirty() {
-                    if self.perf_freq_dirty() && self.perf_staged_overclock(freq) {
-                        items.push(Item::danger_notice(t(T::PerfUnsavedOverclockTitle), t(T::PerfUnsavedOverclockBody)));
-                    } else {
-                        let body = if self.perf_staged_needs_reboot(freq) {
-                            T::PerfUnsavedRestartBody
-                        } else {
-                            T::PerfUnsavedBody
-                        };
-                        items.push(Item::notice(t(T::PerfUnsavedTitle), t(body)));
-                    }
-                    items.push(Item::new(ItemId::PerfSave, t(T::PerfSave), ItemValue::Button));
-                } else if freq_pending || zram_pending || gpu_driver_pending {
-                    let body = match (freq_pending, zram_pending, gpu_driver_pending) {
-                        (true, false, false) => T::FreqRestartBody,
-                        (false, true, false) => T::ZramRestartBody,
-                        (false, false, true) => T::GpuDriverRestartBody,
-                        _ => T::PerfRestartBody,
-                    };
-                    let notice = if freq_overclock_pending {
-                        Item::danger_notice(t(T::FreqRestartOverclockTitle), t(body))
-                    } else if freq_custom_pending {
-                        Item::warn_notice(t(T::FreqRestartTitle), t(body))
-                    } else {
-                        Item::notice(t(T::FreqRestartTitle), t(body))
-                    };
-                    items.push(notice);
-                    if snap.power.contains(&PowerAction::Reboot) {
-                        items.push(Item::new(ItemId::RestartPerf, t(T::FreqRestartButton), ItemValue::Button));
-                    }
-                } else if freq.is_some_and(crate::system::FreqState::any_active_overclock) {
-                    items.push(Item::danger_notice(t(T::FreqActiveOverclockTitle), t(T::FreqActiveOverclockBody)));
-                } else if freq.is_some() {
-                    items.push(Item::notice(t(T::FreqAbout), ""));
                 }
                 items.push(Item::section(t(T::WifiPowerSaveSection)));
                 let wifi_ps_on = self
@@ -12091,7 +12235,8 @@ impl App {
                 .unwrap_or("not eligible");
             self.dialog = Some(Dialog {
                 title: T::StorageUpgradeV2Blocked.fmt(l, &[reason]),
-                warning: None,
+                details: Vec::new(),
+            warning: None,
                 buttons: vec![(T::Ok.get(l).into(), DialogAction::Close)],
                 focus: 0,
                 opened: self.time,
@@ -12107,6 +12252,7 @@ impl App {
         );
         self.dialog = Some(Dialog {
             title,
+            details: Vec::new(),
             warning: None,
             buttons: vec![
                 (T::StorageUpgradeV2Confirm.get(l).into(), DialogAction::ConfirmStorageMigrateV2),
@@ -12806,7 +12952,7 @@ impl App {
             _ => {}
         }
         buttons.push((T::Cancel.get(l).to_string(), DialogAction::Close));
-        self.dialog = Some(Dialog { title: slot_title, warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title: slot_title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
     }
 
     fn open_asset_browser_dialog(&mut self, id: String, slot: String, dir: PathBuf, kind: apps::AssetKind) {
@@ -12876,6 +13022,7 @@ impl App {
         }
         self.dialog = Some(Dialog {
             title: dir.to_string_lossy().into_owned(),
+            details: Vec::new(),
             warning: None,
             buttons,
             focus: 0,
@@ -13094,8 +13241,7 @@ impl App {
             // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
             let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
             if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() && !updates.action_in_flight() {
-                items.push(Item::notice(t(T::SystemChannelRestart), ""));
-                items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
+                items.push(Item::notice(t(T::SystemChannelRestart), t(T::UnifiedRebootHint)));
                 return;
             }
         }
@@ -13132,8 +13278,7 @@ impl App {
             return;
         }
         if let Some(tag) = &installed.pending {
-            items.push(Item::notice(T::OtaStaged.fmt(lang, &[tag]), ""));
-            items.push(Item::new(ItemId::RestartUpdate, t(T::OtaRestart), ItemValue::Button));
+            items.push(Item::notice(T::OtaStaged.fmt(lang, &[tag]), t(T::UnifiedRebootHint)));
             return;
         }
         if let Some(tag) = self.inbox_staging_system() {
@@ -13865,7 +14010,7 @@ mod tests {
 
         // Dialog animates only during its opening entrance, then sleeps at idle.
         app10.time = 10.0;
-        app10.dialog = Some(Dialog { title: "Test".into(), warning: None, buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
+        app10.dialog = Some(Dialog { title: "Test".into(), details: Vec::new(), warning: None, buttons: vec![("OK".into(), DialogAction::Close)], focus: 0, opened: 10.0 });
         assert!(app10.animating());
         app10.time = 10.30;
         assert!(!app10.animating());
@@ -14202,6 +14347,7 @@ mod tests {
         app.profiles.switching = Some(ProfileSwitch { id: "0123456789abcdef".into(), work: Some(work) });
         app.dialog = Some(Dialog {
             title: String::new(),
+            details: Vec::new(),
             warning: None,
             buttons: vec![(String::new(), DialogAction::Close)],
             focus: 0,
@@ -15108,13 +15254,13 @@ mod tests {
         assert_eq!(row(&app), None);
         app.updates.as_mut().unwrap().channel = Some(ota::Channel::Dev);
         assert_eq!(row(&app), Some(Item::new(ItemId::SystemChannel, app.t(T::SystemChannel), ItemValue::Choice(app.t(T::ChannelDev).into()))));
-        // Back on stable while a development Launcher runs: the next boot goes back.
+        // Back on stable while a development Launcher runs: the next boot goes back via unified reboot dock.
         let updates = app.updates.as_mut().unwrap();
         updates.channel = Some(ota::Channel::Stable);
         updates.installed.as_mut().unwrap().launcher = "1.2.4-dev.7".into();
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&Item::notice(app.t(T::SystemChannelRestart), "")));
-        assert!(items.iter().any(|item| item.id == ItemId::RestartUpdate));
+        assert!(items.contains(&Item::notice(app.t(T::SystemChannelRestart), app.t(T::UnifiedRebootHint))));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
         assert!(!items.iter().any(|item| item.id == ItemId::CheckUpdate));
         assert!(items.contains(&Item::info(app.t(T::OtaLauncher), "v1.2.4-dev.7")), "the full development version");
         let _ = std::fs::remove_dir_all(prefix);
@@ -15168,7 +15314,8 @@ mod tests {
         downloading_update(&mut app, ota::Progress::Runtime(40));
         app.snapshot.as_mut().unwrap().power = vec![PowerAction::Sleep, PowerAction::Reboot, PowerAction::PowerOff];
         assert!(app.can_leave());
-        assert!(!app.settings_items(Category::System).iter().any(|item| item.id == ItemId::RestartUpdate));
+        assert_eq!(app.category_pending_reboot(Category::System), None);
+        assert!(!app.has_unified_reboot_dock());
         app.power_dialog();
         let actions: Vec<_> = app.dialog.as_ref().unwrap().buttons.iter().map(|button| button.1.clone()).collect();
         assert_eq!(actions, [DialogAction::Power(PowerAction::Reboot), DialogAction::Power(PowerAction::PowerOff)]);
@@ -15178,11 +15325,13 @@ mod tests {
         send.send(Ok(Some(ota_job(jobs::State::Staged)))).unwrap();
         assert!(app.update(&Input::default(), 0.01));
         let items = app.settings_items(Category::System);
-        let restart = Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button);
-        assert!(items.contains(&restart));
+        assert!(items.iter().any(|i| matches!(&i.value, ItemValue::Notice { body, .. } if body == app.t(T::UnifiedRebootHint))));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
+        assert!(app.has_unified_reboot_dock());
         assert!(requests.try_recv().is_err(), "staging must not restart the device");
-        app.activate(&restart);
+        app.open_unified_reboot_dialog();
         assert!(requests.try_recv().is_err(), "the confirmation must not restart the device");
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::OtaRestart)));
         app.dialog.as_mut().unwrap().focus = 1;
         assert!(app.update(&Input { pressed: vec![Action::A], ..Input::default() }, 0.01));
         assert!(matches!(requests.try_recv(), Ok(Request::Power(PowerAction::Reboot))));
@@ -15260,8 +15409,8 @@ mod tests {
             seen: None,
         });
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
-        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), app.t(T::UnifiedRebootHint))));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
         assert!(!items.iter().any(|item| matches!(item.id, ItemId::InstallUpdate | ItemId::CheckUpdate)));
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -15290,11 +15439,11 @@ mod tests {
         app.focus.category = Category::ALL.iter().position(|&c| c == Category::System).unwrap();
         app.update(&Input::default(), 0.01);
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
-        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), app.t(T::UnifiedRebootHint))));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
 
         // 2. Activating InstallUpdate or receiving a start failure ("Restart to finish the pending update")
-        // switches to Restart instead of showing OtaInstallFailed.
+        // switches to pending-reboot notice instead of showing OtaInstallFailed.
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
         let (tx, rx) = mpsc::channel();
@@ -15310,8 +15459,8 @@ mod tests {
         app.update(&Input::default(), 0.01);
         let items = app.settings_items(Category::System);
         assert!(!items.iter().any(|item| item.label == app.t(T::OtaInstallFailed)));
-        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), "")));
-        assert!(items.contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+        assert!(items.contains(&Item::notice(T::OtaStaged.fmt(app.lang(), &["v0.26.0"]), app.t(T::UnifiedRebootHint))));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
 
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(std::env::temp_dir()));
@@ -15323,7 +15472,11 @@ mod tests {
         });
         app.activate(&Item::new(ItemId::InstallUpdate, app.t(T::OtaDownload), ItemValue::Button));
         assert!(app.dialog.is_none(), "must not prompt to download when pending already exists on disk");
-        assert!(app.settings_items(Category::System).contains(&Item::new(ItemId::RestartUpdate, app.t(T::OtaRestart), ItemValue::Button)));
+        assert!(app.settings_items(Category::System).contains(&Item::notice(
+            T::OtaStaged.fmt(app.lang(), &["v0.26.0"]),
+            app.t(T::UnifiedRebootHint),
+        )));
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
         let _ = std::fs::remove_dir_all(prefix);
     }
 
@@ -18168,8 +18321,16 @@ mod tests {
             ItemId::AudioBoostMax | ItemId::AudioLineOut | ItemId::AudioHeadroom | ItemId::AudioTuningReset
         )));
         let items = app.settings_items(Category::Performance);
-        assert!(items.iter().any(|i| i.id == ItemId::AudioBoostMax));
-        assert!(items.iter().any(|i| i.id == ItemId::AudioLineOut));
+        let boost_row = items.iter().find(|i| i.id == ItemId::AudioBoostMax).expect("merged boost slider row");
+        assert!(matches!(boost_row.value, ItemValue::AudioGainBar { .. }), "boost must be a single merged AudioGainBar row");
+        assert!(boost_row.focusable());
+        let line_out_row = items.iter().find(|i| i.id == ItemId::AudioLineOut).expect("merged line_out slider row");
+        assert!(matches!(line_out_row.value, ItemValue::AudioGainBar { .. }), "Line Out must be a single merged AudioGainBar row");
+        assert!(line_out_row.focusable());
+        assert!(
+            !items.iter().any(|i| i.id == ItemId::None && matches!(i.value, ItemValue::AudioGainBar { .. })),
+            "must not emit duplicate unfocusable AudioGainBar rows"
+        );
         assert!(!items.iter().any(|i| i.id == ItemId::AudioHeadroom));
         assert!(!items.iter().any(|i| i.id == ItemId::AudioTuningReset));
 
@@ -19675,9 +19836,9 @@ mod tests {
                 | ItemId::FreqRamMin
                 | ItemId::FreqRamMax
                 | ItemId::FreqReset
-                | ItemId::PerfSave
-                | ItemId::RestartPerf
         )));
+        assert_eq!(app.category_pending_reboot(Category::Performance), None);
+        assert!(!app.has_unified_reboot_dock());
         assert!(items.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(false)));
 
         // Present and default Fixed (safest baseline) on RK3326 boards.
@@ -19719,8 +19880,6 @@ mod tests {
                 | ItemId::FreqRamMax
                 | ItemId::FreqReset
                 | ItemId::Zram
-                | ItemId::PerfSave
-                | ItemId::RestartPerf
         )));
         assert!(!battery_items.iter().any(|i| i.label == app.t(T::CpuClock) || i.label == app.t(T::GpuClock) || i.label == app.t(T::RamClock)));
 
@@ -19749,7 +19908,7 @@ mod tests {
         assert_eq!(cpu_max.value, ItemValue::Choice("1008 MHz".into()));
         assert_eq!(gpu_min.value, ItemValue::Choice("480 MHz".into()));
         assert!(items.contains(&Item::notice(app.t(T::FreqAbout), "")));
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::PerfSave | ItemId::RestartPerf)));
+        assert!(!items.iter().any(|i| i.id == ItemId::FreqReset));
 
         // Adjusting CPU, GPU, and RAM multiple times stages changes in memory with ZERO disk writes.
         app.pages = vec![Page::Home, Page::Settings];
@@ -19773,12 +19932,11 @@ mod tests {
         assert!(!app.freq_saving());
         assert!(app.can_leave());
         assert!(app.perf_dirty());
+        assert!(app.perf_staged_overclock_now());
 
         let staged_items = app.settings_items(Category::Performance);
-        assert_eq!(
-            app.settings_hints(&staged_items),
-            (Some(T::PerfDiscardHint), Some(T::PerfSaveHint))
-        );
+        // Right-pane sticky unsaved bar replaces the old scrolling header hints and mid-page Save button.
+        assert_eq!(app.settings_hints(&staged_items), (None, None));
         let r_cpu = FreqRange { min_mhz: 816, max_mhz: 1296 };
         let r_gpu = FreqRange { min_mhz: 480, max_mhz: 600 };
         let r_ram = FreqRange { min_mhz: 328, max_mhz: 768 };
@@ -19816,21 +19974,10 @@ mod tests {
             }
         );
         assert!(staged_items.iter().any(|i| i.id == ItemId::FreqReset));
-        assert!(staged_items.contains(&Item::danger_notice(
-            app.t(T::PerfUnsavedOverclockTitle),
-            app.t(T::PerfUnsavedOverclockBody),
-        )));
-        let save_idx = staged_items
-            .iter()
-            .position(|i| i.id == ItemId::PerfSave)
-            .expect("Save Settings button while changes are unsaved");
-        let save_btn = staged_items[save_idx].clone();
-        assert_eq!(save_btn.label, "Save Settings");
         assert_eq!(T::PerfSave.get(Language::ZhCn), "保存设置");
 
-        // Clicking Save Settings sends ONE single batch SaveFreq, shows Busy, and blocks leaving/reboot.
-        app.focus.item = save_idx;
-        app.activate(&save_btn);
+        // Pressing Y sends ONE single batch SaveFreq, enters saving state, and blocks leaving/reboot.
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         let expected_ranges = FreqRanges {
             cpu: Some(r_cpu),
             gpu: Some(r_gpu),
@@ -19839,9 +19986,6 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), Some(Request::SaveFreq(expected_ranges)));
         assert!(app.freq_saving());
         assert!(!app.can_leave(), "launcher must not leave while frequency save is in flight");
-        let saving_items = app.settings_items(Category::Performance);
-        assert_eq!(app.settings_hints(&saving_items), (None, None));
-        assert!(saving_items.contains(&Item::new(ItemId::None, app.t(T::FreqSaving), ItemValue::Busy)));
         app.activate(&cpu_max);
         assert_eq!(requests.try_recv().ok(), None, "edits ignored while saving");
 
@@ -19857,7 +20001,7 @@ mod tests {
         assert_eq!(requests.try_recv().ok(), None, "reboot blocked while frequency write is in flight");
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqWait)));
 
-        // Snapshot arrives before FreqSettled: clears Busy, clears draft, focuses Restart and Apply.
+        // Snapshot arrives before FreqSettled: clears saving, clears draft, lights up left-rail badge & unified reboot dock.
         snap.freq.as_mut().unwrap().apply_configured(expected_ranges);
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
@@ -19866,22 +20010,16 @@ mod tests {
         assert!(app.can_leave());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::FreqSavedRestart)));
 
-        let pending_items = app.settings_items(Category::Performance);
-        assert!(pending_items.contains(&Item::danger_notice(
-            app.t(T::FreqRestartOverclockTitle),
-            app.t(T::FreqRestartBody),
-        )));
-        let restart_idx = pending_items
-            .iter()
-            .position(|i| i.id == ItemId::RestartPerf)
-            .expect("Restart and Apply button on the Performance page");
-        let restart_btn = pending_items[restart_idx].clone();
-        assert_eq!(app.focus.item, restart_idx, "focus moves onto Restart and Apply after Save");
-        assert_eq!(restart_btn.label, "Restart and Apply");
-        assert_eq!(T::FreqRestartButton.get(Language::ZhCn), "重启并应用");
-        app.activate(&restart_btn);
+        assert_eq!(app.category_pending_reboot(Category::Performance), Some(true));
+        assert!(app.has_unified_reboot_dock());
+        assert!(app.y_triggers_unified_reboot());
+
+        // Pressing Y once saved opens the unified reboot confirmation dialog with red black-screen recovery warning.
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         let dlg = app.dialog.as_ref().expect("reboot confirm dialog");
         assert_eq!(dlg.title, app.t(T::FreqRestartOverclockConfirm));
+        assert_eq!(dlg.details.len(), 1);
+        assert!(dlg.details[0].danger);
         assert_eq!(
             dlg.warning,
             Some(DialogWarning {
@@ -19920,8 +20058,9 @@ mod tests {
         // Restore pending state for the reset test below.
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
 
-        // Restore Default Clocks stages defaults in memory (no write yet), shows non-restart unsaved notice,
-        // and clicking Save writes defaults once and clears needs_reboot.
+        // Restore Default Clocks stages defaults in memory (no write yet),
+        // and pressing Y writes defaults once and clears needs_reboot & unified reboot dock.
+        let pending_items = app.settings_items(Category::Performance);
         let reset_btn = pending_items
             .iter()
             .find(|i| i.id == ItemId::FreqReset)
@@ -19930,15 +20069,11 @@ mod tests {
         app.activate(&reset_btn);
         assert_eq!(requests.try_recv().ok(), None, "Reset only stages defaults until Save");
         assert!(app.perf_dirty());
+        assert!(!app.perf_staged_needs_reboot_now());
         let staged_reset = app.settings_items(Category::Performance);
         assert!(!staged_reset.iter().any(|i| i.id == ItemId::FreqReset));
-        assert!(staged_reset.contains(&Item::notice(
-            app.t(T::PerfUnsavedTitle),
-            app.t(T::PerfUnsavedBody),
-        )));
-        let save_reset_btn = staged_reset.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
         app.toasts.clear();
-        app.activate(&save_reset_btn);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         let default_ranges = FreqRanges {
             cpu: Some(default_cpu),
             gpu: Some(default_gpu),
@@ -19949,8 +20084,10 @@ mod tests {
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
+        assert_eq!(app.category_pending_reboot(Category::Performance), None);
+        assert!(!app.has_unified_reboot_dock());
         let reverted_items = app.settings_items(Category::Performance);
-        assert!(!reverted_items.iter().any(|i| matches!(i.id, ItemId::FreqReset | ItemId::PerfSave | ItemId::RestartPerf)));
+        assert!(!reverted_items.iter().any(|i| i.id == ItemId::FreqReset));
 
         // Write failure clears saving state, preserves draft for retry, and reports the error.
         app.activate(&gpu_min);
@@ -20047,35 +20184,34 @@ mod tests {
         let items = app.settings_items(Category::Performance);
         let zram_item = items.iter().find(|i| i.id == ItemId::Zram).cloned().unwrap();
         assert_eq!(zram_item.value, ItemValue::Toggle(false));
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::PerfSave | ItemId::RestartPerf)));
+        assert!(!app.has_unified_reboot_dock());
 
-        // Toggling ON stages ZRAM without writing zram.ini until Save Settings is clicked.
+        // Toggling ON stages ZRAM without writing zram.ini until Y Save is pressed.
         app.activate(&zram_item);
         app.flush_saves();
         assert!(!gizlet_launcher::zram::load(&prefix), "zram.ini must not be written before Save");
         assert!(app.perf_dirty());
         let staged = app.settings_items(Category::Performance);
         assert!(staged.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(true)));
-        let save_btn = staged.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
 
-        // Saving ZRAM-only writes zram.ini without mounting GIZLETBOOT (no SaveFreq request).
-        app.activate(&save_btn);
+        // Saving ZRAM-only via Y writes zram.ini without mounting GIZLETBOOT (no SaveFreq request).
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert_eq!(requests.try_recv().ok(), None, "ZRAM-only save must not touch GIZLETBOOT");
         assert!(gizlet_launcher::zram::load(&prefix));
         assert!(!app.perf_dirty());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
-        let pending = app.settings_items(Category::Performance);
-        assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::ZramRestartBody))));
-        let restart_btn = pending.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
-        app.activate(&restart_btn);
+        assert_eq!(app.category_pending_reboot(Category::Performance), Some(false));
+        assert!(app.has_unified_reboot_dock());
+        app.open_unified_reboot_dialog();
         assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::ZramRestartConfirm)));
         assert_eq!(app.dialog.as_ref().and_then(|d| d.warning.as_ref()), None, "ZRAM-only reboot has no clock black-screen warning");
         app.dialog_action(DialogAction::Power(PowerAction::Reboot));
         assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
         app.dialog = None;
 
-        // Staging BOTH a clock change and ZRAM toggle saves both atomically on a single Save click.
+        // Staging BOTH a clock change and ZRAM toggle saves both atomically on a single Y press.
+        let pending = app.settings_items(Category::Performance);
         let r_cpu = FreqRange { min_mhz: 816, max_mhz: 1296 };
         let cpu_min = pending.iter().find(|i| i.id == ItemId::FreqCpuMin).cloned().unwrap();
         let cpu_max = pending.iter().find(|i| i.id == ItemId::FreqCpuMax).cloned().unwrap();
@@ -20085,9 +20221,7 @@ mod tests {
         app.settings_input(&Input { pressed: vec![Action::Right, Action::Right], ..Input::default() });
         // Toggle ZRAM back OFF in draft; failure to save freq must NOT commit ZRAM yet.
         app.activate(&zram_item);
-        let save_both = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
-        assert_eq!(save_both.id, ItemId::PerfSave);
-        app.activate(&save_both);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SaveFreq(FreqRanges { cpu: Some(r_cpu), gpu: None, ram: None }))
@@ -20100,7 +20234,7 @@ mod tests {
         assert!(app.perf_dirty());
 
         // Retrying succeeds and commits both clock and ZRAM changes together.
-        app.activate(&save_both);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         assert_eq!(
             requests.try_recv().ok(),
             Some(Request::SaveFreq(FreqRanges { cpu: Some(r_cpu), gpu: None, ram: None }))
@@ -20112,14 +20246,12 @@ mod tests {
         assert!(!gizlet_launcher::zram::load(&prefix));
         assert!(!app.perf_dirty());
 
-        // When both non-overclock custom freq and ZRAM have pending changes, combined copy is shown
-        // with warn tone on-page and a red recovery tip banner in the pre-reboot dialog.
+        // When both non-overclock custom freq and ZRAM have pending changes, unified reboot dialog
+        // lists both details and includes the red black-screen recovery tip banner.
         app.zram.configured = true;
-        let both = app.settings_items(Category::Performance);
-        assert!(both.contains(&Item::warn_notice(app.t(T::FreqRestartTitle), app.t(T::PerfRestartBody))));
-        let restart_btn = both.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
-        app.activate(&restart_btn);
-        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::PerfRestartConfirm)));
+        app.open_unified_reboot_dialog();
+        assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::UnifiedRebootConfirm)));
+        assert_eq!(app.dialog.as_ref().map(|d| d.details.len()), Some(2));
         assert_eq!(
             app.dialog.as_ref().and_then(|d| d.warning.as_ref()),
             Some(&DialogWarning {
@@ -20134,29 +20266,26 @@ mod tests {
         app.snapshot = Some(snap);
         app.toasts.clear();
         app.activate(&zram_item);
-        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
-        assert_eq!(save_btn.id, ItemId::PerfSave);
-        app.activate(&save_btn);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert!(!gizlet_launcher::zram::load(&prefix));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
-        assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+        assert!(!app.has_unified_reboot_dock());
 
         // When ZRAM was active at boot, turning it OFF also uses Save + restart-to-apply (no runtime swapoff).
         app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: true };
         app.activate(&zram_item);
-        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
-        assert_eq!(save_btn.id, ItemId::PerfSave);
-        app.activate(&save_btn);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert!(!gizlet_launcher::zram::load(&prefix));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
-        assert!(app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+        assert!(app.has_unified_reboot_dock());
 
         // On older base systems without /usr/lib/gizlet/gizlet-zram (OTA-only), show reflash notice instead of toggle.
         app.zram = gizlet_launcher::zram::ZramState { supported: false, configured: true, active: false };
         let unsupported_items = app.settings_items(Category::Performance);
-        assert!(!unsupported_items.iter().any(|i| matches!(i.id, ItemId::Zram | ItemId::RestartPerf)));
+        assert!(!unsupported_items.iter().any(|i| i.id == ItemId::Zram));
+        assert!(!app.has_unified_reboot_dock());
         assert!(unsupported_items.contains(&Item::notice(app.t(T::ZramToggle), app.t(T::ZramNeedsReflash))));
         app.toasts.clear();
         app.activate(&zram_item);
@@ -20179,11 +20308,11 @@ mod tests {
         snap.freq = None;
         app.snapshot = Some(snap);
 
-        // Default is enabled, no override notice shown, not staged behind PerfSave.
+        // Default is enabled, no override notice shown, not staged as unsaved draft.
         let items = app.settings_items(Category::Performance);
         let toggle = items.iter().find(|i| i.id == ItemId::WifiPowerSave).cloned().unwrap();
         assert_eq!(toggle.value, ItemValue::Toggle(true));
-        assert!(!items.iter().any(|i| i.id == ItemId::PerfSave));
+        assert!(!app.perf_dirty());
 
         // Clicking toggle sends SetWifiPowerSave(false) immediately.
         app.activate(&toggle);
@@ -20320,9 +20449,9 @@ mod tests {
         let items = app.settings_items(Category::Performance);
         let gpu_item = items.iter().find(|i| i.id == ItemId::GpuDriver).cloned().unwrap();
         assert_eq!(gpu_item.value, ItemValue::Choice(app.t(T::GpuDriverMesa).into()));
-        assert!(!items.iter().any(|i| matches!(i.id, ItemId::PerfSave | ItemId::RestartPerf)));
+        assert!(!app.has_unified_reboot_dock());
 
-        // Stepping via Right stages G31 without writing gpu-driver.ini until Save Settings.
+        // Stepping via Right stages G31 without writing gpu-driver.ini until Y Save.
         app.focus.item = items.iter().position(|i| i.id == ItemId::GpuDriver).unwrap();
         app.settings_input(&Input { pressed: vec![Action::Right], ..Input::default() });
         app.flush_saves();
@@ -20333,29 +20462,26 @@ mod tests {
             i.id == ItemId::GpuDriver && i.value == ItemValue::Choice(app.t(T::GpuDriverG31).into())
         }));
 
-        // Save commits gpu-driver.ini without touching GIZLETBOOT and reveals Restart and Apply.
-        let save_btn = staged.iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
-        app.activate(&save_btn);
+        // Save via Y commits gpu-driver.ini without touching GIZLETBOOT and lights up unified reboot dock.
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert_eq!(requests.try_recv().ok(), None);
         assert_eq!(gpu_driver::load(&prefix), GpuDriver::G31);
         assert!(!app.perf_dirty());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::GpuDriverSavedRestart)));
-        let pending = app.settings_items(Category::Performance);
-        assert!(pending.contains(&Item::notice(app.t(T::FreqRestartTitle), app.t(T::GpuDriverRestartBody))));
-        let restart_btn = pending.iter().find(|i| i.id == ItemId::RestartPerf).cloned().unwrap();
-        app.activate(&restart_btn);
+        assert_eq!(app.category_pending_reboot(Category::Performance), Some(false));
+        assert!(app.has_unified_reboot_dock());
+        app.open_unified_reboot_dialog();
         assert_eq!(app.dialog.as_ref().map(|d| d.title.as_str()), Some(app.t(T::GpuDriverRestartConfirm)));
         app.dialog = None;
 
         // Switching back to Mesa clears pending reboot once saved.
         app.activate(&gpu_item);
-        let save_btn = app.settings_items(Category::Performance).iter().find(|i| i.id == ItemId::PerfSave).cloned().unwrap();
-        app.activate(&save_btn);
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert_eq!(gpu_driver::load(&prefix), GpuDriver::Mesa);
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
-        assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::RestartPerf));
+        assert!(!app.has_unified_reboot_dock());
 
         // Hidden completely on non-Mali-G31 boards (e.g. Allwinner A133 / RK3566).
         app.gpu_driver = GpuDriverState {
@@ -20364,7 +20490,103 @@ mod tests {
             active: GpuDriver::Mesa,
         };
         let hidden = app.settings_items(Category::Performance);
-        assert!(!hidden.iter().any(|i| matches!(i.id, ItemId::GpuDriver | ItemId::RestartPerf)));
+        assert!(!hidden.iter().any(|i| i.id == ItemId::GpuDriver));
+        assert!(!app.has_unified_reboot_dock());
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn unified_reboot_dock_combines_ota_and_performance_changes() {
+        use crate::system::{FreqDomainState, FreqRange, FreqState};
+        use gizlet_launcher::gpu_driver::{GpuDriver, GpuDriverState};
+
+        let prefix = test_prefix("unified-reboot-dock");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::ZhCn;
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.power = vec![PowerAction::Reboot];
+        let base_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
+        let oc_cpu = FreqRange { min_mhz: 1008, max_mhz: 1416 };
+        snap.freq = Some(FreqState {
+            cpu: Some(FreqDomainState {
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                default_range: base_cpu,
+                stock_max_mhz: 1296,
+                configured: oc_cpu,
+                active: base_cpu,
+            }),
+            gpu: None,
+            ram: None,
+        });
+        app.snapshot = Some(snap);
+        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: false };
+        app.gpu_driver = GpuDriverState {
+            supported: true,
+            configured: GpuDriver::G31,
+            active: GpuDriver::Mesa,
+        };
+        let mut inst = installed();
+        inst.pending = Some("v0.37.0".into());
+        app.updates = Some(Updates {
+            installed: Some(inst),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+
+        app.pages = vec![Page::Home, Page::Settings];
+        let cats = app.categories();
+        app.focus.category = cats.len() - 1;
+        app.focus.in_content = false;
+
+        // Both System and Performance report pending-reboot badges, with Performance flagged danger (overclock).
+        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
+        assert_eq!(app.category_pending_reboot(Category::Performance), Some(true));
+        assert_eq!(app.category_pending_reboot(Category::Display), None);
+        assert!(app.has_unified_reboot_dock());
+        let pending = app.pending_reboot_items();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[0].category, Category::System);
+        assert!(pending[1].danger);
+
+        // Pressing Down on the last left-rail category moves focus to the pinned bottom reboot dock;
+        // Up returns to the last category, Down from dock wraps to category 0.
+        app.settings_input(&Input { pressed: vec![Action::Down], ..Input::default() });
+        assert!(app.focus.on_reboot);
+        app.settings_input(&Input { pressed: vec![Action::Up], ..Input::default() });
+        assert!(!app.focus.on_reboot);
+        assert_eq!(app.focus.category, cats.len() - 1);
+        app.settings_input(&Input { pressed: vec![Action::Down], ..Input::default() });
+        assert!(app.focus.on_reboot);
+
+        // Pressing A on the reboot dock opens the combined dialog listing all 4 pending items + red overclock warning.
+        app.settings_input(&Input { pressed: vec![Action::A], ..Input::default() });
+        let dlg = app.dialog.as_ref().expect("unified reboot confirm dialog");
+        assert_eq!(dlg.title, app.t(T::UnifiedRebootConfirm));
+        assert_eq!(dlg.details.len(), 4);
+        assert!(dlg.details.iter().any(|d| d.text.contains("v0.37.0")));
+        assert!(dlg.details.iter().any(|d| d.danger));
+        assert!(dlg.warning.is_some());
+        app.dialog_action(DialogAction::Power(PowerAction::Reboot));
+        assert_eq!(requests.try_recv().ok(), Some(Request::Power(PowerAction::Reboot)));
+        app.dialog = None;
+
+        // Pressing Down from the dock wraps back to category 0 cleanly.
+        app.settings_input(&Input { pressed: vec![Action::Down], ..Input::default() });
+        assert!(!app.focus.on_reboot);
+        assert_eq!(app.focus.category, 0);
+
+        // Pressing Y directly from the left sidebar also opens the unified reboot dialog.
+        assert!(app.y_triggers_unified_reboot());
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
+        assert!(app.dialog.is_some());
+        app.dialog = None;
+
+        // Kids mode hides the unified reboot dock.
+        app.kids = true;
+        assert!(!app.has_unified_reboot_dock());
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -21096,7 +21318,6 @@ mod tests {
             zram: None,
             gpu_driver: None,
             leave_after: false,
-            focus_restart: false,
         });
         app.activate(&Item::new(ItemId::SystemPower(PowerAction::Reboot), "", ItemValue::Button));
         assert!(requests.try_recv().is_err(), "freq_saving must block reboot");

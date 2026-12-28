@@ -2043,6 +2043,7 @@ impl App {
             return;
         }
         self.redesign.sub_nav_focused = false;
+        self.focus.on_reboot = false;
         self.redesign.top_nav_focused = true;
         self.redesign.top_nav_moved = self.time;
         self.revision += 1;
@@ -2281,6 +2282,15 @@ impl App {
                 self.switch_now_playing_source(delta);
             }
             Page::Settings | Page::RuntimeDetails if !self.kids => {
+                if self.focused_category() == Category::Performance
+                    && self.focus.in_content
+                    && self.perf_dirty()
+                    && !self.freq_saving()
+                {
+                    self.open_perf_leave_dialog();
+                    return;
+                }
+                self.focus.on_reboot = false;
                 let n = self.categories().len();
                 if n > 0 {
                     let cur = self.focus.category.min(n - 1) as i32;
@@ -2322,6 +2332,7 @@ impl App {
         if let Some(idx) = self.categories().iter().position(|&c| c == cat) {
             self.focus.category = idx;
         }
+        self.focus.on_reboot = false;
         self.focus.in_content = enter_pane;
         self.settings_cat_settled_at = None;
         self.focus.item = if enter_pane {
@@ -2454,13 +2465,7 @@ impl App {
                     .then_some(T::CastScan),
                 None,
             ),
-            Category::Performance => {
-                if self.perf_dirty() && !self.freq_saving() {
-                    (Some(T::PerfDiscardHint), Some(T::PerfSaveHint))
-                } else {
-                    (None, None)
-                }
-            }
+            Category::Performance => (None, None),
             Category::Usb | Category::Downloads | Category::Runtimes | Category::Services => (None, Some(T::Refresh)),
             _ => (None, None),
         }
@@ -3819,6 +3824,7 @@ impl App {
             let title = self.t(T::OtaPowerCancels).into();
             self.dialog = Some(Dialog {
                 title,
+                details: Vec::new(),
                 warning: self.perf_reboot_warning(),
                 buttons: vec![
                     (self.t(label).into(), DialogAction::Power(action)),
@@ -3833,6 +3839,7 @@ impl App {
                 .into();
             self.dialog = Some(Dialog {
                 title,
+                details: Vec::new(),
                 warning: self.perf_reboot_warning(),
                 buttons: vec![
                     (self.t(label).into(), DialogAction::Power(action)),
@@ -4250,6 +4257,7 @@ impl App {
                     let bytes: u64 = unused.iter().map(|r| r.size).sum();
                     self.dialog = Some(Dialog {
                         title: T::RuntimesCleanConfirm.fmt(l, &[&unused.len().to_string(), &human_size(bytes)]),
+                        details: Vec::new(),
                         warning: None,
                         buttons: vec![
                             (self.t(T::Delete).into(), DialogAction::RuntimeCleanUnused),
@@ -4278,6 +4286,7 @@ impl App {
             ItemId::RuntimeRemove { repo, id, name } => {
                 self.dialog = Some(Dialog {
                     title: T::RuntimesUninstallConfirm.fmt(l, &[name]),
+                    details: Vec::new(),
                     warning: None,
                     buttons: vec![
                         (
@@ -4347,6 +4356,12 @@ impl App {
         }
         if !self.pages.contains(&Page::Settings) && !self.freq_saving() && !self.perf_draft.is_empty() {
             self.perf_draft = super::PerfDraft::default();
+            self.revision += 1;
+        }
+        if self.focus.on_reboot
+            && (self.page() != Page::Settings || self.focus.in_content || !self.has_unified_reboot_dock())
+        {
+            self.focus.on_reboot = false;
             self.revision += 1;
         }
         let rt_on = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Runtimes;

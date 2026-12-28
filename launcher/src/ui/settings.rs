@@ -26,6 +26,8 @@ use rayui::theme::{alpha, mix, rgb};
 const LEFT_W: f32 = 204.0;
 const LEFT_ROW_H: f32 = 38.0;
 const LEFT_GROUP_H: f32 = 26.0;
+const REBOOT_DOCK_H: f32 = 66.0;
+const PERF_STICKY_H: f32 = 56.0;
 const RIGHT_PAD_X: f32 = 20.0;
 const DETAIL_HEADER_H: f32 = 62.0;
 const GROUP_TITLE_H: f32 = 28.0;
@@ -36,6 +38,7 @@ const ROW_PAD_X: f32 = 14.0;
 pub struct SettingsUi {
     last_cat: usize,
     last_in_content: bool,
+    last_on_reboot: bool,
     last_item: usize,
     last_detail: bool,
     moved: f64,
@@ -46,13 +49,26 @@ impl SettingsUi {
         now - self.moved < 0.24
     }
 
-    fn track(&mut self, now: f64, cat: usize, in_content: bool, item: usize, detail: bool, right_scroll: &mut f32) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    fn track(
+        &mut self,
+        now: f64,
+        cat: usize,
+        in_content: bool,
+        on_reboot: bool,
+        item: usize,
+        detail: bool,
+        right_scroll: &mut f32,
+    ) -> f32 {
         if self.last_cat != cat || self.last_detail != detail {
             *right_scroll = 0.0;
         }
-        if (self.last_cat, self.last_in_content, self.last_item, self.last_detail) != (cat, in_content, item, detail) {
+        if (self.last_cat, self.last_in_content, self.last_on_reboot, self.last_item, self.last_detail)
+            != (cat, in_content, on_reboot, item, detail)
+        {
             self.last_cat = cat;
             self.last_in_content = in_content;
+            self.last_on_reboot = on_reboot;
             self.last_item = item;
             self.last_detail = detail;
             self.moved = now;
@@ -94,9 +110,6 @@ fn is_primary_button(id: &ItemId) -> bool {
         ItemId::RuntimeUpdateAll
             | ItemId::RuntimeInstall { .. }
             | ItemId::RuntimeUpgrade(_)
-            | ItemId::PerfSave
-            | ItemId::RestartPerf
-            | ItemId::RestartUpdate
             | ItemId::TimeManualSave
     )
 }
@@ -222,7 +235,8 @@ fn row_height_and_lines(p: &mut Painter, app: &App, item: &Item, card_w: f32) ->
         }
         ItemValue::Slider(_) => (68.0, Vec::new()),
         ItemValue::Bar { .. } => (64.0, Vec::new()),
-        ItemValue::FreqRange { .. } | ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
+        ItemValue::FreqRange { .. } => (78.0, Vec::new()),
+        ItemValue::AudioGainBar { .. } => (84.0, Vec::new()),
         ItemValue::Info(v) | ItemValue::WideInfo(v) => {
             let inner = (card_w - ROW_PAD_X * 2.0 - info_chevron_width(item)).max(0.0);
             let lw = p.measure(&item.label, CAPTION, Weight::Regular);
@@ -258,23 +272,10 @@ fn split_scroll_target(
         while bot_idx + 1 < items.len() && !items[bot_idx + 1].focusable() {
             bot_idx += 1;
         }
-        // Keep a following primary action button (such as "Save Settings" or
-        // "Restart and Apply" below the Performance notice) visible once focus
-        // reaches the controls immediately above it, even when additional
-        // sections (such as Speaker Tuning) follow below.
-        let mut trailing_idx = bot_idx;
-        if trailing_idx + 1 < items.len() && items[trailing_idx + 1].id == ItemId::FreqReset {
-            trailing_idx += 1;
-            while trailing_idx + 1 < items.len() && !items[trailing_idx + 1].focusable() {
-                trailing_idx += 1;
-            }
-        }
-        let reveal_primary = (trailing_idx + 1 < items.len()
-            && matches!(items[trailing_idx + 1].id, ItemId::PerfSave | ItemId::RestartPerf))
-            || (trailing_idx + 1 == items.len() - 1
-                && is_primary_button(&items[trailing_idx + 1].id));
+        let reveal_primary = bot_idx + 1 == items.len() - 1
+            && is_primary_button(&items[bot_idx + 1].id);
         if reveal_primary {
-            bot_idx = trailing_idx + 1;
+            bot_idx += 1;
         }
         let sel_end = layouts[sel].y + layouts[sel].h;
         let fb = if reveal_primary || bot_idx + 1 == items.len() {
@@ -351,6 +352,129 @@ fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (
     hx
 }
 
+fn perf_section_tag(p: &Painter, app: &App, label: &str) -> Option<(T, Color)> {
+    let pal = p.colors();
+    if label == app.t(T::FreqSection) || label == app.t(T::FreqSectionWithRam) {
+        if app.perf_freq_dirty() {
+            let c = if app.perf_staged_overclock_now() { rgb(RED) } else { pal.primary };
+            Some((T::PerfTagUnsaved, c))
+        } else if app.perf_freq_pending_reboot() {
+            let c = if app.perf_freq_overclock_pending() { rgb(RED) } else { rgb(ORANGE) };
+            Some((T::PerfTagPendingReboot, c))
+        } else {
+            Some((T::PerfTagSaveReboot, pal.primary))
+        }
+    } else if label == app.t(T::ZramSection) && app.zram.supported {
+        if app.perf_zram_dirty() {
+            Some((T::PerfTagUnsaved, pal.primary))
+        } else if app.zram.needs_reboot() {
+            Some((T::PerfTagPendingReboot, rgb(ORANGE)))
+        } else {
+            Some((T::PerfTagSaveReboot, pal.primary))
+        }
+    } else if label == app.t(T::GpuDriverSection) {
+        if app.perf_gpu_driver_dirty() {
+            Some((T::PerfTagUnsaved, pal.primary))
+        } else if app.gpu_driver.needs_reboot() {
+            Some((T::PerfTagPendingReboot, rgb(ORANGE)))
+        } else {
+            Some((T::PerfTagSaveReboot, pal.primary))
+        }
+    } else if label == app.t(T::WifiPowerSaveSection) || label == app.t(T::AudioTuningSection) {
+        Some((T::PerfTagInstant, rgb(GREEN)))
+    } else {
+        None
+    }
+}
+
+fn draw_section_tag(p: &mut Painter, right: f32, cy: f32, label: &str, col: Color) -> f32 {
+    let pal = p.colors();
+    let sz = SMALL * 0.76;
+    let tw = p.measure(label, sz, Weight::Bold);
+    let pw = tw + 14.0;
+    let ph = 18.0;
+    let x = right - pw;
+    p.rect(x, cy - ph * 0.5, pw, ph, ph * 0.5, alpha(col, if pal.dark { 0.16 } else { 0.12 }));
+    p.text_center(label, x + pw * 0.5, cy, sz, Weight::Bold, tone(p, col));
+    x - 6.0
+}
+
+fn draw_perf_sticky_bar(p: &mut Painter, app: &App, x: f32, y: f32, w: f32, h: f32) {
+    let pal = p.colors();
+    let l = app.lang();
+    if app.freq_saving() {
+        let bg = mix(pal.background_bottom, pal.surface, if pal.dark { 0.55 } else { 0.85 });
+        p.rect(x, y, w, h, 0.0, bg);
+        p.rect(x, y, w, 1.0, 0.0, hairline(p));
+        let cy = y + h * 0.5;
+        icons::spinner(p, x + 26.0, cy, 7.5, 2.2, pal.primary);
+        let fit = p.fit(app.t(T::FreqSaving), (w - 56.0).max(60.0), CAPTION, Weight::Regular);
+        p.text_mid(&fit, x + 44.0, cy, CAPTION, Weight::Regular, pal.on_surface_variant);
+        return;
+    }
+
+    let oc = app.perf_staged_overclock_now();
+    let accent = if oc { rgb(RED) } else { pal.primary };
+    let btn_fg = if oc { WHITE } else { pal.on_primary };
+    let bg = if oc {
+        mix(pal.surface, rgb(RED), if pal.dark { 0.16 } else { 0.08 })
+    } else {
+        mix(pal.background_bottom, pal.surface, if pal.dark { 0.55 } else { 0.85 })
+    };
+    p.rect(x, y, w, h, 0.0, bg);
+    p.rect(x, y, w, 1.0, 0.0, if oc { alpha(rgb(RED), 0.55) } else { hairline(p) });
+
+    let cy = y + h * 0.5;
+    let pad_x = 14.0;
+    let pill_h = 26.0;
+    let pill_sz = SMALL * 0.88;
+    let discard_lbl = T::PerfDiscardHint.get(l);
+    let save_full = T::PerfSave.get(l);
+    let save_short = T::PerfSaveHint.get(l);
+    let discard_w = 22.0 + p.measure(discard_lbl, pill_sz, Weight::Bold) + 10.0;
+    let save_full_w = 22.0 + p.measure(save_full, pill_sz, Weight::Bold) + 11.0;
+    let use_full_save = w - pad_x * 2.0 - discard_w - save_full_w - 16.0 >= 218.0;
+    let save_lbl = if use_full_save { save_full } else { save_short };
+    let save_w = if use_full_save {
+        save_full_w
+    } else {
+        22.0 + p.measure(save_short, pill_sz, Weight::Bold) + 11.0
+    };
+
+    // Right side: [X 放弃] [Y 保存设置]
+    let save_x = x + w - pad_x - save_w;
+    let pill_y = cy - pill_h * 0.5;
+    p.rect(save_x, pill_y, save_w, pill_h, pill_h * 0.5, accent);
+    p.circle(save_x + 12.0, cy, 7.5, btn_fg);
+    p.text_center("Y", save_x + 12.0, cy, KEY * 0.68, Weight::Bold, accent);
+    p.text_mid(save_lbl, save_x + 23.0, cy, pill_sz, Weight::Bold, btn_fg);
+
+    let disc_x = save_x - 6.0 - discard_w;
+    p.rect(disc_x, pill_y, discard_w, pill_h, pill_h * 0.5, alpha(pal.on_surface, if pal.dark { 0.10 } else { 0.08 }));
+    p.circle(disc_x + 12.0, cy, 7.5, alpha(pal.on_surface, 0.80));
+    p.text_center("X", disc_x + 12.0, cy, KEY * 0.68, Weight::Bold, pal.surface);
+    p.text_mid(discard_lbl, disc_x + 23.0, cy, pill_sz, Weight::Bold, pal.on_surface);
+
+    // Left side: status title + short hint
+    let left_x = x + pad_x;
+    let left_w = (disc_x - left_x - 8.0).max(60.0);
+    let title = T::get(if oc { T::PerfUnsavedOverclockTitle } else { T::PerfUnsavedTitle }, l);
+    let sub = T::get(
+        if oc {
+            T::PerfUnsavedShortOverclock
+        } else if app.perf_staged_needs_reboot_now() {
+            T::PerfUnsavedShortRestart
+        } else {
+            T::PerfUnsavedShort
+        },
+        l,
+    );
+    let title_fit = p.fit(title, left_w, SMALL, Weight::Bold);
+    p.text_mid(&title_fit, left_x, y + 18.5, SMALL, Weight::Bold, tone(p, accent));
+    let sub_fit = p.fit(sub, left_w, SMALL * 0.80, Weight::Regular);
+    p.text_mid(&sub_fit, left_x, y + 38.5, SMALL * 0.80, Weight::Regular, pal.on_surface_variant);
+}
+
 pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     if app.sign_in_qr_open() {
         sign_in_qr(ui, p, app);
@@ -371,14 +495,27 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let panel_none = app.redesign.drawer == Drawer::None && !app.redesign.top_nav_focused;
     let is_detail = app.redesign.runtime_detail_id.is_some();
 
+    let reboot_items = app.pending_reboot_items();
+    let has_reboot_dock = app.has_unified_reboot_dock();
+    let on_reboot = app.focus.on_reboot && !in_pane && has_reboot_dock;
+    let left_scroll_h = if has_reboot_dock {
+        (body_h - REBOOT_DOCK_H).max(60.0)
+    } else {
+        body_h
+    };
+
     ui.ensure_settings_items(app, cat);
     let sel = app.focus.item.min(ui.settings_items_cache.items.len().saturating_sub(1));
-    let pop = ui.settings_ui.track(app.time, cat_idx, in_pane, sel, is_detail, &mut ui.settings_scroll);
+    let pop = ui.settings_ui.track(app.time, cat_idx, in_pane, on_reboot, sel, is_detail, &mut ui.settings_scroll);
 
     // Smooth-scroll left rail.
     let (left_y, left_total) = left_layout(cats, cat_idx);
-    let lt = (left_y - body_h * 0.38).clamp(0.0, (left_total - body_h).max(0.0));
-    ui.categories_scroll = approach(ui.categories_scroll.min((left_total - body_h).max(0.0)), lt, 14.0, dt);
+    let lt = if on_reboot {
+        (left_total - left_scroll_h).max(0.0)
+    } else {
+        (left_y - left_scroll_h * 0.38).clamp(0.0, (left_total - left_scroll_h).max(0.0))
+    };
+    ui.categories_scroll = approach(ui.categories_scroll.min((left_total - left_scroll_h).max(0.0)), lt, 14.0, dt);
 
     let rt_ups = app.store.runtime_updates_count();
     let dl_active = app.store.busy();
@@ -389,8 +526,9 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     p.rect(0.0, TOP_H, LEFT_W, body_h, 0.0, rail_bg);
     p.rect(LEFT_W, TOP_H, 1.0, body_h, 0.0, hairline(p));
 
-    // Left sidebar: 5 groups, 23 categories (or 1 in kids mode).
-    p.push_clip(Rect::new(0.0, TOP_H, LEFT_W, body_h));
+    // Left sidebar: 5 groups, 22 categories (or 1 in kids mode).
+    let left_vis_bottom = TOP_H + left_scroll_h;
+    p.push_clip(Rect::new(0.0, TOP_H, LEFT_W, left_scroll_h));
     let mut y = TOP_H + 8.0 - ui.categories_scroll;
     let mut prev_g = None;
     for (i, &c) in cats.iter().enumerate() {
@@ -405,29 +543,61 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             prev_g = Some(group);
         }
         let active = i == cat_idx;
-        let focused = active && !in_pane && panel_none;
+        let focused = active && !in_pane && !on_reboot && panel_none;
         let (rx, ry, rw, rh) = (10.0, y + 2.0, LEFT_W - 20.0, LEFT_ROW_H - 4.0);
         let cy = y + LEFT_ROW_H * 0.5;
-        if y + LEFT_ROW_H >= TOP_H && y <= h {
+        if y + LEFT_ROW_H >= TOP_H && y <= left_vis_bottom {
             if focused {
                 p.rect(rx, ry, rw, rh, 9.0, pal.surface);
             } else if active {
                 p.rect(rx, ry, rw, rh, 9.0, alpha(pal.primary, 0.10));
-                // Switch-style vertical accent bar ONLY when focus is in the right pane.
+                // Switch-style vertical accent bar when focus is in the right pane or reboot dock.
                 p.rect(rx + 2.0, ry + 7.0, 3.5, rh - 14.0, 1.75, pal.primary);
             }
             let ic = if active { pal.primary } else { tone(p, rgb(hue)) };
             glyph(p, g_icon, rx + 20.0, cy, 15.0, ic, pal.surface);
             let tc = if active { pal.primary } else { pal.on_surface };
             let wt = if active { Weight::Bold } else { Weight::Regular };
-            let has_dot = (c == Category::Runtimes && rt_ups > 0) || (c == Category::Downloads && dl_badge);
-            let max_w = if has_dot { rw - 52.0 } else { rw - 42.0 };
-            let fit = p.fit(c.title().get(l), max_w.max(40.0), CAPTION, wt);
-            p.text_mid(&fit, rx + 35.0, cy, CAPTION, wt, tc);
-            if c == Category::Runtimes && rt_ups > 0 {
-                p.circle(rx + rw - 10.0, cy, 4.0, rgb(ORANGE));
-            } else if c == Category::Downloads && dl_badge {
-                p.circle(rx + rw - 10.0, cy, 4.0, if dl_active { pal.primary } else { rgb(ORANGE) });
+            let pending_reboot = app.category_pending_reboot(c);
+            let perf_dirty_dot = c == Category::Performance && pending_reboot.is_none() && app.perf_dirty();
+            let has_dot = perf_dirty_dot || (c == Category::Runtimes && rt_ups > 0) || (c == Category::Downloads && dl_badge);
+            let title = c.title().get(l);
+            if let Some(is_danger) = pending_reboot {
+                let badge_col = if is_danger { rgb(RED) } else { rgb(ORANGE) };
+                let badge_lbl = app.t(T::RebootBadge);
+                let badge_sz = SMALL * 0.72;
+                let full_w = 17.0 + p.measure(badge_lbl, badge_sz, Weight::Bold) + 7.0;
+                let compact_w = 21.0;
+                let avail_w = rw - 41.0;
+                let title_w = p.measure(title, CAPTION, wt);
+                let use_full = title_w + full_w + 5.0 <= avail_w;
+                let badge_w = if use_full { full_w } else { compact_w };
+                let max_w = (avail_w - badge_w - 5.0).max(40.0);
+                let fit = p.fit(title, max_w, CAPTION, wt);
+                p.text_mid(&fit, rx + 35.0, cy, CAPTION, wt, tc);
+                let bx = rx + rw - badge_w - 5.0;
+                let bh = 19.0;
+                let by = cy - bh * 0.5;
+                p.rect(bx, by, badge_w, bh, bh * 0.5, alpha(badge_col, if pal.dark { 0.22 } else { 0.14 }));
+                p.outline(bx, by, badge_w, bh, bh * 0.5, 1.0, alpha(badge_col, 0.52));
+                let fg = tone(p, badge_col);
+                if use_full {
+                    glyph(p, Glyph::Restart, bx + 9.0, cy, 10.0, fg, pal.surface);
+                    p.text_mid(badge_lbl, bx + 16.0, cy, badge_sz, Weight::Bold, fg);
+                } else {
+                    glyph(p, Glyph::Restart, bx + badge_w * 0.5, cy, 11.0, fg, pal.surface);
+                }
+            } else {
+                let max_w = if has_dot { rw - 52.0 } else { rw - 42.0 };
+                let fit = p.fit(title, max_w.max(40.0), CAPTION, wt);
+                p.text_mid(&fit, rx + 35.0, cy, CAPTION, wt, tc);
+                if perf_dirty_dot {
+                    p.circle(rx + rw - 10.0, cy, 4.0, pal.primary);
+                } else if c == Category::Runtimes && rt_ups > 0 {
+                    p.circle(rx + rw - 10.0, cy, 4.0, rgb(ORANGE));
+                } else if c == Category::Downloads && dl_badge {
+                    p.circle(rx + rw - 10.0, cy, 4.0, if dl_active { pal.primary } else { rgb(ORANGE) });
+                }
             }
             if focused {
                 tight_ring(p, rx, ry, rw, rh, 9.0, pop);
@@ -436,13 +606,49 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         y += LEFT_ROW_H;
     }
     p.pop_clip();
-    draw_scrollbar(p, LEFT_W - 5.0, TOP_H + 6.0, body_h - 12.0, ui.categories_scroll, left_total);
+    draw_scrollbar(p, LEFT_W - 5.0, TOP_H + 6.0, left_scroll_h - 12.0, ui.categories_scroll, left_total);
+
+    if has_reboot_dock {
+        let dock_y = TOP_H + left_scroll_h;
+        let dock_bg = mix(pal.background_bottom, pal.surface, if pal.dark { 0.35 } else { 0.65 });
+        p.rect(0.0, dock_y, LEFT_W, REBOOT_DOCK_H, 0.0, dock_bg);
+        p.rect(0.0, dock_y, LEFT_W, 1.0, 0.0, hairline(p));
+        let any_danger = reboot_items.iter().any(|r| r.danger);
+        let base_col = if any_danger { rgb(RED) } else { pal.primary };
+        let fg_col = if any_danger { WHITE } else { pal.on_primary };
+        let (bx, by, bw, bh) = (10.0, dock_y + 7.0, LEFT_W - 20.0, REBOOT_DOCK_H - 14.0);
+        rounded_gradient(p, bx, by, bw, bh, 10.0, mix(base_col, WHITE, 0.08), mix(base_col, BLACK, 0.12));
+        let ty = by + 17.5;
+        glyph(p, Glyph::Restart, bx + 15.0, ty, 13.0, fg_col, base_col);
+        let show_y = app.y_triggers_unified_reboot();
+        let right_res = if show_y { 24.0 } else { 8.0 };
+        let btn_lbl = p.fit(app.t(T::UnifiedRebootButton), (bw - 24.0 - right_res).max(40.0), SMALL, Weight::Bold);
+        p.text_mid(&btn_lbl, bx + 25.0, ty, SMALL, Weight::Bold, fg_col);
+        if show_y {
+            let kx = bx + bw - 14.0;
+            p.circle(kx, ty, 7.5, alpha(fg_col, 0.24));
+            p.text_center("Y", kx, ty, KEY * 0.68, Weight::Bold, fg_col);
+        }
+        let summary = reboot_items.iter().map(|r| r.short_label.as_str()).collect::<Vec<_>>().join(" · ");
+        let fit_sum = p.fit(&summary, bw - 18.0, SMALL * 0.78, Weight::Regular);
+        p.text_mid(&fit_sum, bx + 9.0, by + 37.5, SMALL * 0.78, Weight::Regular, alpha(fg_col, 0.90));
+        if on_reboot && panel_none {
+            tight_ring(p, bx, by, bw, bh, 10.0, pop);
+        }
+    }
 
     // Right pane geometry & row layout.
     let pane_x = LEFT_W + 1.0;
     let pane_w = (w - pane_x).max(120.0);
     let card_x = pane_x + RIGHT_PAD_X;
     let card_w = (pane_w - RIGHT_PAD_X * 2.0).max(100.0);
+    let show_perf_bar = cat == Category::Performance && !is_detail && (app.perf_dirty() || app.freq_saving());
+    let right_body_h = if show_perf_bar {
+        (body_h - PERF_STICKY_H).max(80.0)
+    } else {
+        body_h
+    };
+    let right_vis_bottom = TOP_H + right_body_h;
 
     let (hx_opt, hy_opt) = app.settings_hints(&ui.settings_items_cache.items);
     let has_hints = in_pane && !is_detail && (hx_opt.is_some() || hy_opt.is_some());
@@ -455,13 +661,13 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let right_total = ui.settings_items_cache.right_total;
 
     let rt = if in_pane {
-        split_scroll_target(items, layouts, sel, ui.settings_scroll, body_h, right_total)
+        split_scroll_target(items, layouts, sel, ui.settings_scroll, right_body_h, right_total)
     } else {
-        ui.settings_scroll.clamp(0.0, (right_total - body_h).max(0.0))
+        ui.settings_scroll.clamp(0.0, (right_total - right_body_h).max(0.0))
     };
-    ui.settings_scroll = approach(ui.settings_scroll.min((right_total - body_h).max(0.0)), rt, 15.0, dt);
+    ui.settings_scroll = approach(ui.settings_scroll.min((right_total - right_body_h).max(0.0)), rt, 15.0, dt);
 
-    p.push_clip(Rect::new(pane_x, TOP_H, pane_w, body_h));
+    p.push_clip(Rect::new(pane_x, TOP_H, pane_w, right_body_h));
 
     // Compact back-header ONLY when drilled into inline RuntimeDetails;
     // normal categories start directly at `TOP_H + 8.0` aligned with the left rail.
@@ -516,10 +722,16 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let lay = &layouts[idx];
         let ry = TOP_H + lay.y - ui.settings_scroll;
         if item.value == ItemValue::Section {
-            if ry + lay.h >= TOP_H && ry <= h {
+            if ry + lay.h >= TOP_H && ry <= right_vis_bottom {
                 let sec_cy = ry + GROUP_TITLE_H * 0.56;
                 let max_x = if idx == 0 && has_hints {
                     draw_inline_hints(p, card_x + card_w, sec_cy, l, (hx_opt, hy_opt))
+                } else if cat == Category::Performance {
+                    if let Some((tag_tok, tag_col)) = perf_section_tag(p, app, &item.label) {
+                        draw_section_tag(p, card_x + card_w, sec_cy, tag_tok.get(l), tag_col)
+                    } else {
+                        card_x + card_w
+                    }
                 } else {
                     card_x + card_w
                 };
@@ -530,12 +742,12 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             continue;
         }
         if is_standalone(item) {
-            if ry + lay.h + 10.0 >= TOP_H && ry - 10.0 <= h {
+            if ry + lay.h + 10.0 >= TOP_H && ry - 10.0 <= right_vis_bottom {
                 let focused = in_pane && panel_none && sel == idx && item.focusable();
                 draw_standalone(p, item, &lay.lines, card_x, ry, card_w, lay.h, focused, pop);
                 // Store's first section describes downloads. The following section
                 // holds the inbox summary. Only acknowledge a fully visible notice.
-                if cat == Category::Store && ry >= TOP_H && ry + lay.h <= h
+                if cat == Category::Store && ry >= TOP_H && ry + lay.h <= right_vis_bottom
                     && matches!(item.value, ItemValue::Notice { .. })
                     && items[..idx].iter().rev().find(|i| i.value == ItemValue::Section)
                         .is_some_and(|i| i.label == app.t(T::InboxSection))
@@ -554,7 +766,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             gh += layouts[idx].h;
             idx += 1;
         }
-        if top_y + gh >= TOP_H - 10.0 && top_y <= h + 10.0 {
+        if top_y + gh >= TOP_H - 10.0 && top_y <= right_vis_bottom + 10.0 {
             card(p, card_x, top_y, card_w, gh, 12.0);
             let mut focused_rect = None;
             for k in start..idx {
@@ -562,7 +774,7 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 let il = &layouts[k];
                 let iy = TOP_H + il.y - ui.settings_scroll;
                 let ih = il.h;
-                if iy + ih < TOP_H - 6.0 || iy > h + 6.0 {
+                if iy + ih < TOP_H - 6.0 || iy > right_vis_bottom + 6.0 {
                     continue;
                 }
                 let focused = in_pane && panel_none && sel == k && it.focusable();
@@ -570,10 +782,21 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     p.rect(card_x + 3.0, iy + 3.0, card_w - 6.0, ih - 6.0, 9.0, alpha(pal.primary, 0.08));
                     focused_rect = Some((card_x + 2.0, iy + 2.0, card_w - 4.0, ih - 4.0));
                 }
-                if k > start {
+                if k > start && !matches!(items[k - 1].value, ItemValue::FreqRange { .. }) {
                     p.rect(card_x + ROW_PAD_X, iy, card_w - ROW_PAD_X * 2.0, 1.0, 0.0, alpha(pal.on_surface, 0.07));
                 }
-                draw_split_row(p, app, it, &il.lines, card_x + ROW_PAD_X, iy, card_w - ROW_PAD_X * 2.0, ih, focused);
+                let freq_bound = if in_pane && panel_none && matches!(it.value, ItemValue::FreqRange { .. }) {
+                    if sel == k + 1 {
+                        Some(crate::system::FreqBound::Min)
+                    } else if sel == k + 2 {
+                        Some(crate::system::FreqBound::Max)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                draw_split_row(p, app, it, &il.lines, card_x + ROW_PAD_X, iy, card_w - ROW_PAD_X * 2.0, ih, focused, freq_bound);
             }
             if let Some((fx, fy, fw, fh)) = focused_rect {
                 tight_ring(p, fx, fy, fw, fh, 10.0, pop);
@@ -581,7 +804,10 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
     }
     p.pop_clip();
-    draw_scrollbar(p, w - 6.0, TOP_H + 6.0, body_h - 12.0, ui.settings_scroll, right_total);
+    draw_scrollbar(p, w - 6.0, TOP_H + 6.0, right_body_h - 12.0, ui.settings_scroll, right_total);
+    if show_perf_bar {
+        draw_perf_sticky_bar(p, app, pane_x, right_vis_bottom, pane_w, PERF_STICKY_H);
+    }
 }
 
 /// Center the visible lines in the actual card, including the shorter detail-page variant.
@@ -673,6 +899,7 @@ fn draw_split_row(
     w: f32,
     h: f32,
     focused: bool,
+    freq_bound: Option<crate::system::FreqBound>,
 ) {
     let pal = p.colors();
     let cy = y + h * 0.5;
@@ -926,37 +1153,53 @@ fn draw_split_row(
             let sf = p.fit(summary, (w * 0.54).max(80.0), SMALL, Weight::Bold);
             let sw = p.measure(&sf, SMALL, Weight::Bold);
             let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
-            p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-            p.text_right(&sf, right, y + 20.0, SMALL, Weight::Bold, accent);
+            p.text_mid(&lf, x, y + 16.0, CAPTION, Weight::Bold, pal.on_surface);
+            p.text_right(&sf, right, y + 16.0, SMALL, Weight::Bold, accent);
             let n = opps_mhz.len();
             if n >= 2 {
-                let by = y + 44.0;
+                let by = y + 43.0;
                 let tx0 = x + 6.0;
                 let tw = (w - 12.0).max(40.0);
                 let step_x = |idx: usize| tx0 + tw * (idx.min(n - 1) as f32 / (n - 1) as f32);
-                p.rect(tx0, by - 3.5, tw, 7.0, 3.5, alpha(pal.on_surface, 0.12));
+                p.rect(tx0, by - 2.5, tw, 5.0, 2.5, alpha(pal.on_surface, 0.12));
                 if *stock_max_idx + 1 < n {
                     let oc_x = step_x(*stock_max_idx);
-                    p.rect(oc_x, by - 3.5, (tx0 + tw - oc_x).max(0.0), 7.0, 3.5, alpha(pal.error, 0.25));
+                    p.rect(oc_x, by - 2.5, (tx0 + tw - oc_x).max(0.0), 5.0, 2.5, alpha(pal.error, 0.25));
+                }
+                for (i, _) in opps_mhz.iter().enumerate() {
+                    let tx = step_x(i);
+                    let inside = i >= *min_idx && i <= *max_idx;
+                    let is_oc = i > *stock_max_idx;
+                    let half_h = if inside { 4.5 } else { 3.2 };
+                    let tc = if inside {
+                        alpha(accent, 0.85)
+                    } else if is_oc {
+                        alpha(pal.error, 0.55)
+                    } else {
+                        alpha(pal.on_surface, 0.28)
+                    };
+                    p.line(tx, by - half_h, tx, by + half_h, if inside { 1.8 } else { 1.2 }, tc);
                 }
                 let x0 = step_x(*min_idx);
                 let x1 = step_x(*max_idx);
-                p.rect(x0, by - 3.5, (x1 - x0).max(7.0), 7.0, 3.5, accent);
-                for (i, _) in opps_mhz.iter().enumerate() {
-                    let tx = step_x(i);
-                    let is_end = i == *min_idx || i == *max_idx;
-                    let inside = i >= *min_idx && i <= *max_idx;
-                    let is_oc = i > *stock_max_idx;
-                    let (r, dc) = if is_end {
-                        (6.0, accent)
-                    } else if inside {
-                        (4.0, accent)
-                    } else if is_oc {
-                        (3.0, alpha(pal.error, 0.55))
+                p.rect(x0, by - 3.0, (x1 - x0).max(5.0), 6.0, 3.0, accent);
+                let draw_cap = |p: &Painter, idx: usize, active_end: bool| {
+                    let tx = step_x(idx);
+                    if active_end {
+                        p.triangle((tx, by - 6.0), (tx - 4.5, by - 11.5), (tx + 4.5, by - 11.5), accent);
+                        p.rect(tx - 2.0, by - 5.5, 4.0, 11.0, 2.0, accent);
+                        p.rect(tx - 1.0, by - 4.0, 2.0, 8.0, 1.0, WHITE);
                     } else {
-                        (3.0, alpha(pal.on_surface, 0.25))
-                    };
-                    p.circle(tx, by, r, dc);
+                        p.rect(tx - 1.5, by - 4.5, 3.0, 9.0, 1.5, accent);
+                    }
+                };
+                let min_active = freq_bound == Some(crate::system::FreqBound::Min);
+                let max_active = freq_bound == Some(crate::system::FreqBound::Max);
+                if *min_idx == *max_idx {
+                    draw_cap(p, *min_idx, min_active || max_active);
+                } else {
+                    draw_cap(p, *min_idx, min_active);
+                    draw_cap(p, *max_idx, max_active);
                 }
                 // Draw non-overlapping OPP labels, prioritizing active endpoints first.
                 let tick_sz = SMALL * 0.80;
@@ -998,11 +1241,11 @@ fn draw_split_row(
                     }
                     placed.push((lx0, lx1));
                     if i == 0 {
-                        p.text_mid(&s, x, y + 66.0, tick_sz, wt, lc);
+                        p.text_mid(&s, x, y + 63.0, tick_sz, wt, lc);
                     } else if i + 1 == n {
-                        p.text_right(&s, right, y + 66.0, tick_sz, wt, lc);
+                        p.text_right(&s, right, y + 63.0, tick_sz, wt, lc);
                     } else {
-                        p.text_center(&s, step_x(i), y + 66.0, tick_sz, wt, lc);
+                        p.text_center(&s, step_x(i), y + 63.0, tick_sz, wt, lc);
                     }
                 }
             }
@@ -1015,24 +1258,31 @@ fn draw_split_row(
             } else {
                 pal.primary
             };
-            let sw = p.measure(summary, SMALL, Weight::Bold);
+            let interactive = item.id != ItemId::None;
+            let value_text = if interactive && (!*bypassed || focused) {
+                format!("‹ {summary} ›")
+            } else {
+                summary.clone()
+            };
+            let vf = p.fit(&value_text, (w * 0.56).max(80.0), SMALL, Weight::Bold);
+            let sw = p.measure(&vf, SMALL, Weight::Bold);
             let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
             p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-            p.text_right(summary, right, y + 20.0, SMALL, Weight::Bold, accent);
+            p.text_right(&vf, right, y + 20.0, SMALL, Weight::Bold, accent);
             let n = labels.len();
             if n >= 2 {
-                let by = y + 44.0;
-                let tx0 = x + 6.0;
-                let tw = (w - 12.0).max(40.0);
-                p.rect(tx0, by - 3.5, tw, 7.0, 3.5, alpha(pal.on_surface, 0.12));
+                let by = y + 45.0;
+                let tx0 = x + 8.0;
+                let tw = (w - 16.0).max(40.0);
+                p.rect(tx0, by - 3.0, tw, 6.0, 3.0, alpha(pal.on_surface, 0.14));
                 if let Some(wf) = *warn_from {
                     let wx = tx0 + tw * wf.clamp(0.0, 1.0);
-                    p.rect(wx, by - 3.5, (tx0 + tw - wx).max(0.0), 7.0, 3.5, alpha(pal.error, 0.25));
+                    p.rect(wx, by - 3.0, (tx0 + tw - wx).max(0.0), 6.0, 3.0, alpha(pal.error, 0.25));
                 }
                 let frac = fraction.clamp(0.0, 1.0);
                 let knob_x = tx0 + tw * frac;
                 if knob_x > tx0 {
-                    p.rect(tx0, by - 3.5, (knob_x - tx0).max(7.0), 7.0, 3.5, accent);
+                    p.rect(tx0, by - 3.0, (knob_x - tx0).max(6.0), 6.0, 3.0, accent);
                 }
                 let dense = (tw / (n - 1) as f32) < 30.0;
                 let cur_idx = (0..n).min_by(|&a, &b| {
@@ -1046,16 +1296,16 @@ fn draw_split_row(
                     let is_warn = warn_from.is_some_and(|wf| tf > wf + 1e-4);
                     let inside = tf <= frac + 1e-4;
                     let is_cur = (tf - frac).abs() < 0.02;
-                    let (r, dc) = if is_cur {
-                        (6.0, accent)
-                    } else if inside {
-                        (4.0, accent)
-                    } else if is_warn {
-                        (3.0, alpha(pal.error, 0.55))
-                    } else {
-                        (3.0, alpha(pal.on_surface, 0.25))
-                    };
-                    p.circle(tx, by, r, dc);
+                    if !is_cur {
+                        let (r, dc) = if inside {
+                            (3.5, accent)
+                        } else if is_warn {
+                            (2.8, alpha(pal.error, 0.55))
+                        } else {
+                            (2.8, alpha(pal.on_surface, 0.25))
+                        };
+                        p.circle(tx, by, r, dc);
+                    }
                     if dense && i != 0 && i + 1 != n && cur_idx != Some(i) {
                         continue;
                     }
@@ -1068,15 +1318,22 @@ fn draw_split_row(
                         pal.faint
                     };
                     if i == 0 {
-                        p.text_mid(label, x, y + 66.0, SMALL * 0.80, wt, lc);
+                        p.text_mid(label, x, y + 67.0, SMALL * 0.80, wt, lc);
                     } else if i + 1 == n {
-                        p.text_right(label, right, y + 66.0, SMALL * 0.80, wt, lc);
+                        p.text_right(label, right, y + 67.0, SMALL * 0.80, wt, lc);
                     } else {
-                        p.text_center(label, tx, y + 66.0, SMALL * 0.80, wt, lc);
+                        p.text_center(label, tx, y + 67.0, SMALL * 0.80, wt, lc);
                     }
                 }
-                // Always draw the active knob when sitting between labeled ticks (e.g. Line Out 27/31).
-                p.circle(knob_x, by, 6.0, accent);
+                if interactive {
+                    let outer_r = if focused { 9.0 } else { 7.5 };
+                    let inner_r = if focused { 6.5 } else { 5.2 };
+                    let ring_col = if focused && !*warn && !*bypassed { p.focus_color() } else { accent };
+                    p.circle(knob_x, by, outer_r, ring_col);
+                    p.circle(knob_x, by, inner_r, WHITE);
+                } else {
+                    p.circle(knob_x, by, 6.0, accent);
+                }
             }
         }
         ItemValue::Busy => {
@@ -1169,7 +1426,7 @@ fn detail_rows(scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], sel
                 p.rect(left, ry + 2.0, width, lay.h - 4.0, 12.0, alpha(pal.surface, 0.82));
                 p.outline(left, ry + 2.0, width, lay.h - 4.0, 12.0, 1.0, hairline(p));
             }
-            draw_split_row(p, app, item, &lay.lines, left + ROW_PAD_X, ry, width - ROW_PAD_X * 2.0, lay.h, focused);
+            draw_split_row(p, app, item, &lay.lines, left + ROW_PAD_X, ry, width - ROW_PAD_X * 2.0, lay.h, focused, None);
         }
     }
     p.pop_clip();
@@ -1334,11 +1591,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_buttons_are_primary_and_scroll_reveals_bottom_perf_restart() {
-        assert!(is_primary_button(&ItemId::PerfSave));
-        assert!(is_primary_button(&ItemId::RestartPerf));
-        assert!(is_primary_button(&ItemId::RestartUpdate));
-
+    fn perf_sticky_bar_and_merged_audio_slider_fit_on_640x480() {
         let item = |id: ItemId, label: &str, value: ItemValue| Item {
             id,
             label: label.into(),
@@ -1350,8 +1603,6 @@ mod tests {
         let items = vec![
             item(ItemId::None, T::FreqSectionWithRam.get(Language::ZhCn), ItemValue::Section),
             item(ItemId::None, "CPU", ItemValue::Info("1008 MHz".into())),
-            item(ItemId::None, "GPU", ItemValue::Info("480 MHz".into())),
-            item(ItemId::None, "RAM", ItemValue::Info("328 MHz".into())),
             item(
                 ItemId::None,
                 "CPU Frequency Range",
@@ -1366,135 +1617,98 @@ mod tests {
             ),
             item(ItemId::FreqCpuMin, "CPU Min Frequency", ItemValue::Choice("1008 MHz".into())),
             item(ItemId::FreqCpuMax, "CPU Max Frequency", ItemValue::Choice("1416 MHz".into())),
-            item(
-                ItemId::None,
-                "GPU Frequency Range",
-                ItemValue::FreqRange {
-                    summary: "Overclock 480–600 MHz".into(),
-                    opps_mhz: vec![200, 300, 400, 480, 560, 600],
-                    min_idx: 3,
-                    max_idx: 5,
-                    stock_max_idx: 3,
-                    warn: true,
-                },
-            ),
-            item(ItemId::FreqGpuMin, "GPU Min Frequency", ItemValue::Choice("480 MHz".into())),
-            item(ItemId::FreqGpuMax, "GPU Max Frequency", ItemValue::Choice("600 MHz".into())),
-            item(
-                ItemId::None,
-                "RAM Frequency Range",
-                ItemValue::FreqRange {
-                    summary: "Overclock 328–768 MHz".into(),
-                    opps_mhz: vec![328, 450, 528, 666, 768],
-                    min_idx: 0,
-                    max_idx: 4,
-                    stock_max_idx: 3,
-                    warn: true,
-                },
-            ),
-            item(ItemId::FreqRamMin, "RAM Min Frequency", ItemValue::Choice("328 MHz".into())),
-            item(ItemId::FreqRamMax, "RAM Max Frequency", ItemValue::Choice("768 MHz".into())),
             item(ItemId::FreqReset, "Restore Default Clocks", ItemValue::Button),
             item(ItemId::None, T::ZramSection.get(Language::ZhCn), ItemValue::Section),
             item(ItemId::Zram, T::ZramToggle.get(Language::ZhCn), ItemValue::Toggle(true)),
+            item(ItemId::None, T::AudioTuningSection.get(Language::ZhCn), ItemValue::Section),
             item(
-                ItemId::None,
-                T::FreqRestartOverclockTitle.get(Language::ZhCn),
-                ItemValue::Notice {
-                    body: T::PerfRestartBody.get(Language::ZhCn).into(),
-                    tone: NoticeTone::Danger,
+                ItemId::AudioBoostMax,
+                T::AudioBoostMax.get(Language::ZhCn),
+                ItemValue::AudioGainBar {
+                    summary: "+10 dB · 高增益".into(),
+                    labels: vec!["0".into(), "+2".into(), "+4".into(), "+6".into(), "+8".into(), "+10".into(), "+12".into()],
+                    fraction: 5.0 / 6.0,
+                    warn_from: Some(4.0 / 6.0),
+                    warn: true,
+                    bypassed: false,
                 },
             ),
-            item(ItemId::RestartPerf, T::FreqRestartButton.get(Language::ZhCn), ItemValue::Button),
         ];
+        assert!(!items[2].focusable(), "FreqRange preview ruler must remain non-focusable");
+        assert!(items[9].focusable(), "Merged AudioGainBar bound to AudioBoostMax must be focusable");
+
+        // When the right-pane sticky unsaved bar is visible, focusing the last item scrolls it
+        // cleanly above the sticky bar (right_body_h = body_h - PERF_STICKY_H).
         let body_h = 480.0 - TOP_H;
+        let right_body_h = body_h - PERF_STICKY_H;
         let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
         let (layouts, total) = compute_split_layouts(&mut p, &app, &items, card_w, false, false);
-        let zram_idx = items.iter().position(|i| i.id == ItemId::Zram).unwrap();
-        let reset_idx = items.iter().position(|i| i.id == ItemId::FreqReset).unwrap();
-        let restart_idx = items.len() - 1;
-        let restart_bottom = layouts[restart_idx].y + layouts[restart_idx].h;
-
-        // Focusing ZRAM reveals the trailing notice and Restart and Apply button.
-        let scroll = split_scroll_target(&items, &layouts, zram_idx, 0.0, body_h, total);
-        assert!(layouts[zram_idx].y - scroll >= 12.0, "focused ZRAM row stayed on screen");
+        let boost_idx = items.len() - 1;
+        let scroll = split_scroll_target(&items, &layouts, boost_idx, 0.0, right_body_h, total);
+        let boost_bottom = layouts[boost_idx].y + layouts[boost_idx].h;
+        assert!(layouts[boost_idx].y - scroll >= 12.0);
         assert!(
-            restart_bottom - scroll <= body_h - 19.0,
-            "bottom Restart and Apply button visible when focused on ZRAM (bottom={}, scroll={}, body_h={})",
-            restart_bottom,
+            boost_bottom - scroll <= right_body_h - 16.0,
+            "focused AudioGainBar stays clear of sticky unsaved bar (bottom={}, scroll={}, right_body_h={})",
+            boost_bottom,
             scroll,
-            body_h
+            right_body_h
         );
 
-        // Also test when Speaker Tuning follows Restart and Apply (the standard layout on all boards).
-        let mut with_speaker = items.clone();
-        with_speaker.push(item(ItemId::None, T::AudioTuningSection.get(Language::ZhCn), ItemValue::Section));
-        with_speaker.push(item(
-            ItemId::None,
-            T::AudioBoostBar.get(Language::ZhCn),
-            ItemValue::AudioGainBar {
-                summary: "+10 dB · 高增益".into(),
-                labels: vec!["0".into(), "+2".into(), "+4".into(), "+6".into(), "+8".into(), "+10".into(), "+12".into()],
-                fraction: 5.0 / 6.0,
-                warn_from: Some(4.0 / 6.0),
-                warn: true,
-                bypassed: false,
-            },
-        ));
-        with_speaker.push(item(ItemId::AudioBoostMax, T::AudioBoostMax.get(Language::ZhCn), ItemValue::Choice("+10 dB".into())));
-        with_speaker.push(item(
-            ItemId::None,
-            T::AudioTuningWarnTitle.get(Language::ZhCn),
-            ItemValue::Notice {
-                body: T::AudioTuningWarnBody.get(Language::ZhCn).into(),
-                tone: NoticeTone::Danger,
-            },
-        ));
-        let (ws_layouts, ws_total) = compute_split_layouts(&mut p, &app, &with_speaker, card_w, false, false);
-        let ws_zram_idx = with_speaker.iter().position(|i| i.id == ItemId::Zram).unwrap();
-        let ws_restart_idx = with_speaker.iter().position(|i| i.id == ItemId::RestartPerf).unwrap();
-        let ws_restart_bottom = ws_layouts[ws_restart_idx].y + ws_layouts[ws_restart_idx].h;
-        let ws_scroll = split_scroll_target(&with_speaker, &ws_layouts, ws_zram_idx, 0.0, body_h, ws_total);
-        assert!(ws_layouts[ws_zram_idx].y - ws_scroll >= 12.0);
-        assert!(
-            ws_restart_bottom - ws_scroll <= body_h - 19.0,
-            "Restart and Apply stays visible when Speaker Tuning follows below (bottom={}, scroll={}, body_h={})",
-            ws_restart_bottom,
-            ws_scroll,
-            body_h
-        );
-
-        // Also test when Reset is absent (restored to defaults while booted overclocked).
-        let mut no_reset = items;
-        no_reset.remove(reset_idx);
-        let (layouts, total) = compute_split_layouts(&mut p, &app, &no_reset, card_w, false, false);
-        let zram_idx = no_reset.iter().position(|i| i.id == ItemId::Zram).unwrap();
-        let restart_bottom = layouts[no_reset.len() - 1].y + layouts[no_reset.len() - 1].h;
-        let scroll = split_scroll_target(&no_reset, &layouts, zram_idx, 0.0, body_h, total);
-        assert!(layouts[zram_idx].y - scroll >= 12.0);
-        assert!(restart_bottom - scroll <= body_h - 19.0);
-
-        // Also test when bottom CTA is Save Settings with unsaved changes notice (and Speaker Tuning below).
-        let mut save_items = no_reset;
-        let last = save_items.len() - 1;
-        save_items[last - 1] = item(
-            ItemId::None,
-            T::PerfUnsavedOverclockTitle.get(Language::ZhCn),
-            ItemValue::Notice {
-                body: T::PerfUnsavedOverclockBody.get(Language::ZhCn).into(),
-                tone: NoticeTone::Danger,
-            },
-        );
-        save_items[last] = item(ItemId::PerfSave, T::PerfSave.get(Language::ZhCn), ItemValue::Button);
-        save_items.push(item(ItemId::None, T::AudioTuningSection.get(Language::ZhCn), ItemValue::Section));
-        save_items.push(item(ItemId::AudioBoostMax, T::AudioBoostMax.get(Language::ZhCn), ItemValue::Choice("+8 dB".into())));
-        let (layouts, total) = compute_split_layouts(&mut p, &app, &save_items, card_w, false, false);
-        let zram_idx = save_items.iter().position(|i| i.id == ItemId::Zram).unwrap();
-        let save_idx = save_items.iter().position(|i| i.id == ItemId::PerfSave).unwrap();
-        let save_bottom = layouts[save_idx].y + layouts[save_idx].h;
-        let scroll = split_scroll_target(&save_items, &layouts, zram_idx, 0.0, body_h, total);
-        assert!(layouts[zram_idx].y - scroll >= 12.0);
-        assert!(save_bottom - scroll <= body_h - 19.0);
+        // Verify left-rail unified reboot dock & right-pane sticky bar labels fit cleanly on 640x480.
+        let rw = LEFT_W - 20.0;
+        let pane_w = 640.0 - LEFT_W - 1.0;
+        for language in [Language::ZhCn, Language::En] {
+            let btn = T::UnifiedRebootButton.get(language);
+            assert!(
+                p.measure(btn, SMALL, Weight::Bold) <= (rw - 24.0 - 24.0) + 1.0,
+                "Unified reboot button {btn:?} clips beside Y badge on 204px rail ({language:?})"
+            );
+            let discard = T::PerfDiscardHint.get(language);
+            let save_full = T::PerfSave.get(language);
+            let save_short = T::PerfSaveHint.get(language);
+            let pill_sz = SMALL * 0.88;
+            let discard_w = 22.0 + p.measure(discard, pill_sz, Weight::Bold) + 10.0;
+            let save_full_w = 22.0 + p.measure(save_full, pill_sz, Weight::Bold) + 11.0;
+            let use_full_save = pane_w - 28.0 - discard_w - save_full_w - 16.0 >= 218.0;
+            let save_w = if use_full_save {
+                save_full_w
+            } else {
+                22.0 + p.measure(save_short, pill_sz, Weight::Bold) + 11.0
+            };
+            let left_w = pane_w - 28.0 - discard_w - save_w - 14.0;
+            for title_tok in [T::PerfUnsavedTitle, T::PerfUnsavedOverclockTitle] {
+                assert!(
+                    p.measure(title_tok.get(language), SMALL, Weight::Bold) <= left_w + 1.0,
+                    "Sticky unsaved bar title {title_tok:?} overflows on 640x480 ({language:?})"
+                );
+            }
+            for sub_tok in [
+                T::PerfUnsavedShortRestart,
+                T::PerfUnsavedShort,
+                T::PerfUnsavedShortOverclock,
+            ] {
+                assert!(
+                    p.measure(sub_tok.get(language), SMALL * 0.80, Weight::Regular) <= left_w + 1.0,
+                    "Sticky unsaved bar subtitle {sub_tok:?} overflows on 640x480 ({language:?})"
+                );
+            }
+            for (sec_tok, tag_tok) in [
+                (T::FreqSectionWithRam, T::PerfTagSaveReboot),
+                (T::FreqSectionWithRam, T::PerfTagPendingReboot),
+                (T::ZramSection, T::PerfTagSaveReboot),
+                (T::GpuDriverSection, T::PerfTagPendingReboot),
+                (T::WifiPowerSaveSection, T::PerfTagInstant),
+                (T::AudioTuningSection, T::PerfTagInstant),
+            ] {
+                let tag_w = p.measure(tag_tok.get(language), SMALL * 0.76, Weight::Bold) + 14.0 + 6.0;
+                let sec_w = p.measure(sec_tok.get(language), SMALL, Weight::Bold);
+                assert!(
+                    sec_w + tag_w + 10.0 <= card_w,
+                    "Performance section {sec_tok:?} + tag {tag_tok:?} clip on 640x480 ({language:?})"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -1581,6 +1795,7 @@ mod tests {
                 (T::PerfUnsavedOverclockTitle, T::PerfUnsavedOverclockBody, NoticeTone::Danger),
                 (T::AudioTuningWarnTitle, T::AudioTuningWarnBody, NoticeTone::Danger),
                 (T::ZramToggle, T::ZramNeedsReflash, NoticeTone::Info),
+                (T::SystemChannelRestart, T::UnifiedRebootHint, NoticeTone::Info),
             ] {
                 let extra = if tone == NoticeTone::Danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
                 let wrap_w = (card_w - 2.0 * NOTICE_PAD_X - extra).max(0.0);

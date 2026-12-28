@@ -157,37 +157,51 @@ pub fn toasts(p: &mut Painter, app: &App) {
 
 const DIALOG_ROW: f32 = 64.0;
 const DIALOG_LINE: f32 = 32.0;
-const DIALOG_WARN_GAP: f32 = 12.0;
-const DIALOG_WARN_PAD_Y: f32 = 11.0;
+const DIALOG_DETAIL_GAP: f32 = 8.0;
+const DIALOG_DETAIL_PAD_Y: f32 = 7.0;
+const DIALOG_DETAIL_PAD_X: f32 = 12.0;
+const DIALOG_DETAIL_STEP: f32 = 20.0;
+const DIALOG_WARN_GAP: f32 = 10.0;
+const DIALOG_WARN_PAD_Y: f32 = 9.0;
 const DIALOG_WARN_PAD_LEFT: f32 = 16.0;
 const DIALOG_WARN_PAD_RIGHT: f32 = 14.0;
-const DIALOG_WARN_TITLE_STEP: f32 = 24.0;
-const DIALOG_WARN_BODY_STEP: f32 = 22.0;
+const DIALOG_WARN_TITLE_STEP: f32 = 23.0;
+const DIALOG_WARN_BODY_STEP: f32 = 21.0;
 
 struct DialogLayout {
     pad_y: f32,
     visible: usize,
+    detail_box_h: f32,
     warn_box_h: f32,
     height: f32,
 }
 
 /// Leave the focused choice and its neighbor on screen. For a very long
 /// path or error keep both the opening context and the final instructions.
-fn dialog_layout_with_warning(
+fn dialog_layout_with_details_and_warning(
     title_lines: &mut Vec<String>,
+    detail_lines: &mut Vec<(String, bool)>,
     warn_has_title: bool,
     warn_lines: &mut Vec<String>,
     buttons: usize,
     height: f32,
 ) -> DialogLayout {
+    let has_details = !detail_lines.is_empty();
     let has_warn = warn_has_title || !warn_lines.is_empty();
-    let pad_y = if has_warn || title_lines.len() > 2 { 20.0 } else { 36.0 };
+    let pad_y = if has_details && has_warn {
+        16.0
+    } else if has_details || has_warn || title_lines.len() > 2 {
+        20.0
+    } else {
+        36.0
+    };
     let fixed = pad_y * 2.0 + 16.0;
-    let room = height - BOTTOM_H * 2.0 - fixed;
+    let margin_y = if has_details && has_warn { BOTTOM_H + 28.0 } else { BOTTOM_H * 2.0 };
+    let room = height - margin_y - fixed;
     let min_rows = buttons.clamp(1, 2);
     let min_btn_h = min_rows as f32 * DIALOG_ROW;
 
-    if !has_warn {
+    if !has_details && !has_warn {
         let max_lines = (((room - min_btn_h) / DIALOG_LINE) as usize).max(1);
         if title_lines.len() > max_lines {
             let first = max_lines / 2;
@@ -199,6 +213,7 @@ fn dialog_layout_with_warning(
         return DialogLayout {
             pad_y,
             visible,
+            detail_box_h: 0.0,
             warn_box_h: 0.0,
             height: fixed + head_h + visible as f32 * DIALOG_ROW,
         };
@@ -210,34 +225,84 @@ fn dialog_layout_with_warning(
     }
     let title_h = title_lines.len() as f32 * DIALOG_LINE;
     let warn_title_h = if warn_has_title { DIALOG_WARN_TITLE_STEP } else { 0.0 };
-    let warn_overhead = DIALOG_WARN_GAP + DIALOG_WARN_PAD_Y * 2.0 + warn_title_h;
-    let avail_body = (room - min_btn_h - title_h - warn_overhead).max(0.0);
-    let max_warn_lines = (avail_body / DIALOG_WARN_BODY_STEP).floor() as usize;
-    if warn_lines.len() > max_warn_lines {
-        if max_warn_lines == 0 {
-            warn_lines.clear();
-        } else if max_warn_lines == 1 {
-            warn_lines.truncate(1);
-            if let Some(last) = warn_lines.last_mut() {
-                last.push('…');
-            }
+    let warn_overhead = if has_warn {
+        DIALOG_WARN_GAP + DIALOG_WARN_PAD_Y * 2.0 + warn_title_h
+    } else {
+        0.0
+    };
+    let mut detail_box_h = 0.0;
+    if has_details {
+        let warn_wanted_h = if has_warn {
+            warn_overhead + warn_lines.len() as f32 * DIALOG_WARN_BODY_STEP
         } else {
-            let keep = max_warn_lines - 1;
-            warn_lines.truncate(keep);
-            warn_lines.push("…".to_string());
+            0.0
+        };
+        let avail_detail =
+            (room - min_btn_h - title_h - warn_wanted_h - DIALOG_DETAIL_GAP - DIALOG_DETAIL_PAD_Y * 2.0)
+                .max(0.0);
+        let max_details = (avail_detail / DIALOG_DETAIL_STEP).floor() as usize;
+        if max_details == 0 {
+            detail_lines.clear();
+        } else if detail_lines.len() > max_details {
+            let keep = max_details.saturating_sub(1);
+            detail_lines.truncate(keep);
+            detail_lines.push(("…".to_string(), false));
+        }
+        if !detail_lines.is_empty() {
+            detail_box_h = DIALOG_DETAIL_PAD_Y * 2.0 + detail_lines.len() as f32 * DIALOG_DETAIL_STEP;
         }
     }
-    let warn_box_h = DIALOG_WARN_PAD_Y * 2.0
-        + warn_title_h
-        + warn_lines.len() as f32 * DIALOG_WARN_BODY_STEP;
-    let head_h = title_h + DIALOG_WARN_GAP + warn_box_h;
+    let detail_total_h = if detail_box_h > 0.0 { DIALOG_DETAIL_GAP + detail_box_h } else { 0.0 };
+    let warn_box_h = if has_warn {
+        let avail_body = (room - min_btn_h - title_h - detail_total_h - warn_overhead).max(0.0);
+        let max_warn_lines = (avail_body / DIALOG_WARN_BODY_STEP).floor() as usize;
+        if warn_lines.len() > max_warn_lines {
+            if max_warn_lines == 0 {
+                warn_lines.clear();
+            } else if max_warn_lines == 1 {
+                warn_lines.truncate(1);
+                if let Some(last) = warn_lines.last_mut() {
+                    last.push('…');
+                }
+            } else {
+                let keep = max_warn_lines - 1;
+                warn_lines.truncate(keep);
+                warn_lines.push("…".to_string());
+            }
+        }
+        DIALOG_WARN_PAD_Y * 2.0 + warn_title_h + warn_lines.len() as f32 * DIALOG_WARN_BODY_STEP
+    } else {
+        0.0
+    };
+    let warn_total_h = if warn_box_h > 0.0 { DIALOG_WARN_GAP + warn_box_h } else { 0.0 };
+    let head_h = title_h + detail_total_h + warn_total_h;
     let visible = (((room - head_h) / DIALOG_ROW) as usize).clamp(1, buttons.max(1));
     DialogLayout {
         pad_y,
         visible,
+        detail_box_h,
         warn_box_h,
         height: fixed + head_h + visible as f32 * DIALOG_ROW,
     }
+}
+
+#[cfg(test)]
+fn dialog_layout_with_warning(
+    title_lines: &mut Vec<String>,
+    warn_has_title: bool,
+    warn_lines: &mut Vec<String>,
+    buttons: usize,
+    height: f32,
+) -> DialogLayout {
+    let mut empty_details = Vec::new();
+    dialog_layout_with_details_and_warning(
+        title_lines,
+        &mut empty_details,
+        warn_has_title,
+        warn_lines,
+        buttons,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -259,6 +324,15 @@ pub fn dialog(p: &mut Painter, app: &App) {
     let pad = 36.0;
     let inner_w = (w - pad * 2.0).max(120.0);
     let mut title_lines = p.wrap(&d.title, inner_w, 28.0, Weight::Display);
+    let detail_text_w = (inner_w - DIALOG_DETAIL_PAD_X * 2.0).max(80.0);
+    let mut detail_lines: Vec<(String, bool)> = d
+        .details
+        .iter()
+        .map(|item| {
+            let line = format!("• {}", item.text);
+            (p.fit(&line, detail_text_w, SMALL, if item.danger { Weight::Bold } else { Weight::Regular }), item.danger)
+        })
+        .collect();
     let warn_text_w = (inner_w - DIALOG_WARN_PAD_LEFT - DIALOG_WARN_PAD_RIGHT).max(80.0);
     let (warn_has_title, mut warn_lines) = match &d.warning {
         Some(warn) => (
@@ -271,8 +345,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
         ),
         None => (false, Vec::new()),
     };
-    let lay = dialog_layout_with_warning(
+    let lay = dialog_layout_with_details_and_warning(
         &mut title_lines,
+        &mut detail_lines,
         warn_has_title,
         &mut warn_lines,
         d.buttons.len(),
@@ -284,12 +359,20 @@ pub fn dialog(p: &mut Painter, app: &App) {
     let x = p.w / 2.0 - w / 2.0;
     let top = (p.h - BOTTOM_H - h) * 0.5;
     let y = top + (1.0 - t) * top.clamp(0.0, 24.0);
-    let warn_box_y = y + pad_y + title_lines.len() as f32 * DIALOG_LINE + DIALOG_WARN_GAP;
+    let detail_box_y = y + pad_y + title_lines.len() as f32 * DIALOG_LINE + DIALOG_DETAIL_GAP;
+    let warn_box_y = y
+        + pad_y
+        + title_lines.len() as f32 * DIALOG_LINE
+        + if lay.detail_box_h > 0.0 { DIALOG_DETAIL_GAP + lay.detail_box_h } else { 0.0 }
+        + DIALOG_WARN_GAP;
     let warn_title_cy = warn_box_y + DIALOG_WARN_PAD_Y + DIALOG_WARN_TITLE_STEP * 0.5;
 
-    // Pass 1: panel shadow, surface, red warning banner, divider, focused row, and all row icons (all ShapeAtlas).
+    // Pass 1: panel shadow, surface, optional details/warning boxes, divider, focused row, and all row icons (all ShapeAtlas).
     p.shadow_under_opaque(x, y, w, h, 22.0, 24.0, t, t >= 0.99);
     p.rect(x, y, w, h, 22.0, alpha(pal.surface, t.max(0.01)));
+    if lay.detail_box_h > 0.0 {
+        p.rect(x + pad, detail_box_y, inner_w, lay.detail_box_h, 11.0, alpha(pal.on_surface, 0.055 * t));
+    }
     if lay.warn_box_h > 0.0 {
         let bx = x + pad;
         let bw = inner_w;
@@ -378,9 +461,18 @@ pub fn dialog(p: &mut Painter, app: &App) {
         }
     }
 
-    // Pass 2: title text, optional red warning callout, and button labels (grouped by font weight).
+    // Pass 2: title text, optional details list, optional red warning callout, and button labels (grouped by font weight).
     for (idx, line) in title_lines.iter().enumerate() {
         p.text_mid(line, x + pad, y + pad_y + DIALOG_LINE * (idx as f32 + 0.5), 28.0, Weight::Display, pal.on_surface);
+    }
+    if lay.detail_box_h > 0.0 {
+        let dx = x + pad + DIALOG_DETAIL_PAD_X;
+        let dy0 = detail_box_y + DIALOG_DETAIL_PAD_Y;
+        for (idx, (line, danger)) in detail_lines.iter().enumerate() {
+            let wt = if *danger { Weight::Bold } else { Weight::Regular };
+            let col = if *danger { tone(p, rgb(RED)) } else { pal.on_surface };
+            p.text_mid(line, dx, dy0 + DIALOG_DETAIL_STEP * (idx as f32 + 0.5), SMALL, wt, col);
+        }
     }
     if lay.warn_box_h > 0.0 {
         let bx = x + pad;
@@ -1203,6 +1295,7 @@ mod tests {
                 T::FreqRestartConfirm,
                 T::FreqRestartOverclockConfirm,
                 T::PerfRestartConfirm,
+                T::UnifiedRebootConfirm,
                 T::ConfirmReboot,
                 T::ConfirmPowerOff,
             ] {
@@ -1232,6 +1325,27 @@ mod tests {
                     );
                 }
             }
+            // Combined unified reboot dialog with multiple detail items + red overclock recovery warning.
+            let mut title_lines = p.wrap(T::UnifiedRebootConfirm.get(lang), inner_w, 28.0, Weight::Display);
+            let mut details = vec![
+                (format!("• {}", T::RebootDetailOta.fmt(lang, &["v0.37.0"])), false),
+                (format!("• {}", T::RebootDetailFreqOverclock.get(lang)), true),
+                (format!("• {}", T::RebootDetailGpuDriver.fmt(lang, &[T::GpuDriverG31.get(lang)])), false),
+            ];
+            let mut warn_lines = p.wrap(T::FreqRebootWarnBody.get(lang), warn_text_w, SMALL, Weight::Regular);
+            let raw_warn_count = warn_lines.len();
+            let lay = dialog_layout_with_details_and_warning(
+                &mut title_lines,
+                &mut details,
+                true,
+                &mut warn_lines,
+                2,
+                480.0,
+            );
+            assert_eq!(warn_lines.len(), raw_warn_count, "Overclock warning must never truncate ({lang:?})");
+            assert!(!details.is_empty(), "Unified reboot dialog must keep detail lines visible ({lang:?})");
+            assert_eq!(lay.visible, 2);
+            assert!(lay.height <= 480.0 - BOTTOM_H - 20.0, "Combined dialog height {} overflows 480px ({lang:?})", lay.height);
         }
     }
 
