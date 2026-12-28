@@ -59,6 +59,9 @@ use_repo(powervr_firmware, "powervr_firmware")
 aic8800dc = use_extension("//third_party/aic8800dc:repositories.bzl", "aic8800dc")
 use_repo(aic8800dc, "aic8800dc")
 
+rk915 = use_extension("//third_party/rk915:repositories.bzl", "rk915")
+use_repo(rk915, "rk915")
+
 esp_hosted = use_extension("//third_party/esp_hosted:repositories.bzl", "esp_hosted")
 use_repo(esp_hosted, "esp_hosted")
 

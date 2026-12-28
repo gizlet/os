@@ -1,0 +1,8 @@
+# The kernel runner takes a single packager script per archive.
+genrule(
+    name = "packager",
+    srcs = ["package.sh.in", "linux71.patch"],
+    outs = ["package.sh"],
+    cmd = "sed '/^# INSERT_PATCH/r $(location linux71.patch)' $(location package.sh.in) > $@",
+    visibility = ["//visibility:public"],
+)

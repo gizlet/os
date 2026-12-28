@@ -105,6 +105,7 @@ filegroup(
         _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
         _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
         "kernel/adc-keys-press-tolerance.patch",
+        "kernel/rk915-sdio.patch",
         "kernel/display-probe.patch",
         "kernel/dw-mipi-dsi-wakeup-timing.patch",
         "kernel/dwc2-role-switch-fix.patch",
@@ -157,10 +158,12 @@ soc_linux_kernel(
     module_archives = [
         "@aic8800dc//:aic8800dc.tar.gz",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
+        "@rk915//:rk915.tar.gz",
     ],
     module_packagers = [
         "//third_party/aic8800dc:package.sh",
         "//third_party/esp_hosted:package.sh",
+        "//third_party/rk915:package.sh",
     ],
     modules_tar = "parts/kernel-modules.tar",
     dtb = BOARDS[0].dtb,

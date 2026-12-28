@@ -1415,6 +1415,12 @@ def main():
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
     if soc_profile == "rk3326":
+        # The two firmware files must match the working DC35V module pair.
+        for filename, digest in (
+            ("rk915_fw.bin", "f2d3a67176eaf06bce02a50ffc292c89c5f02fe33ba66daf18dec3389377e9e4"),
+            ("rk915_patch.bin", "d63f8d62e0ae0d7b21fd7b031a6e8360bcf90b722516c7e1278ed72c2e62c275"),
+        ):
+            assert hashlib.sha256((root / "usr/lib/firmware" / filename).read_bytes()).hexdigest() == digest
         for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
             assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
         for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
@@ -1444,6 +1450,8 @@ def main():
     firmware = root / "usr/lib/firmware/aic8800"
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0
+    if soc_profile == "rk3326":
+        assert "rk915.ko" in output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0296d5348")
     # In-tree USB storage, Wi-Fi, Ethernet and Bluetooth modules resolve cleanly.
     expected_modules = (
         # USB bulk-only and UAS transport, SCSI direct-access disks, NTFS3 on mount.

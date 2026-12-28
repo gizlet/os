@@ -1,0 +1,59 @@
+RK915 SDIO support for Linux 7.1.2. Based on AURKNIX's RK3326
+024-mainline-linux-hacks-for-rk915.patch (AveyondFly/distribution_rocknix
+ed86c5dceb11b3d5e548224376da535e05701760). Opt in only on a dedicated
+RK915 controller. Keep the CIS read bounded even on malformed cards,
+and leave suspend/resume power handling paired via MMC_PM_KEEP_POWER.
+
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -465,4 +465,6 @@
+ #define MMC_CAP2_ALT_GPT_TEGRA	(1 << 28)	/* Host with eMMC that has GPT entry at a non-standard location */
+ 
++#define MMC_CAP2_RK915_SDIO	(1U << 29)
++
+ 	bool			uhs2_sd_tran;	/* UHS-II flag for SD_TRAN state */
+ 	bool			uhs2_app_cmd;	/* UHS-II flag for APP command */
+--- a/drivers/mmc/core/host.c
++++ b/drivers/mmc/core/host.c
+@@ -396,4 +396,6 @@
+ 	if (device_property_read_bool(dev, "no-sd"))
+ 		host->caps2 |= MMC_CAP2_NO_SD;
++	if (device_property_read_bool(dev, "rockchip,rk915-sdio"))
++		host->caps2 |= MMC_CAP2_RK915_SDIO;
+ 	if (device_property_read_bool(dev, "no-mmc"))
+ 		host->caps2 |= MMC_CAP2_NO_MMC;
+--- a/drivers/mmc/core/sdio_cis.c
++++ b/drivers/mmc/core/sdio_cis.c
+@@ -187,5 +187,12 @@
+ 	min_size = (vsn == SDIO_SDIO_REV_1_00) ? 28 : 42;
+ 
+-	if (size == 28 && vsn == SDIO_SDIO_REV_1_10) {
++	/* RK915 reports an abbreviated FUNCE tuple. Only consume bytes
++	 * through the block size (offsets 12 and 13), never the timeout.
++	 */
++	if (card->host->caps2 & MMC_CAP2_RK915_SDIO) {
++		if (size < 14)
++			return -EINVAL;
++		vsn = SDIO_SDIO_REV_1_00;
++	} else if (size == 28 && vsn == SDIO_SDIO_REV_1_10) {
+ 		pr_warn("%s: card has broken SDIO 1.1 CIS, forcing SDIO 1.0\n",
+ 			mmc_hostname(card->host));
+--- a/drivers/mmc/host/dw_mmc.c
++++ b/drivers/mmc/host/dw_mmc.c
+@@ -284,4 +284,8 @@
+ 	}
+ 
++	if ((mmc->caps2 & MMC_CAP2_RK915_SDIO) &&
++	    cmd->opcode == SD_IO_RW_DIRECT)
++		cmdr |= SDMMC_CMD_PRV_DAT_WAIT;
++
+ 	if (cmd->flags & MMC_RSP_PRESENT) {
+ 		/* We expect a response, so set this bit */
+@@ -1175,5 +1179,6 @@
+ 		/* enable clock; only low power if no SDIO */
+ 		clk_en_a = SDMMC_CLKEN_ENABLE;
+-		if (!test_bit(DW_MMC_CARD_NO_LOW_PWR, &host->flags))
++		if (!test_bit(DW_MMC_CARD_NO_LOW_PWR, &host->flags) &&
++		    !(host->mmc->caps2 & MMC_CAP2_RK915_SDIO))
+ 			clk_en_a |= SDMMC_CLKEN_LOW_PWR;
+ 		mci_writel(host, CLKENA, clk_en_a);
