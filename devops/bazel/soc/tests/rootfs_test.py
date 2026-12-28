@@ -1634,12 +1634,17 @@ esac
 """,
         )
 
+        mock_runtime = work / "mock-runtime"
+        write_exec(mock_runtime, "#!/bin/sh\nmkdir -p \"$2/root\"\nexit 0\n")
+        write_exec(bin_dir / "mountpoint", "#!/bin/sh\nexit 1\n")
+
         script = work / "gizlet-ota-boot"
         patched = (
             src.replace(". /usr/lib/gizlet/release-rules", f'. "{rules}"')
             .replace("/var/lib/gizlet", str(var_gizlet))
             .replace("/run/", f"{run_dir}/")
             .replace("/usr/lib/gizlet/gizlet-mount-boot", str(mock_mount_boot))
+            .replace("/usr/lib/gizlet/gizlet-runtime", str(mock_runtime))
         )
         write_exec(script, patched)
 
@@ -1716,12 +1721,86 @@ esac
         assert not (boot_mnt / "ota_tryb.flg").exists()
         assert (boot_mnt / "ota_att.flg").read_text() == "0"
         assert not (os_store / "slot_a").exists()
+        assert not (os_store / "committing").exists()
         assert not (os_store / "pending-tag").exists()
         assert not (run_dir / "gizlet-os-trial").exists()
         assert (run_dir / "gizlet-ota-healthy").is_file()
         assert os.readlink(ota_store / "current") == "v2.1.0.new456"
         assert os.readlink(ota_store / "previous") == "v2.0.0.old123"
-    print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure")
+
+        # 5) Power loss after commit_os_slot completed and before set_pointer current:
+        #    next boot enters confirmed slot b with os_trial=0, pending==attempt, and
+        #    os/committing intact -> restore must finish advancing current without rollback.
+        (ota_store / "v2.1.0.new456/legacy-runtime").write_text("")
+        (ota_store / "v2.0.0.old123/legacy-runtime").write_text("")
+        (ota_store / "current").unlink()
+        (ota_store / "current").symlink_to("v2.0.0.old123")
+        (ota_store / "previous").unlink()
+        (ota_store / "pending").symlink_to("v2.1.0.new456")
+        (ota_store / "attempt").symlink_to("v2.1.0.new456")
+        (os_store / "slot_a").mkdir(exist_ok=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-old-slot-a")
+        (os_store / "pending-tag").write_text("v2.1.0\n")
+        (os_store / "committing").write_text("b v2.1.0.new456\n")
+        r5 = subprocess.run(["sh", str(script), "restore", "0.0.0"], env=env, capture_output=True, text=True)
+        assert r5.returncode == 0, f"expected interrupted-confirm restore success: {r5.stdout}{r5.stderr}"
+        assert os.readlink(ota_store / "current") == "v2.1.0.new456"
+        assert os.readlink(ota_store / "previous") == "v2.0.0.old123"
+        assert not (ota_store / "pending").exists()
+        assert not (ota_store / "attempt").exists()
+        assert not (ota_store / "failed").exists()
+        assert not (os_store / "committing").exists()
+        assert not (os_store / "pending-tag").exists()
+        assert not (os_store / "slot_a").exists()
+        assert (ota_store / "v2.1.0.new456/confirmed").is_file()
+
+        # 6) Power loss mid-commit_os_slot (ota_curb.flg written, ota_tryb.flg + 7B ota_att.flg
+        #    leftover) while running confirmed slot b -> restore cleans flags and commits current.
+        (ota_store / "v2.2.0.new789").mkdir(parents=True)
+        (ota_store / "v2.2.0.new789/legacy-runtime").write_text("")
+        (ota_store / "pending").symlink_to("v2.2.0.new789")
+        (ota_store / "attempt").symlink_to("v2.2.0.new789")
+        (os_store / "slot_a").mkdir(exist_ok=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-old-slot-a")
+        (os_store / "pending-tag").write_text("v2.2.0\n")
+        (os_store / "committing").write_text("b v2.2.0.new789\n")
+        (boot_mnt / "ota_tryb.flg").write_text("slot=b\n")
+        (boot_mnt / "ota_att.flg").write_text("slot=b\n")
+        r6 = subprocess.run(["sh", str(script), "restore", "0.0.0"], env=env, capture_output=True, text=True)
+        assert r6.returncode == 0, f"expected mid-p1-commit restore success: {r6.stdout}{r6.stderr}"
+        assert not (boot_mnt / "ota_tryb.flg").exists()
+        assert (boot_mnt / "ota_att.flg").read_text() == "0"
+        assert os.readlink(ota_store / "current") == "v2.2.0.new789"
+        assert os.readlink(ota_store / "previous") == "v2.1.0.new456"
+        assert not (ota_store / "failed").exists()
+        assert not (os_store / "committing").exists()
+        assert not (os_store / "slot_a").exists()
+
+        # 7) Power loss BEFORE commit_os_slot updated p1 (U-Boot rolled back to slot a while
+        #    stale os/committing='b v2.3.0.bad999' remained) -> restore must roll back v2.3.0!
+        (ota_store / "v2.3.0.bad999").mkdir(parents=True)
+        (ota_store / "pending").symlink_to("v2.3.0.bad999")
+        (ota_store / "attempt").symlink_to("v2.3.0.bad999")
+        (os_store / "slot_b").mkdir(exist_ok=True)
+        (os_store / "slot_b/rootfs.sqfs").write_bytes(b"hsqs-bad-slot-b")
+        (os_store / "pending-tag").write_text("v2.3.0\n")
+        (os_store / "committing").write_text("b v2.3.0.bad999\n")
+        (run_dir / "gizlet-os-slot").write_text("a\n")
+        (boot_mnt / "ota_curb.flg").unlink()
+        (boot_mnt / "ota_cura.flg").write_text("slot=a\n")
+        (boot_mnt / "ota_tryb.flg").write_text("slot=b\n")
+        (boot_mnt / "ota_att.flg").write_text("slot=b\n")
+        r7 = subprocess.run(["sh", str(script), "restore", "0.0.0"], env=env, capture_output=True, text=True)
+        assert r7.returncode == 0, f"expected pre-p1 rollback restore success: {r7.stdout}{r7.stderr}"
+        assert os.readlink(ota_store / "current") == "v2.2.0.new789"
+        assert (ota_store / "failed").read_text() == "v2.3.0\n"
+        assert not (ota_store / "pending").exists()
+        assert not (ota_store / "attempt").exists()
+        assert not (os_store / "committing").exists()
+        assert not (os_store / "slot_b").exists()
+        assert not (boot_mnt / "ota_tryb.flg").exists()
+        assert (boot_mnt / "ota_att.flg").read_text() == "0"
+    print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
 
 
 if __name__ == "__main__":

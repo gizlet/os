@@ -130,8 +130,8 @@ commit_os_slot() {
     ) 9> /run/gizlet-bootfs.lock || return 1
 }
 
-# Removes the trial marker and prunes the now-inactive OS slot on p3 once BOTH
-# p1 boot flags and the matching Launcher/Runtime pointers have committed.
+# Removes the trial/commit intent markers and prunes the now-inactive OS slot on
+# p3 once BOTH p1 boot flags and the matching Launcher/Runtime pointers have committed.
 finish_os_slot_commit() {
     slot=$(os_slot)
     case "$slot" in
@@ -139,9 +139,48 @@ finish_os_slot_commit() {
         b) other=a ;;
         *) return 0 ;;
     esac
-    rm -f "$os_trial_file" "$os_store/pending-tag"
+    rm -f "$os_trial_file" "$os_store/committing" "$os_store/pending-tag"
     rm -rf "$os_store/slot_${other}"
     sync -f "$os_store" 2>/dev/null || :
+}
+
+# Advances ota/previous + ota/current to $1 and clears pending/attempt/failed.
+commit_generation_pointer() {
+    gen=$1
+    current=$(pointer current || :)
+    mark_confirmed "$gen"
+    if [ -n "$current" ] && [ "$current" != "$gen" ]; then
+        mark_confirmed "$current"
+        set_pointer previous "$current"
+    fi
+    set_pointer current "$gen"
+    rm -f "$store/pending" "$store/attempt" "$store/failed"
+    sync -f "$store"
+}
+
+# Completes an OS+Launcher confirmation interrupted by power loss after p1 flags
+# committed the new OS slot ($1) and before finish_os_slot_commit() cleared the
+# intent marker ($os_store/committing).
+complete_interrupted_os_commit() {
+    cur_slot=$1
+    [ -r "$os_store/committing" ] || return 0
+    IFS=' ' read -r commit_slot commit_gen _ < "$os_store/committing" || {
+        commit_slot=
+        commit_gen=
+    }
+    if [ "$commit_slot" = "$cur_slot" ]; then
+        if [ "$commit_gen" != os-only ] && generation "$commit_gen" &&
+            [ -d "$store/$commit_gen" ] && [ ! -L "$store/$commit_gen" ]; then
+            commit_generation_pointer "$commit_gen"
+        else
+            rm -f "$store/failed"
+            sync -f "$store" 2>/dev/null || :
+        fi
+        finish_os_slot_commit
+    else
+        rm -f "$os_store/committing"
+        sync -f "$os_store" 2>/dev/null || :
+    fi
 }
 
 # Reconciles p1 OS OTA state after a rollback, an interrupted commit cleanup,
@@ -154,7 +193,7 @@ reconcile_os_boot() {
     state=$(
         flock 9
         if /usr/lib/gizlet/gizlet-mount-boot "$boot_mnt" ro 2>/dev/null; then
-            flags=
+            flags="mounted "
             [ -f "$boot_mnt/ota_cura.flg" ] && flags="${flags}cura "
             [ -f "$boot_mnt/ota_curb.flg" ] && flags="${flags}curb "
             [ -f "$boot_mnt/ota_trya.flg" ] && flags="${flags}trya "
@@ -169,6 +208,10 @@ reconcile_os_boot() {
             printf '%s\n' "$flags"
         fi
     ) 9> /run/gizlet-bootfs.lock
+    case " $state " in
+        *" mounted "*) ;;
+        *) return 1 ;;
+    esac
     try_slot=
     case " $state " in
         *" trya "*) try_slot=a ;;
@@ -185,7 +228,9 @@ reconcile_os_boot() {
 
     if [ -z "$try_slot" ] && [ -z "$has_att" ]; then
         if [ "$cur_slot" = factory ] && [ -z "$has_cur" ]; then
-            rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/pending-tag"
+            rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/committing" "$os_store/pending-tag"
+        elif [ -r "$os_store/committing" ]; then
+            complete_interrupted_os_commit "$cur_slot"
         fi
         return 0
     fi
@@ -226,11 +271,15 @@ reconcile_os_boot() {
             mv -fT "$store/failed.new" "$store/failed"
             printf 'Gizlet OS: system update %s rolled back\n' "$failed_tag"
         fi
-        rm -f "$store/pending" "$store/attempt" "$os_store/pending-tag"
+        rm -f "$store/pending" "$store/attempt" "$os_store/committing" "$os_store/pending-tag"
         rm -rf "$os_store/slot_${try_slot}"
         sync -f "$store" 2>/dev/null || :
     else
-        rm -f "$os_store/pending-tag"
+        if [ -r "$os_store/committing" ]; then
+            complete_interrupted_os_commit "$cur_slot"
+        else
+            rm -f "$os_store/pending-tag"
+        fi
     fi
 }
 
@@ -324,23 +373,28 @@ restore() {
 
 confirm() {
     candidate=$(readlink "$trial")
-    was_os_trial=
-    if os_trial_active; then
-        was_os_trial=yes
-        commit_os_slot || return 1
-    fi
     if [ "$candidate" != os-only ]; then
         [ "$(pointer pending)" = "$candidate" ]
         [ "$(pointer attempt)" = "$candidate" ]
-        current=$(pointer current || :)
-        mark_confirmed "$candidate"
-        if [ -n "$current" ] && [ "$current" != "$candidate" ]; then
-            mark_confirmed "$current"
-            set_pointer previous "$current"
+    fi
+    was_os_trial=
+    if os_trial_active; then
+        was_os_trial=yes
+        slot=$(os_slot)
+        if [ "$slot" = a ] || [ "$slot" = b ]; then
+            mkdir -p "$os_store" || return 1
+            printf '%s %s\n' "$slot" "$candidate" > "$os_store/committing.new" || return 1
+            mv -fT "$os_store/committing.new" "$os_store/committing" || return 1
+            sync -f "$os_store" || return 1
         fi
-        set_pointer current "$candidate"
-        rm -f "$store/pending" "$store/attempt" "$store/failed"
-        sync -f "$store"
+        if ! commit_os_slot; then
+            rm -f "$os_store/committing"
+            sync -f "$os_store" 2>/dev/null || :
+            return 1
+        fi
+    fi
+    if [ "$candidate" != os-only ]; then
+        commit_generation_pointer "$candidate"
     else
         rm -f "$store/failed"
         sync -f "$store" 2>/dev/null || :
@@ -383,6 +437,9 @@ run() {
     legacy=$1
     legacy_version=$2
     rm -f "$trial" "$healthy"
+    if ! os_trial_active && [ -r "$os_store/committing" ]; then
+        reconcile_os_boot || :
+    fi
     current=$(pointer current || :)
     pending=$(pointer pending || :)
     if os_trial_active; then

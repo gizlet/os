@@ -193,7 +193,7 @@ static bool copy_fd_all(int src_fd, int dst_fd, off_t expected_size) {
     return total == expected_size;
 }
 
-static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot, bool trial,
+static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot,
                                   bool mig, bool *using_ramroot_out) {
     *using_ramroot_out = false;
     const char *rel = gizlet_slot_rootfs_relpath(slot);
@@ -216,17 +216,23 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
         log_msg("p3 ext4 superblock check failed on %s", p3_dev);
         return false;
     }
-    /* If ext4 error bit (EXT2_ERROR_FS, 2) is set on a non-trial boot, fall back
-     * to factory p2 so gizlet-mount-data runs full offline e2fsck -p. */
-    if ((state & 2u) != 0 && !trial) {
-        log_msg("p3 has EXT2_ERROR_FS (0x%x); deferring to factory p2 for e2fsck", state);
-        return false;
+    /* Whenever EXT2_VALID_FS (1) is clear (e.g. interrupted desktop write or
+     * unclean shutdown) or EXT2_ERROR_FS (2) is set, p3 must stay unmounted so
+     * gizlet-mount-data can run full offline e2fsck -p. Mount p3 read-only with
+     * noload (zero writes/journal replay), stage the slot rootfs in tmpfs, and
+     * unmount p3 before switch_root. If p3 is too damaged to read rootfs.sqfs,
+     * this returns false and falls back to factory p2 (which also runs e2fsck). */
+    bool needs_fsck = gizlet_ext4_needs_fsck(state);
+    bool use_ramroot = mig || needs_fsck;
+    if (needs_fsck) {
+        log_msg("p3 superblock state 0x%x requires offline e2fsck; staging rootfs in ramroot", state);
     }
 
     mkdir("/mnt", 0755);
     mkdir("/mnt/p3", 0700);
-    if (mount(p3_dev, "/mnt/p3", "ext4", MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOATIME, NULL) != 0) {
-        log_msg("failed to mount %s ro: %s", p3_dev, strerror(errno));
+    const char *mount_opts = needs_fsck ? "noload" : NULL;
+    if (mount(p3_dev, "/mnt/p3", "ext4", MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOATIME, mount_opts) != 0) {
+        log_msg("failed to mount %s ro%s: %s", p3_dev, needs_fsck ? ",noload" : "", strerror(errno));
         return false;
     }
 
@@ -247,11 +253,12 @@ static bool mount_os_slot_from_p3(const char *disk_dev, enum gizlet_os_slot slot
         return false;
     }
 
-    /* When an offline storage-v2 migration is pending (gizlet.os_mig=1), copy
-     * the slot rootfs into a temporary tmpfs and unmount p3 so gizlet-mount-data
-     * can run offline e2fsck/resize2fs while keeping this slot's kernel+rootfs pair. */
+    /* When an offline storage-v2 migration is pending (gizlet.os_mig=1) or p3
+     * needs offline e2fsck -p, copy the slot rootfs into a temporary tmpfs and
+     * unmount p3 so gizlet-mount-data can run offline e2fsck/resize2fs while
+     * keeping this slot's matching kernel+rootfs pair. */
     bool ramroot = false;
-    if (mig) {
+    if (use_ramroot) {
         struct stat st;
         if (fstat(sqfs_fd, &st) != 0 || st.st_size <= 0 || st.st_size > (off_t)(256 * 1024 * 1024)) {
             log_msg("invalid rootfs size for migration ramroot");
@@ -469,7 +476,7 @@ int main(int argc, char **argv) {
     bool using_p3 = false;
     bool using_ramroot = false;
     if (active_slot == OS_SLOT_A || active_slot == OS_SLOT_B) {
-        if (mount_os_slot_from_p3(disk_dev, active_slot, args.trial, args.mig, &using_ramroot)) {
+        if (mount_os_slot_from_p3(disk_dev, active_slot, args.mig, &using_ramroot)) {
             using_p3 = true;
         } else if (args.trial) {
             reboot_now("OS OTA trial mount failed");

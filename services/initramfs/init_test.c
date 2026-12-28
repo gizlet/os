@@ -94,6 +94,13 @@ static void test_mbr_and_ext4_sb(void) {
     assert(magic == 0xEF53 && state == 1);
     assert(strcmp(uuid, GIZLET_DATA_UUID) == 0);
 
+    assert(!gizlet_ext4_needs_fsck(1));  /* EXT2_VALID_FS cleanly set */
+    assert(!gizlet_ext4_needs_fsck(5));  /* EXT2_VALID_FS + EXT4_ORPHAN_FS */
+    assert(gizlet_ext4_needs_fsck(0));   /* interrupted desktop write / unclean */
+    assert(gizlet_ext4_needs_fsck(2));   /* EXT2_ERROR_FS */
+    assert(gizlet_ext4_needs_fsck(3));   /* EXT2_VALID_FS | EXT2_ERROR_FS */
+    assert(gizlet_ext4_needs_fsck(4));   /* EXT2_VALID_FS clear + orphan bit */
+
     assert(strcmp(gizlet_slot_rootfs_relpath(OS_SLOT_A), "device/os/slot_a/rootfs.sqfs") == 0);
     assert(strcmp(gizlet_slot_rootfs_relpath(OS_SLOT_B), "device/os/slot_b/rootfs.sqfs") == 0);
     assert(gizlet_slot_rootfs_relpath(OS_SLOT_FACTORY) == NULL);

@@ -3537,6 +3537,26 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
     files_after_rb = p1_root_files(ab_card, boot_off)
     assert "ota_cura.flg" in files_after_rb and not ({"ota_tryb.flg", "ota_trya.flg"} & files_after_rb) and p1_att_bytes(ab_card, boot_off) == b"0", files_after_rb
 
+    # Boot 5b: interrupted desktop write clears EXT2_VALID_FS (s_state=0) on p3 without
+    # setting EXT2_ERROR_FS -> initramfs must stage slot_a via ro,noload ramroot and leave
+    # p3 unmounted so gizlet-mount-data runs full offline e2fsck -p before mounting rw.
+    edit_data(ab_card, work, lambda _: None, interrupt=True)
+    boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot5b-fsck")
+    assert (slot, trial) == ("a", 0) and "gizlet.os_mig=1" not in cmdline, (slot, trial, cmdline)
+    with boot(ab_card, boot_k, root, extra_cmdline=cmdline) as console:
+        console.expect(b"\r\nota-confirmed\r\n")
+        console.expect(PROMPT)
+        expect_lines(
+            console,
+            "cat /usr/lib/gizlet/os-ota-marker; cat /run/gizlet-os-slot; "
+            "mountpoint -q /run/gizlet-os-ramroot && ! mountpoint -q /run/gizlet-os-backing && echo fsck-ramroot-ok; "
+            "test -f /run/gizlet-e2fsck.log && echo e2fsck-ran; "
+            "cat /home/check",
+            b"slot-a-v2.2.0", b"a", b"fsck-ramroot-ok", b"e2fsck-ran", b"persistent-ab-user",
+        )
+        console.stop(clean=True)
+    check_p3_ext4_clean(ab_card)
+
     # Boot 6: PC flash.sh --update replaces p1+p2, clearing ota_cura.flg -> cleanly returns to factory p2 and prunes stale p3 slots!
     subprocess.run(["bash", flash_card, "--update", flash, image, ab_card], check=True)
     boot_k, slot, trial, cmdline = sim_uboot_boot_ab(ab_card, boot_off, work, "boot6-flash")

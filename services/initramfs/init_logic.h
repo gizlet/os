@@ -206,4 +206,11 @@ static inline bool gizlet_parse_ext4_sb(const uint8_t sb[1024], uint16_t *magic_
     return magic == 0xEF53;
 }
 
+/* Matches gizlet-mount-data: p3 needs offline e2fsck -p whenever EXT2_VALID_FS (1)
+ * is clear (interrupted desktop write or unclean shutdown) or EXT2_ERROR_FS (2)
+ * is set. */
+static inline bool gizlet_ext4_needs_fsck(uint16_t state) {
+    return (state & 3u) != 1u;
+}
+
 #endif

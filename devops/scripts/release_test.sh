@@ -119,15 +119,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (stable_out / lp3["boot_script"]["path"]).is_file()
     assert (stable_out / lp3["dtbs"]["path"]).is_file()
 
-    # Dev release: no card image, no boards key, no os_base key
+    # Dev release: no card image, no boards key, includes multi-SoC os_base OTA artifacts
     dev_out = work / "dev-out"
     dev_out.mkdir()
     release.assemble("v0.9.1-dev.7", commit, build, dev_out, signing_key, channel="dev")
     dev_manifest = json.loads((dev_out / "manifest.json").read_text())
     assert dev_manifest["channel"] == "dev"
     assert "boards" not in dev_manifest
-    assert "os_base" not in dev_manifest["ota"]
-    assert not (dev_out / "soc").exists()
+    assert not list((dev_out / "soc").rglob("*.img.gz"))
+    dev_os_base = dev_manifest["ota"]["os_base"]
+    assert dev_os_base["format"] == 1
+    assert sorted(dev_os_base["socs"].keys()) == sorted(
+        [*(f"{v}/{s}" for v, s in release.OS_BASE_SOCS), "allwinner/h700-lpddr3"]
+    )
+    for vendor, soc in release.OS_BASE_SOCS:
+        for filename in ("Image", "boot.scr", "dtbs.tar", "rootfs.sqfs"):
+            assert (dev_out / "soc" / vendor / soc / "ota" / filename).is_file()
 
 print("release_test: all assertions passed")
 PY
