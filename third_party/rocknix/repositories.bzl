@@ -124,8 +124,17 @@ _FILES = {
     "projects/ROCKNIX/packages/linux/patches/mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch": "b4a9ba4cbc09e99730bbe3c40ba02b0021de61c58b2df54f2244a4c01fdb6316",
 }
 
+# The pinned Gizlet fork lacks XiFan DC35V. Keep the AURKNIX board
+# and its LED include together, without replacing the shared rk3326.dtsi.
+_AURKNIX = "https://raw.githubusercontent.com/AveyondFly/distribution_rocknix/c371e7c542ba29cfedb5ce4a8fabf618cb284c8e/"
+_DC35V = {
+    "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-xifan-dc35v.dts": "8ec0a746e702dfbf2829fdaffcaa66cf893258f400c76b84fef7d1b06d5d1ece",
+    "projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-power-leds.dtsi": "560cb3b8d8c39b727ab1a385d8e00c7c1228e8197ddd146a3f31ec3d9e3889aa",
+}
+
 rocknix = pinned_files_extension(
     name = "rocknix",
-    files = {path: [_RAW + path, sha256] for path, sha256 in _FILES.items()},
+    files = {path: [_RAW + path, sha256] for path, sha256 in _FILES.items()} |
+            {path: [_AURKNIX + path, sha256] for path, sha256 in _DC35V.items()},
     doc = "Provides the pinned files of the Gizlet ROCKNIX fork.",
 )

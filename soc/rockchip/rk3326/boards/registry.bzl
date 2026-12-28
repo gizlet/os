@@ -1,5 +1,6 @@
 """Hardware board profiles included in the RK3326 image, with the fallback first."""
 
+load(":boards/r36/dc35v/board.bzl", DC35V = "BOARD")
 load(":boards/r36/k36/board.bzl", K36 = "BOARD")
 load(":boards/r36/r36-g80ca/board.bzl", G80CA = "BOARD")
 load(":boards/r36/r36-max2/board.bzl", MAX2 = "BOARD")
@@ -46,7 +47,7 @@ def _registered(profiles):
             fail("RK3326 board profiles need distinct " + field + " paths")
     return profiles
 
-BOARDS = _registered([V30, MAX2, V12, G80CA, V20, K36, RG351V, RG351MP, RGB20S, RGB10X])
+BOARDS = _registered([V30, MAX2, V12, G80CA, V20, K36, RG351V, RG351MP, RGB20S, RGB10X, DC35V])
 
 def board_file(profile, filename):
     return "boards/%s/%s" % (profile.path, filename)

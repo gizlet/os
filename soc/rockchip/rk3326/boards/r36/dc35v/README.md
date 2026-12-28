@@ -1,0 +1,84 @@
+# XiFan DC35V
+
+Experimental, manual selection only. On a spare card built with this profile,
+select **XiFan DC35V** or put the single line `dc35v.dtb` in
+`GIZLETBOOT/dtbs/selection.txt`. Check for `manual-dc35v.dtb` in `uboot.log`.
+Keep the original card. GPIO3_D3 panel reset plus 8 GB eMMC overlaps
+the R36S V12 clone profile. With 4 GB it overlaps R36MAX2. These two
+signals alone cannot identify a DC35V. Keep the existing auto rules.
+
+## Board wiring
+
+The [AURKNIX DC35V tree](https://github.com/AveyondFly/distribution_rocknix/blob/c371e7c542ba29cfedb5ce4a8fabf618cb284c8e/projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-xifan-dc35v.dts)
+and its LED include supply the board wiring and 640×480 DSI init sequence.
+The Gizlet overlay uses the shared RK3326 clock and battery tables, the
+standard SDL controller identity and the existing RK817 headphone route
+with a separate speaker amplifier. Battery capacity is the upstream design
+estimate. Do not infer fitted capacity from it.
+
+| Controller | Expected role | Check |
+| --- | --- | --- |
+| ff370000 | TF system card | SD, root on the Gizlet card |
+| ff380000 | SDIO radio | SDIO vendor/device ID and bound Wi-Fi driver |
+| ff390000 | Internal flash if fitted | MMC type, sector count, read-only partition mounts |
+
+There is no TF2 storage rule on the radio bus. The eMMC rule delegates to
+the [shared mount helper](../../../storage/r36-mount-disk), which uses
+`ro` and also `noload` on ext3/4. The three controllers are independent.
+The device tree alone cannot establish which chips were populated.
+
+## Evidence from one DC35V
+
+On the original AURKNIX card (20261125, Linux 6.12.79), the active
+640×480 mode ran at approximately 60 Hz. The entire panel description
+matched the new DTB byte for byte. The board test checks its SHA-256.
+The system booted from a 59,638 MiB SD card. The Q72SMB eMMC reported
+7,456 MiB and five partitions, all unmounted. Both SDIO functions
+reported 0296:5348. The wireless interface used `rk915_sdio` and stayed
+up during a 32 MiB eMMC read to /dev/null while SSH transmitted progress.
+The radio advertised only 2.4 GHz on this kernel.
+
+The RK3326 kernel uses a [ported RK915 module](../../../../../../third_party/rk915/README.md)
+and a controller-specific MMC quirk. The two firmware files match the
+ones on the tested card. Use the full image for testing. Copying the DTB
+to an older release will not add the driver or the kernel changes.
+Gizlet boot and peripherals on real DC35V hardware are still unverified.
+
+## Read-only hardware checks
+
+On the original Linux firmware, use these checks before switching cards.
+They do not mount partitions or change the network. Compare the physical
+paths, as MMC numbering may differ between kernels.
+
+```sh
+printf 'model: '
+tr -d '\000' </proc/device-tree/model
+echo
+uname -r
+for disk in /sys/block/mmcblk*; do
+    case "$disk" in *boot*|*rpmb) continue ;; esac
+    [ -r "$disk/device/type" ] || continue
+    echo "${disk##*/} $(cat "$disk/device/type") $(cat "$disk/device/name")"
+    awk '{printf "%.0f MiB\n", $1 / 2048}' "$disk/size"
+    readlink -f "$disk/device"
+done
+for dev in /sys/bus/sdio/devices/*; do
+    [ -r "$dev/modalias" ] || continue
+    cat "$dev/modalias"
+    readlink -f "$dev"
+    [ ! -L "$dev/driver" ] || readlink "$dev/driver"
+done
+for net in /sys/class/net/*; do
+    [ -d "$net/wireless" ] || [ -L "$net/phy80211" ] || continue
+    echo "${net##*/} $(cat "$net/operstate")"
+    readlink -f "$net/device"
+    readlink "$net/device/driver"
+done
+awk '$1 ~ /^\/dev\/mmcblk/ {print $1,$2,$3,$4}' /proc/mounts
+```
+
+In Gizlet hardware diagnostics, compare Storage & SDIO with the live Wi-Fi
+interface and U-Boot log. A USB network adapter can also provide SSH.
+Missing sysfs entries can mean disabled hardware or missing drivers.
+Verify cold boot, display, buttons, audio, Wi-Fi traffic while reading an
+eMMC file, suspend/resume and shutdown on hardware before claiming support.
