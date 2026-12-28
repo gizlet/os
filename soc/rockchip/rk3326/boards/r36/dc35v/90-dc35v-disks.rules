@@ -1,0 +1,7 @@
+ACTION!="add|change", GOTO="dc35v_storage_end"
+SUBSYSTEM!="block", GOTO="dc35v_storage_end"
+ENV{ID_FS_USAGE}!="filesystem", GOTO="dc35v_storage_end"
+ENV{ID_FS_TYPE}!="vfat|exfat|ext2|ext3|ext4", GOTO="dc35v_storage_end"
+PROGRAM!="/usr/bin/grep -zFxq xifan,dc35v /sys/firmware/devicetree/base/compatible", GOTO="dc35v_storage_end"
+KERNELS=="ff390000.mmc", ENV{DEVTYPE}=="partition", ENV{R36_DISK_ROLE}="emmc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="r36-disk@%k.service"
+LABEL="dc35v_storage_end"

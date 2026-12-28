@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-xifan-dc35v.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+
+/ {
+	/* SDIO is wired to Wi-Fi. The USB port needs no radio power switch. */
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host", "device";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
+	rk817-sound {
+		simple-audio-card,name = "DC35V";
+	};
+};
+
+&dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+};
+
+&internal_display {
+	/* AURKNIX already supplies sleep-out and display-on with delays. */
+	gizlet,full-panel-init;
+	/delete-property/ vcc-supply;
+	vdd-supply = <&vcc18_lcd0>;
+};
+
+&vcc18_lcd0 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/* Keep the physical mux, GPIOs and key codes. Match Gizlet's SDL mapping. */
+&joypad {
+	joypad-name = "r36s_Gamepad";
+	joypad-vendor = <1>;
+	joypad-product = <0x1188>;
+	joypad-revision = <0x0188>;
+};
+
+/* Only TF1 uses the removable SD bus. Do not apply TF2 settings to SDIO. */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+	disable-wp;
+};
+
+/* The fitted 0296:5348 radio needs bounded short-CIS handling and
+ * continuous SDIO clocks. Opt in on this host only. */
+&sdio {
+	/delete-property/ supports-rk912;
+	rockchip,rk915-sdio;
+};
+
+&vcc_host {
+	/delete-property/ regulator-always-on;
+	/delete-property/ regulator-boot-on;
+};
+
+&usb20_otg {
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vbus-supply = <&vcc_host>;
+};
