@@ -69,9 +69,11 @@ fn store_pool() -> Option<&'static StorePool> {
 
 /// Art downloads at once: 2 on the handheld (saves CPU/TLS pressure), 4 on desktop.
 const ART_AT_ONCE: usize = if cfg!(feature = "gizlet-os") { 2 } else { 4 };
-/// Failed artwork is allowed to retry after a short quiet period, rather than in the
-/// same frame that reported the failure.
+/// Failed artwork is allowed to retry after an initial quiet period, backing off
+/// exponentially up to `ART_RETRY_MAX_DELAY` so permanently missing/offline URLs
+/// are not hammered on every horizontal tab switch.
 const ART_RETRY_DELAY: f64 = 3.0;
+const ART_RETRY_MAX_DELAY: f64 = 60.0;
 /// After this many urgent requests, let an older adjacent request run so it cannot starve.
 const ART_URGENT_BURST: usize = 3;
 /// The home lists are read again when the Store opens this long after.
@@ -559,6 +561,7 @@ enum RemoteReply {
 struct RemoteWorker {
     cmd_tx: Sender<RemoteCmd>,
     reply_rx: Receiver<RemoteReply>,
+    reply_ready: Arc<std::sync::atomic::AtomicUsize>,
     snapshot_in_flight: bool,
 }
 
@@ -568,6 +571,8 @@ impl RemoteWorker {
     fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store, prefix: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
+        let reply_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reply_ready_bg = Arc::clone(&reply_ready);
         let _ = std::thread::Builder::new().name("store-jobs-ipc".into()).spawn(move || {
             let library = Library::new(prefix);
             while let Ok(cmd) = cmd_rx.recv() {
@@ -579,12 +584,14 @@ impl RemoteWorker {
                     RemoteCmd::Submit(requests) => RemoteReply::Submitted(remote.submit(requests)),
                     RemoteCmd::Cancel(id) => RemoteReply::Cancelled(remote.cancel(&id)),
                 };
+                reply_ready_bg.fetch_add(1, Ordering::Release);
                 if reply_tx.send(reply).is_err() {
+                    reply_ready_bg.fetch_sub(1, Ordering::AcqRel);
                     break;
                 }
             }
         });
-        Self { cmd_tx, reply_rx, snapshot_in_flight: false }
+        Self { cmd_tx, reply_rx, reply_ready, snapshot_in_flight: false }
     }
 }
 
@@ -638,6 +645,15 @@ impl Jobs {
                 .map_err(|_| Error::Other("Store service worker stopped".into())),
         }
     }
+
+    fn has_pending_reply(&self) -> bool {
+        match self {
+            #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
+            Self::Local(_) => false,
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            Self::Remote(worker) => worker.reply_ready.load(Ordering::Acquire) > 0,
+        }
+    }
 }
 
 pub enum Art {
@@ -653,6 +669,7 @@ struct ArtRequest {
     queued: bool,
     in_flight: bool,
     retry_after: Option<f64>,
+    failures: u8,
 }
 
 /// What a worker finished.
@@ -2022,7 +2039,7 @@ impl Storefront {
     pub fn has_state_poll_work(&self) -> bool {
         self.work_ready.load(Ordering::Acquire) > 0
             || self.manual_refresh.is_some()
-            || self.busy()
+            || self.jobs.has_pending_reply()
             || self.next_job_poll.is_some_and(|at| Instant::now() >= at)
     }
 
@@ -2058,7 +2075,11 @@ impl Storefront {
                 self.art.insert(url, Art::Ready(path));
             }
             Err(_) => {
-                let (priority, order) = prior.map_or((4, self.next_art_order), |request| (request.priority, request.order));
+                let (priority, order, failures) = prior.map_or((4, self.next_art_order, 1), |request| {
+                    (request.priority, request.order, request.failures.saturating_add(1))
+                });
+                let delay = (ART_RETRY_DELAY * f64::from(1u32 << (failures - 1).min(5)))
+                    .min(ART_RETRY_MAX_DELAY);
                 self.art_requests.insert(
                     url.clone(),
                     ArtRequest {
@@ -2066,7 +2087,8 @@ impl Storefront {
                         order,
                         queued: false,
                         in_flight: false,
-                        retry_after: Some(self.clock + ART_RETRY_DELAY),
+                        retry_after: Some(self.clock + delay),
+                        failures,
                     },
                 );
                 self.art.insert(url.clone(), Art::Failed);
@@ -2632,12 +2654,10 @@ impl Storefront {
                 }),
             }
         }
-        let (jobs_changed, jobs_roms_affected) = self.poll_jobs(&mut notes);
-        if jobs_changed {
-            changes.any = true;
-            changes.state = true;
-            changes.roms_affected |= jobs_roms_affected;
-        }
+        let job_changes = self.poll_jobs(&mut notes);
+        changes.any |= job_changes.any;
+        changes.state |= job_changes.state;
+        changes.roms_affected |= job_changes.roms_affected;
         if self.tick_manual_refresh() {
             changes.any = true;
             changes.state = true;
@@ -2652,9 +2672,9 @@ impl Storefront {
         origins: Option<BTreeMap<String, Origin>>,
         now: Instant,
         notes: &mut Vec<Note>,
-    ) -> (bool, bool) {
+    ) -> PollChanges {
         let Snapshot { active, mut waiting, finished } = snapshot;
-        self.jobs_error = None;
+        let had_error = self.jobs_error.take().is_some();
         // Preserve locally queued jobs until their submissions are acknowledged.
         // Otherwise an old empty snapshot also turns off polling for the reply.
         for job in self.pending_submissions.iter().flatten() {
@@ -2666,8 +2686,13 @@ impl Storefront {
             || self.queue.len() != waiting.len()
             || self.queue.iter().zip(&waiting).any(|(a, b)| a.id != b.id)
             || !finished.is_empty();
-        let changed = job_ids_changed || self.job != active || self.queue != waiting;
-        let roms_affected = job_ids_changed || origins.is_some();
+        let progress_changed = self.job != active || self.queue != waiting;
+        let state_changed = job_ids_changed || origins.is_some() || had_error;
+        let changes = PollChanges {
+            any: state_changed || progress_changed,
+            state: state_changed,
+            roms_affected: job_ids_changed || origins.is_some(),
+        };
         self.job = active;
         self.queue = waiting;
         self.job_summaries.retain(|id, _| {
@@ -2706,16 +2731,16 @@ impl Storefront {
                 self.check_updates();
             }
         }
-        (changed, roms_affected)
+        changes
     }
 
-    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> (bool, bool) {
+    fn poll_jobs(&mut self, notes: &mut Vec<Note>) -> PollChanges {
         let now = Instant::now();
         match &mut self.jobs {
             #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
             Jobs::Local(queue) => {
                 if self.next_job_poll.is_none_or(|next| now < next) {
-                    return (false, false);
+                    return PollChanges::default();
                 }
                 let snapshot = queue.snapshot();
                 let origins = (!snapshot.finished.is_empty()).then(|| self.store.all_origins(&Library::new(self.prefix.clone())));
@@ -2727,11 +2752,12 @@ impl Storefront {
     }
 
     #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> (bool, bool) {
+    fn poll_remote_jobs(&mut self, now: Instant, notes: &mut Vec<Note>) -> PollChanges {
         let mut replies = Vec::new();
         match &mut self.jobs {
             Jobs::Remote(worker) => {
                 while let Ok(reply) = worker.reply_rx.try_recv() {
+                    worker.reply_ready.fetch_sub(1, Ordering::AcqRel);
                     if matches!(reply, RemoteReply::Snapshot(_)) {
                         worker.snapshot_in_flight = false;
                     }
@@ -2739,25 +2765,26 @@ impl Storefront {
                 }
             }
             #[cfg(test)]
-            Jobs::Local(_) => return (false, false),
+            Jobs::Local(_) => return PollChanges::default(),
         }
-        let mut changed = false;
-        let mut roms_affected = false;
+        let mut changes = PollChanges::default();
         let mut schedule_snapshot = false;
         for reply in replies {
             match reply {
                 RemoteReply::Snapshot(result) => match result {
                     Ok((snapshot, origins)) => {
-                        let (c, r) = self.apply_snapshot(snapshot, origins, now, notes);
-                        changed |= c;
-                        roms_affected |= r;
+                        let c = self.apply_snapshot(snapshot, origins, now, notes);
+                        changes.any |= c.any;
+                        changes.state |= c.state;
+                        changes.roms_affected |= c.roms_affected;
                     }
                     Err(error) => {
                         self.next_job_poll = Some(now + Duration::from_secs(3));
                         if self.jobs_error.as_ref() != Some(&error) {
                             self.jobs_error = Some(error.clone());
                             notes.push(Note::Failed(error));
-                            changed = true;
+                            changes.any = true;
+                            changes.state = true;
                         }
                     }
                 },
@@ -2768,14 +2795,16 @@ impl Storefront {
                             Some(job) => Note::JobFailed { id: job.id, error },
                             None => Note::Failed(error),
                         });
-                        changed = true;
-                        roms_affected = true;
+                        changes.any = true;
+                        changes.state = true;
+                        changes.roms_affected = true;
                     }
                     schedule_snapshot = true;
                 }
                 RemoteReply::Cancelled(Err(error)) => {
                     notes.push(Note::Failed(error));
-                    changed = true;
+                    changes.any = true;
+                    changes.state = true;
                     schedule_snapshot = true;
                 }
                 RemoteReply::Cancelled(Ok(())) => {
@@ -2783,21 +2812,33 @@ impl Storefront {
                 }
             }
         }
-        if schedule_snapshot {
+        let snapshot_in_flight = match &self.jobs {
+            Jobs::Remote(worker) => worker.snapshot_in_flight,
+            #[cfg(test)]
+            Jobs::Local(_) => false,
+        };
+        if schedule_snapshot && !snapshot_in_flight {
             self.next_job_poll = Some(now);
         }
         if self.next_job_poll.is_some_and(|next| now >= next) {
             match &mut self.jobs {
                 Jobs::Remote(worker) => {
-                    if !worker.snapshot_in_flight && worker.cmd_tx.send(RemoteCmd::Snapshot).is_ok() {
-                        worker.snapshot_in_flight = true;
+                    if !worker.snapshot_in_flight {
+                        if worker.cmd_tx.send(RemoteCmd::Snapshot).is_ok() {
+                            worker.snapshot_in_flight = true;
+                            self.next_job_poll = None;
+                        } else {
+                            self.next_job_poll = Some(now + Duration::from_secs(3));
+                        }
+                    } else {
+                        self.next_job_poll = None;
                     }
                 }
                 #[cfg(test)]
                 Jobs::Local(_) => {}
             }
         }
-        (changed, roms_affected)
+        changes
     }
 
     /// Cards currently displayed for a platform-filtered tab (`Games` or `Apps`).
@@ -3304,6 +3345,7 @@ impl Storefront {
             self.art_requests.remove(url);
             return;
         }
+        let prev_failures = self.art_requests.get(url).map_or(0, |r| r.failures);
         let order = self.next_art_order;
         self.next_art_order = self.next_art_order.wrapping_add(1);
         self.art.insert(url.to_string(), Art::Loading);
@@ -3315,6 +3357,7 @@ impl Storefront {
                 queued: true,
                 in_flight: false,
                 retry_after: None,
+                failures: prev_failures,
             },
         );
         self.art_queue.push_back(url.to_string());
@@ -4983,7 +5026,7 @@ mod tests {
         s.art_running = 1;
         s.art_requests.insert(
             url.clone(),
-            ArtRequest { priority: 0, order: 0, queued: false, in_flight: true, retry_after: None },
+            ArtRequest { priority: 0, order: 0, queued: false, in_flight: true, retry_after: None, failures: 0 },
         );
         s.send.send(Done::Art(url.clone(), Err(Error::Offline))).unwrap();
         let _ = s.poll();
@@ -6474,7 +6517,8 @@ mod tests {
         s.apply_snapshot(empty(), None, now, &mut notes);
         assert_eq!(s.queue.len(), 2);
         assert_eq!(s.job_summaries.len(), 2);
-        assert!(s.has_poll_work());
+        assert!(s.next_job_poll.is_some(), "unacknowledged jobs must keep job polling scheduled");
+        assert!(!s.has_state_poll_work(), "future job poll must not busy-spin every frame");
         s.pending_submissions.pop_front();
         s.apply_snapshot(empty(), None, now, &mut notes);
         assert_eq!(s.queue.len(), 1);
@@ -6483,6 +6527,7 @@ mod tests {
         s.pending_submissions.pop_front();
         s.apply_snapshot(empty(), None, now, &mut notes);
         assert!(s.job_summaries.is_empty());
+        assert!(s.next_job_poll.is_none());
         assert!(!s.has_poll_work());
     }
 
@@ -6686,7 +6731,7 @@ mod tests {
     }
 
     #[test]
-    fn job_progress_tick_does_not_mark_roms_affected() {
+    fn job_progress_tick_does_not_mark_state_or_roms_and_avoids_busy_spin() {
         let mut s = front();
         let make_job = |bytes: u64| Job {
             repo: "github.com/gizlet/contra".into(),
@@ -6702,21 +6747,61 @@ mod tests {
         };
         let mut notes = Vec::new();
         let now = Instant::now();
-        let (changed1, roms1) = s.apply_snapshot(
+        let c1 = s.apply_snapshot(
             Snapshot { active: Some(make_job(100)), waiting: Vec::new(), finished: Vec::new() },
             None,
             now,
             &mut notes,
         );
-        assert!(changed1 && roms1, "starting a job must mark roms_affected");
+        assert!(c1.any && c1.state && c1.roms_affected, "starting a job must mark state and roms_affected");
+        assert!(s.busy());
+        assert!(
+            !s.has_state_poll_work(),
+            "active download between 350 ms job polls must not spin App::update_store() at 60 Hz"
+        );
 
-        let (changed2, roms2) = s.apply_snapshot(
+        let c2 = s.apply_snapshot(
             Snapshot { active: Some(make_job(500)), waiting: Vec::new(), finished: Vec::new() },
             None,
             now,
             &mut notes,
         );
-        assert!(changed2, "progress tick updates overlay");
-        assert!(!roms2, "progress tick for the same job ID must not rebuild My ROMs");
+        assert!(c2.any, "progress tick updates download overlay");
+        assert!(!c2.state, "pure byte-progress tick must not trigger full refocus/filter reflow");
+        assert!(!c2.roms_affected, "progress tick for the same job ID must not rebuild My ROMs");
+    }
+
+    #[test]
+    fn failed_art_backs_off_exponentially_and_caps() {
+        let mut s = front();
+        let url = "https://gizlet.io/missing-rom-icon.png";
+        let expected_delays = [3.0, 6.0, 12.0, 24.0, 48.0, 60.0, 60.0];
+        let mut t = 10.0;
+        for delay in expected_delays {
+            s.set_clock(t);
+            s.want(url);
+            assert!(s.art_queue.iter().any(|q| q == url), "should queue at t={t}");
+            // Simulate worker picking up and failing the URL.
+            s.art_queue.clear();
+            s.art_running = 1;
+            if let Some(req) = s.art_requests.get_mut(url) {
+                req.queued = false;
+                req.in_flight = true;
+            }
+            s.send.send(Done::Art(url.into(), Err(Error::Offline))).unwrap();
+            let _ = s.poll();
+            assert!(matches!(s.art.get(url), Some(Art::Failed)));
+            let retry_at = s.art_requests[url].retry_after.expect("retry_after set");
+            assert!(
+                (retry_at - (t + delay)).abs() < 1e-6,
+                "expected backoff {delay}s, got {}s",
+                retry_at - t
+            );
+            // Calling want() before backoff expires must stay silent.
+            s.set_clock(t + delay - 0.1);
+            s.want(url);
+            assert!(s.art_queue.is_empty());
+            t += delay;
+        }
     }
 }

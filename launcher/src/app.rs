@@ -3290,7 +3290,7 @@ impl App {
         self.apps = done.apps;
         self.reload_grants();
         self.runtimes = done.runtimes;
-        self.refresh_asset_state();
+        self.apply_asset_state_loaded_inner(done.bindings, done.index, true);
         self.sync_dropped_gzl_unpacks();
         self.apps_revision += 1;
         self.revision += 1;
@@ -3416,13 +3416,12 @@ impl App {
                 FsEvent::InboxChecked(poll) => {
                     self.apply_inbox_poll(poll);
                 }
-                FsEvent::MountsChanged => {
-                    // Refresh volume UUID/mount state from `/proc/self/mountinfo` ONLY — ZERO disk scan
-                    // and ZERO automatic card-insert prompts (scanning is driven explicitly in My ROMs).
-                    self.update_storage_mounts(gizlet_launcher::local_assets::MountedVolumes::detect());
+                FsEvent::MountsChanged { mounted, bindings, index } => {
+                    // Volume detection and asset-state JSON reads already ran on the watcher thread.
+                    self.update_storage_mounts_with(mounted, bindings, index);
                 }
-                FsEvent::AssetsChanged => {
-                    self.refresh_asset_state();
+                FsEvent::AssetsChanged { bindings, index } => {
+                    self.apply_asset_state_loaded_inner(bindings, index, true);
                     self.apps_revision += 1;
                     self.revision += 1;
                 }
@@ -7568,9 +7567,11 @@ impl App {
             if changes.roms_affected && self.page() == Page::Roms {
                 self.rebuild_roms_games(None);
             }
+            if self.store.detail.is_some() {
+                let offers = self.store_offers().len();
+                self.store.clamp_detail(offers);
+            }
         }
-        let offers = self.store_offers().len();
-        self.store.clamp_detail(offers);
         let l = self.lang();
         let mut refresh_apps = false;
         let mut installed_any = false;
@@ -20864,6 +20865,8 @@ mod tests {
             apps: fresh_apps,
             runtimes: Vec::new(),
             origins: app.store.origins.clone(),
+            bindings: Default::default(),
+            index: Default::default(),
             forced: true,
         });
         assert!(app.apps.iter().any(|a| a.id() == "io.gizlet.audiofilus"));

@@ -40,6 +40,8 @@ use std::ffi::CString;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
+const CONTENT_TRANSITION_SEC: f32 = 0.16;
+
 /// Single-row fields can contain multi-line manifest text. rayui measures the
 /// widest line, so flatten line breaks before deciding whether the row fits.
 fn fit_line<'a>(
@@ -709,7 +711,11 @@ impl Ui {
         if app.time > 3.0 {
             self.platform_art.prefetch(&[], &[]);
         }
-        let defer_art = (app.page() == Page::Store && self.scene.store_scrolling())
+        let page_sliding = self.page_key.0.is_some_and(|prev| {
+            prev != app.page() && uses_top_bar(prev) && uses_top_bar(app.page())
+        }) || (self.page_transition_content_only && self.page_since < CONTENT_TRANSITION_SEC);
+        let defer_art = page_sliding
+            || (app.page() == Page::Store && self.scene.store_scrolling())
             || (app.page() == Page::Roms && self.roms_ui.scrolling());
         self.art.prepare_frame(app.time, defer_art);
         let missing = self.art.take_missing_paths();
@@ -1065,7 +1071,6 @@ impl Ui {
             self.top_bar_ind.tick(app, dt);
         }
 
-        const CONTENT_TRANSITION_SEC: f32 = 0.16;
         let content_t = if self.page_transition_content_only && self.page_since < CONTENT_TRANSITION_SEC {
             Some(ease_out((self.page_since / CONTENT_TRANSITION_SEC).clamp(0.0, 1.0)))
         } else {

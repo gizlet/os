@@ -28,7 +28,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ART_FADE: f64 = 0.25;
 const ART_KEEP: f64 = 60.0;
-const ART_MAX_REMOTE_ENTRIES: usize = 96;
+const ART_ICON_KEEP: f64 = 300.0;
+const ART_MAX_REMOTE_FRAMES: usize = 48;
+const ART_MAX_REMOTE_ICONS: usize = 96;
 const ART_MAX_LOCAL_ENTRIES: usize = 64;
 const MAX_UPLOADS_PER_FRAME: usize = 2;
 const MAX_FRAME_UPLOADS_PER_FRAME: usize = 1;
@@ -875,35 +877,64 @@ impl ArtCache {
     }
 
     fn evict_lru(&mut self, now: f64) {
-        // Remote Store entries expire after ART_KEEP; local app/service icons stay resident.
+        // Large remote Store covers expire after ART_KEEP; small remote icons (My ROMs
+        // and Store grids) stay warm longer in their own LRU bucket so Store browsing
+        // never evicts My ROMs icons. Local app/service icons stay resident.
         let opaque_by_id = &mut self.opaque_by_id;
-        self.loaded.retain(|_, entry| {
-            let keep = entry.local || now - entry.used < ART_KEEP;
+        self.loaded.retain(|key, entry| {
+            let ttl = if key.shape == Shape::Icon { ART_ICON_KEEP } else { ART_KEEP };
+            let keep = entry.local || now - entry.used < ttl;
             if !keep && entry.texture.id != 0 {
                 opaque_by_id.remove(&entry.texture.id);
                 unsafe { ffi::UnloadTexture(entry.texture) };
             }
             keep
         });
-        Self::evict_bucket(&mut self.loaded, &mut self.opaque_by_id, false, ART_MAX_REMOTE_ENTRIES, now);
-        Self::evict_bucket(&mut self.loaded, &mut self.opaque_by_id, true, ART_MAX_LOCAL_ENTRIES, now);
+        Self::evict_bucket(
+            &mut self.loaded,
+            &mut self.opaque_by_id,
+            false,
+            Some(Shape::Frame),
+            ART_MAX_REMOTE_FRAMES,
+            now,
+        );
+        Self::evict_bucket(
+            &mut self.loaded,
+            &mut self.opaque_by_id,
+            false,
+            Some(Shape::Icon),
+            ART_MAX_REMOTE_ICONS,
+            now,
+        );
+        Self::evict_bucket(
+            &mut self.loaded,
+            &mut self.opaque_by_id,
+            true,
+            None,
+            ART_MAX_LOCAL_ENTRIES,
+            now,
+        );
     }
 
     fn evict_bucket(
         loaded: &mut HashMap<ArtKey, Entry>,
         opaque_by_id: &mut HashMap<u32, bool>,
         local: bool,
+        shape: Option<Shape>,
         cap: usize,
         now: f64,
     ) {
-        let count = loaded.values().filter(|e| e.local == local).count();
+        let matches = |key: &ArtKey, entry: &Entry| {
+            entry.local == local && shape.is_none_or(|s| key.shape == s)
+        };
+        let count = loaded.iter().filter(|(k, e)| matches(k, e)).count();
         if count <= cap {
             return;
         }
         let excess = count - cap;
         let mut candidates: Vec<(ArtKey, f64)> = loaded
             .iter()
-            .filter(|(_, entry)| entry.local == local && now - entry.used >= 0.5)
+            .filter(|(key, entry)| matches(key, entry) && now - entry.used >= 0.5)
             .map(|(key, entry)| (key.clone(), entry.used))
             .collect();
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1445,5 +1476,49 @@ mod tests {
         assert!(cache.ready_low.is_empty());
         assert_eq!(cache.ready_high.len(), 1);
         assert_eq!(cache.ready_high[0].key, local_hi);
+    }
+
+    #[test]
+    fn remote_icon_lru_is_insulated_from_store_frames_and_keeps_longer_ttl() {
+        let mut cache = ArtCache::with_cache_dir(None);
+        let rom_icon = cache.remote_key(Path::new("/rom-icon.png"), Shape::Icon);
+        cache.loaded.insert(
+            rom_icon.clone(),
+            Entry { texture: empty_texture(), fade_since: None, used: 10.0, local: false, opaque: true },
+        );
+        // Flood the Store Frame bucket beyond ART_MAX_REMOTE_FRAMES.
+        for i in 0..(ART_MAX_REMOTE_FRAMES + 10) {
+            let key = cache.remote_key(Path::new(&format!("/store-cover-{i}.png")), Shape::Frame);
+            cache.loaded.insert(
+                key,
+                Entry {
+                    texture: empty_texture(),
+                    fade_since: None,
+                    used: 20.0 + i as f64 * 0.1,
+                    local: false,
+                    opaque: true,
+                },
+            );
+        }
+
+        // At t = 75.0 (past 60 s Frame TTL for t=10, still within 300 s Icon TTL):
+        // Store Frames are capped to ART_MAX_REMOTE_FRAMES, while the remote ROM icon stays warm.
+        cache.evict_lru(75.0);
+        assert!(
+            cache.loaded.contains_key(&rom_icon),
+            "Store Frame churn and 60 s Frame TTL must not evict remote Shape::Icon entries"
+        );
+        let frame_count = cache.loaded.keys().filter(|k| k.shape == Shape::Frame).count();
+        assert_eq!(frame_count, ART_MAX_REMOTE_FRAMES);
+
+        // At t = 90.0 (> 60 s past all Store Frames' last use): all Store Frames expire,
+        // while the remote ROM icon (used at t = 10.0) remains warm.
+        cache.evict_lru(90.0);
+        assert_eq!(cache.loaded.keys().filter(|k| k.shape == Shape::Frame).count(), 0);
+        assert!(cache.loaded.contains_key(&rom_icon));
+
+        // Past ART_ICON_KEEP (300 s), unused remote icons expire cleanly.
+        cache.evict_lru(315.0);
+        assert!(!cache.loaded.contains_key(&rom_icon));
     }
 }

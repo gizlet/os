@@ -73,7 +73,19 @@ impl App {
         });
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn update_storage_mounts(&mut self, mounted: MountedVolumes) {
+        let bindings = gizlet_launcher::local_assets::load_bindings(&self.prefix);
+        let index = gizlet_launcher::local_assets::load_index(&self.prefix);
+        self.update_storage_mounts_with(mounted, bindings, index);
+    }
+
+    pub(super) fn update_storage_mounts_with(
+        &mut self,
+        mounted: MountedVolumes,
+        bindings: gizlet_launcher::local_assets::AssetBindings,
+        index: gizlet_launcher::local_assets::AssetIndex,
+    ) {
         self.update_tf2_mounts(&mounted);
         if self.dialog.as_ref().is_some_and(|dialog| {
             dialog.buttons.iter().any(|(_, action)| match action {
@@ -84,7 +96,7 @@ impl App {
             self.dialog = None;
         }
         self.mounted_volumes = mounted;
-        self.refresh_asset_state();
+        self.apply_asset_state_loaded_inner(bindings, index, true);
         self.apps_revision += 1;
         self.revision += 1;
     }

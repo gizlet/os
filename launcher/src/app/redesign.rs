@@ -787,7 +787,7 @@ impl App {
                 .unwrap_or(0);
         } else if self.page() == Page::Roms {
             if !self.roms.loaded {
-                self.reload_roms_from_disk();
+                self.start_roms_disk_load(false);
             }
             // Zero-icon dense search list needs no cover downloads.
             self.store.want_external_art(Vec::new());

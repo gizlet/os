@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Sidebar item in `我的 ROM`'s Switch-style left navigation rail.
 /// Every item corresponds 1-to-1 to a right-pane view.
@@ -77,7 +78,9 @@ type LoadedAssetState = (
 
 struct RomsDiskSnapshot {
     mounted: Option<MountedVolumes>,
-    rules: RomRulesCache,
+    /// `None` means `rom-rules.json` matched the already-loaded `(mtime, len)` stamp and
+    /// was not re-read or re-parsed.
+    rules: Option<(RomRulesCache, Option<(SystemTime, u64)>)>,
     cards: Vec<RomCard>,
     match_caches: HashMap<String, VolumeMatchCache>,
     played_times: BTreeMap<String, u64>,
@@ -144,9 +147,10 @@ fn finish_roms_worker_snapshot(
     let (cards, match_caches) = rom_catalog::list_rom_cards(prefix, mounted);
     let played_times = library.played();
     let asset_state = Some(load_asset_state(prefix));
+    let rules_stamp = rom_catalog::rom_rules_stamp(prefix);
     RomsDiskSnapshot {
         mounted: include_mounted.then(|| mounted.clone()),
-        rules,
+        rules: Some((rules, rules_stamp)),
         cards,
         match_caches,
         played_times,
@@ -249,6 +253,9 @@ pub struct PendingRomLaunch {
 
 pub struct RomsState {
     pub rules: RomRulesCache,
+    /// `(mtime, len)` stamp of the last loaded `rom-rules.json` so background refreshes
+    /// triggered by app installs or card mounts skip re-parsing an unchanged multi-MB file.
+    rules_stamp: Option<(SystemTime, u64)>,
     pub cards: Vec<RomCard>,
     pub match_caches: HashMap<String, VolumeMatchCache>,
     /// Unfiltered matched games for `active_card_volume` (all platforms).
@@ -327,6 +334,7 @@ impl Default for RomsState {
     fn default() -> Self {
         Self {
             rules: RomRulesCache::default(),
+            rules_stamp: None,
             cards: Vec::new(),
             match_caches: HashMap::new(),
             scope_games: Vec::new(),
@@ -561,8 +569,9 @@ impl App {
         })
     }
 
-    /// Loads `rom-rules.json`, card summaries (`.meta.json`), and `rom-matches/*.json` on a
-    /// background thread so the launcher UI thread stays at 60 FPS with zero disk stalls.
+    /// Loads `rom-rules.json` (only if its `(mtime, len)` stamp changed), card summaries
+    /// (`.meta.json`), and `rom-matches/*.json` on a background thread so the launcher UI
+    /// thread stays at 60 FPS with zero disk stalls.
     pub(super) fn start_roms_disk_load(&mut self, refresh_mounts: bool) {
         if self.roms.disk_load_rx.is_some() {
             self.roms.disk_reload_queued = true;
@@ -570,6 +579,7 @@ impl App {
         }
         let prefix = self.prefix.clone();
         let cached_mounted = self.mounted_volumes.clone();
+        let cached_rules_stamp = self.roms.loaded.then_some(self.roms.rules_stamp);
         let (tx, rx) = mpsc::channel();
         self.roms.disk_load_rx = Some(rx);
         let _ = std::thread::Builder::new()
@@ -581,7 +591,12 @@ impl App {
                 } else {
                     (None, cached_mounted)
                 };
-                let rules = rom_catalog::load_rom_rules(&prefix);
+                let next_stamp = rom_catalog::rom_rules_stamp(&prefix);
+                let rules = if cached_rules_stamp == Some(next_stamp) {
+                    None
+                } else {
+                    Some((rom_catalog::load_rom_rules(&prefix), next_stamp))
+                };
                 let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
                 let played_times = Library::new(prefix).played();
                 let _ = tx.send(RomsDiskSnapshot {
@@ -600,10 +615,23 @@ impl App {
         if let Some(m) = snap.mounted {
             self.mounted_volumes = m;
         }
+        let had_asset_state = snap.asset_state.is_some();
         if let Some((bindings, index)) = snap.asset_state {
             self.apply_asset_state_loaded_inner(bindings, index, false);
         }
-        self.roms.rules = snap.rules;
+        let unchanged = was_loaded
+            && !had_asset_state
+            && snap.rules.is_none()
+            && self.roms.cards == snap.cards
+            && self.roms.match_caches == snap.match_caches
+            && self.roms.played_times == snap.played_times;
+        if unchanged {
+            return;
+        }
+        if let Some((rules, rules_stamp)) = snap.rules {
+            self.roms.rules = rules;
+            self.roms.rules_stamp = rules_stamp;
+        }
         self.roms.cards = snap.cards;
         self.roms.match_caches = snap.match_caches;
         self.roms.played_times = snap.played_times;
@@ -617,23 +645,30 @@ impl App {
         self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
         self.rebuild_roms_games(None);
         if self.page() == Page::Roms {
-            if !was_loaded && !self.roms.showing_tools_pane() {
-                self.roms.in_content =
-                    !self.roms.games.is_empty() || self.roms_empty_action().is_some();
+            if self.in_roms_list() {
+                self.sync_search_indices();
+                let max_row = self.roms_list_rows().len().saturating_sub(1);
+                self.redesign.search.roms_list_sel = self.redesign.search.roms_list_sel.min(max_row);
+            } else {
+                if !was_loaded && !self.roms.showing_tools_pane() {
+                    self.roms.in_content =
+                        !self.roms.games.is_empty() || self.roms_empty_action().is_some();
+                }
+                self.want_visible_rom_icons();
             }
-            self.want_visible_rom_icons();
         }
         self.revision += 1;
     }
 
     /// Synchronous reload helper retained for unit tests.
     pub fn reload_roms_from_disk(&mut self) {
+        let rules_stamp = rom_catalog::rom_rules_stamp(&self.prefix);
         let rules = rom_catalog::load_rom_rules(&self.prefix);
         let (cards, match_caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
         let played_times = self.library.played();
         self.apply_roms_disk_snapshot(RomsDiskSnapshot {
             mounted: None,
-            rules,
+            rules: Some((rules, rules_stamp)),
             cards,
             match_caches,
             played_times,
@@ -2973,6 +3008,80 @@ mod tests {
         // Switching back to My ROMs immediately re-queues visible covers cleanly.
         app.go_module(crate::app::NavModule::Roms, 1.0);
         assert!(!app.store.art_queue_urls().is_empty());
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn disk_load_skips_unchanged_rom_rules_and_select_loads_async() {
+        use gizlet_launcher::rom_catalog::{save_rom_rules, RomRuleEntry, RomRulesCache};
+
+        let prefix = crate::app::tests::test_prefix("roms-stamp-async-select");
+        let rules = RomRulesCache {
+            rev: 7,
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            entries: vec![RomRuleEntry {
+                repo: "github.com/gizlet/contra".into(),
+                id: "io.gizlet.contra".into(),
+                platform: Some("nes".into()),
+                name: "Contra".into(),
+                names: Default::default(),
+                tags: Vec::new(),
+                color: None,
+                device_icon_url: None,
+                runner: Some("retroarch".into()),
+                args: Vec::new(),
+                entry: None,
+                can_direct_launch: true,
+                asset: "rom".into(),
+                kind: gizlet_launcher::apps::AssetKind::File,
+                mount: "rom.nes".into(),
+                required: true,
+                download: false,
+                detect: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        save_rom_rules(&prefix, &rules).unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Roms];
+
+        // 1. Pressing Select before initial load must kick off background loading instead of
+        //    blocking the UI thread synchronously.
+        assert!(!app.roms.loaded);
+        app.enter_quick_list();
+        assert!(!app.roms.loaded, "Select on unloaded Page::Roms must load asynchronously");
+        assert!(app.roms.is_loading_disk());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.roms.is_loading_disk() && std::time::Instant::now() < deadline {
+            app.poll_roms();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.roms.loaded);
+        assert_eq!(app.roms.rules.entries.len(), 1);
+        assert!(app.roms.rules_stamp.is_some());
+
+        // 2. Subsequent background reload triggered by app/mount changes must skip re-reading
+        //    and re-parsing `rom-rules.json` when its `(mtime, len)` stamp is unchanged.
+        app.roms.rules.updated_at = "kept-in-memory".into();
+        let rev_before = app.roms.revision;
+        app.start_roms_disk_load(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.roms.is_loading_disk() && std::time::Instant::now() < deadline {
+            app.poll_roms();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.roms.rules.updated_at, "kept-in-memory",
+            "unchanged rom-rules.json must not be re-parsed on app/mount reload"
+        );
+        assert_eq!(
+            app.roms.revision, rev_before,
+            "unchanged disk snapshot must not trigger a redundant catalog rebuild"
+        );
 
         let _ = std::fs::remove_dir_all(&prefix);
     }

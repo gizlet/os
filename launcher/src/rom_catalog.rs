@@ -270,6 +270,13 @@ pub fn rom_rules_path(prefix: &Path) -> PathBuf {
     prefix.join("device/store").join(ROM_RULES_FILE)
 }
 
+/// Lightweight `(mtime, byte_len)` metadata stamp for `rom-rules.json` so background
+/// reloads can skip re-reading and parsing multi-MB rule caches when unchanged.
+pub fn rom_rules_stamp(prefix: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(rom_rules_path(prefix)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 pub fn load_rom_rules(prefix: &Path) -> RomRulesCache {
     let path = rom_rules_path(prefix);
     let Ok(bytes) = fs::read(&path) else {

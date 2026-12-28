@@ -754,8 +754,12 @@ impl CompiledRuleTree {
         }
 
         for (idx, entry) in file_index.files.iter().enumerate() {
-            if idx & 127 == 0 && cancel.load(Ordering::Acquire) {
-                return Err(ScanRunError::Cancelled);
+            if idx & 127 == 0 {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ScanRunError::Cancelled);
+                }
+                let parent_rel = entry.p.rsplit_once('/').map_or("", |(dir, _)| dir);
+                emit(parent_rel, &stats, &mut last_report, false, on_progress);
             }
             if !is_safe_relative_path(&entry.p) {
                 continue;

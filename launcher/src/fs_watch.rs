@@ -10,6 +10,7 @@
 
 use gizlet_launcher::apps::{self, Library};
 use gizlet_launcher::inbox;
+use gizlet_launcher::local_assets::{self, AssetBindings, AssetIndex, MountedVolumes};
 use gizlet_launcher::store::Origin;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,6 +25,8 @@ pub struct AppsRefresh {
     pub apps: Vec<apps::App>,
     pub runtimes: Vec<apps::RuntimeUsage>,
     pub origins: BTreeMap<String, Origin>,
+    pub bindings: AssetBindings,
+    pub index: AssetIndex,
     pub forced: bool,
 }
 
@@ -37,13 +40,20 @@ pub enum FsEvent {
     AppsChecked { gen: u64, refresh: Option<AppsRefresh> },
     InboxChecked(InboxPoll),
     /// Emitted on Linux when `/proc/self/mountinfo` changes (e.g. TF2 card inserted or removed).
-    /// NEVER triggers any disk scanning — only refreshes cached online/offline slot state.
+    /// NEVER triggers any disk scanning — only refreshes cached online/offline slot state off-thread.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    MountsChanged,
+    MountsChanged {
+        mounted: MountedVolumes,
+        bindings: AssetBindings,
+        index: AssetIndex,
+    },
     /// Emitted on Linux when `device/store/asset-{bindings,index,rules}.json` changes
     /// externally (e.g. via CLI `gizlet assets scan/bind/unbind` or background scan worker).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    AssetsChanged,
+    AssetsChanged {
+        bindings: AssetBindings,
+        index: AssetIndex,
+    },
 }
 
 enum Cmd {
@@ -160,6 +170,10 @@ impl Drop for FsWatcher {
     }
 }
 
+fn load_asset_state(prefix: &std::path::Path) -> (AssetBindings, AssetIndex) {
+    (local_assets::load_bindings(prefix), local_assets::load_index(prefix))
+}
+
 fn scan_apps_if_changed(
     prefix: &PathBuf,
     prev_stamp: Option<SystemTime>,
@@ -175,7 +189,8 @@ fn scan_apps_if_changed(
     let apps = library.scan();
     let runtimes = library.scan_runtimes();
     let origins = gizlet_launcher::store::Store::new(&library).all_origins(&library);
-    Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins, forced: force })
+    let (bindings, index) = load_asset_state(prefix);
+    Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins, bindings, index, forced: force })
 }
 
 fn read_inbox(prefix: &PathBuf, _profile: &PathBuf) -> InboxPoll {
@@ -406,7 +421,8 @@ fn linux_loop(
                 let next_assets = asset_files_stamp(&prefix);
                 if next_assets != last_assets_stamp {
                     last_assets_stamp = next_assets;
-                    if tx.send(FsEvent::AssetsChanged).is_err() {
+                    let (bindings, index) = load_asset_state(&prefix);
+                    if tx.send(FsEvent::AssetsChanged { bindings, index }).is_err() {
                         return;
                     }
                 }
@@ -558,7 +574,9 @@ fn linux_loop(
                 let _ = libc::lseek(mountinfo_fd, 0, libc::SEEK_SET);
                 while libc::read(mountinfo_fd, drain.as_mut_ptr().cast(), drain.len()) > 0 {}
             }
-            if tx.send(FsEvent::MountsChanged).is_err() {
+            let mounted = MountedVolumes::detect();
+            let (bindings, index) = load_asset_state(&prefix);
+            if tx.send(FsEvent::MountsChanged { mounted, bindings, index }).is_err() {
                 close_fds();
                 return;
             }
@@ -594,7 +612,8 @@ fn linux_loop(
                     let next_assets = asset_files_stamp(&prefix);
                     if next_assets != last_assets_stamp {
                         last_assets_stamp = next_assets;
-                        if tx.send(FsEvent::AssetsChanged).is_err() {
+                        let (bindings, index) = load_asset_state(&prefix);
+                        if tx.send(FsEvent::AssetsChanged { bindings, index }).is_err() {
                             close_fds();
                             return;
                         }
