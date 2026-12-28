@@ -4,7 +4,7 @@ The RK3326 image supports RK3326 / PX30 / PX30S handhelds sharing the Hardkernel
 
 Each board profile owns its boot identification, device tree, panel profiles, disk rules and hardware checks under `boards/<series>/<model>/`. The SoC build packages the registered profiles into one TF1 image. [New board template](boards/template/README.md) · [Board registry](boards/registry.bzl)
 
-Experimental manual profile: [XiFan DC35V](boards/r36/dc35v/README.md) (640×480, SDIO radio, optional internal storage). Hardware validation pending.
+Experimental manual profile: [XiFan DC35V](boards/r36/dc35v/README.md) (640×480, SDIO radio, optional internal storage). Hardware validation is partial.
 
 ## Writing a card
 

@@ -13,6 +13,12 @@ if test "${gizlet_select_mode}" = 'manual' && test -e mmc 1:1 dtbs/${gizlet_sele
 fi
 setenv gizlet_boot_reason unknown
 gizlet_boot_reason
+# DC35V did not wake from deep sleep. Use the resolved board so a missing
+# manual DTB keeps the fallback's default, including on A/B retries.
+setenv gizlet_sleep_arg
+if test "${gizlet_dtb}" = 'dtbs/dc35v.dtb'; then
+    setenv gizlet_sleep_arg " mem_sleep_default=s2idle"
+fi
 # A/B OS slot selection (p1 holds Image for slot a/factory and slot_b/Image for slot b).
 setenv gizlet_slot factory
 setenv gizlet_os_trial 0
@@ -86,7 +92,7 @@ fi
 # fbcon=map:1 skips the kernel's first modeset and leaves the R36MAX2 black.
 # Power down RK817's audio path 150 ms after PCM close (Linux defaults to 5 s)
 # so idle DAC/amp noise stops quickly after short UI sounds or game exit.
-setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=${gizlet_os_trial} cpufreq.default_governor=powersave"
+setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=${gizlet_os_trial} cpufreq.default_governor=powersave${gizlet_sleep_arg}"
 if test -e mmc 1:1 gizlet-migrate-v2.req; then
     setenv bootargs "${bootargs} gizlet.os_mig=1"
 fi
@@ -115,7 +121,7 @@ elif test "${gizlet_img}" != 'Image'; then
             setenv gizlet_slot_dtb slot_a/${gizlet_dtb}
         fi
     fi
-    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=${gizlet_slot} gizlet.os_trial=0 cpufreq.default_governor=powersave${gizlet_sleep_arg}"
     if test -e mmc 1:1 gizlet-migrate-v2.req; then
         setenv bootargs "${bootargs} gizlet.os_mig=1"
     fi
@@ -135,7 +141,7 @@ elif test -e mmc 1:1 ota_curb.flg && test -e mmc 1:1 slot_b/Image; then
     if test -e mmc 1:1 slot_b/${gizlet_dtb}; then
         setenv gizlet_slot_dtb slot_b/${gizlet_dtb}
     fi
-    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=b gizlet.os_trial=0 cpufreq.default_governor=powersave"
+    setenv bootargs "console=ttyS2,1500000n8 vt.global_cursor_default=0 root=${gizlet_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=${gizlet_boot_reason} gizlet.os_slot=b gizlet.os_trial=0 cpufreq.default_governor=powersave${gizlet_sleep_arg}"
     if test -e mmc 1:1 gizlet-migrate-v2.req; then
         setenv bootargs "${bootargs} gizlet.os_mig=1"
     fi

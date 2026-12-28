@@ -7,6 +7,20 @@ Keep the original card. GPIO3_D3 panel reset plus 8 GB eMMC overlaps
 the R36S V12 clone profile. With 4 GB it overlaps R36MAX2. These two
 signals alone cannot identify a DC35V. Keep the existing auto rules.
 
+## Suspend
+
+The boot script adds `mem_sleep_default=s2idle` when the selected file is
+`dtbs/dc35v.dtb`. On the tested board, the default deep sleep setting led
+to a black screen that required a long press and a fresh boot. With s2idle,
+one RTC alarm and two power-key cycles resumed in the same sessions,
+and Wi-Fi was available again. The failing deep sleep stage is unknown.
+Shallow sleep may use more battery. The idle timeout is unchanged.
+
+After a cold boot, check for `[s2idle] deep` in `/sys/power/mem_sleep`.
+Compare the boot ID and suspend counters before and after a power-key
+cycle and an idle cycle. Each resume should keep the same boot ID and
+increment `/sys/power/suspend_stats/success` without increasing `fail`.
+
 ## Board wiring
 
 The [AURKNIX DC35V tree](https://github.com/AveyondFly/distribution_rocknix/blob/c371e7c542ba29cfedb5ce4a8fabf618cb284c8e/projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-xifan-dc35v.dts)
@@ -38,11 +52,15 @@ reported 0296:5348. The wireless interface used `rk915_sdio` and stayed
 up during a 32 MiB eMMC read to /dev/null while SSH transmitted progress.
 The radio advertised only 2.4 GHz on this kernel.
 
-The RK3326 kernel uses a [ported RK915 module](../../../../../../third_party/rk915/README.md)
+Wi-Fi requires the separate RK915 SDIO driver
 and a controller-specific MMC quirk. The two firmware files match the
 ones on the tested card. Use the full image for testing. Copying the DTB
 to an older release will not add the driver or the kernel changes.
-Gizlet boot and peripherals on real DC35V hardware are still unverified.
+A combined Gizlet prototype booted from TF1 on one DC35V. Both SDIO
+functions bound to the driver. Wi-Fi stayed connected during a 32 MiB
+read from the internal eMMC, whose mounted partitions were read-only.
+The prototype predates A/B OS updates. The A/B paths have only been
+tested in the boot script harness.
 
 ## Read-only hardware checks
 
