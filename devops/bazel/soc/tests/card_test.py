@@ -462,6 +462,7 @@ test() {
 fatload() {
     [ "$1 $2" = "mmc 1:1" ] || exit 1
     available "$4" || return 1
+    [ "$4" != "$TEST_LOAD_FAIL" ] || return 1
     export filesize="${TEST_HEX_PREFIX:-}$(wc -c < "$4" | tr -d ' ')"
     case "$4" in
         ota_*.flg) ;;
@@ -528,11 +529,13 @@ missing=$1
         if missing == fallback["dtb"]:
             assert result.stdout.splitlines() == ["save-emmc", f"load 0x09000000 {files['kernel']}", "load-failed"], result.stdout
             continue
+        # A missing DC35V DTB must not change the fallback board's sleep mode.
+        sleep_arg = " mem_sleep_default=s2idle" if exp_dtb == "dtbs/dc35v.dtb" else ""
         assert result.stdout.splitlines() == [
             "save-emmc",
             f"load 0x09000000 {files['kernel']}", f"load 0x01f00000 {exp_dtb}",
             *expected_freq_fdt(managed=managed),
-            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=button gizlet.os_slot=factory gizlet.os_trial=0 cpufreq.default_governor=powersave",
+            f"boot {selection} console=ttyS2,1500000n8 vt.global_cursor_default=0 root={exp_root} rootfstype=squashfs rootwait ro snd_soc_core.pmdown_time=150 gizlet.boot_reason=button gizlet.os_slot=factory gizlet.os_trial=0 cpufreq.default_governor=powersave{sleep_arg}",
         ], (signals, sel_mode, sel_file, result.stdout)
     custom_dtb.unlink()
 
@@ -547,7 +550,7 @@ missing=$1
     (ab_dir / "slot_a" / fallback["dtb"]).write_bytes(b"da")
     (ab_dir / "slot_b" / fallback["dtb"]).write_bytes(b"db")
 
-    def run_ab(flags, reason="button", missing_path="", att="0", hex_prefix="0x"):
+    def run_ab(flags, reason="button", missing_path="", att="0", hex_prefix="0x", manual=None, load_fail=""):
         for f in ("ota_cura.flg", "ota_curb.flg", "ota_trya.flg", "ota_tryb.flg", "ota_att.flg", "gizlet-migrate-v2.req"):
             p = ab_dir / f
             if p.exists():
@@ -557,6 +560,9 @@ missing=$1
         for f in flags:
             (ab_dir / f).write_text("slot=x\n")
         env = {"hwrev": "v00", "TEST_BOOT_REASON": reason, "TEST_HEX_PREFIX": hex_prefix}
+        env["TEST_LOAD_FAIL"] = load_fail
+        if manual:
+            env.update(TEST_SELECT_MODE="manual", TEST_SELECT_FILE=manual)
         return subprocess.run(
             ["sh", "-c", shell + commands.decode() + '\necho "$gizlet_stage"', "boot", missing_path],
             cwd=ab_dir, env=env, check=True, capture_output=True, text=True,
@@ -578,6 +584,19 @@ missing=$1
         "save-emmc", "load 0x09000000 Image", f"load 0x01f00000 slot_a/{fallback['dtb']}",
         *expected_freq_fdt(), ab_boot("a", 0),
     ]
+    # The DC35V policy must survive slot selection and either bootargs rebuild.
+    for prefix in ("", "slot_a/", "slot_b/"):
+        (ab_dir / prefix / "dtbs/dc35v.dtb").write_bytes(b"d")
+    for flags, load_fail, slot in (
+        (["ota_cura.flg"], "", "a"),
+        (["ota_curb.flg"], "", "b"),
+        (["ota_cura.flg", "ota_tryb.flg"], "slot_b/Image", "a"),
+        (["ota_curb.flg", "ota_trya.flg"], "Image", "b"),
+    ):
+        lines = run_ab(flags, load_fail=load_fail, manual="dc35v.dtb")
+        assert lines[-1].startswith("boot manual-dc35v.dtb "), lines
+        assert f" gizlet.os_slot={slot} " in lines[-1], lines
+        assert lines[-1].split().count("mem_sleep_default=s2idle") == 1, lines
     # First boot with ota_tryb.flg + armed 1-byte ota_att.flg overwrites ota_att.flg in place
     # and enters trial on slot b (for both U-Boot 2017.09 filesize=0x1 and mainline filesize=1).
     for prefix in ("0x", ""):
