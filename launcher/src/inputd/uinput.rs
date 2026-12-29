@@ -242,11 +242,16 @@ mod linux {
             };
 
             let prev = self.last;
+            // Real Linux `xpad` Xbox 360 (`045e:028e`) wire convention:
+            //   BTN_SOUTH (0x130, b0) = physical South (Xbox A)
+            //   BTN_EAST  (0x131, b1) = physical East  (Xbox B)
+            //   BTN_NORTH (0x133 = BTN_X, b2) = physical West  (Xbox X)
+            //   BTN_WEST  (0x134 = BTN_Y, b3) = physical North (Xbox Y)
             let key_diffs: [(u16, bool, bool); 11] = [
                 (BTN_SOUTH, prev.south, next.south),
                 (BTN_EAST, prev.east, next.east),
-                (BTN_NORTH, prev.north, next.north),
-                (BTN_WEST, prev.west, next.west),
+                (BTN_NORTH, prev.west, next.west),
+                (BTN_WEST, prev.north, next.north),
                 (BTN_TL, prev.l1, next.l1),
                 (BTN_TR, prev.r1, next.r1),
                 (BTN_SELECT, prev.select, next.select),
