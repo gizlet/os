@@ -4473,7 +4473,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             assert any("renderer: llvmpipe" in line for line in video["opengl_es"]["lines"]), video
         if video["vulkan"]["status"] == "ok":
             assert "type[0]: cpu" in video["vulkan"]["lines"], video
-        # raylib 6.0, raylib 6.2, and SDL2 resolve completely against Runtime 1's own libraries.
+        # raylib 6.0, raylib 6.2, SDL2, and SDL3 resolve completely against Runtime 1's own libraries.
         expect_lines(
             console,
             "/data/device/runtime/1/lib/ld-linux-aarch64.so.1 --library-path /data/device/runtime/1/lib "
@@ -4483,9 +4483,14 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
             "/data/device/runtime/1/lib/ld-linux-aarch64.so.1 --library-path /data/device/runtime/1/lib "
             "--list /data/device/runtime/1/lib/libSDL2-2.0.so.0 > /tmp/sdl2.ldd && "
             "! grep -q 'not found' /tmp/sdl2.ldd && grep -q '/data/device/runtime/1/lib/libc.so.6' /tmp/sdl2.ldd && "
-            "echo sdl2-ldd-ok",
+            "echo sdl2-ldd-ok; "
+            "/data/device/runtime/1/lib/ld-linux-aarch64.so.1 --library-path /data/device/runtime/1/lib "
+            "--list /data/device/runtime/1/lib/libSDL3.so.0 > /tmp/sdl3.ldd && "
+            "! grep -q 'not found' /tmp/sdl3.ldd && grep -q '/data/device/runtime/1/lib/libc.so.6' /tmp/sdl3.ldd && "
+            "echo sdl3-ldd-ok",
             b"raylib62-ldd-ok",
             b"sdl2-ldd-ok",
+            b"sdl3-ldd-ok",
         )
         expect_lines(
             console,

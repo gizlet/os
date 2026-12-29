@@ -237,6 +237,26 @@ filegroup(
     output_group = "copyright",
 )
 
+# Slim SDL3 shared library for KMSDRM, OpenGL/GLES2/GLES3, Vulkan (dlopen),
+# Wayland client, ALSA and evdev/udev (SONAME libSDL3.so.0).
+runtime_library(
+    name = "sdl3",
+    archive = "@sdl3//:SDL3-3.4.22.tar.gz",
+    copyright_out = "sdl3/sdl3.copyright",
+    mnemonic = "SDL3",
+    out = "sdl3/libSDL3.so.0",
+    patches = [
+        ":sdl3-kmsdrm-opaque-scanout.patch",
+    ],
+    script = "build_sdl3.sh",
+)
+
+filegroup(
+    name = "sdl3-copyright",
+    srcs = [":sdl3"],
+    output_group = "copyright",
+)
+
 runtime_library(
     name = "jpeg8",
     archive = "@libjpeg_turbo//:libjpeg-turbo-3.1.3.tar.gz",
@@ -253,9 +273,9 @@ filegroup(
 )
 
 # Gizlet runtime 1: Debian forky's glibc, OpenSSL 3, PanVK, Lavapipe,
-# Mesa Panfrost and llvmpipe, libdrm, raylib 6.0 and 6.2, SDL2 2.32.10, GStreamer
-# with FFmpeg, and PDFium for printing, for launchers and apps on any arm64
-# device, independent of the read-only trixie base.
+# Mesa Panfrost and llvmpipe, libdrm, raylib 6.0 and 6.2, SDL2 2.32.10,
+# SDL3 3.4.22, GStreamer with FFmpeg, and PDFium for printing, for launchers
+# and apps on any arm64 device, independent of the read-only trixie base.
 # The card carries it as /data/device/runtime/1.sqfs on the data partition,
 # mounted at /data/device/runtime/1 at boot; programs start through
 # bin/gizlet-run.
@@ -295,6 +315,7 @@ _RUNTIME_1_LIBRARIES = [
     ":raylib",
     ":raylib62",
     ":sdl2",
+    ":sdl3",
     "@pdfium//:libpdfium.so",
 ]
 
@@ -305,6 +326,7 @@ _RUNTIME_1_NOTICES = {
     ":raylib-copyright": "raylib-6.0",
     ":raylib62-copyright": "raylib-6.2",
     ":sdl2-copyright": "sdl2",
+    ":sdl3-copyright": "sdl3",
     "@pdfium//:copyright": "pdfium",
 }
 

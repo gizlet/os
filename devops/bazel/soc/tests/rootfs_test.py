@@ -890,7 +890,7 @@ def main():
     for path in ("lib/ld-linux-aarch64.so.1", "lib/libssl.so.3", "lib/libcrypto.so.3",
                  "lib/libEGL.so.1", "lib/libGLESv2.so.2", "lib/libgbm.so.1",
                  "lib/libvulkan.so.1", "lib/libvulkan_panfrost.so", "lib/libvulkan_powervr_mesa.so", "lib/libvulkan_lvp.so",
-                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0",
+                 "lib/libraylib.so.600", "lib/libraylib.so.620", "lib/libSDL2-2.0.so.0", "lib/libSDL3.so.0",
                  "lib/dri/rockchip_dri.so", "lib/dri/sun4i-drm_dri.so", "lib/dri/zink_dri.so",
                  "lib/libpipewire-0.3.so.0",
                  "lib/alsa-lib/libasound_module_pcm_pipewire.so", "lib/alsa-lib/libasound_module_ctl_pipewire.so",
@@ -905,7 +905,7 @@ def main():
                  "share/pipewire/client.conf.d/10-gizlet.conf",
                  "share/glvnd/egl_vendor.d/50_mesa.json",
                  "share/vulkan/icd.d/panfrost_icd.json", "share/vulkan/icd.d/powervr_mesa_icd.json", "share/vulkan/icd.d/lvp_icd.json",
-                 "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/mesa-vulkan-drivers/copyright",
+                 "share/doc/raylib-6.0/copyright", "share/doc/raylib-6.2/copyright", "share/doc/sdl2/copyright", "share/doc/sdl3/copyright", "share/doc/mesa-vulkan-drivers/copyright",
                  "share/doc/libssl3t64/copyright",
                  "bin/gizlet-run", "bin/gizlet-gl-info", "bin/gizlet-vk-info", "bin/gizlet-video-info", "runtime-id",
                  "share/gizlet/video-sample.h264",
@@ -952,6 +952,16 @@ def main():
     for sym in ("SDL_Init", "SDL_CreateWindow", "SDL_GL_CreateContext", "SDL_OpenAudioDevice", "SDL_GameControllerOpen"):
         assert f" {sym}\n" in sdl2_syms or f" {sym}@" in sdl2_syms, f"libSDL2-2.0.so.0 lacks {sym}"
     assert (sdl2_extract / "share/doc/sdl2/copyright").stat().st_size > 0, "sdl2 copyright empty"
+
+    sdl3_extract = work / "sdl3"
+    run("unsquashfs", "-no-progress", "-d", sdl3_extract, runtime, "lib/libSDL3.so.0",
+        "share/doc/sdl3/copyright", stdout=subprocess.DEVNULL)
+    sdl3_dyn = output("readelf", "-dW", sdl3_extract / "lib/libSDL3.so.0")
+    assert "[libSDL3.so.0]" in sdl3_dyn and "(SONAME)" in sdl3_dyn, sdl3_dyn
+    sdl3_syms = output("readelf", "--dyn-syms", "-W", sdl3_extract / "lib/libSDL3.so.0")
+    for sym in ("SDL_Init", "SDL_CreateWindow", "SDL_GL_CreateContext", "SDL_Vulkan_LoadLibrary", "SDL_OpenAudioDevice", "SDL_OpenGamepad"):
+        assert f" {sym}\n" in sdl3_syms or f" {sym}@" in sdl3_syms, f"libSDL3.so.0 lacks {sym}"
+    assert (sdl3_extract / "share/doc/sdl3/copyright").stat().st_size > 0, "sdl3 copyright empty"
 
     shared = work / "shared-libs"
     run("unsquashfs", "-no-progress", "-d", shared, runtime,

@@ -86,6 +86,9 @@ use_repo(raylib, "raylib")
 sdl2 = use_extension("//third_party/sdl2:repositories.bzl", "sdl2")
 use_repo(sdl2, "sdl2")
 
+sdl3 = use_extension("//third_party/sdl3:repositories.bzl", "sdl3")
+use_repo(sdl3, "sdl3")
+
 gptokeyb2 = use_extension("//third_party/gptokeyb2:repositories.bzl", "gptokeyb2")
 use_repo(gptokeyb2, "gptokeyb2")
 
