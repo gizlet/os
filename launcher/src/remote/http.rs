@@ -40,7 +40,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::network::BootInstant;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -79,11 +80,11 @@ struct ReportState {
     /// The LAN addresses gizlet.io last confirmed receiving.
     reported: Option<Vec<String>>,
     /// When the last report attempt finished and the addresses it attempted.
-    last_attempt: Option<(Instant, Vec<String>)>,
+    last_attempt: Option<(BootInstant, Vec<String>)>,
 }
 
 impl ReportState {
-    fn should_report(&self, now: Instant, current: &[String]) -> bool {
+    fn should_report(&self, now: BootInstant, current: &[String]) -> bool {
         if self.reported.as_deref() == Some(current) {
             return false;
         }
@@ -99,7 +100,7 @@ impl ReportState {
         now.saturating_duration_since(*attempted_at) >= REPORT_RETRY
     }
 
-    fn finish(&mut self, finished_at: Instant, attempted: Vec<String>, reported: Option<Vec<String>>) {
+    fn finish(&mut self, finished_at: BootInstant, attempted: Vec<String>, reported: Option<Vec<String>>) {
         if let Some(addresses) = reported {
             self.reported = Some(addresses.clone());
             self.last_attempt = Some((finished_at, addresses));
@@ -165,6 +166,53 @@ pub fn serve(prefix: PathBuf) -> Result<(), String> {
     }
 }
 
+fn enable_tcp_keepalive(stream: &tokio::net::TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let on: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let idle: libc::c_int = 30;
+                let intvl: libc::c_int = 10;
+                let cnt: libc::c_int = 3;
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&cnt as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+}
+
 /// Accepts connections on both ports until `stop`, or until the handheld
 /// signs out or the switch goes off.
 async fn run(server: Arc<Server>, http: TcpListener, tls: TcpListener, stop: impl std::future::Future<Output = ()>) -> End {
@@ -185,6 +233,7 @@ async fn run(server: Arc<Server>, http: TcpListener, tls: TcpListener, stop: imp
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
+                enable_tcp_keepalive(&stream);
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                 let conn = Conn { tls: false, peer: peer.ip().to_canonical() };
                 tokio::spawn(connection(server.clone(), TokioIo::new(stream), conn, permit));
@@ -194,6 +243,7 @@ async fn run(server: Arc<Server>, http: TcpListener, tls: TcpListener, stop: imp
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
+                enable_tcp_keepalive(&stream);
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                 let conn = Conn { tls: true, peer: peer.ip().to_canonical() };
                 let (server, acceptor) = (server.clone(), acceptor.clone());
@@ -299,7 +349,7 @@ struct Lan {
     /// Whether to tell gizlet.io and ask it: off in tests.
     online: bool,
     checking: AtomicBool,
-    checked: Mutex<Instant>,
+    checked: Mutex<BootInstant>,
     /// The account check found the session gone.
     signed_out_on_site: AtomicBool,
     /// Whether a `PUT /api/v1/me/device` report is already in flight.
@@ -335,7 +385,7 @@ impl Lan {
             online,
             checking: AtomicBool::new(false),
             // Without the account's id, the first tick asks.
-            checked: Mutex::new(if user_id.is_empty() { Instant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(Instant::now) } else { Instant::now() }),
+            checked: Mutex::new(if user_id.is_empty() { BootInstant::now().checked_sub(ACCOUNT_CHECK).unwrap_or_else(|| BootInstant::from_millis(0)) } else { BootInstant::now() }),
             signed_out_on_site: AtomicBool::new(false),
             reporting: AtomicBool::new(false),
             report: Mutex::new(ReportState::default()),
@@ -423,7 +473,7 @@ impl Server {
             let _release = Release(&server.lan.reporting);
             let store = super::store(&server.prefix);
             let reported = store.report_device();
-            server.lan.report.lock().unwrap().finish(Instant::now(), attempted, reported);
+            server.lan.report.lock().unwrap().finish(BootInstant::now(), attempted, reported);
             if refresh_keys {
                 server.refresh_keys(&store);
             }
@@ -451,7 +501,7 @@ impl Server {
     /// out, clients the Launcher disconnected, the list it reads, and what
     /// to tell gizlet.io.
     fn lan_tick(self: &Arc<Self>) -> Option<End> {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let lan = &self.lan;
         let store = super::store(&self.prefix);
         let key = std::fs::read(Identity::path(&self.prefix)).ok();
@@ -689,7 +739,7 @@ impl Server {
         } else {
             headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|v| lan::cookie(v, lan::SESSION_COOKIE))
         }?;
-        let session = self.lan.sessions.lock().unwrap().check(token, conn.kind(), &conn.peer.to_string(), Instant::now())?;
+        let session = self.lan.sessions.lock().unwrap().check(token, conn.kind(), &conn.peer.to_string(), BootInstant::now())?;
         Some((token.to_string(), session))
     }
 
@@ -702,7 +752,7 @@ impl Server {
         }
         match (&method, path.as_str()) {
             (&Method::GET, "/lan/v1/challenge") => {
-                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), BootInstant::now());
                 json_response(StatusCode::OK, json!({ "nonce": nonce }))
             }
             (&Method::GET, "/lan/v1/login") if !conn.tls => redirect(StatusCode::SEE_OTHER, "/"),
@@ -711,7 +761,7 @@ impl Server {
             }
             (&Method::POST, "/lan/v1/login") if !conn.tls => {
                 // The browser confirms on gizlet.io, which sends it back to /lan/callback with a ticket.
-                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), Instant::now());
+                let nonce = self.lan.nonces.lock().unwrap().issue(&conn.peer.to_string(), BootInstant::now());
                 let back = format!("http://{}", host.trim().to_ascii_lowercase());
                 let query = form(&[("k", &self.lan.identity.key()), ("n", &nonce), ("r", &back)]);
                 let mut response = redirect(StatusCode::SEE_OTHER, &format!("{}/device/lan?{query}", self.lan.site));
@@ -750,7 +800,7 @@ impl Server {
             }
             (&Method::GET, "/lan/v1/me") => {
                 let Some((token, session)) = session else { return refused(Refused::Unauthorized) };
-                let left = self.lan.sessions.lock().unwrap().left(&token, Instant::now());
+                let left = self.lan.sessions.lock().unwrap().left(&token, BootInstant::now());
                 let account = self.lan.account.lock().unwrap().label.clone();
                 json_response(StatusCode::OK, json!({ "client": session.client, "account": account, "expires_in": left.as_secs() }))
             }
@@ -784,7 +834,7 @@ impl Server {
         if ticket.sub != user {
             return Err(Refused::Account);
         }
-        let now = Instant::now();
+        let now = BootInstant::now();
         if !lan.nonces.lock().unwrap().take(&ticket.nonce, &conn.peer.to_string(), now) {
             return Err(Refused::Nonce);
         }
@@ -2186,7 +2236,7 @@ mod tests {
     #[test]
     fn report_state_retries_failed_reports_and_reacts_to_address_changes() {
         let mut state = ReportState::default();
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
         let ip1 = vec!["192.168.1.33".to_string()];
         let ip2 = vec!["192.168.4.131".to_string()];
         let empty: Vec<String> = Vec::new();

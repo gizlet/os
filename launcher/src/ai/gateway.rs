@@ -33,7 +33,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
@@ -189,42 +189,61 @@ pub struct Gateway {
     config: Config,
     store: Store,
     profile: PathBuf,
-    client: reqwest::Client,
+    client: std::sync::Mutex<(u64, reqwest::Client)>,
     calls: Arc<Semaphore>,
-    site: Mutex<Option<(String, Instant)>>,
+    site: Mutex<Option<(String, u64, crate::network::BootInstant)>>,
 }
 
 impl Gateway {
-    pub fn new(config: Config) -> Result<Gateway, String> {
-        let library = Library::new(config.prefix.clone());
-        let client = reqwest::Client::builder()
+    fn build_client(config: &Config) -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
             // Credentials go to the official site alone: never follow it elsewhere.
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(config.connect_timeout)
             .read_timeout(config.read_timeout)
+            .pool_idle_timeout(crate::mirror_ip::POOL_IDLE_TIMEOUT)
             .user_agent(crate::http::user_agent())
             .build()
-            .map_err(|e| format!("cannot make the HTTP client: {e}"))?;
+            .map_err(|e| format!("cannot make the HTTP client: {e}"))
+    }
+
+    pub fn new(config: Config) -> Result<Gateway, String> {
+        let library = Library::new(config.prefix.clone());
+        let client = Self::build_client(&config)?;
         Ok(Gateway {
             store: Store::new(&library),
             profile: library.profile().to_path_buf(),
             calls: Arc::new(Semaphore::new(config.max_calls.max(1))),
             config,
-            client,
+            client: std::sync::Mutex::new((crate::network::epoch(), client)),
             site: Mutex::new(None),
         })
     }
 
-    /// The official site's origin, looked up at most once a minute: the
-    /// lookup may detect the region, which takes a while.
+    fn http_client(&self) -> reqwest::Client {
+        let epoch = crate::network::epoch();
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != epoch {
+            if let Ok(fresh) = Self::build_client(&self.config) {
+                *guard = (epoch, fresh);
+            } else {
+                guard.0 = epoch;
+            }
+        }
+        guard.1.clone()
+    }
+
+    /// The official site's origin, looked up at most once a minute (or on suspend/network change):
+    /// the lookup may detect the region, which takes a while.
     async fn site(&self) -> String {
         if let Some(site) = &self.config.upstream {
             return site.clone();
         }
+        let epoch = crate::network::epoch();
         let mut cached = self.site.lock().await;
-        if let Some((site, at)) = cached.as_ref() {
-            if at.elapsed() < SITE_TTL {
+        if let Some((site, cached_epoch, at)) = cached.as_ref() {
+            if *cached_epoch == epoch && at.elapsed() < SITE_TTL {
                 return site.clone();
             }
         }
@@ -232,7 +251,7 @@ impl Gateway {
         let site = tokio::task::spawn_blocking(move || crate::sites::current(&prefix).origin())
             .await
             .unwrap_or_else(|_| format!("https://{}", crate::sites::DEFAULT_HOST));
-        *cached = Some((site.clone(), Instant::now()));
+        *cached = Some((site.clone(), epoch, crate::network::BootInstant::now()));
         site
     }
 
@@ -276,7 +295,7 @@ impl Gateway {
         };
         let path = &request.uri().path()["/v1".len()..];
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-        let mut upstream = self.client.request(route.method(), format!("{site}/api/v1{path}{query}")).bearer_auth(&token);
+        let mut upstream = self.http_client().request(route.method(), format!("{site}/api/v1{path}{query}")).bearer_auth(&token);
         if let Ok(id) = self.store.device_id() {
             upstream = upstream.header("x-gizlet-device", id);
         }

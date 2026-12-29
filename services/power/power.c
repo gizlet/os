@@ -751,6 +751,10 @@ int main(int argc, char **argv) {
                 continue;
             }
             playing_ended_at = 0;
+            if (playing_dark) {
+                playing_dark = 0;
+                grab(1);
+            }
             enum suspend_result r = SUSPEND_CANCELLED;
             int ota_lock = open("/run/gizlet-ota.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (ota_lock >= 0) {
@@ -763,6 +767,7 @@ int main(int argc, char **argv) {
                 if (r == SUSPEND_SLEPT) {
                     settle_until = last_use + SETTLE_MS;
                     ext_deb.active = 0;
+                    last_scan = last_use - RESCAN_MS;
                 }
                 set_screen(SCREEN_ON);
             }
@@ -770,6 +775,7 @@ int main(int argc, char **argv) {
         }
         set_screen(next);
         set_blank(lease_blanks(hold) && screen == SCREEN_ON);
+        if (grabbed && screen != SCREEN_OFF && t >= settle_until && !any_key_down()) grab(0);
         off_at = last_use + (long long)seconds * 1000;
         dim_at = off_at - (seconds > DIM_SECONDS * 2 ? DIM_SECONDS * 1000 : 0);
 
@@ -777,7 +783,10 @@ int main(int argc, char **argv) {
         if (seconds && screen == SCREEN_ON && dim_at - t < wait) wait = dim_at - t;
         if (seconds && screen == SCREEN_DIM && off_at - t < wait) wait = off_at - t;
         if (pending && PENDING_MS < wait) wait = PENDING_MS;
-        if (grabbed && screen != SCREEN_OFF && t < settle_until && settle_until - t < wait) wait = settle_until - t;
+        if (grabbed && screen != SCREEN_OFF) {
+            long long grab_wait = t < settle_until ? settle_until - t : PENDING_MS;
+            if (grab_wait < wait) wait = grab_wait;
+        }
         if (playing_ended_at && PLAYING_GRACE_MS - (t - playing_ended_at) < wait) wait = PLAYING_GRACE_MS - (t - playing_ended_at);
         if (wait < 0) wait = 0;
         struct pollfd fds[MAX_DEVICES + 1 + MAX_CLIENTS];

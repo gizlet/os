@@ -386,6 +386,10 @@ impl Level for SysfsBacklight {
         self.0.get()
     }
 
+    fn is_blanked(&self) -> bool {
+        self.0.is_blanked()
+    }
+
     fn set(&mut self, value: f32) -> Result<(), String> {
         self.0.set(value)
     }
@@ -1963,7 +1967,7 @@ impl Power for LinuxPower {
     /// gizlet-power puts the device to sleep, so the press that wakes it
     /// reaches no app.
     fn run(&mut self, action: PowerAction) -> Result<(), String> {
-        if matches!(action, PowerAction::Reboot | PowerAction::PowerOff) {
+        if matches!(action, PowerAction::Sleep | PowerAction::Reboot | PowerAction::PowerOff) {
             let prefix = PathBuf::from(gizlet_launcher::profiles::system_data_root());
             gizlet_launcher::manual_time::save_current_if_manual(&prefix);
         }

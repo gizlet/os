@@ -23,7 +23,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use crate::network::BootInstant;
+use std::time::Duration;
 
 /// The largest chunk a request carries.
 pub const CHUNK: u64 = 8 << 20;
@@ -58,7 +59,7 @@ pub struct Upload {
     /// Set once cancelled, under the lock that naming the file takes too.
     cancelled: Mutex<bool>,
     /// When a request last touched it.
-    last: Mutex<Instant>,
+    last: Mutex<BootInstant>,
 }
 
 impl Upload {
@@ -72,7 +73,7 @@ impl Upload {
 
     /// A request asked about it, or bytes of it arrived.
     pub fn touch(&self) {
-        *self.last.lock().unwrap() = Instant::now();
+        *self.last.lock().unwrap() = BootInstant::now();
     }
 
     fn idle(&self) -> Duration {
@@ -249,7 +250,7 @@ const STALE_SHORT: Duration = Duration::from_secs(120);
 pub struct Uploads {
     table: Mutex<Table>,
     /// Finished uploads: their client and size, and when they finished.
-    done: Mutex<HashMap<String, (u64, u64, Instant)>>,
+    done: Mutex<HashMap<String, (u64, u64, BootInstant)>>,
 }
 
 pub struct Created {
@@ -370,7 +371,7 @@ impl Uploads {
             offset: AtomicU64::new(0),
             file: tokio::sync::Mutex::new(Some(file)),
             cancelled: Mutex::new(false),
-            last: Mutex::new(Instant::now()),
+            last: Mutex::new(BootInstant::now()),
         });
         if size == 0 {
             let named = match upload.file.try_lock() {
@@ -398,7 +399,7 @@ impl Uploads {
         let Some(upload) = self.table.lock().unwrap().uploads.remove(id) else { return };
         let mut done = self.done.lock().unwrap();
         done.retain(|_, (_, _, at)| at.elapsed() < KEEP_DONE);
-        done.insert(id.to_string(), (upload.client, upload.size, Instant::now()));
+        done.insert(id.to_string(), (upload.client, upload.size, BootInstant::now()));
     }
 
     /// The size of `client`'s upload `id` if it finished in the last minute.
@@ -787,7 +788,7 @@ mod tests {
             offset: AtomicU64::new(0),
             file: tokio::sync::Mutex::new(Some(file)),
             cancelled: Mutex::new(false),
-            last: Mutex::new(Instant::now()),
+            last: Mutex::new(BootInstant::now()),
         }
     }
 

@@ -22,7 +22,8 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use crate::network::BootInstant;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::{interval, timeout};
@@ -419,8 +420,8 @@ async fn handle_session(
 
     let mut net_stack = stack::NetStack::new();
     let mut ping_seq: u32 = 1;
-    let mut last_seen = Instant::now();
-    let mut last_status_write = Instant::now();
+    let mut last_seen = BootInstant::now();
+    let mut last_status_write = BootInstant::now();
     let mut ping_tick = interval(PING_INTERVAL);
     // Consume the immediate t=0 tick so the first heartbeat goes out after PING_INTERVAL.
     ping_tick.tick().await;
@@ -456,7 +457,7 @@ async fn handle_session(
                     Some(Err(e)) => break Err(e),
                     None => break Ok(()),
                 };
-                last_seen = Instant::now();
+                last_seen = BootInstant::now();
                 status.rx_bytes = status.rx_bytes.saturating_add(frame.payload.len() as u64);
                 match frame.kind {
                     TYPE_PING => {
@@ -498,7 +499,7 @@ async fn handle_session(
                                     }
                                 }
                                 let _ = status.write_to(status_path);
-                                last_status_write = Instant::now();
+                                last_status_write = BootInstant::now();
                             }
                         }
                     }
@@ -549,6 +550,9 @@ async fn handle_session(
                 let _ = pkt_res;
             }
             _ = poll_tick.tick() => {
+                if last_seen.elapsed() > IDLE_TIMEOUT {
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "desktop heartbeat timeout"));
+                }
                 gamepad_poll_ticks = gamepad_poll_ticks.wrapping_add(1);
                 let force_gamepad_sync = if gamepad_resync_ticks > 0 {
                     gamepad_resync_ticks -= 1;
@@ -565,7 +569,7 @@ async fn handle_session(
                         status.gamepad_available = cur_avail;
                         status.gamepad_active = cur_active;
                         let _ = status.write_to(status_path);
-                        last_status_write = Instant::now();
+                        last_status_write = BootInstant::now();
                         let updated = HelloAck {
                             v: PROTOCOL_VERSION,
                             hostname: read_hostname(),
@@ -641,7 +645,7 @@ async fn handle_session(
                 }
                 if last_status_write.elapsed() >= Duration::from_secs(5) {
                     let _ = status.write_to(status_path);
-                    last_status_write = Instant::now();
+                    last_status_write = BootInstant::now();
                 }
             }
         }

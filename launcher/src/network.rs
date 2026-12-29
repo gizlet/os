@@ -4,6 +4,208 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// Monotonic timestamp that continues advancing across kernel suspend-to-RAM
+/// (`CLOCK_BOOTTIME` on Linux; falls back to process-monotonic `Instant` elsewhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BootInstant(Duration);
+
+impl BootInstant {
+    pub fn now() -> Self {
+        Self(boottime_duration())
+    }
+
+    pub const fn from_duration(d: Duration) -> Self {
+        Self(d)
+    }
+
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(Duration::from_millis(ms))
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Self::now().saturating_duration_since(self)
+    }
+
+    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.0.saturating_sub(earlier.0)
+    }
+
+    pub fn checked_add(self, duration: Duration) -> Option<Self> {
+        self.0.checked_add(duration).map(Self)
+    }
+
+    pub fn checked_sub(self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration).map(Self)
+    }
+
+    pub const fn as_secs_f64(self) -> f64 {
+        self.0.as_secs_f64()
+    }
+}
+
+impl std::ops::Add<Duration> for BootInstant {
+    type Output = Self;
+
+    fn add(self, rhs: Duration) -> Self::Output {
+        Self(self.0.saturating_add(rhs))
+    }
+}
+
+impl std::ops::AddAssign<Duration> for BootInstant {
+    fn add_assign(&mut self, rhs: Duration) {
+        self.0 = self.0.saturating_add(rhs);
+    }
+}
+
+impl std::ops::Sub<Duration> for BootInstant {
+    type Output = Self;
+
+    fn sub(self, rhs: Duration) -> Self::Output {
+        Self(self.0.saturating_sub(rhs))
+    }
+}
+
+impl std::ops::SubAssign<Duration> for BootInstant {
+    fn sub_assign(&mut self, rhs: Duration) {
+        self.0 = self.0.saturating_sub(rhs);
+    }
+}
+
+/// Fixed positive bias added to [`BootInstant`] readings so subtracting durations
+/// (such as `BootInstant::now() - Duration::from_secs(900)` shortly after boot or
+/// process start) never saturates at zero.
+const BOOTTIME_BIAS: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+#[cfg(target_os = "linux")]
+fn clock_duration(clock_id: libc::clockid_t) -> Duration {
+    unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        if libc::clock_gettime(clock_id, &mut ts) != 0 || ts.tv_sec < 0 {
+            return Duration::ZERO;
+        }
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn boottime_duration() -> Duration {
+    BOOTTIME_BIAS.saturating_add(clock_duration(libc::CLOCK_BOOTTIME))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boottime_duration() -> Duration {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    BOOTTIME_BIAS.saturating_add(ORIGIN.get_or_init(std::time::Instant::now).elapsed())
+}
+
+#[cfg(target_os = "linux")]
+fn clock_pair_ms() -> (u64, u64) {
+    let boot = clock_duration(libc::CLOCK_BOOTTIME).as_millis() as u64;
+    let mono = clock_duration(libc::CLOCK_MONOTONIC).as_millis() as u64;
+    (boot, mono)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clock_pair_ms() -> (u64, u64) {
+    let ms = boottime_duration().as_millis() as u64;
+    (ms, ms)
+}
+
+const SUSPEND_JUMP_MS: u64 = 2_000;
+const NET_CHECK_INTERVAL_MS: u64 = 500;
+
+struct EpochTracker {
+    generation: u64,
+    suspend_generation: u64,
+    last_suspend_offset_ms: u64,
+    last_net_key: u64,
+    last_net_check_boot_ms: u64,
+}
+
+impl EpochTracker {
+    fn new(boot_ms: u64, mono_ms: u64, net_key: u64) -> Self {
+        Self {
+            generation: 1,
+            suspend_generation: 1,
+            last_suspend_offset_ms: boot_ms.saturating_sub(mono_ms),
+            last_net_key: net_key,
+            last_net_check_boot_ms: boot_ms,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        boot_ms: u64,
+        mono_ms: u64,
+        force_net_check: bool,
+        read_net_key: impl FnOnce() -> u64,
+    ) -> (u64, u64) {
+        let suspend_offset_ms = boot_ms.saturating_sub(mono_ms);
+        if suspend_offset_ms.saturating_sub(self.last_suspend_offset_ms) >= SUSPEND_JUMP_MS {
+            self.last_suspend_offset_ms = suspend_offset_ms;
+            self.suspend_generation = self.suspend_generation.wrapping_add(1).max(1);
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.last_net_key = read_net_key();
+            self.last_net_check_boot_ms = boot_ms;
+            return (self.generation, self.suspend_generation);
+        }
+        if force_net_check || boot_ms.saturating_sub(self.last_net_check_boot_ms) >= NET_CHECK_INTERVAL_MS {
+            let net_key = read_net_key();
+            self.last_net_check_boot_ms = boot_ms;
+            if net_key != self.last_net_key {
+                self.last_net_key = net_key;
+                self.generation = self.generation.wrapping_add(1).max(1);
+            }
+        }
+        (self.generation, self.suspend_generation)
+    }
+}
+
+fn epoch_tracker() -> &'static Mutex<EpochTracker> {
+    static TRACKER: OnceLock<Mutex<EpochTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| {
+        let (boot_ms, mono_ms) = clock_pair_ms();
+        Mutex::new(EpochTracker::new(boot_ms, mono_ms, key(&links())))
+    })
+}
+
+/// Monotonic generation that advances whenever the kernel resumes from
+/// suspend-to-RAM (`CLOCK_BOOTTIME - CLOCK_MONOTONIC` jump >= 2 s) or the
+/// active network link fingerprint ([`key`]) changes. Safe to query from any
+/// process without IPC or background threads.
+pub fn epoch() -> u64 {
+    let (boot_ms, mono_ms) = clock_pair_ms();
+    epoch_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .advance(boot_ms, mono_ms, false, || key(&links()))
+        .0
+}
+
+/// Like [`epoch`], bypassing the 500 ms interface-scan throttle so transport
+/// errors immediately observe a link change that just happened.
+pub fn refresh_epoch() -> u64 {
+    let (boot_ms, mono_ms) = clock_pair_ms();
+    epoch_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .advance(boot_ms, mono_ms, true, || key(&links()))
+        .0
+}
+
+/// Monotonic generation that advances only when the kernel resumes from
+/// suspend-to-RAM (`CLOCK_BOOTTIME - CLOCK_MONOTONIC` jump >= 2 s).
+pub fn suspend_epoch() -> u64 {
+    let (boot_ms, mono_ms) = clock_pair_ms();
+    epoch_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .advance(boot_ms, mono_ms, false, || key(&links()))
+        .1
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -254,5 +456,44 @@ mod tests {
             connection: 1,
         };
         assert_eq!(usb_ll_only.address(), "169.254.42.10".parse().ok());
+    }
+
+    #[test]
+    fn boot_instant_arithmetic_is_monotonic_and_saturating() {
+        let t0 = BootInstant::from_millis(10_000);
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(t1.saturating_duration_since(t0), Duration::from_secs(30));
+        assert_eq!(t0.saturating_duration_since(t1), Duration::ZERO);
+        assert_eq!(t1 - Duration::from_secs(30), t0);
+        assert_eq!(t0.checked_sub(Duration::from_secs(20)), None);
+        assert_eq!(t0 - Duration::from_secs(20), BootInstant::from_millis(0));
+    }
+
+    #[test]
+    fn epoch_tracker_advances_on_suspend_and_network_changes() {
+        let mut tracker = EpochTracker::new(10_000, 10_000, 100);
+        // Minor clock-read jitter (< 2s) and within throttle window: no change, no net scan.
+        let (g, sg) = tracker.advance(10_200, 10_195, false, || panic!("throttled"));
+        assert_eq!((g, sg), (1, 1));
+
+        // After throttle interval on the same network: rescans net key, no bump.
+        let (g, sg) = tracker.advance(10_600, 10_598, false, || 100);
+        assert_eq!((g, sg), (1, 1));
+
+        // Network key changes (e.g. Wi-Fi roam or carrier_changes bump): generation bumps, suspend does not.
+        let (g, sg) = tracker.advance(11_200, 11_198, false, || 200);
+        assert_eq!((g, sg), (2, 1));
+
+        // Force check inside throttle window catches immediate link switch.
+        let (g, sg) = tracker.advance(11_300, 11_298, true, || 300);
+        assert_eq!((g, sg), (3, 1));
+
+        // Kernel suspends for 1 hour: boottime advances +3_600_000 ms while monotonic stays frozen.
+        let (g, sg) = tracker.advance(3_611_350, 11_348, false, || 0);
+        assert_eq!((g, sg), (4, 2));
+
+        // Wi-Fi reconnects 1 s after wake: generation advances again to 5, suspend stays 2.
+        let (g, sg) = tracker.advance(3_612_350, 12_348, false, || 400);
+        assert_eq!((g, sg), (5, 2));
     }
 }

@@ -491,6 +491,9 @@ pub trait BatterySource: Send {
 /// A 0–1 control such as the backlight or the output volume.
 pub trait Level: Send {
     fn get(&mut self) -> Option<f32>;
+    fn is_blanked(&self) -> bool {
+        false
+    }
     fn set(&mut self, value: f32) -> Result<(), String>;
     /// Adjusts the level relatively by `delta` (`±0.05` or `±0.10`) with floor `min`.
     /// Coarse hardware controls override this so stepping moves by at least one hardware tick.
@@ -1778,18 +1781,27 @@ fn fast_worker(
                     }
                 }
                 FastCmd::RefreshLevels => {
-                    let b_actual = level(&mut dev.backlight);
+                    let blanked = dev.backlight.as_ref().is_ok_and(|l| l.is_blanked());
+                    let b_actual = if blanked { None } else { Some(level(&mut dev.backlight)) };
                     let v_actual = level(&mut dev.volume);
                     let (b_changed, v_changed, cur_b_sets, cur_v_sets) = {
                         let mut g = levels.lock().unwrap_or_else(|e| e.into_inner());
-                        let b_changed = g.brightness != b_actual;
+                        let b_changed = match &b_actual {
+                            Some(actual) => {
+                                let changed = g.brightness != *actual;
+                                g.brightness = actual.clone();
+                                changed
+                            }
+                            None => false,
+                        };
                         let v_changed = g.volume != v_actual;
-                        g.brightness = b_actual.clone();
                         g.volume = v_actual.clone();
                         (b_changed, v_changed, g.brightness_sets, g.volume_sets)
                     };
-                    if b_changed && !send_plain(Event::Brightness { value: b_actual, sets: cur_b_sets }) {
-                        return;
+                    if let Some(b_actual) = b_actual {
+                        if b_changed && !send_plain(Event::Brightness { value: b_actual, sets: cur_b_sets }) {
+                            return;
+                        }
                     }
                     if v_changed && !send_plain(Event::VolumeLevel { value: v_actual, sets: cur_v_sets }) {
                         return;
@@ -1859,6 +1871,7 @@ fn slow_worker(
     let mut tick: u32 = 0;
     let mut wait = REFRESH;
     let mut deferred = Duration::ZERO;
+    let mut last_suspend_epoch = gizlet_launcher::network::suspend_epoch();
     loop {
         if shutting_down() {
             return;
@@ -1869,7 +1882,12 @@ fn slow_worker(
                 if shutting_down() {
                     return;
                 }
-                if deferred < MAX_DEFER && ui_busy() {
+                let cur_suspend = gizlet_launcher::network::suspend_epoch();
+                let resumed = cur_suspend != last_suspend_epoch;
+                if resumed {
+                    last_suspend_epoch = cur_suspend;
+                }
+                if !resumed && deferred < MAX_DEFER && ui_busy() {
                     wait = BUSY_RECHECK;
                     deferred += BUSY_RECHECK;
                     continue;
@@ -1877,7 +1895,7 @@ fn slow_worker(
                 wait = REFRESH;
                 deferred = Duration::ZERO;
                 tick = tick.wrapping_add(1);
-                let full_heavy = tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
+                let full_heavy = resumed || tier == PollTier::Settings || tick % IDLE_HEAVY_TICKS == 0;
                 if full_heavy {
                     let _ = fast_tx.send(FastCmd::RefreshLevels);
                 }
@@ -1892,7 +1910,9 @@ fn slow_worker(
                     let _ = fast_tx.send(FastCmd::SyncVolume);
                 }
                 let next_wifi_ready = wifi_ready_key(dev.simulated, &s);
-                if wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref()) {
+                if (!dev.simulated && resumed)
+                    || wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref())
+                {
                     let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
                     let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
                 }
@@ -1904,10 +1924,18 @@ fn slow_worker(
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let cur_suspend = gizlet_launcher::network::suspend_epoch();
+        let resumed = cur_suspend != last_suspend_epoch;
+        if resumed {
+            last_suspend_epoch = cur_suspend;
+        }
         let mut batch = vec![first];
         batch.extend(rx.try_iter());
-        let mut refresh = false;
-        let mut full_heavy = false;
+        let mut refresh = resumed;
+        let mut full_heavy = resumed;
+        if resumed {
+            let _ = fast_tx.send(FastCmd::RefreshLevels);
+        }
         let mut usb_port_settled = false;
         let mut freq_settled = Vec::new();
         let mut time_events = Vec::new();
@@ -2182,7 +2210,9 @@ fn slow_worker(
                 let _ = fast_tx.send(FastCmd::SyncVolume);
             }
             let next_wifi_ready = wifi_ready_key(dev.simulated, &s);
-            if wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref()) {
+            if (!dev.simulated && resumed)
+                || wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref())
+            {
                 let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
                 let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
             }

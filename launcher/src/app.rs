@@ -2246,6 +2246,11 @@ pub struct App {
     source_usb_retry: bool,
     source: Option<sites::Selection>,
     source_work: Option<Receiver<sites::Selection>>,
+    /// Cumulative kernel suspend duration (seconds) added to `self.time` for
+    /// suspend-inclusive freshness windows (e.g. Storefront caches & refresh cooldown).
+    suspend_offset_secs: f64,
+    /// Waiting for the first post-resume `Event::Snapshot` before running network discovery.
+    resume_refresh_pending: bool,
     /// The restart or power off chosen during an update's download, sent
     /// once the download stops.
     power_after_update: Option<PowerAction>,
@@ -2591,6 +2596,8 @@ impl App {
             source_usb_retry: false,
             source: sites::last_known_region_selection(&prefix),
             source_work: None,
+            suspend_offset_secs: 0.0,
+            resume_refresh_pending: false,
             power_after_update: None,
             services: ServicesUi::new(prefix.clone()),
             printers: PrintersUi::new(prefix.clone()),
@@ -2772,12 +2779,31 @@ impl App {
     /// initial Services list read) so opening Store or Services is instant on frame 1.
     /// When landing directly on `Page::Store` (empty pocket), enters the Store now so
     /// featured/browse lists load right away without triggering network traffic inside
+    /// Wall-like monotonic clock (`self.time` + cumulative kernel suspend seconds)
+    /// used for Store freshness windows and refresh cooldowns.
+    pub(crate) fn boot_time(&self) -> f64 {
+        self.time + self.suspend_offset_secs
+    }
+
+    /// Called by the main loop as soon as a kernel suspend-to-RAM wake is detected.
+    /// Advances suspend-inclusive clocks, immediately refreshes system state and
+    /// backlight/Wi-Fi power-save, and forces a status-bar clock redraw.
+    pub fn on_suspend_resume(&mut self, slept_secs: f64) {
+        if slept_secs.is_finite() && slept_secs > 0.0 {
+            self.suspend_offset_secs += slept_secs;
+        }
+        self.store.set_clock(self.boot_time());
+        self.resume_refresh_pending = true;
+        self.system.send(Request::Refresh);
+        self.revision += 1;
+    }
+
     /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
         self.store.preload();
         self.start_roms_disk_load(false);
         if self.page() == Page::Store {
-            self.store.enter(self.time);
+            self.store.enter(self.boot_time());
         }
         if self.services.list.is_none() {
             self.services.send(ServiceOp::Refresh, self.time);
@@ -2832,7 +2858,7 @@ impl App {
     fn enter_mode_active(&mut self) {
         self.enter_mode();
         if self.page() == Page::Store {
-            self.store.enter(self.time);
+            self.store.enter(self.boot_time());
         }
     }
 
@@ -4614,6 +4640,9 @@ impl App {
     }
 
     fn update_source(&mut self) {
+        if self.resume_refresh_pending {
+            return;
+        }
         let Some(snapshot) = &self.snapshot else { return };
         let network = network::key(&snapshot.network);
         let usb_internet = snapshot.usb_internet();
@@ -4681,7 +4710,7 @@ impl App {
 
     fn refresh_store_site(&mut self) {
         let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreSearch));
-        self.store.site_changed(browsing.then_some(self.time));
+        self.store.site_changed(browsing.then_some(self.boot_time()));
         self.redesign.runtimes_page_open = false;
         self.redesign.downloads_page_open = false;
     }
@@ -6160,6 +6189,7 @@ impl App {
                     self.store.report_device();
                 }
                 let online = s.has_network();
+                self.resume_refresh_pending = false;
                 if !s.tf2.as_ref().is_some_and(|card| card.target.safe_to_remove()) {
                     self.clear_tf2_safe_toast();
                 }
@@ -7669,7 +7699,7 @@ impl App {
     }
 
     pub(crate) fn open_store(&mut self) {
-        self.store.enter(self.time);
+        self.store.enter(self.boot_time());
         if self.services.list.is_none() {
             self.services.asked = f64::NEG_INFINITY;
         }
@@ -7714,7 +7744,7 @@ impl App {
     fn update_store(&mut self) {
         // Always advance the Store clock before the idle fast-path so freshness
         // windows and retry backoffs never freeze while the Store is idle.
-        self.store.set_clock(self.time);
+        self.store.set_clock(self.boot_time());
         // Fast path for artwork completions & queue pumping: never recompute Home
         // focus, library filters, or the My ROMs catalog when only covers arrive.
         if self.store.has_art_poll_work() && self.store.poll_art() {
@@ -7756,7 +7786,7 @@ impl App {
             .then(|| self.grid_package().map(|package| package.id().to_owned()))
             .flatten();
         let lang = self.lang();
-        self.store.set_clock(self.time);
+        self.store.set_clock(self.boot_time());
         self.store.grid_cols = self.display_cols();
         let (notes, changes) = self.store.poll_with_search_changes(&self.redesign.search, lang);
         if self.page() != Page::Settings {
@@ -8139,7 +8169,7 @@ impl App {
     }
 
     fn store_input(&mut self, input: &Input) {
-        self.store.set_clock(self.time);
+        self.store.set_clock(self.boot_time());
         for &action in &input.pressed {
             match action {
                 Action::B => {
@@ -10031,7 +10061,7 @@ impl App {
             ItemId::ServiceSettings(id) => self.open_service_settings(id),
             ItemId::PackageOpen(id) => self.launch(id),
             ItemId::PackageStorePage(repo) => {
-                self.store.enter(self.time);
+                self.store.enter(self.boot_time());
                 self.store.open(repo, None);
                 self.push(Page::StoreDetail);
             }
@@ -22467,6 +22497,27 @@ mod tests {
         app.reset_gamepad_config();
         let after_reset = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
         assert!(!after_reset.devices.contains_key("bt:AA:BB:CC:DD:EE:FF"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn suspend_resume_advances_boot_time_and_arms_deferred_refresh() {
+        let prefix = test_prefix("suspend-resume");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let t0 = app.boot_time();
+        let rev0 = app.revision;
+
+        app.on_suspend_resume(3600.0);
+        assert!((app.boot_time() - (t0 + 3600.0)).abs() < 1e-6);
+        assert!(app.resume_refresh_pending);
+        assert!(app.revision > rev0);
+
+        // Non-finite or non-positive sleep deltas do not corrupt boot_time.
+        let t1 = app.boot_time();
+        app.on_suspend_resume(f64::NAN);
+        app.on_suspend_resume(-10.0);
+        assert!((app.boot_time() - t1).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

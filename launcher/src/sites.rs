@@ -25,7 +25,7 @@ use std::sync::{
     mpsc, Arc, Mutex, OnceLock,
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) const CANONICAL: &str = "https://gizlet.io";
 pub const DEFAULT_HOST: &str = "gizlet.io";
@@ -279,8 +279,9 @@ struct CachedSite {
     env_override: Option<String>,
     online: bool,
     network: u64,
+    epoch: u64,
     stamps: [Option<(SystemTime, u64)>; 3],
-    checked_at: Instant,
+    checked_at: network::BootInstant,
     /// Underlying selection / mirror freshness window `(not_before, expires_at)` in wall time.
     /// `None` for env overrides or offline snapshots that have no timed selection.
     valid_window: Option<(SystemTime, SystemTime)>,
@@ -341,15 +342,17 @@ fn site_file_stamps(prefix: &Path) -> [Option<(SystemTime, u64)>; 3] {
 pub fn current(prefix: &Path) -> OfficialSite {
     let env_url = env_override();
     let stamps = site_file_stamps(prefix);
-    let now = Instant::now();
+    let epoch = network::epoch();
+    let now = network::BootInstant::now();
     let wall_now = SystemTime::now();
     let cache = SITE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.as_ref() {
             if entry.prefix == prefix
                 && entry.env_override == env_url
+                && entry.epoch == epoch
                 && entry.stamps == stamps
-                && now.duration_since(entry.checked_at) < SITE_CACHE_TTL
+                && now.saturating_duration_since(entry.checked_at) < SITE_CACHE_TTL
                 && entry.within_validity(wall_now)
             {
                 return entry.site.clone();
@@ -364,6 +367,7 @@ pub fn current(prefix: &Path) -> OfficialSite {
                 env_override: env_url,
                 online: false,
                 network: 0,
+                epoch,
                 stamps,
                 checked_at: now,
                 valid_window: None,
@@ -385,6 +389,7 @@ pub fn current(prefix: &Path) -> OfficialSite {
                 && entry.env_override.is_none()
                 && entry.online == online
                 && entry.network == net_key
+                && entry.epoch == epoch
                 && entry.stamps == stamps
                 && entry.within_validity(wall_now)
             {
@@ -411,8 +416,9 @@ pub fn current(prefix: &Path) -> OfficialSite {
             env_override: None,
             online,
             network: net_key,
+            epoch,
             stamps,
-            checked_at: Instant::now(),
+            checked_at: network::BootInstant::now(),
             valid_window,
             site: site.clone(),
         });
@@ -1267,8 +1273,9 @@ mod tests {
             env_override: None,
             online: true,
             network: 7,
+            epoch: 1,
             stamps: [None, None, None],
-            checked_at: Instant::now(),
+            checked_at: network::BootInstant::now(),
             valid_window: Some(win),
             site: OfficialSite { origin: CANONICAL.into(), mirrors: MirrorTable::default() },
         };
@@ -1319,7 +1326,7 @@ mod tests {
             ]
         );
         let cancelled = AtomicBool::new(false);
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let winner = race_mirrors(
             &RESOLVERS,
             |url| {

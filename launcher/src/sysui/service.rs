@@ -16,6 +16,7 @@ use gizlet_launcher::volume_keys::{
     self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
+use gizlet_launcher::network::BootInstant;
 use gizlet_launcher::osd::{Canvas, VolumeOsd};
 use gizlet_launcher::parental::Parental;
 use gizlet_launcher::pipewire::{self, SinkKind};
@@ -274,8 +275,8 @@ struct OpenMenu {
     /// this connection holds its `awake` lease, so the screen neither dims
     /// nor sleeps under the menu. Closing the menu closes it, which lets go.
     _awake: Option<UnixStream>,
-    /// The last press in the menu.
-    used_at: Instant,
+    /// The last press in the menu (boottime so suspend counts toward idle timeout).
+    used_at: BootInstant,
 }
 
 /// Restarting or powering off from the menu.
@@ -368,6 +369,7 @@ struct Service {
     kids: bool,
     volumes: Volumes,
     power: Power,
+    screen_off: bool,
     output: OutputWatch,
     devices: Vec<Device>,
     volume_device: Option<PathBuf>,
@@ -451,6 +453,7 @@ impl Service {
             kids: false,
             volumes: Volumes::load(),
             power,
+            screen_off: initial_screen_off,
             output: OutputWatch::default(),
             devices: Vec::new(),
             volume_device,
@@ -706,14 +709,28 @@ impl Service {
                 }
                 match events.screen_on {
                     Some(false) => {
+                        self.screen_off = true;
+                        self.close_menu_for_screen_off();
                         if let Some(rgb) = self.rgb_leds.as_ref() {
                             rgb.on_screen_off();
                         }
                     }
                     Some(true) => {
+                        self.screen_off = false;
+                        // Wait past gizlet-power's 1000 ms post-wake settle window
+                        // before probing EVIOCGKEY for FN so a wake-time EVIOCGRAB
+                        // never looks like an app swallowing FN and terminates it.
+                        self.probe_at = Instant::now() + Duration::from_millis(1200);
+                        let headphones = self.jack.headphones_inserted();
+                        self.reconcile_onboard_jack(false, headphones);
                         if let Some(rgb) = self.rgb_leds.as_ref() {
                             rgb.on_screen_on(self.rgb_config);
                         }
+                    }
+                    None if self.power.stream.is_none() && self.screen_off => {
+                        // Fail open if gizlet-power restarted while screen was off.
+                        self.screen_off = false;
+                        self.probe_at = Instant::now() + Duration::from_millis(1200);
                     }
                     None => {}
                 }
@@ -753,7 +770,7 @@ impl Service {
             wait = wait.min(self.xfce_check.saturating_duration_since(Instant::now()));
         }
         if let Some(open) = &self.menu {
-            wait = wait.min((open.used_at + MENU_IDLE).saturating_duration_since(Instant::now()));
+            wait = wait.min(MENU_IDLE.saturating_sub(open.used_at.elapsed()));
             wait = wait.min(Duration::from_millis(100)); // Drain the download reader while FN is open.
         }
         if self.shutdown.is_some() {
@@ -769,7 +786,8 @@ impl Service {
     /// Whether FN is looked for in the controllers' key state: an app is in
     /// front that the service took FN from, and the menu is closed.
     fn probing(&self) -> bool {
-        self.menu.is_none()
+        !self.screen_off
+            && self.menu.is_none()
             && self.launch.is_none()
             && self.controls.values().any(|c| c.supervises.is_some())
             && self.menu_capable()
@@ -1496,7 +1514,7 @@ impl Service {
         if !self.making_room.is_empty() {
             self.answer_making_room(now);
         }
-        if self.shutdown.is_none() && self.menu.as_ref().is_some_and(|open| now.duration_since(open.used_at) >= MENU_IDLE) {
+        if self.shutdown.is_none() && self.menu.as_ref().is_some_and(|open| open.used_at.elapsed() >= MENU_IDLE) {
             println!("system ui: the menu was left open, closing it");
             self.close_menu();
         }
@@ -1654,7 +1672,9 @@ impl Service {
             }
         }
         self.devices_scanned = Some((Instant::now(), mtime));
+        let before = self.devices.len();
         self.devices.retain(|d| d.path.exists());
+        let mut removed = self.devices.len() != before;
         // If gizlet-inputd is active with canonical virtual gamepads, drop any previously
         // opened raw physical gamepad nodes so we never contend with inputd's EVIOCGRAB.
         if gizlet_launcher::inputd::has_active_vpad() {
@@ -1663,9 +1683,16 @@ impl Service {
                     d.grab(false);
                 }
             }
+            let before_vpad = self.devices.len();
             self.devices.retain(|d| !(d.gamepad && !d.is_vpad));
+            removed |= self.devices.len() != before_vpad;
         }
-        let Ok(dir) = fs::read_dir("/dev/input") else { return };
+        let Ok(dir) = fs::read_dir("/dev/input") else {
+            if removed {
+                self.reconcile_held_after_disconnect();
+            }
+            return;
+        };
         let mut paths: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect();
         paths.sort();
         let volume_device = resolve_volume_device(self.volume_device.as_deref(), Path::new(VOLUME_KEYS_LINK));
@@ -1692,6 +1719,9 @@ impl Service {
                 self.devices.push(device);
             }
         }
+        if removed {
+            self.reconcile_held_after_disconnect();
+        }
     }
 
     fn read_devices(&mut self, ready: &[bool]) -> Events {
@@ -1705,10 +1735,28 @@ impl Service {
                 gone.push(i);
             }
         }
-        for i in gone.into_iter().rev() {
-            self.devices.remove(i);
+        if !gone.is_empty() {
+            for i in gone.into_iter().rev() {
+                self.devices.remove(i);
+            }
+            // Clear the scan cache so a device re-enumerating at the same
+            // `/dev/input/eventN` path across USB/BT suspend-resume is reopened
+            // immediately even if `/dev/input` mtime did not change.
+            self.devices_scanned = None;
+            self.reconcile_held_after_disconnect();
         }
         events
+    }
+
+    fn reconcile_held_after_disconnect(&mut self) {
+        self.held = self.held_now();
+        if !self.held[..4].iter().any(|&h| h) {
+            self.repeat_at = None;
+        }
+        self.launch_held = self.held;
+        if self.ungrab {
+            self.try_ungrab();
+        }
     }
 
     fn handle_events(&mut self, events: Events) {
@@ -1726,7 +1774,7 @@ impl Service {
         }
         if !events.volume.is_empty() {
             if let Some(open) = self.menu.as_mut() {
-                open.used_at = Instant::now();
+                open.used_at = BootInstant::now();
             }
             self.change_volume(&events.volume);
         }
@@ -1945,7 +1993,7 @@ impl Service {
     }
 
     fn open_menu(&mut self) {
-        if self.shutdown.is_some() {
+        if self.screen_off || self.shutdown.is_some() {
             return;
         }
         if self.launch.is_some() {
@@ -1968,7 +2016,7 @@ impl Service {
         let menu = Menu::open(&ctx);
         self.download_switch = None;
         let downloads = download::Watch::start(apps::prefix(), ctx.zh);
-        self.menu = Some(OpenMenu { menu, ctx, downloads, select_first: true, _awake: power_lease("awake"), used_at: Instant::now() });
+        self.menu = Some(OpenMenu { menu, ctx, downloads, select_first: true, _awake: power_lease("awake"), used_at: BootInstant::now() });
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
@@ -1993,6 +2041,27 @@ impl Service {
         self.ungrab = true;
         self.try_ungrab();
         self.focus("focus on");
+    }
+
+    /// Releases `EVIOCGRAB` immediately on all grabbed devices without waiting
+    /// for keys to lift (used when handing exclusive grab off to `gizlet-power`).
+    fn force_ungrab_all(&mut self) {
+        for device in self.devices.iter_mut().filter(|d| d.grabbed) {
+            device.grab(false);
+        }
+        self.ungrab = false;
+    }
+
+    /// Closes any active menu or launch overlay and drops grabs immediately so
+    /// `gizlet-power` never hits `EBUSY` on `EVIOCGRAB` when blanking or sleeping.
+    fn close_menu_for_screen_off(&mut self) {
+        if self.launch.is_some() {
+            self.dismiss_launch();
+        }
+        if self.menu.is_some() {
+            self.close_menu();
+        }
+        self.force_ungrab_all();
     }
 
     /// Lets the devices go once every button is up, and tells their other
@@ -2028,7 +2097,7 @@ impl Service {
 
     fn menu_input(&mut self, input: Input) {
         let Some(open) = self.menu.as_mut() else { return };
-        open.used_at = Instant::now();
+        open.used_at = BootInstant::now();
         open.select_first = false;
         let action = open.menu.input(&open.ctx, input);
         self.menu_action(action);
@@ -2135,7 +2204,10 @@ impl Service {
                 self.redraw_menu();
             }
             Action::Power(menu::Power::Sleep) => {
-                self.close_menu();
+                gizlet_launcher::manual_time::save_current_if_manual(Path::new(
+                    gizlet_launcher::profiles::system_data_root(),
+                ));
+                self.close_menu_for_screen_off();
                 println!("system ui: sleeping from the menu");
                 if !request_sleep() {
                     eprintln!("system ui: gizlet-power did not take the sleep request");
@@ -2277,7 +2349,12 @@ impl Service {
                 muted = true;
             }
         }
-        let brightness = self.backlight.as_mut().and_then(|b| b.get()).map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
+        let brightness = self
+            .backlight
+            .as_mut()
+            .and_then(|b| (!b.is_blanked()).then(|| b.get()).flatten())
+            .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8)
+            .or_else(|| self.menu.as_ref().and_then(|open| open.ctx.brightness));
         let inputd_snap = gizlet_launcher::inputd::query_snapshot();
         let dpad_as_left_stick = inputd_snap.as_ref().is_some_and(|s| s.config.dpad_as_left_stick);
         let can_dpad_stick = inputd_snap
@@ -3428,10 +3505,18 @@ impl Power {
         let (lines, open) = read_lines(stream, &mut self.lines);
         if !open {
             self.stream = None;
+            self.sent = None;
         }
         for line in lines {
             match line.as_str() {
-                "battery-low" => events.battery_low = true,
+                "battery-low" => {
+                    events.battery_low = true;
+                    // gizlet-power cleared our `playing` lease on low battery;
+                    // mirror that state so `sync(true)` re-acquires it once
+                    // playback resumes later (without immediately re-sending
+                    // before the app finishes pausing).
+                    self.sent = Some(false);
+                }
                 "screen-off" => events.screen_on = Some(false),
                 "screen-on" => events.screen_on = Some(true),
                 _ => {}

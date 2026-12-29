@@ -17,11 +17,13 @@ use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr,
     Ipv6Address, Ipv6Packet, Ipv6Repr, TcpPacket, UdpPacket, UdpRepr,
 };
+use crate::network::BootInstant;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TCP_BUF_SIZE: usize = 65_536;
+const TCP_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 const UDP_FLOW_TTL: Duration = Duration::from_secs(60);
 const DNS_REQ_TTL: Duration = Duration::from_secs(15);
 const MAX_TCP_FLOWS: usize = 256;
@@ -101,23 +103,23 @@ struct TcpFlow {
     from_desktop: VecDeque<u8>,
     desktop_eof: bool,
     sent_fin_to_desktop: bool,
-    last_activity: Instant,
+    last_activity: BootInstant,
 }
 
 struct UdpFlow {
     src: SocketAddr,
     dst: SocketAddr,
-    last_activity: Instant,
+    last_activity: BootInstant,
 }
 
 struct DnsPending {
     src: SocketAddr,
     dst: SocketAddr,
-    created: Instant,
+    created: BootInstant,
 }
 
 pub struct NetStack {
-    epoch: Instant,
+    epoch: BootInstant,
     device: VirtualDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -131,7 +133,7 @@ pub struct NetStack {
 
 impl NetStack {
     pub fn new() -> Self {
-        let epoch = Instant::now();
+        let epoch = BootInstant::now();
         let mut device = VirtualDevice::new(TUN_MTU);
         let config = Config::new(HardwareAddress::Ip);
         let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(0));
@@ -167,7 +169,7 @@ impl NetStack {
         }
     }
 
-    fn now_smol(&self, now: Instant) -> SmolInstant {
+    fn now_smol(&self, now: BootInstant) -> SmolInstant {
         SmolInstant::from_millis(now.saturating_duration_since(self.epoch).as_millis() as i64)
     }
 
@@ -180,7 +182,7 @@ impl NetStack {
     /// Processes one raw IP packet read from `tun-usb0` and returns any outbound
     /// relay frames to send to the desktop.
     pub fn inject_ip_packet(&mut self, pkt: Vec<u8>) -> Vec<Frame> {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut out = Vec::new();
         let Some(parsed) = parse_ip_packet(&pkt) else {
             return out;
@@ -274,7 +276,7 @@ impl NetStack {
     /// Processes an inbound relay frame from the desktop and returns any
     /// immediate outbound relay frames (such as window updates or flushed data).
     pub fn handle_frame(&mut self, frame: Frame) -> Vec<Frame> {
-        let now = Instant::now();
+        let now = BootInstant::now();
         match frame.kind {
             TYPE_TCP_OPEN_ACK => {
                 let status = frame.payload.first().copied().unwrap_or(1);
@@ -351,13 +353,13 @@ impl NetStack {
     }
 
     pub fn poll(&mut self) -> Vec<Frame> {
-        let now = Instant::now();
+        let now = BootInstant::now();
         self.gc(now);
         self.poll_inner(now)
     }
 
     pub fn next_poll_delay(&mut self) -> Duration {
-        let now = self.now_smol(Instant::now());
+        let now = self.now_smol(BootInstant::now());
         match self.iface.poll_delay(now, &self.sockets) {
             Some(d) => Duration::from_millis(d.total_millis().clamp(1, 50)),
             None => Duration::from_millis(50),
@@ -368,7 +370,7 @@ impl NetStack {
         self.device.tx_queue.drain(..).collect()
     }
 
-    fn poll_inner(&mut self, now: Instant) -> Vec<Frame> {
+    fn poll_inner(&mut self, now: BootInstant) -> Vec<Frame> {
         let smol_now = self.now_smol(now);
         self.iface.poll(smol_now, &mut self.device, &mut self.sockets);
 
@@ -432,7 +434,12 @@ impl NetStack {
                 }
             }
 
-            if sock.state() == TcpState::Closed {
+            if sock.state() == TcpState::Closed
+                || now.saturating_duration_since(flow.last_activity) > TCP_IDLE_TTL
+            {
+                if sock.state() != TcpState::Closed {
+                    sock.abort();
+                }
                 to_remove.push(id);
             }
         }
@@ -453,7 +460,7 @@ impl NetStack {
         out
     }
 
-    fn gc(&mut self, now: Instant) {
+    fn gc(&mut self, now: BootInstant) {
         let expired_udp: Vec<u32> = self
             .udp_flows
             .iter()
@@ -750,5 +757,28 @@ mod tests {
                 .is_some_and(|t| t.payload() == b"HTTP/1.1 200 OK\r\n\r\n")
         });
         assert!(got_http, "expected HTTP response segment back to TUN");
+    }
+
+    #[test]
+    fn idle_tcp_flow_is_reaped_after_ttl() {
+        let mut stack = NetStack::new();
+        let src: SocketAddr = "10.199.0.2:50001".parse().unwrap();
+        let dst: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let syn = build_tcp_v4(src, dst, 2000, None, TcpControl::Syn, &[]);
+        let frames = stack.inject_ip_packet(syn);
+        assert_eq!(frames.len(), 1);
+        let stream_id = frames[0].stream_id;
+        stack.handle_frame(Frame::tcp_open_ack(stream_id, ACK_OK));
+        let _ = stack.drain_tx_packets();
+
+        // Backdate last_activity past TCP_IDLE_TTL (simulating long suspend).
+        stack.tcp_flows.get_mut(&stream_id).unwrap().last_activity -= TCP_IDLE_TTL + Duration::from_secs(1);
+        let out = stack.poll();
+        assert!(
+            out.iter().any(|f| f.kind == TYPE_TCP_CLOSE && f.stream_id == stream_id),
+            "expected TYPE_TCP_CLOSE for idle TCP flow past TTL"
+        );
+        assert!(!stack.tcp_flows.contains_key(&stream_id));
     }
 }

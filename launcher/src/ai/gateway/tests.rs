@@ -1,6 +1,7 @@
 //! The gateway against a fake gizlet.io on loopback.
 
 use super::*;
+use std::time::Instant;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex as StdMutex;
 

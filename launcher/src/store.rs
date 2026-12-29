@@ -2961,6 +2961,7 @@ impl Store {
         let official = self.official();
         // Set once the site sent the download elsewhere: it goes on there without the device's credentials.
         let mut anonymous = false;
+        let mut pending_fallback: Option<String> = None;
         let mut tries = 0;
         loop {
             if self.cancelled() {
@@ -2980,7 +2981,7 @@ impl Store {
             let credentials = !anonymous && self.identify(&mut curl, url, &official);
             // Only anonymous package fetches use curl direct IP (no credentials or device ID sent),
             // and the payload is SHA-256 verified against metadata fetched with DualSanVerifier.
-            let ip_candidate = (!credentials)
+            let ip_candidate = (!credentials && pending_fallback.is_none())
                 .then(|| crate::mirror_ip::candidate_ip_url(url, None))
                 .flatten();
             let target_url = ip_candidate
@@ -3008,11 +3009,14 @@ impl Store {
             }
             let output = child.wait_with_output().map_err(other)?;
             if output.status.success() {
+                if let Some(host) = pending_fallback.take() {
+                    crate::mirror_ip::confirm_fallback_succeeded(&host);
+                }
                 continue;
             }
             let code = output.status.code().unwrap_or(-1);
             if let Some(candidate) = ip_candidate {
-                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                pending_fallback = Some(candidate.logical_host);
                 tries -= 1;
                 continue;
             }
@@ -4137,6 +4141,64 @@ enum HttpMsg {
     },
 }
 
+fn build_store_default_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(crate::mirror_ip::POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(6)
+        .user_agent(crate::http::user_agent())
+        .build()
+}
+
+struct StoreHttpPool {
+    epoch: u64,
+    default: reqwest::Client,
+    dual_san: std::collections::HashMap<String, reqwest::Client>,
+}
+
+impl StoreHttpPool {
+    fn new() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            epoch: crate::network::epoch(),
+            default: build_store_default_client()?,
+            dual_san: std::collections::HashMap::new(),
+        })
+    }
+
+    fn sync_epoch(&mut self, refresh: bool) -> u64 {
+        let current = if refresh {
+            crate::network::refresh_epoch()
+        } else {
+            crate::network::epoch()
+        };
+        if current != self.epoch {
+            if let Ok(fresh) = build_store_default_client() {
+                self.default = fresh;
+            }
+            self.dual_san.clear();
+            self.epoch = current;
+        }
+        self.epoch
+    }
+
+    fn default_client(&mut self, refresh: bool) -> (u64, reqwest::Client) {
+        let epoch = self.sync_epoch(refresh);
+        (epoch, self.default.clone())
+    }
+
+    fn dual_san_client(&mut self, logical_host: &str) -> Option<reqwest::Client> {
+        self.sync_epoch(false);
+        let key = logical_host.to_ascii_lowercase();
+        if let Some(client) = self.dual_san.get(&key) {
+            return Some(client.clone());
+        }
+        let client = crate::mirror_ip::build_dual_san_client(&key, crate::mirror_ip::ClientProfile::Store)?;
+        self.dual_san.insert(key, client.clone());
+        Some(client)
+    }
+}
+
 struct StoreHttp {
     tx: tokio::sync::mpsc::UnboundedSender<HttpMsg>,
 }
@@ -4159,15 +4221,8 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                             return;
                         }
                     };
-                    let client = match reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .connect_timeout(Duration::from_secs(10))
-                        .pool_idle_timeout(Duration::from_secs(60))
-                        .pool_max_idle_per_host(6)
-                        .user_agent(crate::http::user_agent())
-                        .build()
-                    {
-                        Ok(c) => c,
+                    let pool = match StoreHttpPool::new() {
+                        Ok(p) => Arc::new(std::sync::Mutex::new(p)),
                         Err(e) => {
                             let _ = ready_tx.send(Err(format!("cannot build store HTTP client: {e}")));
                             return;
@@ -4176,18 +4231,18 @@ fn store_http() -> Result<&'static StoreHttp, Error> {
                     let _ = ready_tx.send(Ok(()));
                     runtime.block_on(async move {
                         while let Some(msg) = rx.recv().await {
-                            let client = client.clone();
+                            let pool = Arc::clone(&pool);
                             match msg {
                                 HttpMsg::One { spec, reply } => {
                                     tokio::spawn(async move {
-                                        let res = run_http_job(client, &spec).await;
+                                        let res = run_http_job(pool, &spec).await;
                                         let _ = reply.send(res);
                                     });
                                 }
                                 HttpMsg::Batch { specs, reply } => {
                                     tokio::spawn(async move {
                                         let futs = specs.iter().map(|spec| async {
-                                            run_http_job(client.clone(), spec)
+                                            run_http_job(Arc::clone(&pool), spec)
                                                 .await
                                                 .map(|(status, body, _etag)| (status, body))
                                         });
@@ -4240,7 +4295,10 @@ fn decode_gzip_limited(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, Vec<u8>, Option<String>), Error> {
+async fn run_http_job(
+    pool: Arc<std::sync::Mutex<StoreHttpPool>>,
+    job: &HttpSpec,
+) -> Result<(u16, Vec<u8>, Option<String>), Error> {
     let allow_http = sites::allow_plain_http(&job.url);
     let mut current = reqwest::Url::parse(&job.url).map_err(|e| Error::Other(format!("invalid URL: {e}")))?;
     check_http_scheme(&current, allow_http)?;
@@ -4255,8 +4313,12 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let mut redirect_fallback: Option<(String, Option<u16>)> = None;
         for hop in 0..=max_hops {
-            let mut ip_candidate = if job.timeout > Duration::from_secs(2)
+            let (mut req_epoch, mut default_client) =
+                pool.lock().unwrap_or_else(|e| e.into_inner()).default_client(false);
+            let mut ip_candidate = if redirect_fallback.is_none()
+                && job.timeout > Duration::from_secs(2)
                 && crate::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth)
             {
                 crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await
@@ -4268,19 +4330,22 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 .headers
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
+            let mut pending_fallback: Option<(String, Option<u16>)> = redirect_fallback.take();
+            let mut epoch_retried = false;
             let mut response = loop {
                 let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
-                    if let (Some(dual_client), Ok(ip_url)) = (
-                        crate::mirror_ip::dual_san_client(&candidate.logical_host, crate::mirror_ip::ClientProfile::Store),
-                        reqwest::Url::parse(&candidate.url),
-                    ) {
+                    let dual = pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .dual_san_client(&candidate.logical_host);
+                    if let (Some(dual_client), Ok(ip_url)) = (dual, reqwest::Url::parse(&candidate.url)) {
                         (dual_client, ip_url)
                     } else {
                         ip_candidate = None;
-                        (client.clone(), current.clone())
+                        (default_client.clone(), current.clone())
                     }
                 } else {
-                    (client.clone(), current.clone())
+                    (default_client.clone(), current.clone())
                 };
                 let mut req = active_client.request(method.clone(), target_url);
                 if let Some(accept) = job.accept {
@@ -4308,7 +4373,7 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                         Ok(res) => res,
                         Err(_elapsed) => {
                             if let Some(candidate) = ip_candidate.take() {
-                                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                                pending_fallback = Some((candidate.logical_host, None));
                             }
                             continue;
                         }
@@ -4318,19 +4383,41 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                 };
                 match sent {
                     Ok(resp) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                        let status_code = resp.status().as_u16();
                         if let Some(candidate) = ip_candidate.take() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            pending_fallback = Some((candidate.logical_host, Some(status_code)));
                         }
                         continue;
                     }
-                    Ok(resp) => break resp,
+                    Ok(resp) => {
+                        if ip_candidate.is_none() {
+                            if let Some((host, ip_status)) = pending_fallback.take() {
+                                crate::mirror_ip::confirm_fallback(&host, ip_status, resp.status().as_u16());
+                            }
+                        }
+                        break resp;
+                    }
                     Err(_err) if ip_candidate.is_some() => {
                         if let Some(candidate) = ip_candidate.take() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            pending_fallback = Some((candidate.logical_host, None));
                         }
                         continue;
                     }
-                    Err(err) => return Err(map_reqwest_error(err)),
+                    Err(err) => {
+                        if !epoch_retried
+                            && matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+                        {
+                            let (next_epoch, fresh_client) =
+                                pool.lock().unwrap_or_else(|e| e.into_inner()).default_client(true);
+                            if next_epoch != req_epoch {
+                                epoch_retried = true;
+                                req_epoch = next_epoch;
+                                default_client = fresh_client;
+                                continue;
+                            }
+                        }
+                        return Err(map_reqwest_error(err));
+                    }
                 }
             };
             let status = response.status();
@@ -4350,7 +4437,7 @@ async fn run_http_job(client: reqwest::Client, job: &HttpSpec) -> Result<(u16, V
                     check_http_scheme(&next, sites::allow_plain_http(next.as_str()))?;
                     if let Some(candidate) = ip_candidate.take() {
                         if next.origin() == current.origin() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            redirect_fallback = Some((candidate.logical_host, Some(status.as_u16())));
                         }
                     }
                     if matches!(status.as_u16(), 301..=303) && method == reqwest::Method::POST {

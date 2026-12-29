@@ -43,7 +43,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::network::BootInstant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a nonce the handheld gave out may come back in a ticket.
 pub const NONCE_LIFE: Duration = Duration::from_secs(120);
@@ -465,11 +466,11 @@ pub fn read_ticket(jwt: &str, keys: &TrustedKeys) -> Result<Ticket, Refused> {
 
 /// The nonces given out and not used yet, with the address each went to.
 #[derive(Default)]
-pub struct Nonces(VecDeque<(String, String, Instant)>);
+pub struct Nonces(VecDeque<(String, String, BootInstant)>);
 
 impl Nonces {
     /// A new nonce for the client at `address`.
-    pub fn issue(&mut self, address: &str, now: Instant) -> String {
+    pub fn issue(&mut self, address: &str, now: BootInstant) -> String {
         self.expire(now);
         while self.0.len() >= MAX_NONCES {
             self.0.pop_front();
@@ -481,7 +482,7 @@ impl Nonces {
 
     /// Whether `nonce` went to `address` and has not run out; it cannot be
     /// used again. Asked from another address, it stays for its own.
-    pub fn take(&mut self, nonce: &str, address: &str, now: Instant) -> bool {
+    pub fn take(&mut self, nonce: &str, address: &str, now: BootInstant) -> bool {
         self.expire(now);
         match self.0.iter().position(|(n, a, _)| n == nonce && a == address) {
             Some(i) => {
@@ -492,7 +493,7 @@ impl Nonces {
         }
     }
 
-    pub fn expire(&mut self, now: Instant) {
+    pub fn expire(&mut self, now: BootInstant) {
         self.0.retain(|(_, _, at)| now.saturating_duration_since(*at) < NONCE_LIFE);
     }
 
@@ -516,7 +517,7 @@ pub struct Session {
     pub address: String,
     pub since: u64,
     pub last: u64,
-    expires: Instant,
+    expires: BootInstant,
     /// Turns true when the session ends, so answers still streaming to it stop.
     ended: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -569,7 +570,7 @@ const LAST_STEP: u64 = 5;
 
 impl Sessions {
     /// A new session for `client` at `address`: its token.
-    pub fn open(&mut self, client: Client, address: &str, now: Instant) -> String {
+    pub fn open(&mut self, client: Client, address: &str, now: BootInstant) -> String {
         self.expire(now);
         while self.by_token.len() >= MAX_SESSIONS {
             let oldest = self.by_token.iter().min_by_key(|(_, s)| s.last).map(|(t, _)| t.clone());
@@ -588,7 +589,7 @@ impl Sessions {
     }
 
     /// The session of `token` for a client of this `kind` at `address`, noted as used now.
-    pub fn check(&mut self, token: &str, kind: ClientKind, address: &str, now: Instant) -> Option<Session> {
+    pub fn check(&mut self, token: &str, kind: ClientKind, address: &str, now: BootInstant) -> Option<Session> {
         let session = self.by_token.get_mut(token)?;
         if now >= session.expires {
             session.end();
@@ -608,7 +609,7 @@ impl Sessions {
     }
 
     /// How long the session of `token` has left.
-    pub fn left(&self, token: &str, now: Instant) -> Duration {
+    pub fn left(&self, token: &str, now: BootInstant) -> Duration {
         self.by_token.get(token).map(|s| s.expires.saturating_duration_since(now)).unwrap_or_default()
     }
 
@@ -630,7 +631,7 @@ impl Sessions {
         self.end_where(|_, _| true);
     }
 
-    pub fn expire(&mut self, now: Instant) {
+    pub fn expire(&mut self, now: BootInstant) {
         self.end_where(|_, s| now >= s.expires);
     }
 
@@ -842,7 +843,7 @@ pub mod tests {
     #[test]
     fn a_nonce_is_good_once_and_not_for_long() {
         let mut nonces = Nonces::default();
-        let start = Instant::now();
+        let start = BootInstant::now();
         let here = "10.0.8.41";
         let a = nonces.issue(here, start);
         assert!(a.len() >= 22 && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "{a}");
@@ -863,7 +864,7 @@ pub mod tests {
     #[test]
     fn sessions_are_per_kind_and_end() {
         let mut sessions = Sessions::default();
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mac = Client { kind: ClientKind::Desktop, name: "Mae's MacBook".into() };
         let token = sessions.open(mac.clone(), "10.0.8.41", now);
         assert_eq!(token.len(), 43);

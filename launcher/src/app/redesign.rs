@@ -2134,7 +2134,7 @@ impl App {
                 }
                 Action::Y => {
                     if self.page() == Page::Store && !self.redesign.quick_list {
-                        self.store.set_clock(self.time);
+                        self.store.set_clock(self.boot_time());
                         if self.store.trigger_manual_refresh() {
                             self.revision += 1;
                             self.ui_sound(Sfx::Move);
@@ -2242,7 +2242,7 @@ impl App {
                 }
                 Action::Y => {
                     if self.page() == Page::Store && !self.redesign.quick_list {
-                        self.store.set_clock(self.time);
+                        self.store.set_clock(self.boot_time());
                         if self.store.trigger_manual_refresh() {
                             self.revision += 1;
                             self.ui_sound(Sfx::Move);
@@ -3512,7 +3512,7 @@ impl App {
     }
 
     pub(super) fn redesigned_store_input(&mut self, actions: &[Action]) {
-        self.store.set_clock(self.time);
+        self.store.set_clock(self.boot_time());
         self.sync_store_view_mode();
         if self.in_store_all_list() {
             self.store_all_list_input(actions);

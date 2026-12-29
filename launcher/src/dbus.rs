@@ -263,10 +263,14 @@ pub struct Connection {
     pending_incoming: VecDeque<Message>,
 }
 
+const SYSTEM_BUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Connection {
     pub fn connect_system(negotiate_unix_fd: bool) -> io::Result<Self> {
         let path = system_bus_socket_path();
         let stream = UnixStream::connect(&path)?;
+        let _ = stream.set_read_timeout(Some(SYSTEM_BUS_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SYSTEM_BUS_TIMEOUT));
         Self::from_stream(stream, negotiate_unix_fd)
     }
 

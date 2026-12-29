@@ -376,11 +376,10 @@ fn run_atvv_dbus_session(
                 RxEvent::AudioFdClosed { mac } => {
                     audio_fd_stops.remove(&mac);
                     if let Some(dev) = devices.values_mut().find(|d| d.mac == mac) {
-                        dev.acquire_fd_failed = true;
-                        if start_notify(&mut conn, &dev.rx_path).is_err() {
-                            dev.rx_notifying = false;
-                            need_rescan = true;
-                        }
+                        // A suspend/resume link drop closes the notify fd with EOF;
+                        // rescan BlueZ state rather than permanently disabling AcquireNotify.
+                        dev.rx_notifying = false;
+                        need_rescan = true;
                     }
                 }
             }
@@ -553,22 +552,27 @@ fn refresh_atvv_objects(
             entry.tx_path = path.to_string();
         } else if uuid_l == ATVV_RX_UUID {
             entry.rx_path = path.to_string();
+            entry.rx_notifying = ch_props.dict_get("Notifying").and_then(Value::as_bool).unwrap_or(false);
         } else if uuid_l == ATVV_CTL_UUID {
             entry.ctl_path = path.to_string();
+            entry.ctl_notifying = ch_props.dict_get("Notifying").and_then(Value::as_bool).unwrap_or(false);
         }
     }
 
     found.retain(|_, d| !d.tx_path.is_empty() && !d.rx_path.is_empty() && !d.ctl_path.is_empty());
 
-    // Preserve caps/notify state for already-known devices; drop disconnected ones.
+    // Trust BlueZ's live `Notifying` flags so a suspend/resume disconnect+reconnect cycle
+    // (which reuses the same D-Bus object path) always re-subscribes GATT notifications.
     let old = std::mem::take(devices);
     for (dp, mut info) in found {
         if let Some(prev) = old.get(&dp) {
-            info.caps = prev.caps.clone();
-            info.caps_queried = prev.caps_queried;
-            info.ctl_notifying = prev.ctl_notifying;
-            info.rx_notifying = prev.rx_notifying;
-            info.acquire_fd_failed = prev.acquire_fd_failed;
+            if info.ctl_notifying && info.rx_notifying {
+                info.caps = prev.caps.clone();
+                info.caps_queried = prev.caps_queried;
+                info.acquire_fd_failed = prev.acquire_fd_failed;
+            } else {
+                info.caps = prev.caps.clone();
+            }
         }
         devices.insert(dp, info);
     }

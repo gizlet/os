@@ -775,6 +775,7 @@ fn download_with_http(
     device_id: Option<&str>,
 ) -> Result<(), String> {
     let cdn = release_cdn_url(url);
+    let mut pending_fallback: Option<String> = None;
     // Unsigned OTA API metadata (cdn == None) uses DualSanVerifier via reqwest so both the IP
     // and logical mirror DNS SAN are verified, and 3xx/4xx/5xx/timeouts fall back cleanly to curl.
     if cdn.is_none() {
@@ -783,7 +784,7 @@ fn download_with_http(
                 return Ok(());
             }
             let _ = fs::remove_file(destination);
-            crate::mirror_ip::record_fallback(&candidate.logical_host);
+            pending_fallback = Some(candidate.logical_host);
         }
     }
     let mut ip_candidate = cdn.as_ref().and_then(|_| crate::mirror_ip::candidate_ip_url(url, None));
@@ -830,7 +831,9 @@ fn download_with_http(
                     let _ = fs::remove_file(destination);
                     resigned = true;
                     redirected = false;
-                    ip_candidate = crate::mirror_ip::candidate_ip_url(url, None);
+                    ip_candidate = (!fell_back_to_domain)
+                        .then(|| crate::mirror_ip::candidate_ip_url(url, None))
+                        .flatten();
                     endpoint = ip_candidate
                         .as_ref()
                         .map_or_else(|| url.to_string(), |candidate| candidate.url.clone());
@@ -841,7 +844,7 @@ fn download_with_http(
                 if let Some(candidate) = ip_candidate.take() {
                     let _ = fs::remove_file(destination);
                     let _ = fs::remove_file(&status);
-                    crate::mirror_ip::record_fallback(&candidate.logical_host);
+                    pending_fallback = Some(candidate.logical_host);
                     fell_back_to_domain = true;
                     endpoint = url.to_string();
                     continue;
@@ -849,16 +852,27 @@ fn download_with_http(
             }
             return Err(err);
         }
-        let Some(target) = cdn.as_deref() else { return Ok(()) };
+        let Some(target) = cdn.as_deref() else {
+            if let Some(host) = pending_fallback.take() {
+                crate::mirror_ip::confirm_fallback_succeeded(&host);
+            }
+            return Ok(());
+        };
         let response = fs::read(&status).map_err(error)?;
         let _ = fs::remove_file(&status);
         if response.starts_with(b"200\n") {
+            if let Some(host) = pending_fallback.take() {
+                crate::mirror_ip::confirm_fallback_succeeded(&host);
+            }
             return Ok(());
         }
         if redirected {
             return Err("Unexpected release redirect".into());
         }
         if let Some(next) = cdn_redirect_target(&response, target) {
+            if let Some(host) = pending_fallback.take() {
+                crate::mirror_ip::confirm_fallback_succeeded(&host);
+            }
             let _ = fs::remove_file(destination);
             ip_candidate = None;
             redirected = true;
@@ -869,7 +883,7 @@ fn download_with_http(
         if !fell_back_to_domain && response.windows(url.len()).any(|w| w == url.as_bytes()) {
             if let Some(candidate) = ip_candidate.take() {
                 let _ = fs::remove_file(destination);
-                crate::mirror_ip::record_fallback(&candidate.logical_host);
+                pending_fallback = Some(candidate.logical_host);
                 fell_back_to_domain = true;
                 endpoint = url.to_string();
                 continue;

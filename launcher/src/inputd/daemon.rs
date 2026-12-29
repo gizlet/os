@@ -474,6 +474,7 @@ struct Daemon {
     vpads: BTreeMap<u8, VirtualGamepad>,
     clients: Vec<IpcClient>,
     next_client_id: u64,
+    screen_off: bool,
 }
 
 impl Daemon {
@@ -488,7 +489,38 @@ impl Daemon {
             vpads: BTreeMap::new(),
             clients: Vec::new(),
             next_client_id: 1,
+            screen_off: false,
         }
+    }
+
+    /// Retries `EVIOCGRAB` for physical gamepad nodes whose initial grab failed
+    /// (for instance, while `gizlet-power` temporarily held the grab around wake).
+    fn retry_ungrabbed_nodes(&mut self) -> bool {
+        let mut regained = false;
+        for node in self.nodes.values_mut() {
+            if node.kind != NodeKind::Gamepad || node.grabbed {
+                continue;
+            }
+            if unsafe { libc::ioctl(node.file.as_raw_fd(), EVIOCGRAB as _, 1 as libc::c_int) } == 0 {
+                node.grabbed = true;
+                regained = true;
+            }
+        }
+        regained
+    }
+
+    fn resync_all_from_kernel(&mut self) {
+        let group_ids: Vec<String> = self
+            .nodes
+            .values()
+            .map(|n| n.group_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for group_id in group_ids {
+            self.resync_group_from_kernel(&group_id);
+        }
+        self.reconcile_vpads();
     }
 
     fn ensure_managed_permissions(&self) {
@@ -773,6 +805,9 @@ impl Daemon {
             };
             if n < 0 {
                 let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if err.raw_os_error() != Some(libc::EAGAIN) {
                     disconnected = true;
                 }
@@ -850,6 +885,9 @@ impl Daemon {
     }
 
     fn dispatch_ext_event(&mut self, ev: ExtEvent) {
+        if self.screen_off {
+            return;
+        }
         let action = match ev {
             ExtEvent::F1Pressed => self.cfg.extra_bindings.f1,
             ExtEvent::F2Pressed => self.cfg.extra_bindings.f2,
@@ -986,6 +1024,9 @@ fn step_brightness(device_dir: &Path) {
     let Ok(mut bl) = crate::backlight::Backlight::detect() else {
         return;
     };
+    if bl.is_blanked() {
+        return;
+    }
     let cur = bl.percent().unwrap_or(60);
     let next = if cur >= 95 { 20 } else { (cur + 20).min(100) };
     if let Ok(actual) = bl.set_toward(f32::from(next) / 100.0, if next > cur { 1 } else { -1 }) {
@@ -1072,18 +1113,22 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
 
     let mut inotify_fd = create_inotify_input_watch();
+    let mut screen_watch = crate::remote::awake::ScreenWatch::connect_default();
     let mut daemon = Daemon::new(device_dir);
+    daemon.screen_off = screen_watch.screen_off;
     daemon.scan_input_dir();
 
     enum FdTag {
         Listener,
         Inotify,
+        PowerScreen,
         Physical(PathBuf),
         Vpad(u8),
         Client(u64),
     }
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        screen_watch.reconnect_if_needed();
         // `/dev/input` may not exist yet at early boot on devices without built-in
         // input nodes (e.g. QEMU virt or docked setups before the first USB/BT pad).
         // Retry attaching inotify until it exists, then scan immediately.
@@ -1104,6 +1149,11 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
         if let Some(ifd) = inotify_fd {
             pfds.push(libc::pollfd { fd: ifd, events: libc::POLLIN, revents: 0 });
             tags.push(FdTag::Inotify);
+        }
+
+        if let Some(pfd) = screen_watch.raw_fd() {
+            pfds.push(libc::pollfd { fd: pfd, events: libc::POLLIN, revents: 0 });
+            tags.push(FdTag::PowerScreen);
         }
 
         let phys_paths: Vec<PathBuf> = daemon.nodes.keys().cloned().collect();
@@ -1134,6 +1184,9 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             break;
         }
         if rc == 0 {
+            if !daemon.screen_off && daemon.retry_ungrabbed_nodes() {
+                daemon.resync_all_from_kernel();
+            }
             continue;
         }
 
@@ -1200,6 +1253,21 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                     }
                     need_rescan = true;
                 }
+                FdTag::PowerScreen => {
+                    if let Some(off) = screen_watch.poll_read() {
+                        if off != daemon.screen_off {
+                            daemon.screen_off = off;
+                            if off {
+                                for node in daemon.nodes.values_mut() {
+                                    node.stop_rumble();
+                                }
+                            } else {
+                                daemon.retry_ungrabbed_nodes();
+                                daemon.resync_all_from_kernel();
+                            }
+                        }
+                    }
+                }
                 FdTag::Physical(path) => {
                     daemon.handle_physical_readable(&path);
                 }
@@ -1232,6 +1300,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                                         }
                                     }
                                 }
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                                 Err(_) => {
                                     closed = true;

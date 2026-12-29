@@ -201,6 +201,15 @@ impl Queue {
                 }
             };
             let updated = matches!(request.operation, Operation::Upgrade(_));
+            let _power_lease = matches!(
+                request.operation,
+                Operation::Install(_)
+                    | Operation::Upgrade(_)
+                    | Operation::InstallAsset { .. }
+                    | Operation::UnpackDroppedGzl
+            )
+            .then(hold_power_awake)
+            .flatten();
             let result = match request.operation {
                 Operation::Install(kind) => store.install_expecting(&library, &request.repo, &request.id, kind, request.channel, &mut progress)
                     .map(|app| app.manifest.kind()),
@@ -229,6 +238,22 @@ impl Queue {
             state.active = None;
         }
     }
+}
+
+/// Holds `gizlet-power`'s `awake` lease for the duration of one Store download/install
+/// job so idle sleep does not interrupt long downloads or package unpacking.
+#[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+fn hold_power_awake() -> Option<std::os::unix::net::UnixStream> {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect("/run/gizlet/power.sock").ok()?;
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+    stream.write_all(b"awake\n").ok()?;
+    Some(stream)
+}
+
+#[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+fn hold_power_awake() -> Option<()> {
+    None
 }
 
 #[cfg(any(all(feature = "gizlet-os", target_os = "linux"), all(test, unix)))]

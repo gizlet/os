@@ -1,6 +1,8 @@
 //! The decoder sees a single stream: replay the saved prefix, then tee the
 //! HTTP suffix into the same file. Both halves pass through the same digest.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Seek, Write};
@@ -14,39 +16,87 @@ use tokio::runtime::Runtime;
 
 use super::{invalid, open_part, spec::Source, Progress};
 
+fn build_transfer_client() -> io::Result<Client> {
+    Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(crate::mirror_ip::POOL_IDLE_TIMEOUT)
+        .user_agent(crate::http::user_agent())
+        .build()
+        .map_err(io::Error::other)
+}
+
 pub(super) struct Network {
-    client: Client,
+    epoch: Cell<u64>,
+    client: RefCell<Client>,
+    dual_clients: RefCell<HashMap<String, Client>>,
+    #[cfg(test)]
+    custom_client: bool,
     runtime: Runtime,
 }
 
 impl Network {
     pub fn new() -> io::Result<Self> {
         crate::ai::gateway::install_tls();
-        let client = Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .referer(false)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
-            .user_agent(crate::http::user_agent())
-            .build()
-            .map_err(io::Error::other)?;
+        let client = build_transfer_client()?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        Ok(Self { client, runtime })
+        Ok(Self {
+            epoch: Cell::new(crate::network::epoch()),
+            client: RefCell::new(client),
+            dual_clients: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            custom_client: false,
+            runtime,
+        })
     }
 
     #[cfg(test)]
     pub(super) fn loopback() -> Self {
         let mut network = Self::new().unwrap();
-        network.client = Client::builder()
+        *network.client.get_mut() = Client::builder()
             .no_proxy()
             .pool_max_idle_per_host(0)
             .timeout(Duration::from_secs(15))
             .user_agent(crate::http::user_agent())
             .build()
             .unwrap();
+        network.custom_client = true;
         network
+    }
+
+    fn sync_epoch(&self) {
+        let now_epoch = crate::network::epoch();
+        if now_epoch != self.epoch.get() {
+            self.epoch.set(now_epoch);
+            self.dual_clients.borrow_mut().clear();
+            #[cfg(test)]
+            if self.custom_client {
+                return;
+            }
+            if let Ok(fresh) = build_transfer_client() {
+                *self.client.borrow_mut() = fresh;
+            }
+        }
+    }
+
+    fn default_client(&self) -> Client {
+        self.sync_epoch();
+        self.client.borrow().clone()
+    }
+
+    fn dual_san_client(&self, logical_host: &str) -> Option<Client> {
+        self.sync_epoch();
+        let key = logical_host.to_ascii_lowercase();
+        if let Some(client) = self.dual_clients.borrow().get(&key) {
+            return Some(client.clone());
+        }
+        let client = crate::mirror_ip::build_dual_san_client(&key, crate::mirror_ip::ClientProfile::Transfer)?;
+        self.dual_clients.borrow_mut().insert(key, client.clone());
+        Some(client)
     }
 
     // The worker can cancel even during DNS, connect or a stalled body read.
@@ -76,24 +126,31 @@ impl Network {
         let mut current = reqwest::Url::parse(source.url)
             .map_err(|e| io::Error::other(format!("invalid request: {e}")))?;
         let mut hops = 0usize;
+        let mut redirect_fallback: Option<(String, Option<u16>)> = None;
         loop {
-            let mut ip_candidate = self.wait(
-                async { Ok(crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await) },
-                progress,
-            )?;
+            let default_client = self.default_client();
+            let mut ip_candidate = if redirect_fallback.is_none() {
+                self.wait(
+                    async { Ok(crate::mirror_ip::candidate_ip_url_async(current.as_str(), None).await) },
+                    progress,
+                )?
+            } else {
+                None
+            };
+            let mut pending_fallback: Option<(String, Option<u16>)> = redirect_fallback.take();
             let response = loop {
                 let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
                     if let (Some(dual_client), Ok(ip_url)) = (
-                        crate::mirror_ip::dual_san_client(&candidate.logical_host, crate::mirror_ip::ClientProfile::Transfer),
+                        self.dual_san_client(&candidate.logical_host),
                         reqwest::Url::parse(&candidate.url),
                     ) {
                         (dual_client, ip_url)
                     } else {
                         ip_candidate = None;
-                        (self.client.clone(), current.clone())
+                        (default_client.clone(), current.clone())
                     }
                 } else {
-                    (self.client.clone(), current.clone())
+                    (default_client.clone(), current.clone())
                 };
                 let mut request = active_client.get(target_url).header(header::ACCEPT_ENCODING, "identity");
                 if *have != 0 {
@@ -117,20 +174,28 @@ impl Network {
                 match result {
                     Ok(None) => {
                         if let Some(candidate) = ip_candidate.take() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            pending_fallback = Some((candidate.logical_host, None));
                         }
                         continue;
                     }
                     Ok(Some(resp)) if ip_candidate.is_some() && crate::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                        let status_code = resp.status().as_u16();
                         if let Some(candidate) = ip_candidate.take() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            pending_fallback = Some((candidate.logical_host, Some(status_code)));
                         }
                         continue;
                     }
-                    Ok(Some(resp)) => break resp,
+                    Ok(Some(resp)) => {
+                        if ip_candidate.is_none() {
+                            if let Some((host, ip_status)) = pending_fallback.take() {
+                                crate::mirror_ip::confirm_fallback(&host, ip_status, resp.status().as_u16());
+                            }
+                        }
+                        break resp;
+                    }
                     Err(err) if ip_candidate.is_some() => {
                         if let Some(candidate) = ip_candidate.take() {
-                            crate::mirror_ip::record_fallback(&candidate.logical_host);
+                            pending_fallback = Some((candidate.logical_host, None));
                             continue;
                         }
                         return Err(err);
@@ -155,7 +220,7 @@ impl Network {
                 }
                 if let Some(candidate) = ip_candidate.take() {
                     if next.origin() == current.origin() {
-                        crate::mirror_ip::record_fallback(&candidate.logical_host);
+                        redirect_fallback = Some((candidate.logical_host, Some(status.as_u16())));
                     }
                 }
                 current = next;

@@ -18,6 +18,7 @@ pub enum Missing {
 /// The first backlight device, with its `brightness` file kept open.
 pub struct Backlight {
     path: PathBuf,
+    bl_power_path: PathBuf,
     file: Option<File>,
     max: u32,
 }
@@ -92,8 +93,9 @@ impl Backlight {
             .filter(|m| *m > 0)
             .ok_or_else(|| Missing::Error("max_brightness unreadable".into()))?;
         let path = dir.join("brightness");
+        let bl_power_path = dir.join("bl_power");
         let file = OpenOptions::new().read(true).write(true).open(&path).ok();
-        Ok(Backlight { path, file, max })
+        Ok(Backlight { path, bl_power_path, file, max })
     }
 
     fn ensure_file(&mut self) -> Option<&mut File> {
@@ -131,6 +133,16 @@ impl Backlight {
             self.file = None;
         }
         fs::write(&self.path, text).map_err(|e| format!("backlight: {e}"))
+    }
+
+    /// Returns `true` when sysfs `bl_power` reports the panel is blanked
+    /// (non-zero, e.g. `4` during `gizlet-power` screen-off/suspend), so UI
+    /// level polling does not poison cached user brightness with `0%`.
+    pub fn is_blanked(&self) -> bool {
+        fs::read_to_string(&self.bl_power_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|v| v != 0)
     }
 
     /// The level, 0.0–1.0.
@@ -303,5 +315,29 @@ mod tests {
             }
             assert_eq!(cur, floor_raw, "failed to reach floor_raw for max={max}");
         }
+    }
+
+    #[test]
+    fn is_blanked_reflects_sysfs_bl_power() {
+        let class = test_class("bl-power");
+        let dir = class.join("backlight");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("max_brightness"), "255\n").unwrap();
+        fs::write(dir.join("brightness"), "128\n").unwrap();
+
+        let bl = Backlight::detect_in(&class).unwrap();
+        // Missing bl_power means unblanked.
+        assert!(!bl.is_blanked());
+
+        fs::write(dir.join("bl_power"), "0\n").unwrap();
+        assert!(!bl.is_blanked());
+
+        // FB_BLANK_POWERDOWN (4) means blanked.
+        fs::write(dir.join("bl_power"), "4\n").unwrap();
+        assert!(bl.is_blanked());
+
+        fs::write(dir.join("bl_power"), "0\n").unwrap();
+        assert!(!bl.is_blanked());
+        let _ = fs::remove_dir_all(&class);
     }
 }

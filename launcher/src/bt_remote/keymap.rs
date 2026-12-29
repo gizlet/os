@@ -12,6 +12,7 @@ pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_MSC: u16 = 0x04;
 pub const SYN_REPORT: u16 = 0x00;
+pub const SYN_DROPPED: u16 = 0x03;
 pub const MSC_SCAN: u16 = 0x04;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;

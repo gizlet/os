@@ -517,10 +517,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
+    let mut last_boot = gizlet_launcher::network::BootInstant::now();
+    let mut last_suspend_epoch = gizlet_launcher::network::suspend_epoch();
     let mut last_present: Option<std::time::Instant> = None;
     let mut compatibility_was_active = false;
     let mut active_at = 0.0;
-    let mut drawn: Option<(f64, u64, Option<i64>)> = None;
+    let mut drawn: Option<(f64, u64, Option<i64>, (u32, u32))> = None;
     let mut settling = false;
     // Whether the last iteration skipped drawing because the screen stood still.
     let mut idle = false;
@@ -560,6 +562,14 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let raw_dt = (now - last).max(0.0);
         let dt = (raw_dt as f32).min(0.1);
         last = now;
+        let now_boot = gizlet_launcher::network::BootInstant::now();
+        let cur_suspend_epoch = gizlet_launcher::network::suspend_epoch();
+        if cur_suspend_epoch != last_suspend_epoch {
+            let slept_secs = (now_boot.saturating_duration_since(last_boot).as_secs_f64() - raw_dt).max(0.0);
+            last_suspend_epoch = cur_suspend_epoch;
+            app.on_suspend_resume(slept_secs);
+        }
+        last_boot = now_boot;
         // Button, display, and USB gamepad screens render without logical UI zoom.
         let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
             1.0
@@ -886,8 +896,17 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             && g31_confirmed
             && !compatibility.active()
             && !unsafe { ffi::IsWindowResized() };
-        if let Some((at, revision, drawn_caret)) = drawn {
-            if still && revision == app.revision && caret_phase == drawn_caret && app.time - at < STILL_REDRAW_SECONDS {
+        let wall_hm = {
+            let c = clock::now();
+            (c.hour, c.minute)
+        };
+        if let Some((at, revision, drawn_caret, drawn_hm)) = drawn {
+            if still
+                && revision == app.revision
+                && caret_phase == drawn_caret
+                && wall_hm == drawn_hm
+                && app.time - at < STILL_REDRAW_SECONDS
+            {
                 unsafe { ffi::PollInputEvents() };
                 std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / ACTIVE_FPS as f64));
                 idle = true;
@@ -902,9 +921,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let draw_dt = if std::mem::take(&mut idle) {
             dt.min(1.0 / 30.0)
         } else {
-            drawn.map_or(dt, |(at, _, _)| ((app.time - at) as f32).min(0.1))
+            drawn.map_or(dt, |(at, _, _, _)| ((app.time - at) as f32).min(0.1))
         };
-        drawn = Some((app.time, app.revision, caret_phase));
+        drawn = Some((app.time, app.revision, caret_phase, wall_hm));
 
         if let Some(t) = timer.as_mut() {
             t.set_page(app.page().name());
