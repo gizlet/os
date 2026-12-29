@@ -1847,7 +1847,10 @@ impl Storefront {
                 self.home = Load::Loading;
             }
         }
-        self.spawn(|store| Done::Home(store.featured()));
+        self.spawn(|store| {
+            let _ = store.sync_platforms();
+            Done::Home(store.featured())
+        });
     }
 
     #[cfg(test)]

@@ -1199,7 +1199,12 @@ impl App {
                 let hidden_by_summary = self.store.summary_for_job(job).is_some_and(|s| {
                     super::installer_tagged(&s.tags) || s.requires_local_assets
                 });
-                let hidden_by_rom_rule = self.roms.rules.entries.iter().any(|r| r.id == job.id);
+                let hidden_by_rom_rule = self
+                    .roms
+                    .rules
+                    .entries
+                    .iter()
+                    .any(|r| r.id == job.id && !r.download && r.required);
                 is_app && !hidden_by_summary && !hidden_by_rom_rule && !self.apps.iter().any(|pkg| pkg.id() == job.id)
             })
             .collect()
@@ -4415,5 +4420,81 @@ impl App {
 
     pub fn is_launching(&self) -> bool {
         self.launching.is_some()
+    }
+}
+
+#[cfg(test)]
+mod home_download_visibility_tests {
+    use super::*;
+    use gizlet_launcher::apps::{AssetKind, Kind};
+    use gizlet_launcher::rom_catalog::RomRuleEntry;
+    use gizlet_launcher::store::Progress;
+    use gizlet_launcher::store_jobs::Job;
+    use std::collections::BTreeMap;
+
+    fn mk_job(id: &str) -> Job {
+        Job {
+            repo: format!("github.com/gizlet/{id}"),
+            id: id.into(),
+            name: id.into(),
+            removing: false,
+            can_cancel: true,
+            cancelling: false,
+            progress: Some(Progress::Downloading(25, 100)),
+            switching: None,
+            kind: Some(Kind::App),
+            unpacking: false,
+        }
+    }
+
+    fn mk_rule(id: &str, download: bool, required: bool) -> RomRuleEntry {
+        RomRuleEntry {
+            repo: format!("github.com/gizlet/{id}"),
+            id: id.into(),
+            platform: Some("port".into()),
+            name: id.into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: false,
+            asset: "data".into(),
+            kind: AssetKind::Dir,
+            mount: "data".into(),
+            download,
+            required,
+            detect: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn home_downloads_hide_only_required_local_asset_rules_not_hosted_or_optional_rules() {
+        let prefix = std::env::temp_dir().join(format!("gizlet-home-dl-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+
+        app.roms.rules.entries = vec![
+            mk_rule("dev.example.hosted-dlc", true, true),
+            mk_rule("dev.example.optional-local", false, false),
+            mk_rule("dev.example.required-local", false, true),
+        ];
+        app.store.job = Some(mk_job("dev.example.hosted-dlc"));
+        app.store.queue = vec![
+            mk_job("dev.example.optional-local"),
+            mk_job("dev.example.required-local"),
+        ];
+
+        let visible: Vec<&str> = app
+            .home_downloading_jobs()
+            .into_iter()
+            .map(|(j, _)| j.id.as_str())
+            .collect();
+        assert_eq!(visible, vec!["dev.example.hosted-dlc", "dev.example.optional-local"]);
+
+        let _ = std::fs::remove_dir_all(&prefix);
     }
 }

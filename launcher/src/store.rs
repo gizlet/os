@@ -1655,7 +1655,6 @@ impl Store {
     /// One request for the first unfiltered Featured screen. Only an unsupported
     /// endpoint triggers legacy discovery. Offline and server failures keep the cache.
     pub fn store_home(&self) -> Result<Option<StoreHome>, Error> {
-        let _ = self.sync_platforms();
         #[derive(Deserialize)]
         struct Home {
             featured: WirePage,
