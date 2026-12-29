@@ -78,8 +78,26 @@ unpack() {
     tar --extract --strip-components=1 --file "$in/$(param archive)"
     fuzz=$(param patch_fuzz)
     entries patch | while IFS= read -r patch_file; do
-        patch --batch --fuzz="$fuzz" -p1 < "$in/$patch_file"
+        patch --batch --no-backup-if-mismatch --fuzz="$fuzz" -p1 < "$in/$patch_file"
     done
+}
+
+patched_archive() {
+    mkdir -p "$work/tree"
+    tar --extract --file "$in/$(param archive)" -C "$work/tree"
+    set -- "$work/tree"/*
+    [ $# -eq 1 ] && [ -d "$1" ] || die "Archive must have one leading directory"
+    topdir=$(basename "$1")
+    fuzz=$(param patch_fuzz)
+    (
+        cd "$work/tree/$topdir"
+        entries patch | while IFS= read -r patch_file; do
+            patch --batch --no-backup-if-mismatch --fuzz="$fuzz" -p1 < "$in/$patch_file"
+        done
+    )
+    tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$SOURCE_DATE_EPOCH" \
+        -cf - -C "$work/tree" "$topdir" | gzip -1 -n > "$PWD/patched.tar.gz"
+    results=patched.tar.gz
 }
 
 configure_make() {
@@ -284,6 +302,7 @@ case "$stage" in
     ATF) build=atf ;;
     Kernel) build=linux_kernel ;;
     LegacyUBoot) build=legacy_uboot ;;
+    PatchedArchive) build=patched_archive ;;
     RockchipUBoot) build=rockchip_uboot ;;
     SunxiUBoot) build=sunxi_uboot ;;
     SDImage) build=sd_image ;;

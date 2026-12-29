@@ -1,1 +1,19 @@
-exports_files(["package.sh"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "package.sh",
+    "patches/0001-xr829-ht40-mfp-eapol.patch",
+    "patches/0002-xr829-suspend-resume.patch",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@xr829//:xradio.tar.gz",
+    out = "xradio-patched.tar.gz",
+    patches = [
+        "patches/0001-xr829-ht40-mfp-eapol.patch",
+        "patches/0002-xr829-suspend-resume.patch",
+    ],
+)

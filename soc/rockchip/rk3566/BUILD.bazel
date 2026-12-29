@@ -26,7 +26,6 @@ platform(
 
 exports_files([
     "boot/features",
-    "boot/gizlet-boot-reason.patch",
     "boot/update-models",
     "boards/anbernic/rg353/90-rk3566-disks.rules",
     "boards/anbernic/rg353/verify.py",
@@ -48,68 +47,12 @@ rk3566_image_templates(BOARDS, RK3566_CONSOLE)
 
 _EPOCH = 1704067200
 
-_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
-
-_ROCKNIX_RK3326 = "@rocknix//:projects/ROCKNIX/devices/RK3326/patches/linux/"
-
-_ROCKNIX_RK3566 = "@rocknix//:projects/ROCKNIX/devices/RK3566/patches/linux/"
-
-filegroup(
-    name = "kernel_patches",
-    srcs = [
-        _ROCKNIX_PKG + "mainline/0003-pwm-add-pwm_set_period.patch",
-        _ROCKNIX_PKG + "mainline/0004-input-adc-keys-redirect-keycode-316-to-rocknix-joypa.patch",
-        _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/001-power-supply-rk817-charger-Fix-NVRAM-SoC-Value.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/002-power-supply-rk817-battery-resolve-boot-soc-from-counter.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/005-power-supply-rk817-charger-correct-gauge-across-sleep.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/006-dt-bindings-power-supply-rk817-charger-add-rockchip-gate-function-disable.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/007-power-supply-rk817-clear-sys-can-sd-register-by-default.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/008-power-supply-rk817-bound-the-boot-soc-with-the-ocv-table.patch",
-        _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
-        _ROCKNIX_PKG + "7.0/0010-msm-resource-cleanup.patch",
-        _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
-        _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
-        # Helpers required by built-in rocknix-singleadc-joypad and SD card resume.
-        _ROCKNIX_RK3326 + "0008-mmc-sd-retry-a-failed-resume-after-a-power-cycle.patch",
-        _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
-        _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
-        # ROCKNIX RK3566 fixes: CPU OPP voltages and RG353V-v2 ST7703 panel init.
-        _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
-        _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
-        # Shared RK817 low-voltage SoC safeguard and RTL8821CS / SDIO / USB Wi-Fi fixes.
-        "kernel/rk817-low-voltage-soc.patch",
-        "//third_party/linux:hci-h5-init-sync-retry.patch",
-        "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
-        "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
-        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
-        "//third_party/linux:rtl8xxxu-detect-max-channel-width.patch",
-        "//third_party/linux:rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
-        "//third_party/linux:rtl8xxxu-free-rx-skb-on-submit-fail.patch",
-        "//third_party/linux:rtl8xxxu-unwind-incomplete-rx-startup.patch",
-        "//third_party/linux:rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
-        "//third_party/linux:rtl8xxxu-isolate-usb-reg-buf.patch",
-        "//third_party/linux:rtw88-h2c-sleepable-poll.patch",
-    ],
-)
-
-genrule(
-    name = "joypad_driver",
-    srcs = [
-        "@rocknix_joypad//:rocknix-singleadc-joypad.c",
-        "kernel/joypad-adc-mode-key.patch",
-    ],
-    outs = ["parts/rocknix-singleadc-joypad.c"],
-    cmd = "cp $(location @rocknix_joypad//:rocknix-singleadc-joypad.c) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/joypad-adc-mode-key.patch)",
-    target_compatible_with = [":rk3566"],
-)
-
 soc_linux_kernel(
     name = "kernel",
-    archive = "@linux//:linux-7.1.2.tar.xz",
+    archive = "//third_party/linux:rk3566_source",
     build_user = "gizlet",
     builtin_sources = {
-        ":joypad_driver": "drivers/input/joystick/rocknix-singleadc-joypad.c",
+        "//third_party/rocknix-joypad:joypad_driver_rk3566": "drivers/input/joystick/rocknix-singleadc-joypad.c",
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
     },
     config = "kernel/kernel.config",
@@ -135,24 +78,17 @@ soc_linux_kernel(
         "//third_party/esp_hosted:package.sh",
     ],
     modules_tar = "parts/kernel-modules.tar",
-    patch_fuzz = 2,
-    patches = [":kernel_patches"],
     source_date_epoch = _EPOCH,
     target_compatible_with = [":rk3566"],
 )
 
 rockchip_mainline_uboot(
     name = "uboot",
-    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    archive = "//third_party/u-boot-mainline:rk3566_source",
     bl31 = "@rkbin//:bin/rk35/rk3568_bl31_v1.46.elf",
     boot_command = ":boot/boot.cmd",
     build_user = "gizlet",
     defconfig = "boot/anbernic_rgxx3_rk3566_defconfig",
-    patches = [
-        "boot/rgxx3-fix-null-board-name.patch",
-        "boot/gizlet-select.patch",
-        "boot/gizlet-boot-reason.patch",
-    ],
     script = "boot.scr",
     script_name = "Gizlet OS RK3566",
     source_date_epoch = _EPOCH,

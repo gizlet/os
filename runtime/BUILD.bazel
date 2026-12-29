@@ -76,15 +76,15 @@ ladspa_plugin(
     out = "libgizlet_boost_ladspa.so",
 )
 
-# Extract miniaudio.h from both raylib 6.0 and 6.2 and verify the ALSA resume
-# patch applies cleanly (--fuzz=0) to both; expose the patched header to tests.
+# Extract the pre-patched miniaudio.h from both raylib 6.0 and 6.2 (already
+# patched with --fuzz=0 in //third_party/raylib) and expose the 6.0 header to
+# host unit tests.
 genrule(
     name = "patched_miniaudio_h",
     testonly = True,
     srcs = [
-        "@raylib//:raylib-6.0.tar.gz",
-        "@raylib//:raylib-6.2.tar.gz",
-        ":raylib-alsa-resume.patch",
+        "//third_party/raylib:source_60",
+        "//third_party/raylib:source_62",
     ],
     outs = ["miniaudio_patched.h"],
     cmd = """
@@ -92,14 +92,13 @@ set -eu
 work=$$(mktemp -d)
 trap 'rm -rf "$$work"' EXIT
 mkdir -p "$$work/60" "$$work/62"
-tar -xzf $(location @raylib//:raylib-6.0.tar.gz) --strip-components=1 -C "$$work/60" \
+tar -xzf $(location //third_party/raylib:source_60) --strip-components=1 -C "$$work/60" \
     raylib-dbc56a87da87d973a9c5baa4e7438a9d20121d28/src/external/miniaudio.h
-patch --batch --fuzz=0 -d "$$work/60" -p1 < $(location :raylib-alsa-resume.patch)
-tar -xzf $(location @raylib//:raylib-6.2.tar.gz) --strip-components=1 -C "$$work/62" \
+tar -xzf $(location //third_party/raylib:source_62) --strip-components=1 -C "$$work/62" \
     raylib-02566453880e06bec97f5b8160fa6fe1e98397ca/src/external/miniaudio.h
-patch --batch --fuzz=0 -d "$$work/62" -p1 < $(location :raylib-alsa-resume.patch)
+test -s "$$work/62/src/external/miniaudio.h"
 cp "$$work/60/src/external/miniaudio.h" "$$work/out.h"
-{ printf '%s\n%s\n' '/* Generated for host unit tests from raylib 6.0 + raylib-alsa-resume.patch */' '#pragma GCC system_header'; cat "$$work/out.h"; } > $@
+{ printf '%s\n%s\n' '/* Generated for host unit tests from raylib 6.0 + third_party/raylib/patches/raylib-alsa-resume.patch */' '#pragma GCC system_header'; cat "$$work/out.h"; } > $@
 """,
 )
 
@@ -146,13 +145,9 @@ cc_test(
 # links it, and existing apps can too (SONAME libraylib.so.600).
 raylib_library(
     name = "raylib",
-    archive = "@raylib//:raylib-6.0.tar.gz",
+    archive = "//third_party/raylib:source_60",
     copyright_out = "raylib-6.0.copyright",
     out = "libraylib.so",
-    patches = [
-        ":raylib-es3.patch",
-        ":raylib-alsa-resume.patch",
-    ],
     soname_suffix = "600",
     upstream_url = "https://codeload.github.com/raysan5/raylib/tar.gz/dbc56a87da87d973a9c5baa4e7438a9d20121d28",
     version = "6.0",
@@ -168,13 +163,9 @@ filegroup(
 # alongside 6.0 in Runtime 1 (SONAME libraylib.so.620).
 raylib_library(
     name = "raylib62",
-    archive = "@raylib//:raylib-6.2.tar.gz",
+    archive = "//third_party/raylib:source_62",
     copyright_out = "raylib62/raylib-6.2.copyright",
     out = "raylib62/libraylib.so",
-    patches = [
-        ":raylib62-es3.patch",
-        ":raylib-alsa-resume.patch",
-    ],
     soname_suffix = "620",
     upstream_url = "https://codeload.github.com/raysan5/raylib/tar.gz/02566453880e06bec97f5b8160fa6fe1e98397ca",
     version = "6.2",
@@ -195,13 +186,13 @@ sh_test(
     srcs = ["raylib_es3_patches_test.sh"],
     args = [
         "$(rootpath @raylib//:raylib-6.0.tar.gz)",
-        "$(rootpath :raylib-es3.patch)",
+        "$(rootpath //third_party/raylib:patches/raylib-es3.patch)",
         "$(rootpath @raylib//:raylib-6.2.tar.gz)",
-        "$(rootpath :raylib62-es3.patch)",
+        "$(rootpath //third_party/raylib:patches/raylib62-es3.patch)",
     ],
     data = [
-        ":raylib-es3.patch",
-        ":raylib62-es3.patch",
+        "//third_party/raylib:patches/raylib-es3.patch",
+        "//third_party/raylib:patches/raylib62-es3.patch",
         "@raylib//:raylib-6.0.tar.gz",
         "@raylib//:raylib-6.2.tar.gz",
     ],
@@ -221,13 +212,10 @@ filegroup(
 # and evdev/udev (SONAME libSDL2-2.0.so.0).
 runtime_library(
     name = "sdl2",
-    archive = "@sdl2//:SDL2-2.32.10.tar.gz",
+    archive = "//third_party/sdl2:source",
     copyright_out = "sdl2/sdl2.copyright",
     mnemonic = "SDL2",
     out = "sdl2/libSDL2-2.0.so.0",
-    patches = [
-        ":sdl2-kmsdrm-xrgb8888-fb.patch",
-    ],
     script = "build_sdl2.sh",
 )
 
@@ -241,13 +229,10 @@ filegroup(
 # Wayland client, ALSA and evdev/udev (SONAME libSDL3.so.0).
 runtime_library(
     name = "sdl3",
-    archive = "@sdl3//:SDL3-3.4.22.tar.gz",
+    archive = "//third_party/sdl3:source",
     copyright_out = "sdl3/sdl3.copyright",
     mnemonic = "SDL3",
     out = "sdl3/libSDL3.so.0",
-    patches = [
-        ":sdl3-kmsdrm-opaque-scanout.patch",
-    ],
     script = "build_sdl3.sh",
 )
 
@@ -281,18 +266,14 @@ filegroup(
 # bin/gizlet-run.
 gptokeyb2_runtime(
     name = "gptokeyb2",
-    archive = "@gptokeyb2//:gptokeyb2-2026.10.05-1355.tar.gz",
+    archive = "//third_party/gptokeyb2:source",
     bin_out = "gptokeyb2/gptokeyb2",
     copyright_out = "gptokeyb2/gptokeyb2.copyright",
     interpose_out = "gptokeyb2/libinterpose.aarch64.so",
     libevdev_debs = [
         "@gptokeyb2//:libevdev-dev_1.13.0+dfsg-1_arm64.deb",
     ],
-    patches = [
-        ":gptokeyb2-uinput-sock.patch",
-        ":gptokeyb2-legacy-mouse.patch",
-    ],
-    sdl2_archive = "@sdl2//:SDL2-2.32.10.tar.gz",
+    sdl2_archive = "//third_party/sdl2:source",
     sdl2_library = ":sdl2",
 )
 

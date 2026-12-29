@@ -143,4 +143,27 @@ sh "$runner" RockchipUBoot rk_uboot.params
 [[ $(cat out/u-boot-rockchip.bin) == $'CONFIG_RK3568=y\nddr-rk3566\nbl31-sun50i_h616' ]] || fail "RockchipUBoot output"
 [[ $(cat out/rk-boot.scr) == "booti" ]] || fail "RockchipUBoot script"
 
+# PatchedArchive stage: preserves top-level directory, applies patches in order
+# without leaving .orig backups, produces byte-identical .tar.gz across runs,
+# and rejects mismatched patches or multi-root archives.
+params patch1.params "archive|source.tar" "patch|first" "patch_fuzz|0" "output|$root/out/mid.tar.gz"
+sh "$runner" PatchedArchive patch1.params
+params patch2.params "archive|out/mid.tar.gz" "patch|second" "patch_fuzz|0" "output|$root/out/final-a.tar.gz"
+sh "$runner" PatchedArchive patch2.params
+params patch2b.params "archive|out/mid.tar.gz" "patch|second" "patch_fuzz|0" "output|$root/out/final-b.tar.gz"
+sh "$runner" PatchedArchive patch2b.params
+cmp -s out/final-a.tar.gz out/final-b.tar.gz || fail "PatchedArchive is not deterministic"
+mkdir -p verify-archive
+tar -xzf out/final-a.tar.gz -C verify-archive
+[[ $(cat verify-archive/upstream/version) == "final" ]] || fail "PatchedArchive version: $(cat verify-archive/upstream/version)"
+[[ -z $(find verify-archive -name '*.orig') ]] || fail "PatchedArchive left .orig backup files"
+
+params bad_patch.params "archive|source.tar" "patch|second" "patch_fuzz|0" "output|$root/out/bad.tar.gz"
+expect_failure "FAILED" PatchedArchive bad_patch.params
+
+mkdir -p multi/a multi/b
+tar -cf multi.tar -C multi a b
+params multi_root.params "archive|multi.tar" "patch_fuzz|0" "output|$root/out/multi.tar.gz"
+expect_failure "Archive must have one leading directory" PatchedArchive multi_root.params
+
 echo "runner stages check their inputs"

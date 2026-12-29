@@ -288,7 +288,9 @@ chmod 0644 "/out/$interpose_out"
 [ -f "$src/LICENSE-inih.txt" ] || { echo "gptokeyb2 LICENSE-inih.txt missing" >&2; exit 1; }
 {
     echo "gptokeyb2 $version, built from $upstream_url"
-    echo "with runtime/gptokeyb2-uinput-sock.patch and runtime/gptokeyb2-legacy-mouse.patch"
+    if [ -n "${APPLIED_PATCHES:-}" ]; then
+        echo "with $APPLIED_PATCHES"
+    fi
     echo "by runtime/build_gptokeyb2.sh in https://github.com/gizlet/os:"
     echo
     cat "$src/LICENSE.txt"

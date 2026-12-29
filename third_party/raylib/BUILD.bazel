@@ -1,1 +1,30 @@
-exports_files(["repositories.bzl"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "patches/raylib-alsa-resume.patch",
+    "patches/raylib-es3.patch",
+    "patches/raylib62-es3.patch",
+    "repositories.bzl",
+])
+
+patched_archive(
+    name = "source_60",
+    archive = "@raylib//:raylib-6.0.tar.gz",
+    out = "raylib-6.0-patched.tar.gz",
+    patches = [
+        "patches/raylib-es3.patch",
+        "patches/raylib-alsa-resume.patch",
+    ],
+)
+
+patched_archive(
+    name = "source_62",
+    archive = "@raylib//:raylib-6.2.tar.gz",
+    out = "raylib-6.2-patched.tar.gz",
+    patches = [
+        "patches/raylib62-es3.patch",
+        "patches/raylib-alsa-resume.patch",
+    ],
+)

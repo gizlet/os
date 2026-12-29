@@ -10,7 +10,7 @@ The module is built against the same kernel as the card. The patch
 updates Kbuild, mac80211 callbacks, timer, wakeup and syscore APIs for
 Linux 7.1.2. It uses the kernel firmware loader and checks the sizes of
 the required images and optional calibration data before copying them.
-The RK3326 [MMC patch](../../soc/rockchip/rk3326/kernel/rk915-sdio.patch)
+The RK3326 [MMC patch](../linux/patches/rk3326/rk915-sdio.patch)
 limits the short CIS and clock workarounds to the host marked
 `rockchip,rk915-sdio`. For a board using this radio, configure the
 SDIO reset and wake lines and keep power in suspend. Test reconnect

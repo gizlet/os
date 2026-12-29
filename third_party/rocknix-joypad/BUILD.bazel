@@ -1,1 +1,11 @@
-# Source manifest only. See repositories.bzl.
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "joypad_driver_rk3566",
+    srcs = [
+        "@rocknix_joypad//:rocknix-singleadc-joypad.c",
+        "patches/joypad-adc-mode-key.patch",
+    ],
+    outs = ["rk3566/rocknix-singleadc-joypad.c"],
+    cmd = "cp $(location @rocknix_joypad//:rocknix-singleadc-joypad.c) $@ && chmod u+w $@ && patch -s $@ < $(location patches/joypad-adc-mode-key.patch)",
+)

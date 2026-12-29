@@ -1,6 +1,11 @@
 """Builds a Gizlet runtime image, and the libraries it adds to Debian's, in the build VM."""
 
 load("//devops/bazel/krun:defs.bzl", "KRUN_ATTRS", "krun_action")
+load("//devops/bazel/soc:defs.bzl", "PatchedArchiveInfo")
+
+def _applied_patches(ctx):
+    base = ctx.attr.archive[PatchedArchiveInfo].patches if PatchedArchiveInfo in ctx.attr.archive else []
+    return base + [f.short_path for f in ctx.files.patches]
 
 def _package_path(ctx, out):
     return out.path.removeprefix(ctx.bin_dir.path + "/" + ctx.label.package + "/")
@@ -43,7 +48,12 @@ def _raylib_library_impl(ctx):
             ctx.attr.version,
             ctx.attr.upstream_url,
         ],
-        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        env = {
+            "APPLIED_PATCHES": ", ".join(_applied_patches(ctx)),
+            "LC_ALL": "C",
+            "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
+            "TZ": "UTC",
+        },
         cpus = 4,
         mem = 4096,
         mnemonic = "RaylibDrm",
@@ -137,7 +147,12 @@ def _runtime_library_impl(ctx):
             archive.basename,
             _package_path(ctx, copyright),
         ],
-        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        env = {
+            "APPLIED_PATCHES": ", ".join(_applied_patches(ctx)),
+            "LC_ALL": "C",
+            "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
+            "TZ": "UTC",
+        },
         cpus = 4,
         mem = 4096,
         mnemonic = ctx.attr.mnemonic,
@@ -241,7 +256,12 @@ def _gptokeyb2_runtime_impl(ctx):
             archive.basename,
             sdl2_archive.basename,
         ],
-        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
+        env = {
+            "APPLIED_PATCHES": ", ".join(_applied_patches(ctx)),
+            "LC_ALL": "C",
+            "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch),
+            "TZ": "UTC",
+        },
         cpus = 4,
         mem = 2048,
         mnemonic = "Gptokeyb2",

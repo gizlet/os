@@ -41,66 +41,12 @@ sunxi_image_templates(BOARDS, A133_CONSOLE)
 
 _EPOCH = 1704067200
 
-_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
-
-_ROCKNIX_H700 = "@rocknix//:projects/ROCKNIX/devices/H700/patches/linux/"
-
-_GENERIC_DSI = "@rocknix//:projects/ROCKNIX/packages/linux-drivers/generic-dsi/sources/panel-generic-dsi.c"
-
-filegroup(
-    name = "kernel_patches",
-    srcs = [
-        _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
-        _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
-        _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
-        _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
-        _ROCKNIX_H700 + "0040-Revert-usb-musb-Fix-hardware-lockup-on-first-Rx-endp.patch",
-        _ROCKNIX_H700 + "0151-phy-fix-OTG-host-mode.patch",
-        _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
-        _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
-        "//soc/allwinner/common:kernel/s2idle-freeze-tick-without-cpuidle.patch",
-        "//soc/allwinner/common:kernel/sun4i-usb-phy-role-switch.patch",
-        "kernel/0001-drm-imagination-allow-missing-power-domains.patch",
-        "kernel/0002-drm-sun4i-add-a100-display-support.patch",
-        "kernel/0004-input-joystick-add-trimui-i2c-joypad.patch",
-        "kernel/0005-asoc-sun4i-codec-add-a100-support.patch",
-        "kernel/0006-pwm-add-sun50i-a100-support.patch",
-        "kernel/0007-pmdomain-sunxi-add-a100-gpu-ppu.patch",
-        "kernel/0008-regulator-fan53555-add-tcs4838.patch",
-        "kernel/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
-        "kernel/0010-drm-imagination-a100-gpu-dfs.patch",
-        "kernel/0011-drm-imagination-support-spf-v1-macrotile.patch",
-        "kernel/0012-drm-imagination-add-system-sleep-pm-ops.patch",
-        "kernel/0013-drm-imagination-wait-in-flight-jobs-before-vm-unmap.patch",
-        "kernel/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
-        "kernel/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
-        "kernel/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
-        "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
-        "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
-        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
-        "//third_party/linux:rtl8xxxu-detect-max-channel-width.patch",
-        "//third_party/linux:rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
-        "//third_party/linux:rtl8xxxu-free-rx-skb-on-submit-fail.patch",
-        "//third_party/linux:rtl8xxxu-unwind-incomplete-rx-startup.patch",
-        "//third_party/linux:rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
-        "//third_party/linux:rtl8xxxu-isolate-usb-reg-buf.patch",
-    ],
-)
-
-genrule(
-    name = "panel_driver",
-    srcs = [_GENERIC_DSI, "kernel/0003-panel-generic-dsi-full-init.patch"],
-    outs = ["parts/panel-generic-dsi.c"],
-    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/0003-panel-generic-dsi-full-init.patch)" % _GENERIC_DSI,
-    target_compatible_with = [":a133"],
-)
-
 soc_linux_kernel(
     name = "kernel",
-    archive = "@linux//:linux-7.1.2.tar.xz",
+    archive = "//third_party/linux:a133_source",
     build_user = "gizlet",
     builtin_sources = {
-        ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        "//third_party/rocknix:panel_driver_a133": "drivers/gpu/drm/panel/panel-generic-dsi.c",
         "kernel/pwm-sun50i-a100.c": "drivers/pwm/pwm-sun50i-a100.c",
         "kernel/sun50i-a100-gpu-ppu.c": "drivers/pmdomain/sunxi/sun50i-a100-gpu-ppu.c",
         "kernel/trimui-i2c-joypad.c": "drivers/input/joystick/trimui-i2c-joypad.c",
@@ -119,7 +65,7 @@ soc_linux_kernel(
     module_archives = [
         "@aic8800dc//:aic8800dc.tar.gz",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
-        "@xr829//:xradio.tar.gz",
+        "//third_party/xr829:source",
     ],
     module_packagers = [
         "//third_party/aic8800dc:package.sh",
@@ -127,8 +73,6 @@ soc_linux_kernel(
         "//third_party/xr829:package.sh",
     ],
     modules_tar = "parts/kernel-modules.tar",
-    patch_fuzz = 2,
-    patches = [":kernel_patches"],
     source_date_epoch = _EPOCH,
     target_compatible_with = [":a133"],
 )
@@ -146,7 +90,7 @@ arm_trusted_firmware(
 
 sunxi_mainline_uboot(
     name = "bootloader",
-    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    archive = "//third_party/u-boot-mainline:a133_source",
     bl31 = ":bl31.bin",
     boot_command = "boot/boot.cmd",
     build_user = "gizlet",
@@ -154,13 +98,6 @@ sunxi_mainline_uboot(
     dts_files = {
         "boot/sun50i-a133-trimui-brick-pro.dts": "dts/upstream/src/arm64/allwinner/sun50i-a133-trimui-brick-pro.dts",
     },
-    patches = [
-        "boot/0001-sunxi-a133-fix-lpddr3-init.patch",
-        "boot/0002-sunxi-a133-bl31-in-dram.patch",
-        "boot/0003-sunxi-a133-dram-nsi-priorities.patch",
-        "//soc/allwinner/common:boot/gizlet-select.patch",
-        "//soc/allwinner/common:boot/gizlet-boot-reason.patch",
-    ],
     script = "boot.scr",
     script_name = "Gizlet A133",
     source_date_epoch = _EPOCH,

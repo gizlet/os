@@ -1,8 +1,17 @@
-# The kernel runner takes a single packager script per archive.
-genrule(
-    name = "packager",
-    srcs = ["package.sh.in", "linux71.patch"],
-    outs = ["package.sh"],
-    cmd = "sed '/^# INSERT_PATCH/r $(location linux71.patch)' $(location package.sh.in) > $@",
-    visibility = ["//visibility:public"],
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "package.sh",
+    "patches/linux71.patch",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@rk915//:rk915.tar.gz",
+    out = "rk915-patched.tar.gz",
+    patches = [
+        "patches/linux71.patch",
+    ],
 )

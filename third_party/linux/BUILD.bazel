@@ -1,37 +1,261 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
 
-exports_files(
-    [
-        "COPYING",
-        "GPL-2.0",
-        "Linux-syscall-note",
-        "hci-h5-init-sync-retry.patch",
-        "mmc-sdio-retry-without-uhs.patch",
-        "mmc-sdio-skip-cmd11-at-1v8.patch",
-        "rtl8xxxu-detect-max-channel-width.patch",
-        "rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
-        "rtl8xxxu-free-rx-skb-on-submit-fail.patch",
-        "rtl8xxxu-isolate-usb-reg-buf.patch",
-        "rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
-        "rtl8xxxu-reserve-default-key-cam-slots.patch",
-        "rtl8xxxu-unwind-incomplete-rx-startup.patch",
-        "rtw88-h2c-sleepable-poll.patch",
-    ],
-    visibility = ["//visibility:public"],
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "COPYING",
+    "GPL-2.0",
+    "Linux-syscall-note",
+])
+
+_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
+
+_ROCKNIX_RK3326 = "@rocknix//:projects/ROCKNIX/devices/RK3326/patches/linux/"
+
+_ROCKNIX_RK3566 = "@rocknix//:projects/ROCKNIX/devices/RK3566/patches/linux/"
+
+_ROCKNIX_H700 = "@rocknix//:projects/ROCKNIX/devices/H700/patches/linux/"
+
+# Universal Linux 7.1.2 fixes applied once with strict --fuzz=0 to produce the
+# shared base archive consumed by all SoC variants below.
+_COMMON_PATCHES = [
+    "patches/common/hci-h5-init-sync-retry.patch",
+    "patches/common/mmc-sdio-retry-without-uhs.patch",
+    "patches/common/mmc-sdio-skip-cmd11-at-1v8.patch",
+    "patches/common/rtl8xxxu-reserve-default-key-cam-slots.patch",
+    "patches/common/rtl8xxxu-detect-max-channel-width.patch",
+    "patches/common/rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
+    "patches/common/rtl8xxxu-free-rx-skb-on-submit-fail.patch",
+    "patches/common/rtl8xxxu-unwind-incomplete-rx-startup.patch",
+    "patches/common/rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
+    "patches/common/rtl8xxxu-isolate-usb-reg-buf.patch",
+    "patches/common/rtw88-h2c-sleepable-poll.patch",
+]
+
+patched_archive(
+    name = "source",
+    archive = "@linux//:linux-7.1.2.tar.xz",
+    out = "linux-7.1.2-common.tar.gz",
+    patches = _COMMON_PATCHES,
+)
+
+# ROCKNIX RK3326 patch series (package patch dirs "mainline", "mainline-rockchip"
+# and "7.0", then device patches in sorted order) followed by Gizlet Rockchip /
+# RK3326 patches. Applied with fuzz 2 to match ROCKNIX's plain `patch -p1`.
+_RK3326_PATCHES = [
+    _ROCKNIX_PKG + "mainline/0003-pwm-add-pwm_set_period.patch",
+    _ROCKNIX_PKG + "mainline/0004-input-adc-keys-redirect-keycode-316-to-rocknix-joypa.patch",
+    _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/001-power-supply-rk817-charger-Fix-NVRAM-SoC-Value.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/002-power-supply-rk817-battery-resolve-boot-soc-from-counter.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/005-power-supply-rk817-charger-correct-gauge-across-sleep.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/006-dt-bindings-power-supply-rk817-charger-add-rockchip-gate-function-disable.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/007-power-supply-rk817-clear-sys-can-sd-register-by-default.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/008-power-supply-rk817-bound-the-boot-soc-with-the-ocv-table.patch",
+    _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+    _ROCKNIX_PKG + "7.0/0010-msm-resource-cleanup.patch",
+    _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+    _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+    _ROCKNIX_RK3326 + "0008-mmc-sd-retry-a-failed-resume-after-a-power-cycle.patch",
+    _ROCKNIX_RK3326 + "001-panel-updates.patch",
+    _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
+    _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
+    _ROCKNIX_RK3326 + "003-usb-dwc2-gadget-fix-null-deref-on-register-restore.patch",
+    _ROCKNIX_RK3326 + "004-input-drivers.patch",
+    _ROCKNIX_RK3326 + "004-usb-dwc2-skip-pm-callbacks-after-failed-core-reset.patch",
+    _ROCKNIX_RK3326 + "005-unigue-gpio-guid.patch",
+    _ROCKNIX_RK3326 + "007-ogs-panel-timings.patch",
+    _ROCKNIX_RK3326 + "008-esp-8089-wifi.patch",
+    _ROCKNIX_RK3326 + "010-dwc2-track-vbus-supply-state.patch",
+    _ROCKNIX_RK3326 + "023-px30s-tsadc-support.patch",
+    _ROCKNIX_RK3326 + "024-px30s-gpu-power-domain-workaround.patch",
+    _ROCKNIX_RK3326 + "025-px30s-dsi-dphy-timing-table.patch",
+    _ROCKNIX_RK3326 + "026-px30s-cpuinfo-soc-detection.patch",
+    _ROCKNIX_RK3326 + "027-px30s-io-domain-pmuio1.patch",
+    _ROCKNIX_RK3326 + "028-px30s-usb2phy-tuning.patch",
+    _ROCKNIX_RK3326 + "030-pwm-vibra-kick-stuck-boot-state.patch",
+    _ROCKNIX_RK3326 + "031-px30s-suspend-wakeup-config.patch",
+    _ROCKNIX_RK3326 + "032-px30s-otp-read-protocol.patch",
+    _ROCKNIX_RK3326 + "033-px30s-ddrphy-clock-topology.patch",
+    _ROCKNIX_RK3326 + "034-px30s-cru-suspend-resume-restore.patch",
+    _ROCKNIX_RK3326 + "035-dwc2-release-vbus-supply-on-role-switch.patch",
+    _ROCKNIX_RK3326 + "036-px30-dmc-devfreq.patch",
+    _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
+    _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
+    "patches/rk3326/adc-keys-press-tolerance.patch",
+    "patches/rk3326/rk915-sdio.patch",
+    "patches/rk3326/display-probe.patch",
+    "patches/rk3326/dw-mipi-dsi-wakeup-timing.patch",
+    "patches/rk3326/dwc2-role-switch-fix.patch",
+    "patches/rockchip/rk817-low-voltage-soc.patch",
+    "patches/rk3326/rk817-charger-dc-det-and-calibration.patch",
+    "patches/rk3326/rk817-regulator-suspend-follow-active.patch",
+    "patches/rk3326/rockchip-i2s-pm-sleep.patch",
+    "patches/rk3326/rockchip-px30-frac-max-prate.patch",
+    "patches/rk3326/rockchip-usb2phy-role-switch.patch",
+    "patches/rk3326/rockchip-vop-gizlet-osd.patch",
+]
+
+patched_archive(
+    name = "rk3326_source",
+    archive = ":source",
+    out = "linux-7.1.2-rk3326.tar.gz",
+    patch_fuzz = 2,
+    patches = _RK3326_PATCHES,
+)
+
+_RK3566_PATCHES = [
+    _ROCKNIX_PKG + "mainline/0003-pwm-add-pwm_set_period.patch",
+    _ROCKNIX_PKG + "mainline/0004-input-adc-keys-redirect-keycode-316-to-rocknix-joypa.patch",
+    _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/001-power-supply-rk817-charger-Fix-NVRAM-SoC-Value.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/002-power-supply-rk817-battery-resolve-boot-soc-from-counter.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/005-power-supply-rk817-charger-correct-gauge-across-sleep.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/006-dt-bindings-power-supply-rk817-charger-add-rockchip-gate-function-disable.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/007-power-supply-rk817-clear-sys-can-sd-register-by-default.patch",
+    _ROCKNIX_PKG + "mainline-rockchip/008-power-supply-rk817-bound-the-boot-soc-with-the-ocv-table.patch",
+    _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+    _ROCKNIX_PKG + "7.0/0010-msm-resource-cleanup.patch",
+    _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+    _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+    # Helpers required by built-in rocknix-singleadc-joypad and SD card resume.
+    _ROCKNIX_RK3326 + "0008-mmc-sd-retry-a-failed-resume-after-a-power-cycle.patch",
+    _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
+    _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
+    # ROCKNIX RK3566 fixes: CPU OPP voltages and RG353V-v2 ST7703 panel init.
+    _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
+    _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
+    "patches/rockchip/rk817-low-voltage-soc.patch",
+]
+
+patched_archive(
+    name = "rk3566_source",
+    archive = ":source",
+    out = "linux-7.1.2-rk3566.tar.gz",
+    patch_fuzz = 2,
+    patches = _RK3566_PATCHES,
+)
+
+_H700_PATCHES = [
+    _ROCKNIX_PKG + "mainline/0003-pwm-add-pwm_set_period.patch",
+    _ROCKNIX_PKG + "mainline/0004-input-adc-keys-redirect-keycode-316-to-rocknix-joypa.patch",
+    _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+    _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+    _ROCKNIX_PKG + "7.0/0010-msm-resource-cleanup.patch",
+    _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+    _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+    # Helpers required by the built-in rocknix-singleadc-joypad driver.
+    _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
+    _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
+    # ROCKNIX H700 Linux 7.1.2 patch set in sorted order.
+    _ROCKNIX_H700 + "0002-rg35xx-enable-HDMI-LCD.patch",
+    _ROCKNIX_H700 + "0003-Update-sun8i_tcon_top.c.patch",
+    _ROCKNIX_H700 + "0007-rg35xx-add-GPU-opp.patch",
+    _ROCKNIX_H700 + "0008-v8_20260804_james_hilliard1_introduce_allwinner_h616_pwm_controller.patch",
+    _ROCKNIX_H700 + "0010-rg35xx-enable-pwm-backlight.patch",
+    _ROCKNIX_H700 + "0040-Revert-usb-musb-Fix-hardware-lockup-on-first-Rx-endp.patch",
+    _ROCKNIX_H700 + "0110-v2_20250226_kikuchan98_drm_panel_add_generic_mipi_panel_driver.patch",
+    _ROCKNIX_H700 + "0111-rg35xx-2024-use-panel-mipi-dpi-spi-driver.patch",
+    _ROCKNIX_H700 + "0124-battery-name.patch",
+    _ROCKNIX_H700 + "0126-20241018_macroalpha82_rg35xx_add_additional_hardware_support.patch",
+    _ROCKNIX_H700 + "0127-enable-mmc1-for-RG35XX-2024.patch",
+    _ROCKNIX_H700 + "0140-rg35xx-2024-use-rocknix-joypad-driver.patch",
+    _ROCKNIX_H700 + "0144-Update-sun50i-h700-anbernic-rg35xx-h.dts.patch",
+    _ROCKNIX_H700 + "0150-add-forcefeedback.patch",
+    _ROCKNIX_H700 + "0151-phy-fix-OTG-host-mode.patch",
+    _ROCKNIX_H700 + "0152-rg35xx-2024-enable-usb-otg.patch",
+    _ROCKNIX_H700 + "0153-enable-rgb-leds.patch",
+    _ROCKNIX_H700 + "0154-rocknix-dt-id.patch",
+    _ROCKNIX_H700 + "0155-sun4i-set-rgb-connector-as-DSI.patch",
+    _ROCKNIX_H700 + "0156-rg35xx-plus-add-pcf8563-rtc.patch",
+    _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
+    _ROCKNIX_H700 + "0158-mmc-sunxi-mmc-mask-data0-when-updating-the-clock-on-h616-emmc.patch",
+    _ROCKNIX_H700 + "0159-arm64-dts-rg35xx-2024-keep-the-second-sd-card-powered.patch",
+    _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
+    "patches/allwinner/s2idle-freeze-tick-without-cpuidle.patch",
+    "patches/allwinner/sun4i-usb-phy-role-switch.patch",
+    _ROCKNIX_H700 + "0161-drm-sun4i-gate-the-display-pipeline-across-system-suspend.patch",
+    _ROCKNIX_H700 + "0162-pinctrl-sunxi-release-the-lcd0-pads-while-the-panel-is-off.patch",
+    _ROCKNIX_H700 + "0163-asoc-sun4i-codec-suspend-the-codec-and-switch-the-amplifier-supply.patch",
+    _ROCKNIX_H700 + "0200-h700-update-opps.patch",
+    _ROCKNIX_H700 + "0204-dts-Enable-hdmi-sound.patch",
+    _ROCKNIX_H700 + "0210-h616-cpu-opp-mark-480MHz-as-suspend-opp.patch",
+    _ROCKNIX_H700 + "0901-dts-rg35xx-2024-fix-led-1-color.patch",
+    "patches/h700/h700-usb-role-switch-and-ports.patch",
+    "patches/h700/h700-hardware-bringup.patch",
+    "patches/h700/h700-sun50i-h616-uart.patch",
+    "patches/h700/h700-sun4i-gizlet-osd.patch",
+]
+
+patched_archive(
+    name = "h700_source",
+    archive = ":source",
+    out = "linux-7.1.2-h700.tar.gz",
+    patch_fuzz = 2,
+    patches = _H700_PATCHES,
+)
+
+_A133_PATCHES = [
+    _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
+    _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
+    _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
+    _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
+    _ROCKNIX_H700 + "0040-Revert-usb-musb-Fix-hardware-lockup-on-first-Rx-endp.patch",
+    _ROCKNIX_H700 + "0151-phy-fix-OTG-host-mode.patch",
+    _ROCKNIX_H700 + "0157-input-axp20x-pek-do-not-report-the-key-press-that-woke-the-system.patch",
+    _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
+    "patches/allwinner/s2idle-freeze-tick-without-cpuidle.patch",
+    "patches/allwinner/sun4i-usb-phy-role-switch.patch",
+    "patches/a133/0001-drm-imagination-allow-missing-power-domains.patch",
+    "patches/a133/0002-drm-sun4i-add-a100-display-support.patch",
+    "patches/a133/0004-input-joystick-add-trimui-i2c-joypad.patch",
+    "patches/a133/0005-asoc-sun4i-codec-add-a100-support.patch",
+    "patches/a133/0006-pwm-add-sun50i-a100-support.patch",
+    "patches/a133/0007-pmdomain-sunxi-add-a100-gpu-ppu.patch",
+    "patches/a133/0008-regulator-fan53555-add-tcs4838.patch",
+    "patches/a133/0009-cpufreq-sun50i-add-a133p-speedbin.patch",
+    "patches/a133/0010-drm-imagination-a100-gpu-dfs.patch",
+    "patches/a133/0011-drm-imagination-support-spf-v1-macrotile.patch",
+    "patches/a133/0012-drm-imagination-add-system-sleep-pm-ops.patch",
+    "patches/a133/0013-drm-imagination-wait-in-flight-jobs-before-vm-unmap.patch",
+    "patches/a133/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
+    "patches/a133/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
+    "patches/a133/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
+]
+
+patched_archive(
+    name = "a133_source",
+    archive = ":source",
+    out = "linux-7.1.2-a133.tar.gz",
+    patch_fuzz = 2,
+    patches = _A133_PATCHES,
 )
 
 sh_test(
     name = "hci_h5_retry_test",
     srcs = ["hci_h5_retry_test.sh"],
-    args = ["$(rootpath hci-h5-init-sync-retry.patch)"],
-    data = ["hci-h5-init-sync-retry.patch"],
-    visibility = ["//visibility:public"],
+    args = ["$(rootpath patches/common/hci-h5-init-sync-retry.patch)"],
+    data = ["patches/common/hci-h5-init-sync-retry.patch"],
 )
 
 sh_test(
     name = "rtl8xxxu_cam_test",
     srcs = ["rtl8xxxu_cam_test.sh"],
-    args = ["$(rootpath rtl8xxxu-reserve-default-key-cam-slots.patch)"],
-    data = ["rtl8xxxu-reserve-default-key-cam-slots.patch"],
-    visibility = ["//visibility:public"],
+    args = ["$(rootpath patches/common/rtl8xxxu-reserve-default-key-cam-slots.patch)"],
+    data = ["patches/common/rtl8xxxu-reserve-default-key-cam-slots.patch"],
+)
+
+sh_test(
+    name = "adc_keys_test",
+    srcs = ["adc_keys_test.sh"],
+    args = ["$(rootpath patches/rk3326/adc-keys-press-tolerance.patch)"],
+    data = ["patches/rk3326/adc-keys-press-tolerance.patch"],
+)
+
+sh_test(
+    name = "rk915_sdio_test",
+    srcs = ["rk915_sdio_test.sh"],
+    args = ["$(rootpath patches/rk3326/rk915-sdio.patch)"],
+    data = ["patches/rk3326/rk915-sdio.patch"],
 )
