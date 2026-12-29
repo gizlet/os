@@ -1,9 +1,13 @@
-//! Finds IPP printers on the local network with multicast DNS (RFC 6762,
-//! 6763). The query comes from an ordinary port, so printers answer it
-//! directly and nothing else on the device needs to browse.
+//! Discovers IPP printers and AirPlay receivers on the local network with
+//! multicast DNS (RFC 6762, 6763). Outbound queries go out of per-interface
+//! ephemeral sockets (so LAN routing holds even behind a VPN/Tailscale tunnel
+//! and RFC 6762 §6.7 unicast replies return directly), while an optional
+//! shared `224.0.0.251:5353` listener receives multicast replies and
+//! unsolicited announcements from responders that ignore the QU bit.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -15,6 +19,12 @@ const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
 const TYPE_TXT: u16 = 16;
 const TYPE_SRV: u16 = 33;
+const CLASS_IN: u16 = 0x0001;
+const CLASS_IN_QU: u16 = 0x8001;
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SENDS_PER_TICK: usize = 16;
+const REPLIES_PER_TICK: usize = 64;
+const MAX_FOLLOWUP_QUESTIONS: usize = 24;
 
 /// A printer that answered, with what it advertised.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -167,90 +177,329 @@ fn multicast_from(_socket: &UdpSocket, _address: &Ipv4Addr) -> std::io::Result<(
     Ok(())
 }
 
+/// Opens a shared, non-blocking UDP socket bound to port 5353 and joined to
+/// `224.0.0.251` on each physical LAN interface so multicast replies and
+/// unsolicited mDNS announcements are received alongside `systemd-resolved` or
+/// `mDNSResponder`.
+///
+/// On Linux we set `SO_REUSEADDR` (without `SO_REUSEPORT`, which enforces
+/// same-UID matching and would conflict with `systemd-resolved`) and bind
+/// `224.0.0.251:5353` so we receive multicast copies without stealing unicast
+/// `:5353` traffic from `systemd-resolved`. On BSD/macOS we set both
+/// `SO_REUSEADDR` and `SO_REUSEPORT` and bind `0.0.0.0:5353`.
+#[cfg(unix)]
+fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    #[cfg(target_os = "linux")]
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::IPPROTO_UDP) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_UDP) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly created, unowned UDP socket descriptor.
+    // Wrapping it immediately ensures every early return closes it cleanly.
+    let socket = unsafe { UdpSocket::from_raw_fd(fd) };
+
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(socket.as_raw_fd(), libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+
+    let yes: libc::c_int = 1;
+    // SAFETY: setsockopt reads a c_int of the given size.
+    let reuse_ok = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            &yes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    };
+    if !reuse_ok {
+        return None;
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "ios"
+    ))]
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            &yes as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let bind_addr = |addr: Ipv4Addr| -> bool {
+        // SAFETY: sockaddr_in is plain old data; zeroing initializes padding.
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "ios"
+        ))]
+        {
+            sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        }
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = PORT.to_be();
+        sa.sin_addr = libc::in_addr { s_addr: u32::from(addr).to_be() };
+        // SAFETY: sa is a valid sockaddr_in of size_of::<sockaddr_in>().
+        unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) == 0
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let zero: libc::c_int = 0;
+        // Receive only multicast groups explicitly joined on physical LAN
+        // interfaces, not groups joined elsewhere (e.g. VPN/tunnel sockets).
+        let _ = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_ALL,
+                &zero as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    let bound = bind_addr(GROUP) || bind_addr(Ipv4Addr::UNSPECIFIED);
+    #[cfg(not(target_os = "linux"))]
+    let bound = bind_addr(Ipv4Addr::UNSPECIFIED);
+    if !bound {
+        return None;
+    }
+
+    if interfaces.is_empty() {
+        socket.join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED).ok()?;
+    } else {
+        let mut joined = false;
+        for ip in interfaces {
+            if socket.join_multicast_v4(&GROUP, ip).is_ok() {
+                joined = true;
+            }
+        }
+        if !joined {
+            return None;
+        }
+    }
+
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
+#[cfg(not(unix))]
+fn multicast_listener(_interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
+    None
+}
+
+#[derive(Default)]
+struct PendingQueries {
+    packets: VecDeque<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SendStatus {
+    sent_any: bool,
+    had_transient: bool,
+    last_error: Option<io::Error>,
+}
+
+impl SendStatus {
+    /// A temporarily blocked datagram stays at the front of its queue.
+    fn record(&mut self, result: io::Result<usize>) -> bool {
+        match result {
+            Ok(_) => self.sent_any = true,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                self.had_transient = true;
+                self.last_error.get_or_insert(e);
+                return false;
+            }
+            Err(e) => self.last_error = Some(e),
+        }
+        true
+    }
+}
+
+impl PendingQueries {
+    fn queue(&mut self, packet: &[u8]) {
+        // A scheduled repeat may already be waiting for space on this socket.
+        if !self.packets.iter().any(|queued| queued == packet) {
+            self.packets.push_back(packet.to_vec());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    fn send_batch(&mut self, status: &mut SendStatus, mut send: impl FnMut(&[u8]) -> io::Result<usize>) {
+        for _ in 0..SENDS_PER_TICK {
+            let Some(packet) = self.packets.front() else { break };
+            if !status.record(send(packet)) {
+                break;
+            }
+            self.packets.pop_front();
+        }
+    }
+}
+
 /// Asks the local network for the given mDNS service types (e.g.
 /// `["_airplay._tcp.local"]`) across every physical non-tunnel IPv4 interface
 /// and returns all instances that answer within `wait`.
 pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<ServiceInstance>, String> {
-    let wanted: BTreeSet<String> = service_types.iter().map(|s| s.to_lowercase()).collect();
+    if service_types.is_empty() {
+        return Ok(Vec::new());
+    }
     let destination = SocketAddrV4::new(GROUP, PORT);
     let interfaces = physical_interfaces();
 
-    // Open one socket bound to each physical interface IP so both the outbound
-    // multicast source IP and unicast replies stay on the LAN interface even
-    // when a VPN / Tailscale tunnel holds the default route.
-    let mut sockets: Vec<UdpSocket> = Vec::new();
+    // Open one ephemeral socket bound to each physical interface IP so both
+    // the outbound multicast source IP and unicast replies stay on the LAN
+    // interface even when a VPN / Tailscale tunnel holds the default route.
+    let mut bound: Vec<(UdpSocket, PendingQueries)> = Vec::new();
     for ip in &interfaces {
         if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
+            if sock.set_nonblocking(true).is_err() {
+                continue;
+            }
             let _ = sock.set_multicast_ttl_v4(255);
             let _ = multicast_from(&sock, ip);
-            let _ = sock.set_nonblocking(true);
-            sockets.push(sock);
+            bound.push((sock, PendingQueries::default()));
         }
     }
-    if sockets.is_empty() {
+    if bound.is_empty() {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
+        sock.set_nonblocking(true).map_err(|e| format!("cannot search the network: {e}"))?;
         let _ = sock.set_multicast_ttl_v4(255);
-        let _ = sock.set_nonblocking(true);
-        sockets.push(sock);
+        bound.push((sock, PendingQueries::default()));
     }
 
-    let ask = |questions: &[(String, u16)]| -> Result<(), String> {
-        let packet = query(questions);
-        let mut last = None;
-        let mut sent = false;
-        for sock in &sockets {
-            match sock.send_to(&packet, destination) {
-                Ok(_) => sent = true,
-                Err(e) => last = Some(e),
-            }
-        }
-        if !sent {
-            if let Some(e) = last {
-                return Err(format!("cannot search the network: {e}"));
-            }
-        }
-        Ok(())
-    };
+    // Also listen on shared 224.0.0.251:5353 so responders that ignore the QU
+    // bit and answer via multicast (e.g. Android NSD / TVs) are still heard.
+    let multicast_rx = multicast_listener(&interfaces);
 
-    let services: Vec<(String, u16)> = service_types.iter().map(|s| ((*s).to_string(), TYPE_PTR)).collect();
-    let mut records = Records::for_services(wanted);
+    browse_on(bound, multicast_rx, service_types, wait, |socket, packet| {
+        socket.send_to(packet, destination)
+    })
+}
+
+fn browse_on(
+    mut bound: Vec<(UdpSocket, PendingQueries)>,
+    multicast_rx: Option<UdpSocket>,
+    service_types: &[&str],
+    wait: Duration,
+    mut send: impl FnMut(&UdpSocket, &[u8]) -> io::Result<usize>,
+) -> Result<Vec<ServiceInstance>, String> {
+    if service_types.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Emit one question per datagram so strict RFC 6762 §6.7 legacy responders
+    // (which only accept QDCOUNT == 1) answer reliably. Alternate QU (0x8001)
+    // and standard Class IN / QM (0x0001) waves so both QU-unicast devices and
+    // strict-CLASS_IN / multicast-only responders reply.
+    let browse_qu: Vec<Vec<u8>> = service_types
+        .iter()
+        .map(|s| query_with_class(&[((*s).to_string(), TYPE_PTR)], CLASS_IN_QU))
+        .collect();
+    let browse_qm: Vec<Vec<u8>> = service_types
+        .iter()
+        .map(|s| query_with_class(&[((*s).to_string(), TYPE_PTR)], CLASS_IN))
+        .collect();
+    let mut records = Records::for_services(service_types.iter().map(|s| s.to_lowercase()).collect());
+    let mut status = SendStatus::default();
     let start = Instant::now();
     let mut buf = [0u8; 9000];
     let mut asked = 0;
     let mut followed = false;
+
+    let drain = |socket: &UdpSocket, records: &mut Records, buf: &mut [u8]| {
+        for _ in 0..REPLIES_PER_TICK {
+            let Ok((n, _)) = socket.recv_from(buf) else { break };
+            records.read(&buf[..n]);
+        }
+    };
+
     loop {
+        // Drain replies before retrying sends, including replies from the last tick.
+        for (socket, _) in &bound {
+            drain(socket, &mut records, &mut buf);
+        }
+        if let Some(rx) = &multicast_rx {
+            drain(rx, &mut records, &mut buf);
+        }
         let elapsed = start.elapsed();
         if elapsed >= wait {
             break;
         }
+        let mut queue_all = |packets: &[Vec<u8>]| {
+            for (_, pending) in &mut bound {
+                for packet in packets {
+                    pending.queue(packet);
+                }
+            }
+        };
         let next_ask = Duration::from_millis(400 * asked as u64 + 400 * (asked as u64 * asked as u64) / 2);
         if asked < 3 && elapsed >= next_ask {
-            ask(&services)?;
+            let wave = if asked == 1 { &browse_qm } else { &browse_qu };
+            queue_all(wave);
             asked += 1;
         } else if asked >= 3 && !followed && elapsed >= wait / 2 {
             followed = true;
-            let missing = records.missing();
-            if !missing.is_empty() {
-                for chunk in missing.chunks(8) {
-                    ask(chunk)?;
-                }
+            let mut followups = Vec::new();
+            for question in records.missing().into_iter().take(MAX_FOLLOWUP_QUESTIONS) {
+                followups.push(query_with_class(std::slice::from_ref(&question), CLASS_IN_QU));
+                followups.push(query_with_class(std::slice::from_ref(&question), CLASS_IN));
+            }
+            queue_all(&followups);
+        }
+        for (socket, pending) in &mut bound {
+            pending.send_batch(&mut status, |packet| send(socket, packet));
+        }
+        if !status.sent_any
+            && !status.had_transient
+            && status.last_error.is_some()
+            && records.instances.is_empty()
+            && bound.iter().all(|(_, p)| p.is_empty())
+        {
+            if let Some(e) = status.last_error {
+                return Err(format!("cannot search the network: {e}"));
             }
         }
-        let mut got_any = false;
-        for sock in &sockets {
-            while let Ok((n, _)) = sock.recv_from(&mut buf) {
-                records.read(&buf[..n]);
-                got_any = true;
-            }
-        }
-        if !got_any {
-            let left = wait.saturating_sub(start.elapsed()).min(Duration::from_millis(25));
-            if !left.is_zero() {
-                std::thread::sleep(left);
-            }
+        let left = wait.saturating_sub(start.elapsed()).min(POLL_INTERVAL);
+        if !left.is_zero() {
+            std::thread::sleep(left);
         }
     }
-    Ok(records.instances_found())
+    let found = records.instances_found();
+    if found.is_empty() && !status.sent_any {
+        if let Some(e) = status.last_error {
+            return Err(format!("cannot search the network: {e}"));
+        }
+    }
+    Ok(found)
 }
 
 /// Asks the network for IPP printers and returns those that answer within `wait`.
@@ -313,7 +562,7 @@ fn printers_from_instances(instances: Vec<ServiceInstance>) -> Vec<Found> {
     printers
 }
 
-fn query(questions: &[(String, u16)]) -> Vec<u8> {
+fn query_with_class(questions: &[(String, u16)], qclass: u16) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 0];
     out.extend_from_slice(&(questions.len() as u16).to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
@@ -324,10 +573,14 @@ fn query(questions: &[(String, u16)]) -> Vec<u8> {
         }
         out.push(0);
         out.extend_from_slice(&kind.to_be_bytes());
-        // Class IN, with the unicast-response bit.
-        out.extend_from_slice(&0x8001u16.to_be_bytes());
+        out.extend_from_slice(&qclass.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+fn query(questions: &[(String, u16)]) -> Vec<u8> {
+    query_with_class(questions, CLASS_IN_QU)
 }
 
 /// The labels of a name. An instance name may hold dots in its first label,
@@ -410,21 +663,20 @@ impl Records {
         }
     }
 
-    /// The questions to ask for instances and hosts still without records.
+    /// The questions to ask for wanted instances and their hosts still without records.
     fn missing(&self) -> Vec<(String, u16)> {
         let mut questions = Vec::new();
         for instance in self.instances.values().flatten() {
             let name = self.names.get(instance).cloned().unwrap_or_else(|| instance.clone());
-            if !self.srv.contains_key(instance) {
+            if let Some((host, _)) = self.srv.get(instance) {
+                if !self.a.contains_key(&host.to_lowercase()) {
+                    questions.push((host.clone(), TYPE_A));
+                }
+            } else {
                 questions.push((name.clone(), TYPE_SRV));
             }
             if !self.txt.contains_key(instance) {
                 questions.push((name, TYPE_TXT));
-            }
-        }
-        for (host, _) in self.srv.values() {
-            if !self.a.contains_key(&host.to_lowercase()) {
-                questions.push((host.clone(), TYPE_A));
             }
         }
         questions.sort();
@@ -473,8 +725,10 @@ enum Data {
 /// The answer, authority and additional records of a response.
 fn parse(packet: &[u8]) -> Option<Vec<Record>> {
     let u16_at = |at: usize| packet.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| packet.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let flags = u16_at(2)?;
-    if flags & 0x8000 == 0 {
+    // Must be a response (QR = 1) with no error (RCODE = 0, RFC 6762 §18.3).
+    if flags & 0x8000 == 0 || flags & 0x000F != 0 {
         return None;
     }
     let questions = u16_at(4)?;
@@ -487,10 +741,15 @@ fn parse(packet: &[u8]) -> Option<Vec<Record>> {
     for _ in 0..records {
         let (labels, next) = read_name(packet, at)?;
         let kind = u16_at(next)?;
+        let ttl = u32_at(next + 4)?;
         let length = u16_at(next + 8)? as usize;
         let start = next + 10;
         let rdata = packet.get(start..start + length)?;
         at = start + length;
+        // RFC 6762 §10.1: TTL 0 is a goodbye packet withdrawing the record.
+        if ttl == 0 {
+            continue;
+        }
         let data = match kind {
             TYPE_PTR => Data::Ptr(join_name(&read_name(packet, start)?.0)),
             TYPE_SRV if length >= 7 => {
@@ -656,5 +915,188 @@ mod tests {
             assert!(!is_tunnel_interface("eth0"));
             assert!(!is_tunnel_interface("wlan0"));
         }
+    }
+
+    fn record_with_ttl(out: &mut Vec<u8>, owner: &[u8], kind: u16, ttl: u32, rdata: &[u8]) {
+        out.extend_from_slice(owner);
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(&0x8001u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(rdata);
+    }
+
+    #[test]
+    fn receives_multicast_only_replies_when_responder_ignores_ephemeral_port() {
+        let ephemeral = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        ephemeral.set_nonblocking(true).unwrap();
+        let multicast_rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        multicast_rx.set_nonblocking(true).unwrap();
+        let multicast_addr = multicast_rx.local_addr().unwrap();
+        let responder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
+        let mut sent = 0usize;
+        let found = browse_on(
+            vec![(ephemeral, PendingQueries::default())],
+            Some(multicast_rx),
+            &["_airplay._tcp.local"],
+            Duration::from_millis(200),
+            |_, packet| {
+                sent += 1;
+                if sent == 1 {
+                    // Responder ignores the ephemeral source port and replies to multicast only.
+                    responder.send_to(&answer("_airplay", 7000), multicast_addr)?;
+                }
+                Ok(packet.len())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].service, "_airplay._tcp.local");
+        assert_eq!(found[0].port, 7000);
+        assert_eq!(found[0].address, Some(Ipv4Addr::new(192, 168, 1, 23)));
+    }
+
+    #[test]
+    fn sends_single_question_qu_then_qm_waves() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+
+        let mut seen = Vec::new();
+        let _ = browse_on(
+            vec![(socket, PendingQueries::default())],
+            None,
+            &["_airplay._tcp.local", "_raop._tcp.local"],
+            Duration::from_millis(750),
+            |_, packet| {
+                seen.push(packet.to_vec());
+                Ok(packet.len())
+            },
+        )
+        .unwrap();
+
+        // Wave 0 at 0ms (2 QU packets) + Wave 1 at 600ms (2 QM packets).
+        assert!(seen.len() >= 4, "expected at least 2 waves of 2 single-question packets, got {}", seen.len());
+        for pkt in &seen {
+            assert_eq!(&pkt[4..6], &[0, 1], "every query must carry QDCOUNT == 1");
+        }
+        let qclass_of = |pkt: &[u8]| u16::from_be_bytes([pkt[pkt.len() - 2], pkt[pkt.len() - 1]]);
+        assert_eq!(qclass_of(&seen[0]), CLASS_IN_QU);
+        assert_eq!(qclass_of(&seen[1]), CLASS_IN_QU);
+        assert_eq!(qclass_of(&seen[2]), CLASS_IN);
+        assert_eq!(qclass_of(&seen[3]), CLASS_IN);
+    }
+
+    #[test]
+    fn blocked_send_does_not_hide_replies_and_retries() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let responder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
+        let mut attempts = 0usize;
+        let found = browse_on(
+            vec![(socket, PendingQueries::default())],
+            None,
+            &[IPP, IPPS],
+            Duration::from_millis(500),
+            |sock, packet| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::ErrorKind::WouldBlock.into()),
+                    2 => {
+                        responder.send_to(&answer("_ipp", 631), sock.local_addr()?)?;
+                        Ok(packet.len())
+                    }
+                    3 => Err(io::ErrorKind::Interrupted.into()),
+                    _ => {
+                        responder.send_to(&answer("_ipps", 443), sock.local_addr()?)?;
+                        Ok(packet.len())
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            found.iter().map(|d| (d.service.as_str(), d.port)).collect::<Vec<_>>(),
+            [(IPP, 631), (IPPS, 443)]
+        );
+    }
+
+    #[test]
+    fn pending_queries_batches_sends_and_deduplicates_repeats() {
+        let mut pending = PendingQueries::default();
+        for i in 0..(SENDS_PER_TICK + 4) {
+            pending.queue(&[i as u8]);
+        }
+        // Re-queuing an already pending packet must not duplicate it.
+        pending.queue(&[0u8]);
+
+        let mut status = SendStatus::default();
+        let mut sent = Vec::new();
+        pending.send_batch(&mut status, |pkt| {
+            sent.push(pkt[0]);
+            Ok(pkt.len())
+        });
+        assert_eq!(sent.len(), SENDS_PER_TICK);
+        assert_eq!(sent[0], 0);
+        assert!(!pending.is_empty());
+
+        sent.clear();
+        pending.send_batch(&mut status, |pkt| {
+            sent.push(pkt[0]);
+            Ok(pkt.len())
+        });
+        assert_eq!(sent.len(), 4);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn reports_permanent_error_immediately_when_no_query_could_be_sent() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let err = browse_on(
+            vec![(socket, PendingQueries::default())],
+            None,
+            &[IPP],
+            Duration::from_secs(3),
+            |_, _| Err(io::Error::new(io::ErrorKind::NetworkUnreachable, "no route")),
+        )
+        .unwrap_err();
+        assert!(err.contains("no route"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(1), "permanent error should fail fast without waiting full timeout");
+    }
+
+    #[test]
+    fn ignores_ttl_zero_goodbye_and_unrelated_multicast_srv_in_missing() {
+        // 1. A TTL=0 goodbye packet must not register an instance.
+        let mut goodbye = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let mut owner = Vec::new();
+        name(&mut owner, &["_airplay", "_tcp", "local"]);
+        let mut instance = Vec::new();
+        name(&mut instance, &["Leaving TV", "_airplay", "_tcp", "local"]);
+        record_with_ttl(&mut goodbye, &owner, TYPE_PTR, 0, &instance);
+
+        let mut records = Records::for_services(["_airplay._tcp.local".to_string()].into_iter().collect());
+        records.read(&goodbye);
+        assert!(records.instances.is_empty());
+
+        // 2. An unrelated SRV arriving on shared multicast 5353 must not trigger
+        //    TYPE_A follow-up queries in missing().
+        let mut unrelated = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let mut other_inst = Vec::new();
+        name(&mut other_inst, &["LivingRoom", "_googlecast", "_tcp", "local"]);
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&8009u16.to_be_bytes());
+        let mut host = Vec::new();
+        name(&mut host, &["chromecast-1234", "local"]);
+        srv.extend_from_slice(&host);
+        record(&mut unrelated, &other_inst, TYPE_SRV, &srv);
+
+        records.read(&unrelated);
+        assert!(records.missing().is_empty(), "unrelated multicast SRV should not pollute missing()");
     }
 }
