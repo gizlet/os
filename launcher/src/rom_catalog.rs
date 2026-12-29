@@ -419,7 +419,6 @@ pub fn prune_non_uuid_volume_caches(library: &Library, mounted: &MountedVolumes)
     for sum in file_index::list_volume_file_index_summaries(prefix) {
         if !local_assets::is_uuid_volume_key(&sum.volume_key)
             && (sum.volume_key.starts_with("path:/media/")
-                || sum.volume_key.starts_with("usb:")
                 || !mounted.is_volume_mounted(&sum.volume_key))
         {
             keys.insert(sum.volume_key);
@@ -436,7 +435,6 @@ pub fn prune_non_uuid_volume_caches(library: &Library, mounted: &MountedVolumes)
             let Ok(parsed) = serde_json::from_slice::<VolumeMatchCache>(&bytes) else { continue };
             if !local_assets::is_uuid_volume_key(&parsed.volume_key)
                 && (parsed.volume_key.starts_with("path:/media/")
-                    || parsed.volume_key.starts_with("usb:")
                     || !mounted.is_volume_mounted(&parsed.volume_key))
             {
                 keys.insert(parsed.volume_key);
@@ -2980,12 +2978,14 @@ mod tests {
             "TF2 (6A92-A900)"
         );
 
-        // Persist 2 real offline UUID cards + 2 legacy non-UUID entries (`path:/media/tf2` and ephemeral `usb:*`).
+        // Persist 2 real offline UUID cards + 1 legacy `path:/media/tf2` + 1 mounted ephemeral `usb:*`
+        // + 1 stale unmounted ephemeral `usb:*`.
         for (vk, label, root) in [
             ("uuid:6A92-A900", "tf2", "/media/tf2"),
             ("uuid:EASY-7777", "EASYROMS", "/media/tf2"),
             ("path:/media/tf2", "tf2", "/media/tf2"),
             ("usb:boot:7:41:sda1", "usb-sda1", "/media/usb-sda1"),
+            ("usb:boot:8:42:sdb1", "usb-sdb1", "/media/usb-sdb1"),
         ] {
             let idx = VolumeFileIndex {
                 version: file_index::FILE_INDEX_VERSION,
@@ -3010,7 +3010,8 @@ mod tests {
             .unwrap();
         }
 
-        // Mounted table has a real UUID TF2 card labeled "系统" and an un-UUID'd path mount.
+        // Mounted table has a real UUID TF2 card labeled "系统", a currently attached ephemeral USB
+        // drive (`usb:boot:8:42:sdb1`), and an un-UUID'd path mount.
         let mounted = MountedVolumes::from_volumes(vec![
             VolumeInfo {
                 key: "uuid:TF2-REAL".into(),
@@ -3018,9 +3019,14 @@ mod tests {
                 mount_root: PathBuf::from("/media/tf2"),
             },
             VolumeInfo {
-                key: "path:/media/usb-sdb1".into(),
+                key: "usb:boot:8:42:sdb1".into(),
                 label: "usb-sdb1".into(),
                 mount_root: PathBuf::from("/media/usb-sdb1"),
+            },
+            VolumeInfo {
+                key: "path:/media/usb-sdc1".into(),
+                label: "usb-sdc1".into(),
+                mount_root: PathBuf::from("/media/usb-sdc1"),
             },
         ]);
 
@@ -3033,16 +3039,26 @@ mod tests {
         let keys: Vec<&str> = cards.iter().map(|c| c.volume_key.as_str()).collect();
         assert!(!keys.contains(&"path:/media/tf2"));
         assert!(!keys.contains(&"usb:boot:7:41:sda1"));
+        assert!(!keys.contains(&"usb:boot:8:42:sdb1"));
         assert!(keys.contains(&"uuid:6A92-A900"));
         assert!(keys.contains(&"uuid:EASY-7777"));
 
-        // `prune_non_uuid_volume_caches` deletes the non-UUID caches from disk while preserving UUID ones.
+        // `prune_non_uuid_volume_caches` deletes legacy `path:/media/*` and unmounted stale `usb:*`
+        // caches from disk while preserving both UUID caches AND the currently mounted `usb:*` drive.
         let pruned = prune_non_uuid_volume_caches(&library, &mounted);
         assert_eq!(pruned, 2);
         assert!(!file_index::file_index_path(&base, "path:/media/tf2").exists());
         assert!(!volume_match_cache_path(&base, "path:/media/tf2").exists());
         assert!(!file_index::file_index_path(&base, "usb:boot:7:41:sda1").exists());
         assert!(!volume_match_cache_path(&base, "usb:boot:7:41:sda1").exists());
+        assert!(
+            file_index::file_index_path(&base, "usb:boot:8:42:sdb1").is_file(),
+            "currently attached temporary usb: cache must be preserved until unplugged"
+        );
+        assert!(
+            volume_match_cache_path(&base, "usb:boot:8:42:sdb1").is_file(),
+            "currently attached temporary usb: match cache must be preserved until unplugged"
+        );
         assert!(file_index::file_index_path(&base, "uuid:6A92-A900").is_file());
         assert!(volume_match_cache_path(&base, "uuid:EASY-7777").is_file());
 
