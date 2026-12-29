@@ -443,7 +443,6 @@ def check_ssh(private, boot_offset, kernel, root, work):
         )
         assert back.read_bytes() == payload.read_bytes(), "scp round trip changed the file"
         console.command("rm /home/payload")
-        check_remote(console)
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"wifi: Ok(WifiState { on: true")
         console.expect(b'ssh: Ok(SshState { on: true, running: true, keys: Some(1), password: Some("gizlet test") })')
@@ -458,6 +457,9 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.expect(PROMPT)
         # Without a manual timezone file, automatic mode is enabled by default
         # and chooses the timezone directly from the STUN public IP's RIR region.
+        # Run before check_remote so gizlet-remote's background 15s report retry
+        # (which calls sites::current without GIZLET_STUN_SERVERS) cannot race
+        # with deleting site-location.json and write an incomplete 30s cache entry.
         mount_test_tools(console)
         console.command("rm -f /data/device/settings/timezone /data/device/settings/timezone-auto "
                         "/data/device/settings/site-location.json /run/gizlet/public-endpoint.json && mkdir -p /tmp/tz-bin")
@@ -487,6 +489,7 @@ def check_ssh(private, boot_offset, kernel, root, work):
                         "rm -rf /tmp/tz-bin /data/device/settings/site-location.json /data/device/settings/mirrors.txt "
                         "/run/gizlet/public-endpoint.json /data/device/settings/timezone-auto && "
                         "/usr/lib/gizlet/gizlet-switch timezone Asia/Shanghai")
+        check_remote(console)
         console.stop()
     # Both switches survive a reboot, and turning them off stops the services.
     with boot(private, kernel, root) as console:
