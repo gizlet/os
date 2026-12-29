@@ -13,7 +13,7 @@ def check(dtb, fdt, check_device_tree):
             ["/mmc@fe2b0000", "no-1-8-v", ""],
             ["/mmc@fe2c0000", "status", "okay"],
             ["/mmc@fe2c0000", "card-detect-delay", "800"],
-            ["/mmc@fe2c0000", "sd-uhs-sdr104", ""],
+            ["/mmc@fe2c0000", "no-1-8-v", ""],
             ["/mmc@fe000000", "status", "okay"],
             ["/mmc@fe000000", "cap-sd-highspeed", ""],
             ["/mmc@fe000000", "no-mmc", ""],
@@ -104,30 +104,26 @@ def check(dtb, fdt, check_device_tree):
         pass
     else:
         raise AssertionError("invert-absry must be absent on RG353 joypad")
-    # TF1 (/mmc@fe2b0000) must stay at 3.3 V 50 MHz HS because vcc_3v3 is
-    # always-on and BootROM cannot power-cycle 1.8 V-latched UHS boot cards.
-    assert fdt(dtb, "/mmc@fe2b0000", "max-frequency", "u") == "50000000"
-    assert fdt(dtb, "/mmc@fe2b0000", "no-1-8-v") == ""
-    for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
-        try:
-            fdt(dtb, "/mmc@fe2b0000", prop)
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            raise AssertionError(f"{prop} must be removed on /mmc@fe2b0000")
+    # TF1 (/mmc@fe2b0000) and TF2 (/mmc@fe2c0000) must stay at 3.3 V 50 MHz HS
+    # because vcc_3v3 is always-on and cannot power-cycle 1.8 V-latched UHS cards
+    # across warm reboots.
+    for mmc in ("/mmc@fe2b0000", "/mmc@fe2c0000"):
+        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
+        assert fdt(dtb, mmc, "no-1-8-v") == ""
+        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
+            try:
+                fdt(dtb, mmc, prop)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError(f"{prop} must be removed on {mmc}")
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
     # LDO_REG8 (vcc1v8_dvp) feeds vccio6-supply (sdmmc2m0 / GPIO3_C6..D3) in
-    # upstream rgxx3.dtsi; it must remain at 1.8-3.3 V (PMIC OTP 1.8 V) and
-    # TF2 (/mmc@fe2c0000) must not pin it at 3.3 V with no-1-8-v.
+    # upstream rgxx3.dtsi; keep it at upstream 1.8-3.3 V (PMIC OTP 1.8 V) so
+    # boot does not unconditionally raise VCCIO6 to 3.3 V when TF2 is absent.
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG8", "regulator-min-microvolt", "u") == "1800000"
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG8", "regulator-max-microvolt", "u") == "3300000"
-    try:
-        fdt(dtb, "/mmc@fe2c0000", "no-1-8-v")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("no-1-8-v must be absent on /mmc@fe2c0000")
     # Wi-Fi SDIO (/mmc@fe000000) runs at 50 MHz on RK3566 either way (no 200 MHz
     # parent in clk_sdmmc_p), so drop sd-uhs-* to skip CMD19 phase tuning while
     # keeping fixed 1.8 V vqmmc-supply (no-1-8-v must stay absent).

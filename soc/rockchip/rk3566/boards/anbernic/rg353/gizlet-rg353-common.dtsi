@@ -8,10 +8,10 @@
  *   vcc-supply + iovcc-supply) MIPI DSI panels so mainline U-Boot's
  *   rgxx3_panel_fixup() works in either direction.
  * - Linear 0..255 PWM backlight curve, RK817 system-power-controller,
- *   3.3 V 50 MHz High-Speed lock + card-detect debounce on TF1 (preventing
- *   1.8 V UHS-I boot-card latch across warm reboots on always-on vcc_3v3),
- *   TF2 card-detect debounce (leaving LDO_REG8 / vcc1v8_dvp unlocked so
- *   VCCIO6 for sdmmc2 stays at 1.8 V), tuning-free 50 MHz High-Speed SDIO
+ *   3.3 V 50 MHz High-Speed lock + card-detect debounce on TF1/TF2 (preventing
+ *   1.8 V UHS-I card latch across warm reboots on always-on vcc_3v3, while
+ *   keeping LDO_REG8 / vcc1v8_dvp at upstream 1.8-3.3 V so VCCIO6 for sdmmc2
+ *   stays at 1.8 V when TF2 is empty), tuning-free 50 MHz High-Speed SDIO
  *   Wi-Fi with host-wake, UART1 BT DMA, HDMI supplies, and explicit
  *   /gizlet-usb-ports declarations.
  */
@@ -276,6 +276,12 @@
 };
 
 &sdmmc1 {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
 	card-detect-delay = <800>;
 };
 
