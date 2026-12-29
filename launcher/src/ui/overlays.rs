@@ -455,6 +455,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { .. }
+            | DialogAction::RemoveOfflineRomCard { .. }
+            | DialogAction::ClearOfflineRomCards
             | DialogAction::PerfDiscardAndLeave
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
@@ -543,6 +545,8 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::StoreRemoveWithShared { .. }
             | DialogAction::AssetUninstall { .. }
             | DialogAction::AssetUnbind { unpacked: true, .. }
+            | DialogAction::RemoveOfflineRomCard { .. }
+            | DialogAction::ClearOfflineRomCards
             | DialogAction::PrinterRemoveAsk(_)
             | DialogAction::PrinterRemove(_)
             | DialogAction::PrintCancel(_)

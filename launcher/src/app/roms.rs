@@ -2,7 +2,7 @@
 //! multi-card selection, platform filtering (`L2`/`R2`), on-demand Store install
 //! with auto-launch, and offline direct-launch fallback.
 
-use super::{App, Page};
+use super::{App, Dialog, DialogAction, DialogDetail, Page};
 use crate::i18n::T;
 use crate::input::Action;
 use gizlet_launcher::apps::{Kind, Library};
@@ -41,10 +41,7 @@ pub enum RomsToolAction {
     FastScan,
     DeepScan,
     SyncRules,
-}
-
-impl RomsToolAction {
-    pub const ALL: [Self; 3] = [Self::FastScan, Self::DeepScan, Self::SyncRules];
+    ClearOfflineCards,
 }
 
 /// Duration (seconds) Beat 3 holds the green completion badge before Beat 4 reveals the library.
@@ -59,6 +56,8 @@ pub enum RomsEmptyAction {
     ClearFilter,
     /// Explicit user-triggered initialization: sync latest rules (non-fatal if offline) + fast scan & match.
     AutoInit,
+    /// Remove the cached index for the currently selected unplugged/offline UUID card.
+    RemoveOfflineCard,
 }
 
 /// Active background task on `Page::Roms`.
@@ -422,8 +421,27 @@ impl RomsState {
         self.focused_sidebar_item() == RomsSidebarItem::Tools
     }
 
+    /// Number of currently unplugged/offline UUID cards with cached indices.
+    pub fn offline_cards_count(&self) -> usize {
+        self.cards.iter().filter(|c| !c.online).count()
+    }
+
+    /// Action cards currently available inside the `工具` (`Tools`) right pane.
+    pub fn tool_actions(&self) -> Vec<RomsToolAction> {
+        let mut actions = vec![
+            RomsToolAction::FastScan,
+            RomsToolAction::DeepScan,
+            RomsToolAction::SyncRules,
+        ];
+        if self.offline_cards_count() > 0 {
+            actions.push(RomsToolAction::ClearOfflineCards);
+        }
+        actions
+    }
+
     pub fn focused_tool_action(&self) -> RomsToolAction {
-        RomsToolAction::ALL
+        let actions = self.tool_actions();
+        actions
             .get(self.tool_sel)
             .copied()
             .unwrap_or(RomsToolAction::FastScan)
@@ -527,13 +545,22 @@ impl App {
         if self.roms.filter_tags != 0 {
             return Some(RomsEmptyAction::ClearFilter);
         }
-        if self.roms.active_card().is_some_and(|c| !c.online) {
-            return None;
-        }
         if self.roms.is_loading_disk() && !self.roms.loaded {
             return None;
         }
+        if self.roms.active_card().is_some_and(|c| !c.online) {
+            return (!self.roms.busy()).then_some(RomsEmptyAction::RemoveOfflineCard);
+        }
         Some(RomsEmptyAction::AutoInit)
+    }
+
+    /// True when the `Y` shortcut can prompt to remove the selected offline UUID card's index.
+    pub fn roms_can_remove_offline_card(&self) -> bool {
+        !self.roms_in_welcome_cover()
+            && !self.roms.showing_tools_pane()
+            && !self.in_roms_list()
+            && !self.roms.busy()
+            && self.roms.active_card().is_some_and(|c| !c.online)
     }
 
     /// True when the user has not initialized/indexed any ROM library yet (empty rules,
@@ -584,8 +611,10 @@ impl App {
                 } else {
                     Some((rom_catalog::load_rom_rules(&prefix), next_stamp))
                 };
+                let library = Library::new(prefix.clone());
+                let _ = rom_catalog::prune_non_uuid_volume_caches(&library, &mounted);
                 let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
-                let played_times = Library::new(prefix).played();
+                let played_times = library.played();
                 let _ = tx.send(RomsDiskSnapshot {
                     mounted: mounted_opt,
                     rules,
@@ -630,6 +659,8 @@ impl App {
         }
         let max_sb = self.roms.sidebar_items().len().saturating_sub(1);
         self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
+        let max_tool = self.roms.tool_actions().len().saturating_sub(1);
+        self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
         self.rebuild_roms_games(None);
         if self.page() == Page::Roms {
             if self.in_roms_list() {
@@ -1293,10 +1324,190 @@ impl App {
                 self.ui_sound(Sfx::Confirm);
                 self.start_roms_auto_init(target_vol);
             }
+            Some(RomsEmptyAction::RemoveOfflineCard) => {
+                self.prompt_remove_focused_offline_rom_card();
+            }
             None => {
                 self.ui_sound(Sfx::Edge);
             }
         }
+    }
+
+    pub(super) fn prompt_remove_focused_offline_rom_card(&mut self) {
+        if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let Some(card) = self.roms.active_card().filter(|c| !c.online).cloned() else {
+            self.ui_sound(Sfx::Edge);
+            return;
+        };
+        let l = self.lang();
+        self.dialog = Some(Dialog {
+            title: T::RomsRemoveOfflineTitle.get(l).into(),
+            details: vec![DialogDetail {
+                text: T::RomsRemoveOfflineDetail.fmt(l, &[&card.display_name]),
+                danger: false,
+            }],
+            warning: None,
+            buttons: vec![
+                (T::Cancel.get(l).into(), DialogAction::Close),
+                (
+                    T::RomsRemoveOfflineConfirm.get(l).into(),
+                    DialogAction::RemoveOfflineRomCard {
+                        volume_key: card.volume_key,
+                        name: card.display_name,
+                    },
+                ),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    pub(super) fn prompt_clear_all_offline_rom_cards(&mut self) {
+        if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let count = self.roms.offline_cards_count();
+        if count == 0 {
+            self.toast(self.t(T::RomsNoOfflineCardsToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let l = self.lang();
+        self.dialog = Some(Dialog {
+            title: T::RomsClearOfflineTitle.get(l).into(),
+            details: vec![DialogDetail {
+                text: T::RomsClearOfflineDetail.fmt(l, &[&count.to_string()]),
+                danger: false,
+            }],
+            warning: None,
+            buttons: vec![
+                (T::Cancel.get(l).into(), DialogAction::Close),
+                (
+                    T::RomsClearOfflineConfirm.get(l).into(),
+                    DialogAction::ClearOfflineRomCards,
+                ),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    pub(super) fn remove_offline_rom_card(&mut self, volume_key: &str, name: &str) {
+        if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
+            return;
+        }
+        if self.mounted_volumes.is_volume_mounted(volume_key)
+            || self
+                .roms
+                .cards
+                .iter()
+                .any(|c| c.volume_key == volume_key && c.online)
+        {
+            return;
+        }
+        if let Err(err) =
+            local_assets::remove_volume_index(&self.library, volume_key, &self.mounted_volumes)
+        {
+            let l = self.lang();
+            self.toast(T::Failed.fmt(l, &[&err]));
+            return;
+        }
+        self.roms.cards.retain(|c| c.volume_key != volume_key);
+        self.roms.match_caches.remove(volume_key);
+        if self.roms.active_card_volume() == Some(volume_key) {
+            self.roms.active_scope = RomsScope::AllCards;
+            self.roms.in_content = false;
+            self.roms.sidebar_sel = 0;
+        } else {
+            let max_sb = self.roms.sidebar_items().len().saturating_sub(1);
+            self.roms.sidebar_sel = self.roms.sidebar_sel.min(max_sb);
+        }
+        let max_tool = self.roms.tool_actions().len().saturating_sub(1);
+        self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
+        self.refresh_asset_state();
+        self.rebuild_roms_games(None);
+        self.want_visible_rom_icons();
+        let l = self.lang();
+        self.toast(T::RomsRemoveOfflineDoneToast.fmt(l, &[name]));
+        self.revision += 1;
+        self.start_roms_disk_load(false);
+    }
+
+    pub(super) fn clear_all_offline_rom_cards(&mut self) {
+        if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
+            return;
+        }
+        let targets: Vec<String> = self
+            .roms
+            .cards
+            .iter()
+            .filter(|c| !c.online && !self.mounted_volumes.is_volume_mounted(&c.volume_key))
+            .map(|c| c.volume_key.clone())
+            .collect();
+        if targets.is_empty() {
+            self.toast(self.t(T::RomsNoOfflineCardsToast));
+            return;
+        }
+        let mut removed = 0usize;
+        let mut removed_set: HashSet<String> = HashSet::new();
+        for vk in &targets {
+            match local_assets::remove_volume_index(&self.library, vk, &self.mounted_volumes) {
+                Ok(_) => {
+                    removed += 1;
+                    removed_set.insert(vk.clone());
+                }
+                Err(err) => {
+                    let l = self.lang();
+                    self.toast(T::Failed.fmt(l, &[&err]));
+                    break;
+                }
+            }
+        }
+        if removed == 0 {
+            return;
+        }
+        let was_tools = self.roms.showing_tools_pane();
+        self.roms.cards.retain(|c| !removed_set.contains(&c.volume_key));
+        for vk in &removed_set {
+            self.roms.match_caches.remove(vk);
+        }
+        if self
+            .roms
+            .active_card_volume()
+            .is_some_and(|vk| removed_set.contains(vk))
+        {
+            self.roms.active_scope = RomsScope::AllCards;
+        }
+        let items = self.roms.sidebar_items();
+        if was_tools {
+            self.roms.sidebar_sel = items
+                .iter()
+                .position(|i| *i == RomsSidebarItem::Tools)
+                .unwrap_or(0);
+        } else {
+            self.roms.sidebar_sel = self.roms.sidebar_sel.min(items.len().saturating_sub(1));
+        }
+        let max_tool = self.roms.tool_actions().len().saturating_sub(1);
+        self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
+        self.refresh_asset_state();
+        self.rebuild_roms_games(None);
+        self.want_visible_rom_icons();
+        let l = self.lang();
+        self.toast(T::RomsClearOfflineDoneToast.fmt(l, &[&removed.to_string()]));
+        self.revision += 1;
+        self.start_roms_disk_load(false);
     }
 
     pub(super) fn start_roms_scan(&mut self, mode: ScanMode, target_volume: Option<String>) {
@@ -1902,6 +2113,14 @@ impl App {
                     self.ui_sound(Sfx::Edge);
                     return;
                 }
+                Action::Y => {
+                    if self.roms_can_remove_offline_card() {
+                        self.prompt_remove_focused_offline_rom_card();
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
                 _ => {}
             }
 
@@ -1934,7 +2153,8 @@ impl App {
                     Action::Right => {
                         if self.roms.showing_tools_pane() {
                             self.roms.in_content = true;
-                            self.roms.tool_sel = self.roms.tool_sel.min(RomsToolAction::ALL.len() - 1);
+                            let max_tool = self.roms.tool_actions().len().saturating_sub(1);
+                            self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
                             self.roms.moved = self.time;
                             self.revision += 1;
                             self.ui_sound_at(Sfx::Move, 0.35);
@@ -1965,7 +2185,8 @@ impl App {
                             }
                             RomsSidebarItem::Tools => {
                                 self.roms.in_content = true;
-                                self.roms.tool_sel = self.roms.tool_sel.min(RomsToolAction::ALL.len() - 1);
+                                let max_tool = self.roms.tool_actions().len().saturating_sub(1);
+                                self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
                                 self.roms.moved = self.time;
                                 self.revision += 1;
                                 self.ui_sound_at(Sfx::Move, 0.35);
@@ -1986,7 +2207,7 @@ impl App {
                     _ => {}
                 }
             } else if self.roms.showing_tools_pane() {
-                let total = RomsToolAction::ALL.len();
+                let total = self.roms.tool_actions().len();
                 match a {
                     Action::Up => {
                         if self.roms.tool_sel == 0 {
@@ -2018,6 +2239,9 @@ impl App {
                         RomsToolAction::FastScan => self.start_roms_scan(ScanMode::Fast, None),
                         RomsToolAction::DeepScan => self.start_roms_scan(ScanMode::Deep, None),
                         RomsToolAction::SyncRules => self.start_roms_sync_rules(true),
+                        RomsToolAction::ClearOfflineCards => {
+                            self.prompt_clear_all_offline_rom_cards();
+                        }
                     },
                     _ => {}
                 }
@@ -3117,6 +3341,212 @@ mod tests {
             app.roms.revision, rev_before,
             "unchanged disk snapshot must not trigger a redundant catalog rebuild"
         );
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn offline_card_removal_via_empty_button_y_shortcut_and_tools_clear_all() {
+        use gizlet_launcher::local_assets::file_index::{self, VolumeFileIndex};
+        use gizlet_launcher::rom_catalog::{
+            save_volume_match_cache, volume_match_cache_path, RomRuleEntry, VolumeMatchCache,
+        };
+
+        let prefix = crate::app::tests::test_prefix("roms-offline-remove-ui");
+        let save_card_cache = |vk: &str, label: &str, with_game: bool| {
+            let idx = VolumeFileIndex {
+                version: file_index::FILE_INDEX_VERSION,
+                volume_key: vk.into(),
+                label: label.into(),
+                root: "/media/tf2".into(),
+                scanned_roots: vec!["/media/tf2".into()],
+                indexed_at: "2026-12-29T12:00:00Z".into(),
+                scan_mode: ScanMode::Fast,
+                ..Default::default()
+            };
+            file_index::save_volume_file_index(&prefix, &idx).unwrap();
+            let results = if with_game {
+                vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                    id: "io.gizlet.nes.contra".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/contra".into(),
+                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                        volume: vk.into(),
+                        label: label.into(),
+                        display_path: "roms/nes/contra.nes".into(),
+                        zip_entry: None,
+                    }],
+                }]
+            } else {
+                Vec::new()
+            };
+            save_volume_match_cache(
+                &prefix,
+                &VolumeMatchCache {
+                    schema: 1,
+                    volume_key: vk.into(),
+                    label: label.into(),
+                    results,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+
+        save_card_cache("uuid:ONLINE-1111", "TF2 · 系统", false);
+        save_card_cache("uuid:OFF-EMPTY", "TF2 (6A92-A900)", false);
+        save_card_cache("uuid:OFF-GAMES", "EASYROMS", true);
+        save_card_cache("uuid:OFF-EXTRA", "OLD_CARD", false);
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.welcome = None;
+        app.pages = vec![Page::Roms];
+        app.roms.loaded = true;
+        app.roms.rules.entries.push(RomRuleEntry {
+            repo: "gizlet/contra".into(),
+            id: "io.gizlet.nes.contra".into(),
+            platform: Some("nes".into()),
+            name: "Contra".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: None,
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: gizlet_launcher::apps::AssetKind::File,
+            mount: "rom.nes".into(),
+            required: true,
+            download: false,
+            detect: Vec::new(),
+        });
+        app.roms.cards = vec![
+            RomCard {
+                volume_key: "uuid:ONLINE-1111".into(),
+                label: "系统".into(),
+                display_name: "TF2 · 系统".into(),
+                online: true,
+                indexed: true,
+                indexed_at: Some("2026-12-29T12:00:00Z".into()),
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 10,
+                zips_count: 0,
+                mount_root: Some(PathBuf::from("/media/tf2")),
+                matched_games: 0,
+            },
+            RomCard {
+                volume_key: "uuid:OFF-EMPTY".into(),
+                label: "tf2".into(),
+                display_name: "TF2 (6A92-A900)".into(),
+                online: false,
+                indexed: true,
+                indexed_at: Some("2026-12-29T12:00:00Z".into()),
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 0,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 0,
+            },
+            RomCard {
+                volume_key: "uuid:OFF-GAMES".into(),
+                label: "EASYROMS".into(),
+                display_name: "EASYROMS".into(),
+                online: false,
+                indexed: true,
+                indexed_at: Some("2026-12-29T12:00:00Z".into()),
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 1,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 1,
+            },
+            RomCard {
+                volume_key: "uuid:OFF-EXTRA".into(),
+                label: "OLD_CARD".into(),
+                display_name: "OLD_CARD".into(),
+                online: false,
+                indexed: true,
+                indexed_at: Some("2026-12-29T12:00:00Z".into()),
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 0,
+                zips_count: 0,
+                mount_root: None,
+                matched_games: 0,
+            },
+        ];
+        app.roms.match_caches.insert(
+            "uuid:OFF-GAMES".into(),
+            rom_catalog::load_volume_match_cache(&prefix, "uuid:OFF-GAMES").unwrap(),
+        );
+        app.rebuild_roms_games(None);
+        app.roms.in_content = false;
+
+        // 1. Online card cannot be removed with Y.
+        app.roms.sidebar_sel = 1; // uuid:ONLINE-1111
+        app.on_roms_sidebar_focus_changed();
+        assert!(!app.roms_can_remove_offline_card());
+        app.roms_page_input(&[Action::Y]);
+        assert!(app.dialog.is_none());
+
+        // 2. Empty offline card exposes RemoveOfflineCard button and A opens confirmation dialog.
+        app.roms.sidebar_sel = 2; // uuid:OFF-EMPTY
+        app.on_roms_sidebar_focus_changed();
+        assert!(app.roms_can_remove_offline_card());
+        assert_eq!(app.roms_empty_action(), Some(RomsEmptyAction::RemoveOfflineCard));
+        app.roms_page_input(&[Action::A]);
+        let dlg = app.dialog.take().expect("confirmation dialog opened");
+        assert!(matches!(
+            dlg.buttons.get(1),
+            Some((_, DialogAction::RemoveOfflineRomCard { volume_key, .. })) if volume_key == "uuid:OFF-EMPTY"
+        ));
+        app.remove_offline_rom_card("uuid:OFF-EMPTY", "TF2 (6A92-A900)");
+        assert!(!app.roms.cards.iter().any(|c| c.volume_key == "uuid:OFF-EMPTY"));
+        assert!(!file_index::file_index_path(&prefix, "uuid:OFF-EMPTY").exists());
+        assert!(!volume_match_cache_path(&prefix, "uuid:OFF-EMPTY").exists());
+
+        // 3. Offline card WITH matched games (non-empty grid) can be removed via Y shortcut.
+        let easy_idx = app
+            .roms
+            .cards
+            .iter()
+            .position(|c| c.volume_key == "uuid:OFF-GAMES")
+            .unwrap();
+        app.roms.sidebar_sel = 1 + easy_idx;
+        app.on_roms_sidebar_focus_changed();
+        assert!(!app.roms.games.is_empty());
+        assert!(app.roms_can_remove_offline_card());
+        app.roms_page_input(&[Action::Y]);
+        let dlg = app.dialog.take().expect("Y opens offline removal dialog even with games");
+        assert!(matches!(
+            dlg.buttons.get(1),
+            Some((_, DialogAction::RemoveOfflineRomCard { volume_key, .. })) if volume_key == "uuid:OFF-GAMES"
+        ));
+        app.remove_offline_rom_card("uuid:OFF-GAMES", "EASYROMS");
+        assert!(!app.roms.cards.iter().any(|c| c.volume_key == "uuid:OFF-GAMES"));
+        assert!(!file_index::file_index_path(&prefix, "uuid:OFF-GAMES").exists());
+        assert!(!volume_match_cache_path(&prefix, "uuid:OFF-GAMES").exists());
+
+        // 4. Tools pane shows ClearOfflineCards while offline cards remain, and hides it after clearing all.
+        assert_eq!(app.roms.offline_cards_count(), 1);
+        assert!(app.roms.tool_actions().contains(&RomsToolAction::ClearOfflineCards));
+        app.roms.sidebar_sel = app.roms.sidebar_items().len() - 1; // Tools
+        app.on_roms_sidebar_focus_changed();
+        app.roms.in_content = true;
+        app.roms.tool_sel = app.roms.tool_actions().len() - 1;
+        assert_eq!(app.roms.focused_tool_action(), RomsToolAction::ClearOfflineCards);
+        app.roms_page_input(&[Action::A]);
+        let dlg = app.dialog.take().expect("Tools clear-all opens confirmation dialog");
+        assert!(matches!(
+            dlg.buttons.get(1),
+            Some((_, DialogAction::ClearOfflineRomCards))
+        ));
+        app.clear_all_offline_rom_cards();
+        assert_eq!(app.roms.offline_cards_count(), 0);
+        assert!(!app.roms.tool_actions().contains(&RomsToolAction::ClearOfflineCards));
+        assert!(app.roms.cards.iter().any(|c| c.volume_key == "uuid:ONLINE-1111"));
+        assert!(!file_index::file_index_path(&prefix, "uuid:OFF-EXTRA").exists());
 
         let _ = std::fs::remove_dir_all(&prefix);
     }

@@ -13,7 +13,7 @@ use super::glyphs::{
     badge, card, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay, ease_out,
     ease_out_back, glyph as draw_glyph, grayscale_color, hairline, ink_on, pop_at, ring,
     rounded_gradient, tight_ring, tone, Badge, Glyph, UnplayableOverlayKind, BLACK, BLUE,
-    CAPTION, GREEN, INK, LABEL, ORANGE, SMALL, TEAL, TITLE, WHITE,
+    CAPTION, GREEN, INK, LABEL, ORANGE, RED, SMALL, TEAL, TITLE, WHITE,
 };
 use super::{approach, fit_line, initial_font_size, Ui};
 use crate::app::roms::{
@@ -162,6 +162,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsToolFastScan,
             T::RomsToolDeepScan,
             T::RomsToolSyncRules,
+            T::RomsToolClearOffline,
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
@@ -183,6 +184,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsEmptyScanCardBtn,
             T::RomsEmptyRescanBtn,
             T::RomsEmptyClearFilterBtn,
+            T::RomsEmptyRemoveOfflineBtn,
             T::RomsAutoInitSyncing,
             T::RomsEmptyCancelHint,
             T::RomsWelcomeSubtitle,
@@ -639,12 +641,15 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         }
     }
 
-    // 2b. Optional active background job progress banner (omitted when the empty-state
-    // hero card is visible because the card renders live progress inline without shifting layout).
+    // 2b. Optional active background job progress banner, or offline-card removal hint
+    // when browsing cached games on an unplugged card (omitted on empty-state hero cards
+    // which render progress or the removal button inline without shifting layout).
     let list_top = if app.roms.games.is_empty() {
         sub_y + SUBBAR_H
-    } else {
+    } else if app.roms.active_job.is_some() {
         draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H)
+    } else {
+        draw_offline_card_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H)
     };
 
     // 2c. Scrollable Icon Grid (matches Home & Store grids: pure square artwork, no labels
@@ -1205,7 +1210,7 @@ fn draw_empty_hero(
                 T::RomsEmptyOfflineHint.fmt(l, &[&off.display_name]),
                 Glyph::Storage,
                 rgb(ORANGE),
-                None,
+                Some(T::RomsEmptyRemoveOfflineBtn.get(l)),
             )
         } else if card_unindexed {
             (
@@ -1308,25 +1313,36 @@ fn draw_empty_hero(
             let icon_space = 22.0;
             let bw = (tw + icon_space + 40.0).clamp(168.0, max_bw);
             let bx = (cx - bw * 0.5).round();
-            let btn_glyph = match act {
-                RomsEmptyAction::ClearFilter => Glyph::Filter,
-                RomsEmptyAction::AutoInit => Glyph::Download,
-            };
+            let is_remove = act == RomsEmptyAction::RemoveOfflineCard;
+            let btn_accent = if is_remove { rgb(RED) } else { pal.primary };
             let (bg, fg) = if btn_focused {
-                (pal.primary, pal.on_primary)
+                (btn_accent, if is_remove { WHITE } else { pal.on_primary })
             } else {
-                (alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 }), tone(p, pal.primary))
+                (
+                    alpha(btn_accent, if pal.dark { 0.22 } else { 0.14 }),
+                    tone(p, btn_accent),
+                )
             };
             if btn_focused {
                 p.shadow(bx, btn_y, bw, btn_h, btn_h * 0.5, 10.0, 0.45);
             }
             p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, bg);
             if !btn_focused {
-                p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.2, alpha(pal.primary, 0.36));
+                p.outline(bx, btn_y, bw, btn_h, btn_h * 0.5, 1.2, alpha(btn_accent, 0.36));
             }
             let content_w = icon_space + tw;
             let start_x = cx - content_w * 0.5;
-            draw_glyph(p, btn_glyph, start_x + 7.5, btn_cy, 15.0, fg, bg);
+            match act {
+                RomsEmptyAction::ClearFilter => {
+                    draw_glyph(p, Glyph::Filter, start_x + 7.5, btn_cy, 15.0, fg, bg);
+                }
+                RomsEmptyAction::AutoInit => {
+                    draw_glyph(p, Glyph::Download, start_x + 7.5, btn_cy, 15.0, fg, bg);
+                }
+                RomsEmptyAction::RemoveOfflineCard => {
+                    icons::cross_circle(p, start_x + 7.5, btn_cy, 16.0, fg);
+                }
+            }
             p.text_mid(&lbl_fit, start_x + icon_space, btn_cy, CAPTION, Weight::Bold, fg);
             if btn_focused {
                 ring(p, bx, btn_y, bw, btn_h, btn_h * 0.5, pop);
@@ -1351,6 +1367,24 @@ fn draw_job_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: 
     top_y + BANNER_H
 }
 
+fn draw_offline_card_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: f32) -> f32 {
+    if !app.roms_can_remove_offline_card() {
+        return top_y;
+    }
+    let pal = p.colors();
+    let l = app.lang();
+    let bcy = top_y + BANNER_H * 0.5;
+    let accent = rgb(ORANGE);
+    p.rect(pane_x, top_y, pane_w, BANNER_H, 0.0, alpha(accent, 0.12));
+    p.rect(pane_x, top_y + BANNER_H - 1.0, pane_w, 1.0, 0.0, alpha(accent, 0.28));
+    draw_glyph(p, Glyph::Storage, pane_x + LIST_PAD_X + 8.0, bcy, 13.5, tone(p, accent), pal.surface);
+    let key_lbl = chrome::glyph(app, "Y");
+    let msg = T::RomsOfflineBannerHint.fmt(l, &[key_lbl]);
+    let fit = fit_line(p, &msg, (pane_w - LIST_PAD_X * 2.0 - 28.0).max(60.0), SMALL, Weight::Bold);
+    p.text_mid(&fit, pane_x + LIST_PAD_X + 24.0, bcy, SMALL, Weight::Bold, tone(p, accent));
+    top_y + BANNER_H
+}
+
 fn draw_tools_pane(
     p: &mut Painter,
     app: &App,
@@ -1362,6 +1396,7 @@ fn draw_tools_pane(
 ) {
     let pal = p.colors();
     let l = app.lang();
+    let body_bot = (p.h - BAND_H).max(TOP_H + 1.0);
 
     // 1. Header bar (`工具`).
     let sub_y = TOP_H;
@@ -1398,10 +1433,23 @@ fn draw_tools_pane(
     // 2. Optional active background job progress banner.
     let content_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
 
-    // 3. Three one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
+    // 3. One-tap action cards (`快速扫描`, `深度扫描`, `同步规则`, plus `清理离线卡索引` when offline cards exist).
+    let actions = app.roms.tool_actions();
+    let offline_count = app.roms.offline_cards_count();
     let card_x = pane_x + LIST_PAD_X;
     let card_w = (pane_w - LIST_PAD_X * 2.0).max(140.0);
-    let mut ry = content_top + LIST_PAD_Y + 4.0;
+    let compact = actions.len() > 3;
+    let gap = if compact { 6.0 } else { TOOL_CARD_GAP };
+    let pad_top = if compact { 8.0 } else { LIST_PAD_Y + 4.0 };
+    let avail_h = (body_bot - content_top - pad_top - 8.0).max(160.0);
+    let card_h = if compact {
+        ((avail_h - gap * (actions.len().saturating_sub(1) as f32)) / actions.len() as f32)
+            .floor()
+            .clamp(56.0, TOOL_CARD_H)
+    } else {
+        TOOL_CARD_H
+    };
+    let mut ry = content_top + pad_top;
 
     let rules_desc = if app.roms.rules.entries.is_empty() {
         T::RomsToolSyncRulesEmptyDesc.get(l).to_string()
@@ -1416,13 +1464,13 @@ fn draw_tools_pane(
         )
     };
 
-    let sel = app.roms.tool_sel.min(RomsToolAction::ALL.len() - 1);
-    for (idx, action) in RomsToolAction::ALL.iter().copied().enumerate() {
+    let sel = app.roms.tool_sel.min(actions.len().saturating_sub(1));
+    for (idx, action) in actions.iter().copied().enumerate() {
         let is_focused = in_pane && panel_none && idx == sel;
-        let rh = TOOL_CARD_H;
+        let rh = card_h;
         let (icon, hue, title, desc, running, busy_btn) = match action {
             RomsToolAction::FastScan => (
-                Glyph::Search,
+                Some(Glyph::Search),
                 0x2fae78,
                 T::RomsToolFastScan.get(l),
                 T::RomsToolFastScanDesc.get(l).to_string(),
@@ -1430,7 +1478,7 @@ fn draw_tools_pane(
                 T::RomsToolRunningBtn.get(l),
             ),
             RomsToolAction::DeepScan => (
-                Glyph::Chip,
+                Some(Glyph::Chip),
                 0x7b61d9,
                 T::RomsToolDeepScan.get(l),
                 T::RomsToolDeepScanDesc.get(l).to_string(),
@@ -1438,12 +1486,20 @@ fn draw_tools_pane(
                 T::RomsToolRunningBtn.get(l),
             ),
             RomsToolAction::SyncRules => (
-                Glyph::Download,
+                Some(Glyph::Download),
                 0x2f8fe0,
                 T::RomsToolSyncRules.get(l),
                 rules_desc.clone(),
                 app.roms.active_job == Some(RomsJobKind::SyncRules),
                 T::RomsRulesSyncingBtn.get(l),
+            ),
+            RomsToolAction::ClearOfflineCards => (
+                None,
+                RED,
+                T::RomsToolClearOffline.get(l),
+                T::RomsToolClearOfflineDesc.fmt(l, &[&offline_count.to_string()]),
+                false,
+                "",
             ),
         };
 
@@ -1463,15 +1519,18 @@ fn draw_tools_pane(
         let accent = rgb(hue);
         let icon_cx = card_x + 30.0;
         let icon_cy = ry + rh * 0.5;
-        p.circle(icon_cx, icon_cy, 19.0, alpha(accent, 0.16));
+        let icon_r = if compact { 17.0 } else { 19.0 };
+        p.circle(icon_cx, icon_cy, icon_r, alpha(accent, 0.16));
         if running {
             icons::spinner(p, icon_cx, icon_cy, 9.0, 2.2, tone(p, accent));
+        } else if let Some(g) = icon {
+            draw_glyph(p, g, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
         } else {
-            draw_glyph(p, icon, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
+            icons::cross_circle(p, icon_cx, icon_cy, 19.0, tone(p, accent));
         }
 
-        let line1_y = ry + 27.0;
-        let line2_y = ry + 54.0;
+        let line1_y = ry + rh * 0.36;
+        let line2_y = ry + rh * 0.72;
         let tx = card_x + 60.0;
         let title_right = if running {
             let btn_h = 26.0;
@@ -1492,7 +1551,7 @@ fn draw_tools_pane(
         if is_focused {
             tight_ring(p, card_x, ry, card_w, rh, 12.0, pop);
         }
-        ry += rh + TOOL_CARD_GAP;
+        ry += rh + gap;
     }
 }
 

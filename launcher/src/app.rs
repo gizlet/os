@@ -1113,6 +1113,10 @@ pub enum DialogAction {
     AssetEnterPath { id: String, slot: String },
     AssetImportPrompt { id: String, slot: String },
     AssetUnbind { id: String, slot: String, unpacked: bool },
+    /// Remove cached index files for one unplugged UUID storage card in My ROMs.
+    RemoveOfflineRomCard { volume_key: String, name: String },
+    /// Remove cached index files for all unplugged UUID storage cards in My ROMs.
+    ClearOfflineRomCards,
     PrinterTestPage(String),
     PrinterDefault(String),
     /// Asks to remove the printer, then to [`DialogAction::PrinterRemove`].
@@ -10709,6 +10713,12 @@ impl App {
                                 }
                                 Err(err) => self.toast(T::Failed.fmt(self.lang(), &[&err])),
                             }
+                        }
+                        DialogAction::RemoveOfflineRomCard { volume_key, name } => {
+                            self.remove_offline_rom_card(&volume_key, &name);
+                        }
+                        DialogAction::ClearOfflineRomCards => {
+                            self.clear_all_offline_rom_cards();
                         }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {

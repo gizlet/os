@@ -1448,6 +1448,7 @@ strings! {
     RomsCardOnline => "已插入", "Online";
     RomsCardOffline => "未插入", "Offline";
     RomsCardUnindexed => "未扫描", "Scan";
+    RomsCardOfflineMeta => "{} · 按 {} 移除索引", "{} · Press {} to remove index";
     RomsToolFastScan => "快速扫描", "Fast Scan";
     RomsToolFastScanDesc => "快速扫描已插存储卡的文件名并匹配游戏", "Scan mounted cards by filename for quick matching";
     RomsToolDeepScan => "深度扫描", "Deep Scan";
@@ -1455,6 +1456,8 @@ strings! {
     RomsToolSyncRules => "同步规则", "Sync Rules";
     RomsToolSyncRulesDesc => "已缓存 {} 条规则 · {} 款游戏（r{}）", "{} rules · {} games cached (r{})";
     RomsToolSyncRulesEmptyDesc => "联网拉取最新 ROM 识别规则库", "Fetch the latest ROM recognition rulebook";
+    RomsToolClearOffline => "清理离线卡索引", "Clear Offline Indexes";
+    RomsToolClearOfflineDesc => "移除 {} 张未插入存储卡的本地缓存，不删卡上文件", "Remove cached indexes for {} offline cards; card files stay untouched";
     RomsToolRunBtn => "执行", "Run";
     RomsToolRunningBtn => "运行中…", "Running…";
     RomsRulesSyncBtn => "同步", "Sync";
@@ -1485,6 +1488,17 @@ strings! {
     RomsEmptyScanCardBtn => "扫描此存储卡", "Scan This Card";
     RomsEmptyRescanBtn => "同步并重新扫描", "Sync & Rescan";
     RomsEmptyClearFilterBtn => "清除筛选", "Clear Filters";
+    RomsEmptyRemoveOfflineBtn => "移除离线卡索引", "Remove Offline Index";
+    RomsOfflineBannerHint => "存储卡未插入 · 按 {} 移除离线卡索引", "Card offline · Press {} to remove offline index";
+    RomsRemoveOfflineTitle => "移除离线卡索引？", "Remove Offline Card Index?";
+    RomsRemoveOfflineDetail => "仅移除「{}」的本地索引记录，不会删除存储卡上的文件", "Removes cached index for \"{}\" only. Files on the card are untouched.";
+    RomsRemoveOfflineConfirm => "移除索引", "Remove Index";
+    RomsRemoveOfflineDoneToast => "已移除「{}」的离线卡索引", "Removed offline index for {}";
+    RomsClearOfflineTitle => "清理全部离线卡索引？", "Clear All Offline Card Indexes?";
+    RomsClearOfflineDetail => "将移除 {} 张未插入存储卡的本地索引记录，不会删除存储卡上的文件", "Removes cached indexes for {} offline cards. Files on cards are untouched.";
+    RomsClearOfflineConfirm => "清理全部", "Clear All";
+    RomsClearOfflineDoneToast => "已清理 {} 张离线卡索引", "Cleared {} offline card indexes";
+    RomsNoOfflineCardsToast => "当前没有离线卡索引", "No offline card indexes to clear";
     RomsEmptyLoading => "正在读取本地记录…", "Loading cached library…";
     RomsEmptyCancelHint => "按 B 可取消", "Press B to cancel";
     RomsEmptyUnindexedTitle => "尚未扫描此存储卡", "Card not indexed yet";

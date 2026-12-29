@@ -3343,6 +3343,9 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         };
                         let meta = if card.online && !card.indexed {
                             T::RomsEmptyUnindexedHint.get(l).into()
+                        } else if !card.online {
+                            let cnt = T::ShelfCount.fmt(l, &[&card.matched_games.to_string()]);
+                            T::RomsCardOfflineMeta.fmt(l, &[&cnt, super::chrome::glyph(app, "Y")])
                         } else {
                             T::ShelfCount.fmt(l, &[&card.matched_games.to_string()])
                         };
@@ -3382,6 +3385,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     }
                 }
             } else if app.roms.showing_tools_pane() {
+                let actions = app.roms.tool_actions();
                 let act = app.roms.focused_tool_action();
                 let (title, meta) = match act {
                     RomsToolAction::FastScan => (T::RomsToolFastScan.get(l), T::RomsToolFastScanDesc.get(l).into()),
@@ -3401,6 +3405,10 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                             )
                         },
                     ),
+                    RomsToolAction::ClearOfflineCards => (
+                        T::RomsToolClearOffline.get(l),
+                        T::RomsToolClearOfflineDesc.fmt(l, &[&app.roms.offline_cards_count().to_string()]),
+                    ),
                 };
                 Some(Caption {
                     title: title.into(),
@@ -3408,8 +3416,8 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     status: (app.roms.rules.rev > 0 && act == RomsToolAction::SyncRules)
                         .then(|| (format!("r{}", app.roms.rules.rev), BLUE)),
                     meta,
-                    index: app.roms.tool_sel.min(RomsToolAction::ALL.len() - 1),
-                    count: RomsToolAction::ALL.len(),
+                    index: app.roms.tool_sel.min(actions.len().saturating_sub(1)),
+                    count: actions.len(),
                     dots: false,
                 })
             } else if let Some(game) = app.roms.focused_game() {
@@ -3488,6 +3496,17 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                                 T::RomsEmptyNoMatchesHint.get(l).into(),
                             )
                         }
+                    }
+                    Some(RomsEmptyAction::RemoveOfflineCard) => {
+                        let card_name = app
+                            .roms
+                            .active_card()
+                            .map(|c| c.display_name.as_str())
+                            .unwrap_or("");
+                        (
+                            T::RomsEmptyRemoveOfflineBtn.get(l).into(),
+                            T::RomsEmptyOfflineHint.fmt(l, &[card_name]),
+                        )
                     }
                     None => (
                         T::RomsEmptyOfflineTitle.get(l).into(),

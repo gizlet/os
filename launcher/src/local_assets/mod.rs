@@ -422,25 +422,19 @@ impl MountedVolumes {
         roots
     }
 
-    /// Returns metadata for each currently mounted default scan root (TF1 / TF2 / eMMC / USB)
-    /// without traversing any files on disk.
+    /// Returns metadata for each currently mounted UUID-identified default scan root
+    /// (TF1 / TF2 / eMMC / USB) without traversing any files on disk.
+    /// Mounts lacking a real filesystem UUID (`path:...`) or ephemeral attachment-only
+    /// keys (`usb:...`) are skipped so storage cards are identified strictly by UUID.
     pub fn scannable_volumes(&self, prefix: &Path) -> Vec<VolumeInfo> {
         self.default_scan_roots_for_prefix(prefix)
             .into_iter()
-            .map(|root| {
+            .filter_map(|root| {
                 let vol = self.volume_for_path(&root);
-                if is_forbidden_path(&vol.mount_root, true) {
-                    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-                    let s = canonical.to_string_lossy().into_owned();
-                    let label = canonical
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| s.clone());
-                    VolumeInfo { key: format!("path:{s}"), label, mount_root: root }
-                } else {
-                    vol
+                if is_forbidden_path(&vol.mount_root, true) || !is_uuid_volume_key(&vol.key) {
+                    return None;
                 }
+                Some(vol)
             })
             .collect()
     }
@@ -1871,10 +1865,41 @@ where
     Ok(summary)
 }
 
-/// Removes one cached volume entry from `asset-index.json` and prunes `auto`
-/// bindings pointing exclusively to that volume (replacing them from another
-/// indexed volume if available). NEVER deletes any file on disk and NEVER
-/// modifies `manual` or `unpacked` bindings.
+/// Returns `true` when `volume_key` identifies a persistent filesystem UUID (`"uuid:<UUID>"`).
+/// Path-based fallbacks (`"path:..."`) and ephemeral attachment keys (`"usb:..."`) are never
+/// treated as persistent storage cards.
+pub fn is_uuid_volume_key(volume_key: &str) -> bool {
+    volume_key
+        .strip_prefix("uuid:")
+        .is_some_and(|rest| !rest.trim().is_empty())
+}
+
+/// Returns the physical slot badge (`TF1` / `TF2` / `eMMC` / `USB`) for a mounted storage root.
+pub fn slot_tag_for_root(prefix: &Path, root: &Path) -> Option<&'static str> {
+    let s = root.to_string_lossy();
+    if crate::storage_v2::is_tf1_volume_root(root) || s == "/media/tf1" {
+        return Some("TF1");
+    }
+    let (tf2_root, emmc_root) = configured_media_roots(prefix);
+    let tf2_str = tf2_root.to_string_lossy();
+    let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
+    if root == tf2_root || s == tf2_str || s == "/media/tf2" {
+        return Some("TF2");
+    }
+    if root == emmc_root || s.starts_with(&emmc_prefix) || s.starts_with("/media/emmc/p") {
+        return Some("eMMC");
+    }
+    if usb::is_usb_root(root) || s.starts_with("/media/usb") {
+        return Some("USB");
+    }
+    None
+}
+
+/// Removes all cached index data for one volume (`asset-index.json` entry if present,
+/// L1 `asset-file-index/<hash>.json.gz` + `.meta.json`, and My ROMs
+/// `rom-matches/<hash>.json`) and prunes `auto` bindings pointing exclusively to that
+/// volume (replacing them from another indexed volume if available). NEVER deletes any
+/// file on disk and NEVER modifies `manual` or `unpacked` bindings.
 pub fn remove_volume_index(
     library: &Library,
     volume_key: &str,
@@ -1887,10 +1912,9 @@ pub fn remove_volume_index(
         .collect();
     let (pruned, changed_services) =
         update_index_and_bindings(library.prefix(), |index, bindings| {
-            if index.volumes.remove(volume_key).is_none() {
-                return Ok((false, false, (0, BTreeSet::new())));
-            }
+            let index_changed = index.volumes.remove(volume_key).is_some();
             file_index::delete_volume_file_index(library.prefix(), volume_key);
+            crate::rom_catalog::delete_volume_match_cache(library.prefix(), volume_key);
             let mut bindings_changed = false;
             let mut pruned = 0usize;
             let mut changed_services: BTreeSet<String> = BTreeSet::new();
@@ -1924,7 +1948,7 @@ pub fn remove_volume_index(
                     bindings.apps.remove(&app_id);
                 }
             }
-            Ok((true, bindings_changed, (pruned, changed_services)))
+            Ok((index_changed, bindings_changed, (pruned, changed_services)))
         })?;
     for svc_id in changed_services {
         library.refresh_service_unit_if_available(&svc_id);

@@ -405,6 +405,57 @@ pub fn save_volume_match_cache(prefix: &Path, cache: &VolumeMatchCache) -> Resul
     crate::write_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
+/// Deletes the persisted My ROMs match cache (`rom-matches/<hash>.json`) for `volume_key` if present.
+pub fn delete_volume_match_cache(prefix: &Path, volume_key: &str) {
+    let _ = fs::remove_file(volume_match_cache_path(prefix, volume_key));
+}
+
+/// Removes stale non-UUID volume caches (legacy `path:/media/*` stubs and unplugged
+/// ephemeral `usb:*` entries) from L1 file indices, `rom-matches/*.json`, and
+/// `asset-index.json` without ever touching files on storage cards or protected bindings.
+pub fn prune_non_uuid_volume_caches(library: &Library, mounted: &MountedVolumes) -> usize {
+    let prefix = library.prefix();
+    let mut keys: HashSet<String> = HashSet::new();
+    for sum in file_index::list_volume_file_index_summaries(prefix) {
+        if !local_assets::is_uuid_volume_key(&sum.volume_key)
+            && (sum.volume_key.starts_with("path:/media/")
+                || sum.volume_key.starts_with("usb:")
+                || !mounted.is_volume_mounted(&sum.volume_key))
+        {
+            keys.insert(sum.volume_key);
+        }
+    }
+    let mut orphan_match_files: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(rom_matches_dir(prefix)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_name().to_string_lossy().ends_with(".json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(parsed) = serde_json::from_slice::<VolumeMatchCache>(&bytes) else { continue };
+            if !local_assets::is_uuid_volume_key(&parsed.volume_key)
+                && (parsed.volume_key.starts_with("path:/media/")
+                    || parsed.volume_key.starts_with("usb:")
+                    || !mounted.is_volume_mounted(&parsed.volume_key))
+            {
+                keys.insert(parsed.volume_key);
+                orphan_match_files.push(path);
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for vk in &keys {
+        if local_assets::remove_volume_index(library, vk, mounted).is_ok() {
+            removed += 1;
+        }
+    }
+    for path in orphan_match_files {
+        let _ = fs::remove_file(path);
+    }
+    removed
+}
+
 fn match_loaded_volume_and_save<F>(
     prefix: &Path,
     rules: &RomRulesCache,
@@ -612,7 +663,9 @@ fn generate_offline_preview_caches(
         if cancel.load(Ordering::Acquire) {
             return Err(ScanRunError::Cancelled);
         }
-        if mounted_keys.contains(summary.volume_key.as_str()) {
+        if !local_assets::is_uuid_volume_key(&summary.volume_key)
+            || mounted_keys.contains(summary.volume_key.as_str())
+        {
             continue;
         }
         let needs_preview = match load_volume_match_cache(prefix, &summary.volume_key) {
@@ -770,6 +823,8 @@ pub fn refresh_and_match_volumes<F>(
 where
     F: FnMut(&ScanProgress),
 {
+    let library = Library::new(prefix.to_path_buf());
+    let _ = prune_non_uuid_volume_caches(&library, mounted);
     let vols = mounted.scannable_volumes(prefix);
     refresh_and_match_vols(prefix, rules, &vols, mounted, volume_key, mode, cancel, on_progress)
 }
@@ -1053,39 +1108,86 @@ fn short_volume_tag(volume_key: &str) -> String {
     }
 }
 
+fn is_generic_card_label(
+    label: &str,
+    hint_slot: Option<&str>,
+    mount_root: Option<&Path>,
+    root_hint: Option<&str>,
+    volume_key: &str,
+) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("untitled")
+        || trimmed.eq_ignore_ascii_case("no name")
+        || trimmed.eq_ignore_ascii_case("noname")
+        || trimmed.eq_ignore_ascii_case("new volume")
+        || trimmed == volume_key
+    {
+        return true;
+    }
+    let Some(slot) = hint_slot else {
+        return false;
+    };
+    if trimmed.eq_ignore_ascii_case(slot) {
+        return true;
+    }
+    // `parse_linux_mountinfo` falls back to the mountpoint basename (`tf1`, `tf2`,
+    // `usb-sda1`, `p4`, etc.) when the partition has no filesystem label.
+    let root_basename = mount_root
+        .and_then(|p| p.file_name())
+        .or_else(|| root_hint.and_then(|r| Path::new(r).file_name()))
+        .map(|n| n.to_string_lossy());
+    if let Some(base) = root_basename {
+        if !base.is_empty()
+            && trimmed.eq_ignore_ascii_case(&base)
+            && (base.eq_ignore_ascii_case("tf1")
+                || base.eq_ignore_ascii_case("tf2")
+                || base.to_ascii_lowercase().starts_with("usb-")
+                || (slot == "eMMC"
+                    && base.starts_with('p')
+                    && base[1..].bytes().all(|b| b.is_ascii_digit())))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn friendly_card_base_name(
+    prefix: &Path,
     label: &str,
     mount_root: Option<&Path>,
     root_hint: Option<&str>,
     volume_key: &str,
 ) -> String {
     let trimmed = label.trim();
-    let generic = trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("untitled")
-        || trimmed.eq_ignore_ascii_case("no name")
-        || trimmed.eq_ignore_ascii_case("noname")
-        || trimmed.eq_ignore_ascii_case("new volume")
-        || trimmed == volume_key;
+    let live_slot = mount_root.and_then(|r| local_assets::slot_tag_for_root(prefix, r));
+    let hint_slot = live_slot
+        .or_else(|| root_hint.and_then(|r| local_assets::slot_tag_for_root(prefix, Path::new(r))));
+    let generic = is_generic_card_label(trimmed, hint_slot, mount_root, root_hint, volume_key);
+
+    if let Some(slot) = live_slot {
+        return if generic {
+            slot.to_string()
+        } else {
+            format!("{slot} · {trimmed}")
+        };
+    }
+
     if !generic {
         return trimmed.to_string();
     }
-    let root_str = mount_root
-        .map(|p| p.to_string_lossy().into_owned())
-        .or_else(|| root_hint.map(ToOwned::to_owned))
-        .unwrap_or_default();
-    if root_str == "/media/tf2" {
-        format!("TF2 ({})", short_volume_tag(volume_key))
-    } else if root_str == "/media/tf1" {
-        "TF1".to_string()
-    } else if root_str.starts_with("/media/usb") {
-        format!("USB ({})", short_volume_tag(volume_key))
-    } else {
-        format!("SD ({})", short_volume_tag(volume_key))
+
+    match hint_slot {
+        Some("TF1") => "TF1".to_string(),
+        Some(slot) => format!("{slot} ({})", short_volume_tag(volume_key)),
+        None => format!("SD ({})", short_volume_tag(volume_key)),
     }
 }
 
-/// Enumerates every known storage card: currently mounted scannable volumes first,
-/// followed by unplugged/offline volumes that have a cached L1 file index.
+/// Enumerates every known UUID-identified storage card: currently mounted scannable
+/// volumes first, followed by unplugged/offline UUID volumes that have a cached L1 file index.
+/// Legacy path-based (`path:...`) and ephemeral (`usb:...`) entries are ignored.
 pub fn list_rom_cards(
     prefix: &Path,
     mounted: &MountedVolumes,
@@ -1102,7 +1204,7 @@ pub fn list_rom_cards(
     let mut match_caches: HashMap<String, VolumeMatchCache> = HashMap::new();
 
     for vol in mounted.scannable_volumes(prefix) {
-        if !seen.insert(vol.key.clone()) {
+        if !local_assets::is_uuid_volume_key(&vol.key) || !seen.insert(vol.key.clone()) {
             continue;
         }
         let sum = summary_by_key.get(&vol.key);
@@ -1119,6 +1221,7 @@ pub fn list_rom_cards(
             sum.map(|s| s.label.clone()).unwrap_or_default()
         };
         let display_name = friendly_card_base_name(
+            prefix,
             &raw_label,
             Some(&vol.mount_root),
             sum.map(|s| s.root.as_str()),
@@ -1142,12 +1245,17 @@ pub fn list_rom_cards(
     let mounted_by_key: HashMap<&str, &VolumeInfo> = mounted
         .volumes
         .iter()
-        .filter(|v| !local_assets::is_forbidden_path(&v.mount_root, true))
+        .filter(|v| {
+            local_assets::is_uuid_volume_key(&v.key)
+                && !local_assets::is_forbidden_path(&v.mount_root, true)
+        })
         .map(|v| (v.key.as_str(), v))
         .collect();
 
     for sum in summaries {
-        if !seen.insert(sum.volume_key.clone()) {
+        if !local_assets::is_uuid_volume_key(&sum.volume_key)
+            || !seen.insert(sum.volume_key.clone())
+        {
             continue;
         }
         let match_cache = load_volume_match_cache(prefix, &sum.volume_key);
@@ -1166,6 +1274,7 @@ pub fn list_rom_cards(
             .unwrap_or(sum.label.as_str())
             .to_string();
         let display_name = friendly_card_base_name(
+            prefix,
             &raw_label,
             mount_root.as_deref(),
             Some(&sum.root),
@@ -2818,6 +2927,210 @@ mod tests {
             1,
             "My ROMs Rematch must preserve Deep-discovered hash-only ROM variant"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_rom_cards_is_uuid_only_tags_online_slots_and_prunes_non_uuid_caches() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rom-uuid-slots-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let library = Library::new(base.clone());
+
+        // Friendly naming verifies online slot prefixes and deduplication against synthetic basenames.
+        assert_eq!(
+            friendly_card_base_name(&base, "GIZLETDATA", Some(Path::new("/media/tf1")), None, "uuid:TF1-1111"),
+            "TF1 · GIZLETDATA"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "系统", Some(Path::new("/media/tf2")), None, "uuid:TF2-2222"),
+            "TF2 · 系统"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "tf2", Some(Path::new("/media/tf2")), None, "uuid:1852-0E75"),
+            "TF2"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "KINGSTON", Some(Path::new("/media/usb-sda1")), None, "uuid:USB-3333"),
+            "USB · KINGSTON"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "usb-sda1", Some(Path::new("/media/usb-sda1")), None, "uuid:USB-4444"),
+            "USB"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "EEROMS", Some(Path::new("/media/emmc/p4")), None, "uuid:EMMC-5555"),
+            "eMMC · EEROMS"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "p4", Some(Path::new("/media/emmc/p4")), None, "uuid:EMMC-6666"),
+            "eMMC"
+        );
+        // Offline cards do not falsely claim a live slot unless unlabeled (where UUID disambiguates them).
+        assert_eq!(
+            friendly_card_base_name(&base, "EASYROMS", None, Some("/media/tf2"), "uuid:EASY-7777"),
+            "EASYROMS"
+        );
+        assert_eq!(
+            friendly_card_base_name(&base, "tf2", None, Some("/media/tf2"), "uuid:6A92-A900"),
+            "TF2 (6A92-A900)"
+        );
+
+        // Persist 2 real offline UUID cards + 2 legacy non-UUID entries (`path:/media/tf2` and ephemeral `usb:*`).
+        for (vk, label, root) in [
+            ("uuid:6A92-A900", "tf2", "/media/tf2"),
+            ("uuid:EASY-7777", "EASYROMS", "/media/tf2"),
+            ("path:/media/tf2", "tf2", "/media/tf2"),
+            ("usb:boot:7:41:sda1", "usb-sda1", "/media/usb-sda1"),
+        ] {
+            let idx = VolumeFileIndex {
+                version: file_index::FILE_INDEX_VERSION,
+                volume_key: vk.into(),
+                label: label.into(),
+                root: root.into(),
+                scanned_roots: vec![root.into()],
+                indexed_at: "2026-12-29T12:00:00Z".into(),
+                scan_mode: ScanMode::Fast,
+                ..Default::default()
+            };
+            file_index::save_volume_file_index(&base, &idx).unwrap();
+            save_volume_match_cache(
+                &base,
+                &VolumeMatchCache {
+                    schema: ROM_MATCH_CACHE_SCHEMA,
+                    volume_key: vk.into(),
+                    label: label.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // Mounted table has a real UUID TF2 card labeled "系统" and an un-UUID'd path mount.
+        let mounted = MountedVolumes::from_volumes(vec![
+            VolumeInfo {
+                key: "uuid:TF2-REAL".into(),
+                label: "系统".into(),
+                mount_root: PathBuf::from("/media/tf2"),
+            },
+            VolumeInfo {
+                key: "path:/media/usb-sdb1".into(),
+                label: "usb-sdb1".into(),
+                mount_root: PathBuf::from("/media/usb-sdb1"),
+            },
+        ]);
+
+        // `list_rom_cards` strictly hides `path:*` and `usb:*` entries, keeping only UUID cards.
+        let (cards, _) = list_rom_cards(&base, &mounted);
+        assert!(
+            cards.iter().all(|c| local_assets::is_uuid_volume_key(&c.volume_key)),
+            "list_rom_cards must only emit UUID volumes: {cards:?}"
+        );
+        let keys: Vec<&str> = cards.iter().map(|c| c.volume_key.as_str()).collect();
+        assert!(!keys.contains(&"path:/media/tf2"));
+        assert!(!keys.contains(&"usb:boot:7:41:sda1"));
+        assert!(keys.contains(&"uuid:6A92-A900"));
+        assert!(keys.contains(&"uuid:EASY-7777"));
+
+        // `prune_non_uuid_volume_caches` deletes the non-UUID caches from disk while preserving UUID ones.
+        let pruned = prune_non_uuid_volume_caches(&library, &mounted);
+        assert_eq!(pruned, 2);
+        assert!(!file_index::file_index_path(&base, "path:/media/tf2").exists());
+        assert!(!volume_match_cache_path(&base, "path:/media/tf2").exists());
+        assert!(!file_index::file_index_path(&base, "usb:boot:7:41:sda1").exists());
+        assert!(!volume_match_cache_path(&base, "usb:boot:7:41:sda1").exists());
+        assert!(file_index::file_index_path(&base, "uuid:6A92-A900").is_file());
+        assert!(volume_match_cache_path(&base, "uuid:EASY-7777").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_volume_index_deletes_my_roms_caches_without_legacy_asset_index_entry() {
+        use crate::local_assets::{AssetBindings, BindingMode, SlotBinding};
+
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rom-remove-vol-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let card_dir = base.join("card");
+        fs::create_dir_all(&card_dir).unwrap();
+        let rom_file = card_dir.join("contra.nes");
+        fs::write(&rom_file, b"NES\x1a123456789012").unwrap();
+        let library = Library::new(base.clone());
+        let vk = "uuid:MYROMS-ONLY-9999";
+
+        // Only write My ROMs L1 index + match cache (NO `asset-index.json` entry!).
+        let idx = VolumeFileIndex {
+            version: file_index::FILE_INDEX_VERSION,
+            volume_key: vk.into(),
+            label: "EASYROMS".into(),
+            root: "/media/tf2".into(),
+            scanned_roots: vec!["/media/tf2".into()],
+            indexed_at: "2026-12-29T12:00:00Z".into(),
+            scan_mode: ScanMode::Fast,
+            ..Default::default()
+        };
+        file_index::save_volume_file_index(&base, &idx).unwrap();
+        save_volume_match_cache(
+            &base,
+            &VolumeMatchCache {
+                schema: ROM_MATCH_CACHE_SCHEMA,
+                volume_key: vk.into(),
+                label: "EASYROMS".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Also seed one `Auto` binding and one `Manual` binding on the same UUID.
+        let mut bindings = AssetBindings::default();
+        bindings.apps.insert(
+            "io.gizlet.auto".into(),
+            BTreeMap::from([(
+                "rom".into(),
+                SlotBinding {
+                    mode: BindingMode::Auto,
+                    kind: AssetKind::File,
+                    volume: Some(vk.into()),
+                    volume_root: Some("/media/tf2".into()),
+                    path: rom_file.to_string_lossy().into_owned(),
+                    zip_entry: None,
+                    zip_entry_b64: None,
+                },
+            )]),
+        );
+        bindings.apps.insert(
+            "io.gizlet.manual".into(),
+            BTreeMap::from([(
+                "rom".into(),
+                SlotBinding {
+                    mode: BindingMode::Manual,
+                    kind: AssetKind::File,
+                    volume: Some(vk.into()),
+                    volume_root: Some("/media/tf2".into()),
+                    path: rom_file.to_string_lossy().into_owned(),
+                    zip_entry: None,
+                    zip_entry_b64: None,
+                },
+            )]),
+        );
+        let bindings_path = base.join("device/store/asset-bindings.json");
+        crate::write_atomic(&bindings_path, &serde_json::to_vec(&bindings).unwrap()).unwrap();
+
+        let pruned = local_assets::remove_volume_index(&library, vk, &MountedVolumes::default()).unwrap();
+        assert_eq!(pruned, 1, "auto binding must be pruned even without asset-index.json");
+        assert!(!file_index::file_index_path(&base, vk).exists());
+        assert!(!volume_match_cache_path(&base, vk).exists());
+        let after = local_assets::load_bindings(&base);
+        assert!(!after.apps.contains_key("io.gizlet.auto"));
+        assert!(after.apps.contains_key("io.gizlet.manual"), "manual binding must be preserved");
+        assert!(rom_file.is_file(), "files on the storage card must never be deleted");
 
         let _ = fs::remove_dir_all(&base);
     }

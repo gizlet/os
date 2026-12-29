@@ -2865,11 +2865,12 @@ mod tests {
         app.handle_input(&crate::input::Input { pressed: vec![Action::Right], ..Default::default() }, 0.016);
         assert!(app.roms.in_content);
 
-        // Switching to the offline card yields no empty-state init button.
+        // Switching to the offline card exposes RemoveOfflineCard (never AutoInit).
         app.handle_input(&crate::input::Input { pressed: vec![Action::Left], ..Default::default() }, 0.016);
         app.handle_input(&crate::input::Input { pressed: vec![Action::Down], ..Default::default() }, 0.016); // tf2
         app.handle_input(&crate::input::Input { pressed: vec![Action::Down], ..Default::default() }, 0.016); // tf3 (offline)
-        assert_eq!(app.roms_empty_action(), None);
+        assert_eq!(app.roms_empty_action(), Some(RomsEmptyAction::RemoveOfflineCard));
+        assert!(app.roms_can_remove_offline_card());
 
         // Tag filter hiding all games exposes ClearFilter and pressing A clears it cleanly.
         app.handle_input(&crate::input::Input { pressed: vec![Action::Up], ..Default::default() }, 0.016);
