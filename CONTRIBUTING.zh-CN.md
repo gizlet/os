@@ -1,14 +1,26 @@
 # 参与贡献质子 OS（Gizlet OS）
 
-[English](CONTRIBUTING.md) · [README](README.zh-CN.md) · [PR 模板](.github/pull_request_template.md)
+[English](CONTRIBUTING.md) · [Gizlet 组织贡献政策](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md) · [README](README.zh-CN.md) · [PR 模板](.github/pull_request_template.md)
 
 感谢你愿意把 **质子 OS（Gizlet OS）** 适配到更多 ARM64 复古掌机上。
 
 ---
 
-## 1. 当前接受的贡献范围
+## 1. 外部贡献的处理方式
 
-目前本仓库对外接受的贡献**严格聚焦在实板适配、单板硬件修复、全新 SoC 家族移植与真机实测验证**。
+与 [`github.com/gizlet`](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md) 下的所有开源项目一致，**`gizlet/os` 同时接受 Pull Request 和 Issue，并将外部 PR 按类似 Issue 的方式处理，而不是直接合并**：
+
+- **为什么不直接合并外部 PR：** Gizlet 仓库的 Bazel 构建、QEMU 测试与代码审查运行在**本地 / 自建 Runner** 上。出于安全与流程一致性考虑，来自 fork 的外部 PR 不会自动触发 CI，也不会被直接合并。
+- **PR 可能会处于 Pending 状态：** 所有外部 PR **都可能会处于 pending 状态**，**不会及时地直接合并**。
+- **AI 筛选 → 内部重审修复并重提内部 PR：** 维护者会使用内部 AI 工作流对收到的 PR 和 Issue 进行筛选与重新审查。如果 PR 中包含有用的板级适配、问题修复或改进思路，我们会在内部修复相关问题，并**由我们在仓库内部分支重新发起一个新的内部 PR**，完整走一遍内部审核流程（包括 `Codex Code Review`、自建 Bazel CI 与维护者审查等）。
+- **`Co-authored-by` 署名致谢：** 内部 PR 合并时，我们会在提交信息中加上 **`Co-authored-by`** 保留原作者署名，并在关闭原外部 PR 时附上对应的内部 PR / 合入链接。
+- **无用 PR 直接关闭：** 如果 PR 中没有任何有用的内容（例如未经真机验证的猜测性修改、破坏性或低价值改动等），我们会**直接关闭**。
+
+---
+
+## 2. 当前重点接受的贡献范围
+
+目前本仓库对外贡献**重点聚焦在实板适配、单板硬件修复、全新 SoC 家族移植与真机实测验证**。
 
 无关的启动器功能新增、商店/网络/服务重构，或缺乏真机实测的猜测性改动**暂不接受**（除非已在 Issue 中与维护者提前达成一致）。
 
@@ -17,11 +29,11 @@
 | 通道 | 适用范围 | 是否需先开 Issue 提案 | 是否允许改 `launcher/` |
 | --- | --- | --- | --- |
 | **通道 1 — 已有 SoC 单板新增 / 修复** *（推荐）* | 在现有 SoC 家族（`rockchip/rk3326`、`rockchip/rk3566`、`allwinner/h700`、`allwinner/a133`）下新增机型或修复单板硬件问题。 | 否（复杂硬件建议先沟通） | **禁止** |
-| **通道 2 — 全新 SoC 家族适配** | 移植尚未支持的 ARM64 SoC 家族（例如 NGP45HT 使用的 Rockchip RK3562）。 | **必须** — 须先确认主线 Linux `7.1.2`、主线 U-Boot 与开源 GPU 可行性 | **仅在严格限定条件下允许**（见[第 3.3 节](#33-通道-2-涉及-launcher-的专项要求)） |
+| **通道 2 — 全新 SoC 家族适配** | 移植尚未支持的 ARM64 SoC 家族（例如 NGP45HT 使用的 Rockchip RK3562）。 | **必须** — 须先确认主线 Linux `7.1.2`、主线 U-Boot 与开源 GPU 可行性 | **仅在严格限定条件下允许**（见[第 4.3 节](#43-通道-2-涉及-launcher-的专项要求)） |
 
 ---
 
-## 2. AI 协作规范与最低模型门槛
+## 3. AI 协作规范与最低模型门槛
 
 底层板级适配（设备树、MIPI DSI 面板初始化序列、U-Boot/内核补丁、启动器硬件接口）容错率极低：轻微幻觉就会导致黑屏、供电异常，甚至破坏其他已支持机型的启动。
 
@@ -31,15 +43,15 @@
   - **OpenAI：** **GPT-6.3 Astra** 及以上
 - **明确拒收：** 不接受低于上述门槛的小模型、旧代模型或轻量/蒸馏模型来编写内核、U-Boot、设备树、构建规则或系统级启动器代码。
 - **强制如实披露：** 每个 PR 必须在描述中如实写明使用的 AI 工具及**精确模型名称**（若完全人工编写，请明确填写 `无 / None`）。
-- **人工全权负责，拒收盲提 PR：** AI 仅作辅助，贡献者本人对全部改动负责——必须清楚每一行改动的作用，并完成本地 Bazel 测试与**真机实测**。直接提交未经真机验证的 AI 生成代码将被直接关闭、不予审查。
+- **人工全权负责，拒收盲提 PR：** AI 仅作辅助，贡献者本人对全部改动负责——必须清楚每一行改动的作用，并完成本地 Bazel 测试与**真机实测**。直接提交未经真机验证、没有实际用处的 AI 盲提 PR 将被直接关闭。
 
 ---
 
-## 3. 严格代码范围边界
+## 4. 严格代码范围边界
 
-每个 PR 必须严格落在对应通道的文件白名单内，且只针对**单一款目标板子或单个目标 SoC** 做最小必要修改。
+每个 PR 应严格落在对应通道的文件白名单内，且只针对**单一款目标板子或单个目标 SoC** 做最小必要修改——这有助于我们在内部重审并重新发起内部 PR 时干净地采纳你的改动。
 
-### 3.1 通道 1 — 已有 SoC 下的单板新增 / 修复（白名单与禁区）
+### 4.1 通道 1 — 已有 SoC 下的单板新增 / 修复（白名单与禁区）
 
 **允许修改的文件白名单：**
 
@@ -66,7 +78,7 @@
 
 若某块单板确需开启共享内核选项或修改共享补丁，请先开 Issue 讨论并拆分为独立前置 PR，严禁混在单板 PR 里。
 
-### 3.2 通道 2 — 全新 SoC 家族适配（白名单与禁区）
+### 4.2 通道 2 — 全新 SoC 家族适配（白名单与禁区）
 
 动手写代码前，**必须先开提案 Issue** 明确以下三项可行性：
 1. 主线 Linux `7.1.2`（或精简干净的补丁）对 CPU、显示、存储、音频、输入与电源的支持情况。
@@ -84,15 +96,15 @@
 - `third_party/` 钉死文件（如 [third_party/rkbin/repositories.bzl](third_party/rkbin/repositories.bzl)、[third_party/rocknix/repositories.bzl](third_party/rocknix/repositories.bzl)、[third_party/README.md](third_party/README.md)）：仅追加新 SoC 的 SHA-256 固件/DTS 与许可证声明，不动已有 SoC 条目。
 - [devops/bazel/soc/tests/rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py)（及确需新引导格式时在 `devops/bazel/soc/tests/` 下新增卡片测试辅助）：仅追加新 `soc_profile` 断言，不削弱现有断言。
 - [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md)。
-- 符合[第 3.3 节](#33-通道-2-涉及-launcher-的专项要求)严格要求的 `launcher/` 最小硬件适配改动。
+- 符合[第 4.3 节](#43-通道-2-涉及-launcher-的专项要求)严格要求的 `launcher/` 最小硬件适配改动。
 
-**外部 PR 明确禁区（由维护者合入时统一接入）：**
+**外部 PR 明确禁区（由维护者在内部 PR 中统一接入）：**
 
 - `.github/workflows/` 与 `.github/ci/`（CI、分流与发布工作流）
 - [devops/scripts/release.py](devops/scripts/release.py)、[devops/scripts/release_test.sh](devops/scripts/release_test.sh) 与 `devops/secrets/`
 - `rootfs/` 核心安全/存储/OTA 脚本、`runtime/` ABI，以及提案 Issue 未批准的 `services/` 改动
 
-### 3.3 通道 2 涉及 Launcher 的专项要求
+### 4.3 通道 2 涉及 Launcher 的专项要求
 
 仅**通道 2（新 SoC 适配）**在确有真实硬件差异且**无法在内核或设备树层吸收**时，才允许触及 `launcher/`。
 
@@ -113,7 +125,7 @@
 
 ---
 
-## 4. 底层技术硬红线
+## 5. 底层技术硬红线
 
 所有硬件适配提交都必须遵守以下不可妥协的红线：
 
@@ -127,7 +139,7 @@
 
 ---
 
-## 5. 从零到合入的标准流程
+## 6. 从零到提交的标准流程
 
 ### 第 1 步：只读采集硬件信息
 
@@ -139,7 +151,7 @@
 
 - 参照对应模板或最接近的同类板型在 `soc/<vendor>/<soc>/boards/` 下编写设备树、磁盘规则与 `verify.py`。
 - 在 `boards/registry.bzl` 补全 `en`、`zh-CN`、`zh-TW`、`ja` 四语 `hint` 说明。
-- 严格对照[第 3 节](#3-严格代码范围边界)自查 diff，确保没有越界文件。
+- 严格对照[第 4 节](#4-严格代码范围边界)自查 diff，确保没有越界文件。
 
 ### 第 3 步：本地 Bazel 构建与全套自动化测试
 
@@ -193,7 +205,7 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ### 第 4 步：刷写备用卡与真机全量实测
 
-**真机实测为合入硬门槛**。使用一张**备用** microSD 卡刷入你刚编出的镜像：
+**真机实测是硬件适配改动被内部 PR 采纳的硬门槛**。使用一张**备用** microSD 卡刷入你刚编出的镜像：
 
 ```sh
 # macOS / Linux（全新写卡用 --erase，已有质子 OS 卡保留数据升级用 --update）
@@ -219,18 +231,21 @@ Windows 管理员 PowerShell 下使用 [devops/scripts/flash.ps1](devops/scripts
    - **系统健康：** `systemctl --failed` 输出为 **`0 loaded units listed`**。
    - **跨板回归（涉及共享 SoC 代码或 `launcher/` 时）：** 在至少一台既有支持机型上确认无回归（或如实说明验证范围）。
 
-### 第 5 步：按模板提交 PR 与等待审查
+### 第 5 步：提交 PR（或 Issue）及后续处理流程
 
-- 基于 `main` 提交 Pull Request，并完整填写 [`.github/pull_request_template.md`](.github/pull_request_template.md)。
-- 维护者会先核对代码范围、PR 格式、AI 模型声明与真机证据，通过后触发 `/codex-review`；`Codex Code Review` 通过后会自动按 [`.github/ci/build_scope.py`](.github/ci/build_scope.py) 触发 `/ci`。合并前必须同时通过 `Codex Code Review` 与 `Bazel build and test (R36S)`。
+- 基于 `main` 提交 Pull Request 并完整填写 [`.github/pull_request_template.md`](.github/pull_request_template.md)（或直接提 Issue 附上硬件信息、DTB 与实测日志）。
+- **外部 PR 会处于 Pending 状态、不会直接合并：** 由于本仓库使用本地 / 自建 Runner 运行 Bazel CI 与审查，来自 fork 的外部 PR 不会自动触发 `/codex-review` 或 `/ci`，且可能长期处于 pending 状态等待筛选排期。
+- **内部 AI 筛选、修复并重新发起内部 PR：** 维护者会使用内部 AI 工作流对你的 PR 进行筛选和重新审查。若包含有用的适配或修复，我们会在内部修复相关问题，并**由我们在仓库内部分支重新发起一个新的内部 PR**，走完 `Codex Code Review`、自建 Bazel CI（[`.github/ci/build_scope.py`](.github/ci/build_scope.py)）与维护者审查等完整内部流程。
+- **`Co-authored-by` 署名致谢：** 内部 PR 合并时会通过 `Co-authored-by` 将你署名为共同作者，并在关闭原外部 PR 时附上对应的内部 PR 链接。
+- **无用 PR 直接关闭：** 若 PR 没有任何有用内容（如未经验证的猜测性修改或缺少真机证据），将被直接关闭。
 
 ---
 
-## 6. PR 格式硬性要求
+## 7. PR 格式与证据要求
 
-为了提高审查效率，所有 PR **必须**遵守以下格式规范：
+为了让我们的 AI 筛选与内部重审能准确采纳你的贡献，所有 PR 应遵守以下格式规范：
 
-### 6.1 PR 标题格式
+### 7.1 PR 标题格式
 
 采用 Conventional Commits 风格并明确写出 SoC / 板型范围：
 
@@ -238,13 +253,13 @@ Windows 管理员 PowerShell 下使用 [devops/scripts/flash.ps1](devops/scripts
 - 通道 1（单板修复）：`fix(<soc>,<board>): <简明描述>`（例：`fix(rk3326,rgb20s): correct ST7703 reset timing`）
 - 通道 2（全新 SoC）：`feat(<soc>): add <SoC> support for <board>`（例：`feat(rk3562): add RK3562 support for NGP45HT`）
 
-### 6.2 Commit 规范
+### 7.2 Commit 规范
 
 - 提交保持原子、清晰，只包含目标单板或目标 SoC 的必要改动。
 - 通道 2 如涉及 `launcher/` 改动，必须拆成与 `soc/` 独立的 commit。
 - 禁止夹带无关格式改动、临时脚本或构建产物。
 
-### 6.3 PR 正文必填项
+### 7.3 PR 正文必填项
 
 必须完整填写 [`.github/pull_request_template.md`](.github/pull_request_template.md) 中的全部栏目，**不得删减必填项**：
 
@@ -255,4 +270,4 @@ Windows 管理员 PowerShell 下使用 [devops/scripts/flash.ps1](devops/scripts
 5. **真机硬件验收清单** — 逐项勾选并补充实测记录；硬件不存在的项目须注明 `N/A` 及原因。
 6. **实机日志与证据** — 附上 `gizlet test all` 报告/摘要、`gizlet.log`、`uboot.log`（如适用）以及观察到的屏幕 ID / 实机说明。
 
-> **执行原则：** 未按 PR 模板填写、缺失 AI 模型声明、未经批准越界修改白名单外文件，或缺少真机实测证据的 PR，可能会被直接转为 Draft 或直接关闭、不进入代码审查。
+> **执行原则：** 外部 PR 可能会处于 pending 状态且不会被直接合并。如果提交没有任何有用内容——包括缺少真机实测证据、未经说明越界修改白名单外文件、或直接提交未经验证的 AI 生成代码——将会被直接关闭。

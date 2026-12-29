@@ -1,14 +1,26 @@
 # Contributing to Gizlet OS
 
-[简体中文](CONTRIBUTING.zh-CN.md) · [README](README.md) · [PR Template](.github/pull_request_template.md)
+[简体中文](CONTRIBUTING.zh-CN.md) · [Gizlet Org Policy](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.md) · [README](README.md) · [PR Template](.github/pull_request_template.md)
 
 Thank you for your interest in bringing **Gizlet OS** to more ARM64 handhelds.
 
 ---
 
-## 1. Current Contribution Scope
+## 1. How External Contributions Are Handled
 
-External contributions to `gizlet/os` are currently **strictly focused on real-hardware board bring-up, board-specific hardware fixes, new SoC family bring-up, and on-device hardware testing**.
+Like all open-source repositories under [`github.com/gizlet`](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.md), **`gizlet/os` accepts both Pull Requests and Issues, and handles external PRs much like Issues rather than merging them directly**:
+
+- **Why external PRs are not merged directly:** Gizlet repositories run Bazel builds, QEMU tests, and code reviews on **local / self-hosted runners**. For security and workflow consistency, fork PRs do not automatically trigger CI and are never merged directly.
+- **Expect PRs to stay pending:** All external PRs **may remain pending** and will **not** be merged promptly or directly.
+- **AI screening → internal re-review & new internal PR:** Maintainers use our internal AI workflow to screen and re-review incoming PRs and Issues. When a PR contains useful hardware bring-up work, fixes, or ideas, we fix any remaining issues internally and **open a new internal PR** from a repository branch to go through our full internal review pipeline (including `Codex Code Review`, self-hosted Bazel CI, and maintainer checks).
+- **`Co-authored-by` credit:** When our internal PR lands, we credit the original contributor via a git **`Co-authored-by`** trailer and close the original external PR with a link to the merged internal PR.
+- **Direct closure when not useful:** If a PR contains nothing useful (for example, unverified guesswork, broken or low-value changes, or edits without verifiable hardware value), it will be **closed directly**.
+
+---
+
+## 2. Current Contribution Scope
+
+External contributions to `gizlet/os` are currently **primarily focused on real-hardware board bring-up, board-specific hardware fixes, new SoC family bring-up, and on-device hardware testing**.
 
 General Launcher UX/feature changes, Store/network/service refactors, or speculative changes without physical hardware verification are **out of scope** unless explicitly agreed upon in an Issue beforehand.
 
@@ -17,11 +29,11 @@ Contributions are divided into two tracks with strictly enforced code boundaries
 | Track | Scope | Pre-PR Issue Required? | `launcher/` Edits Allowed? |
 | --- | --- | --- | --- |
 | **Track 1 — Existing SoC Board** *(Recommended)* | Add or fix a handheld board profile under an existing SoC family (`rockchip/rk3326`, `rockchip/rk3566`, `allwinner/h700`, `allwinner/a133`). | No (recommended for tricky hardware) | **No** |
-| **Track 2 — New SoC Family** | Bring up a new ARM64 SoC family (for example Rockchip RK3562 such as NGP45HT). | **Yes** — confirm mainline Linux `7.1.2`, mainline U-Boot, and open-source GPU feasibility first | **Only under strict rules** (see [Section 3.3](#33-launcher-rules-for-track-2-only)) |
+| **Track 2 — New SoC Family** | Bring up a new ARM64 SoC family (for example Rockchip RK3562 such as NGP45HT). | **Yes** — confirm mainline Linux `7.1.2`, mainline U-Boot, and open-source GPU feasibility first | **Only under strict rules** (see [Section 4.3](#43-launcher-rules-for-track-2-only)) |
 
 ---
 
-## 2. AI-Assisted Contributions & Minimum Model Policy
+## 3. AI-Assisted Contributions & Minimum Model Policy
 
 Low-level OS and board bring-up code (device trees, MIPI DSI panel init sequences, U-Boot/kernel patches, and hardware-facing Launcher hooks) has zero tolerance for subtle bugs: a minor hallucination can cause black screens, broken power rails, or regressions on other handhelds.
 
@@ -31,15 +43,15 @@ Low-level OS and board bring-up code (device trees, MIPI DSI panel init sequence
   - **OpenAI:** **GPT-6.3 Astra** or newer
 - **Disallowed models:** Smaller, older-generation, lightweight, or distilled models are **not accepted** for authoring kernel, U-Boot, device tree, build rule, or system-level Launcher changes.
 - **Mandatory disclosure:** Every PR must truthfully disclose the AI tool(s) and exact model name(s) used (or explicitly state `None` if authored entirely without AI).
-- **Full contributor accountability:** AI is only an assistant. You are responsible for understanding every line of your diff, running the required local Bazel tests, and verifying the built image on physical hardware. Unverified, AI-generated "blind" PRs will be closed without review.
+- **Full contributor accountability:** AI is only an assistant. You are responsible for understanding every line of your diff, running the required local Bazel tests, and verifying the built image on physical hardware. Unverified, AI-generated "blind" PRs that provide nothing useful will be closed directly.
 
 ---
 
-## 3. Strict Code Scope Boundaries
+## 4. Strict Code Scope Boundaries
 
-Every PR must stay strictly inside the allowlist for its track and limit its diff to the single target board or SoC being brought up or fixed.
+Every PR should stay strictly inside the allowlist for its track and limit its diff to the single target board or SoC being brought up or fixed — this makes it far easier for our internal re-review to adopt your work cleanly.
 
-### 3.1 Track 1 — Existing SoC Board Profile (Allowlist & Forbidden Zones)
+### 4.1 Track 1 — Existing SoC Board Profile (Allowlist & Forbidden Zones)
 
 **Allowed paths:**
 
@@ -66,7 +78,7 @@ Every PR must stay strictly inside the allowlist for its track and limit its dif
 
 If a board truly requires a shared kernel config option or shared SoC patch, open an Issue first to discuss splitting it into a dedicated, reviewed prerequisite PR.
 
-### 3.2 Track 2 — New SoC Family Bring-Up (Allowlist & Forbidden Zones)
+### 4.2 Track 2 — New SoC Family Bring-Up (Allowlist & Forbidden Zones)
 
 Before writing code for a new SoC family, **open a proposal Issue** confirming:
 1. Mainline Linux `7.1.2` support (or clean, minimal patches) for CPU, display, storage, audio, input, and power.
@@ -84,15 +96,15 @@ Before writing code for a new SoC family, **open a proposal Issue** confirming:
 - `third_party/` pin files (such as [third_party/rkbin/repositories.bzl](third_party/rkbin/repositories.bzl), [third_party/rocknix/repositories.bzl](third_party/rocknix/repositories.bzl), and [third_party/README.md](third_party/README.md)): append-only SHA-256 pins and license notices for the new SoC without altering existing SoC pins.
 - [devops/bazel/soc/tests/rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py) (and a card test helper under `devops/bazel/soc/tests/` only if a new bootloader format is required): add assertions for the new `soc_profile` without weakening existing profiles.
 - [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md).
-- Strictly bounded hardware-facing changes in `launcher/` per [Section 3.3](#33-launcher-rules-for-track-2-only).
+- Strictly bounded hardware-facing changes in `launcher/` per [Section 4.3](#43-launcher-rules-for-track-2-only).
 
-**Forbidden for external PRs (wired by maintainers on merge):**
+**Forbidden for external PRs (wired by maintainers in the internal PR):**
 
 - `.github/workflows/` and `.github/ci/` (CI, triage, and release workflows)
 - [devops/scripts/release.py](devops/scripts/release.py), [devops/scripts/release_test.sh](devops/scripts/release_test.sh), and `devops/secrets/`
 - Core `rootfs/` security/storage/OTA plumbing, `runtime/` ABI, or unrelated `services/` unless explicitly approved in the proposal Issue
 
-### 3.3 Launcher Rules (For Track 2 Only)
+### 4.3 Launcher Rules (For Track 2 Only)
 
 Track 2 PRs may touch `launcher/` **only** when a genuine SoC/hardware difference cannot be cleanly absorbed in the Linux kernel or Device Tree.
 
@@ -113,7 +125,7 @@ Track 2 PRs may touch `launcher/` **only** when a genuine SoC/hardware differenc
 
 ---
 
-## 4. Hard Technical Red Lines
+## 5. Hard Technical Red Lines
 
 All hardware contributions must obey these non-negotiable engineering rules:
 
@@ -127,7 +139,7 @@ All hardware contributions must obey these non-negotiable engineering rules:
 
 ---
 
-## 5. End-to-End Contribution Workflow
+## 6. End-to-End Contribution Workflow
 
 ### Step 1 — Gather Hardware Facts Safely (Read-Only)
 
@@ -139,7 +151,7 @@ All hardware contributions must obey these non-negotiable engineering rules:
 
 - Copy the matching board template or closest sibling board profile under `soc/<vendor>/<soc>/boards/`.
 - Provide complete `verify.py` assertions for your compiled DTB and localized `hint` strings (`en`, `zh-CN`, `zh-TW`, `ja`) in `boards/registry.bzl`.
-- Keep changes clean, minimal, and strictly within the allowed scope in [Section 3](#3-strict-code-scope-boundaries).
+- Keep changes clean, minimal, and strictly within the allowed scope in [Section 4](#4-strict-code-scope-boundaries).
 
 ### Step 3 — Build & Run Automated Tests Locally
 
@@ -193,7 +205,7 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ### Step 4 — Flash a Spare Card & Verify on Physical Hardware
 
-Real-hardware verification is **mandatory** for merge. Flash a **spare** microSD card:
+Real-hardware verification is **mandatory** before hardware bring-up changes can be adopted into an internal PR. Flash a **spare** microSD card:
 
 ```sh
 # macOS / Linux (use --erase for a fresh card, --update for an existing Gizlet OS card)
@@ -219,18 +231,21 @@ On the handheld, complete **both**:
    - **System Health:** `systemctl --failed` reports **`0 loaded units listed`**.
    - **Regression (when shared SoC or `launcher/` code is touched):** Verify at least one existing supported board boots and passes checks without regression.
 
-### Step 5 — Open a Formatted PR & Review Flow
+### Step 5 — Open a PR (or Issue) & What Happens Next
 
-- Open a pull request targeting `main` using [`.github/pull_request_template.md`](.github/pull_request_template.md).
-- Maintainers review PR scope, format, AI disclosure, and hardware evidence, then trigger `/codex-review`. Once `Codex Code Review` passes, `/ci` runs automatically according to [`.github/ci/build_scope.py`](.github/ci/build_scope.py). Both `Codex Code Review` and `Bazel build and test (R36S)` are required checks before merge.
+- Open a pull request targeting `main` using [`.github/pull_request_template.md`](.github/pull_request_template.md) (or open an Issue with hardware facts, DTBs, and logs).
+- **Expect pending status — external PRs are not merged directly:** Because our Bazel CI and review jobs run on local / self-hosted runners, fork PRs do not automatically trigger `/codex-review` or `/ci` and may stay pending while awaiting triage.
+- **Internal AI screening, fixes, and new internal PR:** Maintainers use our internal AI workflow to screen and re-review your PR. If it contains useful changes or verified hardware bring-up work, we fix any remaining issues internally and **open a new internal PR** from a repository branch to run through our full internal review pipeline — including `Codex Code Review`, self-hosted Bazel CI ([`.github/ci/build_scope.py`](.github/ci/build_scope.py)), and maintainer checks.
+- **`Co-authored-by` attribution:** When our internal PR lands, we add a `Co-authored-by` trailer crediting your contribution and close the original PR with a link to the merged internal PR.
+- **Closed directly if not useful:** PRs that contain nothing useful (such as unverified speculative changes or missing real-hardware evidence) are closed directly.
 
 ---
 
-## 6. Mandatory PR Format Requirements
+## 7. PR Format & Evidence Requirements
 
-To keep reviews fast and consistent, every PR **must** follow these formatting rules:
+To help our AI screening and internal re-review adopt your contribution accurately, every PR should follow these formatting rules:
 
-### 6.1 PR Title
+### 7.1 PR Title
 
 Use Conventional Commits style with the SoC and board scope:
 
@@ -238,13 +253,13 @@ Use Conventional Commits style with the SoC and board scope:
 - Track 1 (board fix): `fix(<soc>,<board>): <concise description>` (e.g. `fix(rk3326,rgb20s): correct ST7703 reset timing`)
 - Track 2 (new SoC): `feat(<soc>): add <SoC> support for <board>` (e.g. `feat(rk3562): add RK3562 support for NGP45HT`)
 
-### 6.2 Commit Hygiene
+### 7.2 Commit Hygiene
 
 - Keep commits atomic and scoped to the single target board or SoC.
 - Keep any permitted Track 2 `launcher/` changes in separate commit(s) from `soc/` commits.
 - Do not include unrelated formatting edits, local scratch files, or binary build outputs.
 
-### 6.3 Required PR Description Sections
+### 7.3 Required PR Description Sections
 
 Fill out **every** section of [`.github/pull_request_template.md`](.github/pull_request_template.md) without deleting sections:
 
@@ -255,4 +270,4 @@ Fill out **every** section of [`.github/pull_request_template.md`](.github/pull_
 5. **Real-Hardware Acceptance Checklist** — All hardware items checked with brief observed results; any `N/A` item must note why the board lacks that hardware.
 6. **Attached Evidence** — `gizlet test all` report/summary, `gizlet.log`, `uboot.log` (when applicable), and observed panel ID / boot notes.
 
-> **Enforcement:** PRs that omit the PR template, skip AI model disclosure, modify files outside the allowed scope without prior approval, or lack real-hardware verification evidence may be converted to Draft or closed without review.
+> **Enforcement:** External PRs may stay pending and are never merged directly. Submissions with nothing useful — including PRs that omit hardware verification evidence, exceed the allowed scope without justification, or submit unverified AI output — will be closed directly.

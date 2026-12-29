@@ -1,10 +1,13 @@
 <!--
 Please read the Contribution Guide before opening a PR:
-- English: https://github.com/gizlet/os/blob/main/CONTRIBUTING.md
-- 简体中文: https://github.com/gizlet/os/blob/main/CONTRIBUTING.zh-CN.md
+- Gizlet Org Policy: https://github.com/gizlet/.github/blob/main/CONTRIBUTING.md (中文: https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md)
+- Gizlet OS Guide (English): https://github.com/gizlet/os/blob/main/CONTRIBUTING.md
+- Gizlet OS 贡献指南 (简体中文): https://github.com/gizlet/os/blob/main/CONTRIBUTING.zh-CN.md
 
-PRs that omit required sections, exceed the allowed code scope, use disallowed AI models,
-or lack real-hardware verification evidence may be converted to Draft or closed without review.
+IMPORTANT / 重要说明:
+- Because Gizlet uses local / self-hosted CI runners, external PRs may stay pending and are NOT merged directly.
+- We screen and re-review incoming PRs with our internal AI workflow: useful changes are fixed and re-opened as an internal PR through our full CI & code review pipeline with `Co-authored-by` credit to you. PRs that contain nothing useful (or lack verifiable hardware evidence) will be closed directly.
+- 由于 Gizlet 使用本地 / 自建 Runner 运行 CI 与审查，外部 PR 可能会处于 pending 状态且不会被直接合并。我们会用内部 AI 筛选并重审收到的 PR：有用的改动会在内部修复后以内部 PR 走完完整 CI 与代码审查流程，并保留你的 `Co-authored-by` 署名；没有任何有用内容（或缺少真机证据）的 PR 将直接关闭。
 -->
 
 ## 1. Contribution Track & Target Hardware / 贡献通道与目标硬件

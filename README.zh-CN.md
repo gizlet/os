@@ -308,10 +308,12 @@ bazel test --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ## 参与贡献
 
-当前对外贡献聚焦于**实板适配、单板硬件修复、全新 SoC 家族移植与真机实测验证**。提交 Pull Request 前请先阅读 [贡献指南](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)），其中明确规定了单板与新 SoC 的代码修改白名单、新 SoC 涉及 `launcher/` 的专项要求、AI 协作最低模型门槛（**Gemini 4 Neon+** / **Claude Opus 5.5+** / **GPT-6.3 Astra+**）、本地 Bazel 与真机验收标准（`gizlet test all`）以及必填的 [PR 模板](.github/pull_request_template.md)。
+Gizlet 所有开源仓库均欢迎提交 Pull Request 和 Issue（见 [Gizlet 组织贡献政策](https://github.com/gizlet/.github/blob/main/CONTRIBUTING.zh-CN.md)）。由于构建与审查运行在本地 / 自建 Runner 上，**外部 PR 可能会处于 pending 状态且不会被直接合并**——维护者会用内部 AI 筛选并重审收到的 PR，对有用的贡献在内部修复后以内部 PR 走完完整 CI 与代码审查流程，并在合并时以 **`Co-authored-by`** 保留原作者署名；没有任何有用内容的 PR 将直接关闭。
+
+对于 `gizlet/os`，外部贡献重点聚焦于**实板适配、单板硬件修复、全新 SoC 家族移植与真机实测验证**。提交前请阅读 [贡献指南](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)），其中明确了单板与新 SoC 的代码修改白名单、新 SoC 涉及 `launcher/` 的专项要求、AI 协作最低模型门槛（**Gemini 4 Neon+** / **Claude Opus 5.5+** / **GPT-6.3 Astra+**）、本地 Bazel 与真机验收标准（`gizlet test all`）以及 [PR 模板](.github/pull_request_template.md)。
 
 ## CI、发布与许可证
 
-- **CI 与审查** — PR 通过 [Gizlet 共享工作流](https://github.com/gizlet/.github) 执行 `Bazel build and test (R36S)` 和 `Codex Code Review`。Triage 先触发 `/codex-review`，审查通过后自动发 `/ci`（写入者随时可手动评论 `/ci` 或 `/ci full`）。`/ci` 按 `main` 上的[分流规则](.github/ci/build_scope.py)选择检查：文档改动只查链接；单一 SoC（或 Allwinner 公共目录）改动跑对应平台的完整检查；共享用户态改动在 RK3326 上跑完整 `release_tests`，在其余平台构建镜像并执行 `image_test`/`rootfs_test`（若同时改到某平台 SoC 目录则追加该平台的 QEMU `boot_test`）；工作流、构建脚本、`third_party/`、未知路径改动及推送 `main` 仍跑全部四个平台的完整 QEMU。写入者可用 `/ci full` 或 **Build** 的 `full` 选项强制全量检查。
+- **CI 与审查** — 内部 PR 通过 [Gizlet 共享工作流](https://github.com/gizlet/.github) 执行 `Bazel build and test (R36S)` 和 `Codex Code Review`。Triage 先触发 `/codex-review`，审查通过后自动发 `/ci`（写入者随时可手动评论 `/ci` 或 `/ci full`）。`/ci` 按 `main` 上的[分流规则](.github/ci/build_scope.py)选择检查：文档改动只查链接；单一 SoC（或 Allwinner 公共目录）改动跑对应平台的完整检查；共享用户态改动在 RK3326 上跑完整 `release_tests`，在其余平台构建镜像并执行 `image_test`/`rootfs_test`（若同时改到某平台 SoC 目录则追加该平台的 QEMU `boot_test`）；工作流、构建脚本、`third_party/`、未知路径改动及推送 `main` 仍跑全部四个平台的完整 QEMU。写入者可用 `/ci full` 或 **Build** 的 `full` 选项强制全量检查。
 - **版本发布：** 在 `main` 推送 `vMAJOR.MINOR.PATCH` tag 发布全部五款完整卡镜像、Runtime 1 与启动器签名 OTA（稳定通道），并将签名清单附到 GitHub Release；每次合并到 `main` 自动发布开发版 Runtime + 启动器（`?channel=dev`）。
 - **许可证：** 本仓库原创代码采用 [Apache License 2.0](LICENSE) 许可，镜像内第三方组件遵循各自上游许可证，详见 [third_party/README.md](third_party/README.md)。
