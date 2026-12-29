@@ -612,6 +612,7 @@ impl PowerLease {
 
     pub fn acquire_screen_off(&mut self, sock_path: &Path) -> bool {
         if let Ok(mut s) = UnixStream::connect(sock_path) {
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(200)));
             if s.write_all(b"screen off\n").is_ok() {
                 let _ = s.set_nonblocking(true);
                 self.stream = Some(s);
@@ -619,6 +620,17 @@ impl PowerLease {
                 self.read_buf.clear();
                 return true;
             }
+        }
+        false
+    }
+
+    /// Sends a one-shot `"screen on\n"` wake request to `gizlet-power` without
+    /// acquiring or holding a lease (used when the remote Power key wakes a
+    /// screen blanked by background playback or another app's lease).
+    pub fn request_screen_on(&self, sock_path: &Path) -> bool {
+        if let Ok(mut s) = UnixStream::connect(sock_path) {
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+            return s.write_all(b"screen on\n").is_ok();
         }
         false
     }
@@ -964,8 +976,8 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     let mut uhid = UhidLifecycle::<UhidGamepad>::default();
     let mut power = PowerLease::default();
     let mut screen_watch = crate::remote::awake::ScreenWatch::connect_default();
-    if screen_watch.screen_off {
-        router.screen_off = true;
+    let mut atvv_screen_off = power.screen_off || screen_watch.screen_off;
+    if atvv_screen_off {
         atvv.send(AtvvCmd::SetScreenOff(true));
     }
     let mut discovered_remotes = refresh_bluez_remote_macs(&atvv);
@@ -1088,23 +1100,24 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
         }
 
         if let Some(p_idx) = power_idx {
-            if pollfds[p_idx].revents != 0 {
-                let _ = power.poll_updates();
+            if pollfds[p_idx].revents != 0 && power.poll_updates() {
+                router.screen_off = power.screen_off;
             }
         }
         if let Some(sw_idx) = screen_watch_idx {
-            if pollfds[sw_idx].revents != 0 {
-                let _ = screen_watch.poll_read();
-            }
-        }
-        let now_off = power.screen_off || screen_watch.screen_off;
-        if now_off != router.screen_off {
-            router.screen_off = now_off;
-            atvv.send(AtvvCmd::SetScreenOff(now_off));
-            if now_off {
+            if pollfds[sw_idx].revents != 0 && screen_watch.poll_read() == Some(true) {
+                // External screen-off (background playback or suspend): release any
+                // latched buttons at the transition while keeping `router.screen_off`
+                // tied strictly to our own lock lease so volume keys and wake presses
+                // remain usable during screen-off playback.
                 let clear_eff = router.clear_all();
                 apply_effects(clear_eff, &mut uhid, &mut power, &mut router, &atvv, &emit, screen_watch.screen_off);
             }
+        }
+        let next_atvv_screen_off = power.screen_off || screen_watch.screen_off;
+        if next_atvv_screen_off != atvv_screen_off {
+            atvv_screen_off = next_atvv_screen_off;
+            atvv.send(AtvvCmd::SetScreenOff(atvv_screen_off));
         }
 
         // Sync discovered ATVV macs into router and upgrade already-open nodes immediately.
@@ -1358,22 +1371,20 @@ fn apply_effects(
             }
             RouterEffect::VolumeCmd(cmd) => send_volume_cmd(cmd),
             RouterEffect::PowerKey(action) => {
-                // If gizlet-power already blanked the screen (e.g. dark playback)
-                // and we do not hold our own screen-off lease, do not stack a
-                // second `screen off` lease on top of it.
+                // If gizlet-power already blanked the screen (e.g. background playback
+                // or another app's lease) and we do not hold our own screen-off lease,
+                // wake the screen instead of stacking a second `screen off` lease.
                 if action == PowerKeyAction::ScreenToggle && !power.screen_off && external_screen_off {
+                    let _ = power.request_screen_on(Path::new(POWER_SOCK_PATH));
                     continue;
                 }
                 let blanked = power.handle_power_key(action);
                 if action == PowerKeyAction::ScreenToggle {
-                    let now_off = blanked || external_screen_off;
-                    if now_off != router.screen_off {
-                        router.screen_off = now_off;
-                        atvv.send(AtvvCmd::SetScreenOff(now_off));
-                        if now_off {
-                            let clear_eff = router.clear_all();
-                            apply_effects(clear_eff, uhid, power, router, atvv, emit, external_screen_off);
-                        }
+                    router.screen_off = blanked;
+                    atvv.send(AtvvCmd::SetScreenOff(blanked || external_screen_off));
+                    if blanked {
+                        let clear_eff = router.clear_all();
+                        apply_effects(clear_eff, uhid, power, router, atvv, emit, external_screen_off);
                     }
                 }
             }
@@ -2189,5 +2200,35 @@ mod tests {
             router.handle_event(1, NodeRole::RemoteGrab, EV_KEY, KEY_SELECT, 1),
             vec![RouterEffect::UpdateUhid(BTreeSet::from([PhysicalButton::East]))]
         );
+    }
+
+    #[test]
+    fn request_screen_on_sends_oneshot_wake_without_holding_lease() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-power-wake-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("power.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let power = PowerLease::default();
+        assert!(!power.screen_off);
+        assert!(power.request_screen_on(&sock));
+        assert!(!power.screen_off);
+
+        let (mut server, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        server.read_to_string(&mut received).unwrap();
+        assert_eq!(received, "screen on\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

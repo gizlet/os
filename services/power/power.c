@@ -107,6 +107,8 @@ static enum screen_state screen = SCREEN_ON;
 static int saved_brightness = -1;
 static int grabbed;
 static volatile sig_atomic_t stopping, sleep_requested;
+/* Root requested waking an externally blanked/playing-dark screen via power.sock. */
+static int wake_requested;
 /* The screen is off because something plays, rather than for sleep. */
 static int playing_dark;
 /* The battery is nearly empty: `playing` is ignored until it is not. */
@@ -416,6 +418,7 @@ static int read_client(int i) {
                 c->line[c->len] = 0;
                 enum request r = lease_parse(c->line);
                 if (r == REQUEST_SLEEP && lease_request_allowed(r, c->uid == 0)) sleep_requested = 1;
+                if (r == REQUEST_SCREEN_ON && c->uid == 0 && c->lease == LEASE_NONE) wake_requested = 1;
                 if (r == REQUEST_WATCH_SCREEN) {
                     c->watch_screen = 1;
                     const char *state = (screen == SCREEN_OFF || blanked) ? "screen-off\n" : "screen-on\n";
@@ -722,6 +725,16 @@ int main(int argc, char **argv) {
             sleep_requested = 0;
             if (!pending) pending_since = t;
             pending = 1;
+        }
+        if (wake_requested) {
+            wake_requested = 0;
+            if (screen == SCREEN_OFF) {
+                playing_dark = 0;
+                last_use = last_event = t;
+                set_screen(SCREEN_ON);
+            } else if (blanked && lease_takes_power_key(held_lease())) {
+                notify("power\n", lease_takes_power_key);
+            }
         }
         if (screen == SCREEN_OFF) pending = 0;
         long long off_at = last_use + (long long)seconds * 1000;
