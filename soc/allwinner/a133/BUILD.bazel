@@ -78,6 +78,12 @@ filegroup(
         "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
         "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
         "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
+        "//third_party/linux:rtl8xxxu-detect-max-channel-width.patch",
+        "//third_party/linux:rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
+        "//third_party/linux:rtl8xxxu-free-rx-skb-on-submit-fail.patch",
+        "//third_party/linux:rtl8xxxu-unwind-incomplete-rx-startup.patch",
+        "//third_party/linux:rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
+        "//third_party/linux:rtl8xxxu-isolate-usb-reg-buf.patch",
     ],
 )
 
