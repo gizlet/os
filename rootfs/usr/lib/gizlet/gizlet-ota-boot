@@ -299,15 +299,15 @@ mount_candidate() {
 }
 
 # Whether the base/manual legacy Launcher ($2) should override OTA generation $1.
-# Only applies on the factory slot (p2) so a newer PC `flash.sh --update` (or manual
-# `gizlet update`) takes over an older OTA generation. On A/B slots (a/b), or when the
-# generation carries an explicit `override-legacy` matching $2 (staged by a channel
-# switch back to stable), the OTA generation stays authoritative.
+# Lets a newer PC `flash.sh --update` (factory) or manual `gizlet update` bundle
+# take over an older OTA generation on both factory and A/B slots, unless the
+# generation carries an explicit `override-legacy` matching $2 (recorded when OTA
+# staged a release older than the active legacy Launcher, e.g. switching from dev
+# back to stable with an unchanged os-base-id).
 legacy_overrides_generation() {
     gen=$1
     lv=$2
     gen_version=${gen%.*}
-    [ "$(os_slot)" = factory ] || return 1
     newer "$lv" "${gen_version#v}" || return 1
     if [ -r "$store/$gen/override-legacy" ]; then
         IFS= read -r overridden < "$store/$gen/override-legacy" || overridden=
@@ -344,11 +344,10 @@ restore() {
     if [ "$(cat "$store/$committed/legacy-runtime")" != "$manual_runtime" ]; then
         rm -f "$runtime"
     fi
-    slot=$(os_slot)
     if legacy_overrides_generation "$committed" "$legacy_version"; then
         rm -f "$launcher"
     fi
-    printf '%s|%s|%s|%s\n' "$committed" "$slot" "$legacy_version" "$manual_runtime" > "$restored_stamp"
+    printf '%s|%s|%s\n' "$committed" "$legacy_version" "$manual_runtime" > "$restored_stamp"
 }
 
 confirm() {
@@ -466,11 +465,11 @@ run() {
         fi
     fi
     # Skip redundant second restore when gizlet-data.service already restored
-    # this exact generation, OS slot, legacy version and manual runtime state.
+    # this exact generation, legacy version and manual runtime state.
     skip_restore=
     if [ -z "$pending" ] && [ -n "$current" ] && [ -f "$restored_stamp" ]; then
         manual_runtime=$(readlink /var/lib/gizlet/device/runtime/1-current || :)
-        expected=$(printf '%s|%s|%s|%s' "$current" "$(os_slot)" "$legacy_version" "$manual_runtime")
+        expected=$(printf '%s|%s|%s' "$current" "$legacy_version" "$manual_runtime")
         IFS= read -r recorded < "$restored_stamp" || recorded=
         if [ "$recorded" = "$expected" ] && mountpoint -q "$store/$current/root"; then
             skip_restore=yes

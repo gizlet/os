@@ -1913,13 +1913,20 @@ esac
         assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.1-dev.265.dev265/root")
 
         # 9) Rolling back to an older-numbered stable tag on the same A/B slot (unchanged os-base-id):
-        #    committed ota/current (v0.37.0) must remain authoritative over the slot's dev legacy_version,
-        #    while factory (p2) still lets a newer PC flash.sh --update override an older ota/current.
+        #    with `override-legacy` matching the slot's dev legacy_version, committed ota/current
+        #    (v0.37.0) remains authoritative; installing a newer manual bundle (0.38.0) on the A/B
+        #    slot still takes over because its legacy_version differs from override-legacy.
+        (ota_store / "v0.37.0.old000/override-legacy").write_text("0.37.1-dev.266\n")
         (ota_store / "current").unlink()
         (ota_store / "current").symlink_to("v0.37.0.old000")
         r9_ab = subprocess.run(["sh", str(script), "restore", "0.37.1-dev.266"], env=env, capture_output=True, text=True)
         assert r9_ab.returncode == 0, f"expected same-slot stable restore success: {r9_ab.stdout}{r9_ab.stderr}"
         assert os.readlink(run_dir / "gizlet-ota-launcher") == str(ota_store / "v0.37.0.old000/launcher")
+        assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.0.old000/root")
+
+        r9_manual_ab = subprocess.run(["sh", str(script), "restore", "0.38.0"], env=env, capture_output=True, text=True)
+        assert r9_manual_ab.returncode == 0, f"expected manual override on A/B slot: {r9_manual_ab.stdout}{r9_manual_ab.stderr}"
+        assert not (run_dir / "gizlet-ota-launcher").exists()
         assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.0.old000/root")
 
         (run_dir / "gizlet-os-slot").write_text("factory\n")
