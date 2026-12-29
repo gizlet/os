@@ -4549,7 +4549,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         assert marker in late, f"gizlet-late.log lacks {marker!r}"
     shutdown = subprocess.run(["mtype", "-i", f"{private}@@{parts['boot'][1]}", "::gizlet-shutdown.log"],
                               check=True, capture_output=True, text=True).stdout
-    for marker in ("== Gizlet OS shutdown diagnostic log", "== network", "-- routes", "-- listening sockets",
+    for marker in ("== Gizlet OS shutdown diagnostic log", "== usb devices", "== network", "-- routes", "-- listening sockets",
                    "== services", "== unit logs", "== dmesg"):
         assert marker in shutdown, f"gizlet-shutdown.log lacks {marker!r}"
     print("gizlet.log, gizlet-late.log and gizlet-shutdown.log saved on the boot partition")

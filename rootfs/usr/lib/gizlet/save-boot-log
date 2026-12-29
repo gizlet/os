@@ -398,6 +398,26 @@ network_state() {
     fi
 }
 
+usb_devices_state() {
+    echo '== usb devices'
+    for d in /sys/bus/usb/devices/*; do
+        [ -e "$d/idVendor" ] || continue
+        dev=${d##*/}
+        drivers=''
+        for intf in "$d/${dev}:"*; do
+            [ -L "$intf/driver" ] || continue
+            drv=$(readlink "$intf/driver" 2>/dev/null || true)
+            drv=${drv##*/}
+            [ -n "$drv" ] || continue
+            case ",$drivers," in
+                *,"$drv",*) ;;
+                *) drivers=${drivers:+$drivers,}$drv ;;
+            esac
+        done
+        echo "${dev}: $(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null) speed=$(cat "$d/speed" 2>/dev/null)${drivers:+ driver=$drivers} $(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product" 2>/dev/null)"
+    done
+}
+
 # Devices that take a while to appear, such as USB keyboards, show up here.
 late_state() {
     echo '== Gizlet OS state 15 s after boot'
@@ -415,11 +435,7 @@ late_state() {
         PIPEWIRE_RUNTIME_DIR=/run/pipewire PIPEWIRE_REMOTE=/run/pipewire/pipewire-0-manager \
             run_timed 2 wpctl status 2>&1
     fi
-    echo '== usb devices'
-    for d in /sys/bus/usb/devices/*; do
-        [ -e "$d/idVendor" ] || continue
-        echo "${d##*/}: $(cat "$d/idVendor"):$(cat "$d/idProduct") speed=$(cat "$d/speed") $(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product" 2>/dev/null)"
-    done
+    usb_devices_state
     echo '== regulators'
     for r in /sys/class/regulator/regulator.*; do
         echo "$(cat "$r/name"): state=$(cat "$r/state" 2>/dev/null) uV=$(cat "$r/microvolts" 2>/dev/null) users=$(cat "$r/num_users" 2>/dev/null)"
@@ -483,6 +499,7 @@ shutdown_state() {
     [ -r /proc/uptime ] && printf 'uptime=%s\n' "$(cat /proc/uptime 2>/dev/null)"
     hname=$(hostname 2>/dev/null || true)
     [ -n "$hname" ] && printf 'hostname=%s\n' "$hname"
+    usb_devices_state
     network_state
     echo '== services'
     for svc in iwd ssh gizlet-ssh systemd-resolved systemd-networkd gizlet-remote gizlet-lan gizlet-power gizlet-session; do
