@@ -125,16 +125,24 @@ int main(void)
 	expect_bool("quiesce-fail-wifi-off-no-cycle",
 		    r36_quiesce_fail_needs_power_cycle(true, false), false);
 
-	expect_bool("suspend-disabled-wifi-on-cuts-ldo9",
-		    r36_suspend_should_disable_wifi(R36_WIFI_DISABLED, true), true);
-	expect_bool("suspend-disabled-wifi-off-noop",
-		    r36_suspend_should_disable_wifi(R36_WIFI_DISABLED, false), false);
-	expect_bool("suspend-device-quiesced-keeps-ldo9",
-		    r36_suspend_should_disable_wifi(R36_WIFI_DEVICE, true), false);
-	expect_bool("suspend-device-wifiless-keeps-off",
-		    r36_suspend_should_disable_wifi(R36_WIFI_DEVICE, false), false);
-	expect_bool("suspend-host-keeps-off",
-		    r36_suspend_should_disable_wifi(R36_WIFI_HOST, false), false);
+	expect_int("suspend-disabled-wifi-on-cuts-ldo9",
+		   r36_suspend_wifi_decide(R36_WIFI_DISABLED, true, false),
+		   R36_SUSPEND_WIFI_DISABLE_AND_RESUME);
+	expect_int("suspend-disabled-mid-retry-still-resumes-ldo9",
+		   r36_suspend_wifi_decide(R36_WIFI_DISABLED, false, true),
+		   R36_SUSPEND_WIFI_RESUME_ONLY);
+	expect_int("suspend-disabled-preboot-wifi-off-noop",
+		   r36_suspend_wifi_decide(R36_WIFI_DISABLED, false, false),
+		   R36_SUSPEND_WIFI_KEEP);
+	expect_int("suspend-device-quiesced-keeps-ldo9",
+		   r36_suspend_wifi_decide(R36_WIFI_DEVICE, true, false),
+		   R36_SUSPEND_WIFI_KEEP);
+	expect_int("suspend-device-wifiless-keeps-off",
+		   r36_suspend_wifi_decide(R36_WIFI_DEVICE, false, false),
+		   R36_SUSPEND_WIFI_KEEP);
+	expect_int("suspend-host-keeps-off",
+		   r36_suspend_wifi_decide(R36_WIFI_HOST, false, false),
+		   R36_SUSPEND_WIFI_KEEP);
 
 	/* REG_SYS_FUNC bit definitions and read-only probe validation */
 	expect_u8("usba-bit", RTL_SYS_FUNC_USBA, 0x04);

@@ -83,6 +83,12 @@ enum r36_wifi_error {
 	R36_ERR_QUIESCE_FAILED,
 };
 
+enum r36_suspend_wifi_action {
+	R36_SUSPEND_WIFI_KEEP = 0,
+	R36_SUSPEND_WIFI_DISABLE_AND_RESUME,
+	R36_SUSPEND_WIFI_RESUME_ONLY,
+};
+
 static int r36_port_status_is_idle(int xfer_ret, u16 w_port_status,
 				   u16 w_port_change)
 {
@@ -100,10 +106,17 @@ static bool r36_quiesce_fail_needs_power_cycle(bool quiesce_attempted,
 	return quiesce_attempted && wifi_on;
 }
 
-static bool r36_suspend_should_disable_wifi(enum r36_wifi_mode mode,
-					    bool wifi_on)
+static enum r36_suspend_wifi_action r36_suspend_wifi_decide(enum r36_wifi_mode mode,
+							    bool wifi_on,
+							    bool probe_retrying)
 {
-	return mode == R36_WIFI_DISABLED && wifi_on;
+	if (mode != R36_WIFI_DISABLED)
+		return R36_SUSPEND_WIFI_KEEP;
+	if (wifi_on)
+		return R36_SUSPEND_WIFI_DISABLE_AND_RESUME;
+	if (probe_retrying)
+		return R36_SUSPEND_WIFI_RESUME_ONLY;
+	return R36_SUSPEND_WIFI_KEEP;
 }
 
 static bool r36_rtl_sys_func_supported(u8 val)
@@ -229,6 +242,7 @@ struct r36_wifi_power {
 	struct work_struct probe_work;
 	atomic_t probe_cancel;
 	bool probe_allow_retry;
+	bool probe_retrying;
 	bool resume_wifi;
 	enum r36_wifi_mode mode;
 	enum r36_onboard_kind onboard;
@@ -950,12 +964,17 @@ static void r36_wifi_probe_work(struct work_struct *work)
 
 			dev_info(pwr->dev,
 				 "no OTG onboard device after initial LDO9 enable; power-cycling once to retry\n");
+			{
+				guard(mutex)(&pwr->state_lock);
+				pwr->probe_retrying = true;
+			}
 			ret = r36_wifi_regulator_disable(pwr);
 			if (!ret && r36_probe_sleep_ms(pwr, R36_WIFI_POWER_CYCLE_MS)) {
 				ret = r36_wifi_regulator_enable(pwr);
 				if (!ret) {
 					{
 						guard(mutex)(&pwr->state_lock);
+						pwr->probe_retrying = false;
 						enabled_at = pwr->enabled_at;
 					}
 					deadline = ktime_add_ms(enabled_at,
@@ -968,6 +987,10 @@ static void r36_wifi_probe_work(struct work_struct *work)
 					return;
 				}
 			} else if (ret) {
+				{
+					guard(mutex)(&pwr->state_lock);
+					pwr->probe_retrying = false;
+				}
 				dev_warn(pwr->dev,
 					 "failed to disable LDO9 for retry (%d)\n", ret);
 			}
@@ -1067,6 +1090,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 		was_vbus_on = pwr->vbus_on;
 		cached_kind = pwr->onboard;
 		persisted_absent = pwr->persisted_absent;
+		pwr->probe_retrying = false;
 		pwr->resume_wifi = false;
 	}
 
@@ -1354,6 +1378,7 @@ err_restore:
 	{
 		guard(mutex)(&pwr->state_lock);
 		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+		pwr->probe_retrying = false;
 		pwr->resume_wifi = false;
 	}
 	if (quiesce_attempted && READ_ONCE(pwr->wifi_on))
@@ -1380,6 +1405,7 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 			was_vbus_on = pwr->vbus_on;
 			ever_disabled = pwr->ever_disabled;
 			pwr->last_error = R36_ERR_NONE;
+			pwr->probe_retrying = false;
 			pwr->resume_wifi = false;
 		}
 
@@ -1491,6 +1517,7 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 			guard(mutex)(&pwr->state_lock);
 			prev_mode = pwr->mode;
 			pwr->last_error = R36_ERR_NONE;
+			pwr->probe_retrying = false;
 			pwr->resume_wifi = false;
 		}
 		if (prev_mode == R36_WIFI_DISABLED &&
@@ -1639,7 +1666,8 @@ static int r36_wifi_suspend(struct device *dev)
 {
 	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
 	enum r36_wifi_mode mode;
-	bool wifi_on;
+	enum r36_suspend_wifi_action action;
+	bool wifi_on, probe_retrying;
 	int ret;
 
 	guard(mutex)(&pwr->mode_lock);
@@ -1649,24 +1677,36 @@ static int r36_wifi_suspend(struct device *dev)
 		guard(mutex)(&pwr->state_lock);
 		mode = pwr->mode;
 		wifi_on = pwr->wifi_on;
+		probe_retrying = pwr->probe_retrying;
+		pwr->probe_retrying = false;
 		pwr->resume_wifi = false;
 	}
 
 	/*
 	 * In normal DISABLED mode, power down LDO9 before entering deep sleep
 	 * so onboard Wi-Fi/BT draws 0 mA in standby (rk817_set_suspend_enable
-	 * keeps LDO9_SLP_EN clear whenever the rail is disabled). In DEVICE
-	 * mode with a soft-disconnected Realtek chip, leave LDO9 at 3.3 V so
-	 * waking from sleep does not cold-boot the chip back onto D+/D-.
+	 * keeps LDO9_SLP_EN clear whenever the rail is disabled). If suspend
+	 * cancelled probe_work mid-retry while LDO9 was already off for the
+	 * 300 ms discharge delay, still mark resume_wifi so wake restores LDO9.
+	 * In DEVICE mode with a soft-disconnected Realtek chip, leave LDO9 at
+	 * 3.3 V so waking from sleep does not cold-boot the chip back onto D+/D-.
 	 */
-	if (r36_suspend_should_disable_wifi(mode, wifi_on)) {
+	action = r36_suspend_wifi_decide(mode, wifi_on, probe_retrying);
+	switch (action) {
+	case R36_SUSPEND_WIFI_DISABLE_AND_RESUME:
 		ret = r36_wifi_regulator_disable(pwr);
 		if (ret) {
 			dev_warn(pwr->dev, "failed to disable LDO9 on suspend (%d)\n", ret);
 			return ret;
 		}
+		fallthrough;
+	case R36_SUSPEND_WIFI_RESUME_ONLY: {
 		guard(mutex)(&pwr->state_lock);
 		pwr->resume_wifi = true;
+		break;
+	}
+	case R36_SUSPEND_WIFI_KEEP:
+		break;
 	}
 	return 0;
 }
@@ -1683,6 +1723,7 @@ static int r36_wifi_resume(struct device *dev)
 		guard(mutex)(&pwr->state_lock);
 		should_resume = pwr->resume_wifi && pwr->mode == R36_WIFI_DISABLED;
 		cached_kind = pwr->onboard;
+		pwr->probe_retrying = false;
 		pwr->resume_wifi = false;
 	}
 
@@ -1719,6 +1760,7 @@ static void r36_wifi_shutdown_rails(void *data)
 	{
 		guard(mutex)(&pwr->state_lock);
 		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+		pwr->probe_retrying = false;
 		pwr->resume_wifi = false;
 	}
 }
