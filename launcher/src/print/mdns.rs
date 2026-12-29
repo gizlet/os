@@ -24,7 +24,6 @@ const CLASS_IN_QU: u16 = 0x8001;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SENDS_PER_TICK: usize = 16;
 const REPLIES_PER_TICK: usize = 64;
-const MAX_FOLLOWUP_QUESTIONS: usize = 24;
 
 /// A printer that answered, with what it advertised.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -468,10 +467,13 @@ fn browse_on(
             asked += 1;
         } else if asked >= 3 && !followed && elapsed >= wait / 2 {
             followed = true;
-            let mut followups = Vec::new();
-            for question in records.missing().into_iter().take(MAX_FOLLOWUP_QUESTIONS) {
-                followups.push(query_with_class(std::slice::from_ref(&question), CLASS_IN_QU));
-                followups.push(query_with_class(std::slice::from_ref(&question), CLASS_IN));
+            let missing = records.missing();
+            let mut followups = Vec::with_capacity(missing.len() * 2);
+            for question in &missing {
+                followups.push(query_with_class(std::slice::from_ref(question), CLASS_IN_QU));
+            }
+            for question in &missing {
+                followups.push(query_with_class(std::slice::from_ref(question), CLASS_IN));
             }
             queue_all(&followups);
         }
