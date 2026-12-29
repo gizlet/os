@@ -916,6 +916,37 @@ fn codex_regressions_dir_ports_stable_ids_can_direct_launch_and_partial_404_fall
     assert_eq!(mc2.generic_matches.len(), 1);
     assert_eq!(mc2.generic_matches[0].synthetic_id, id_b_before);
 
+    // A second TF card with the same relative path (`roms/nes/b/game.nes`) MUST receive a
+    // distinct synthetic ID so swapping cards never binds to the wrong card's shell or saves.
+    let card2 = base.join("card2");
+    fs::create_dir_all(card2.join("roms/nes/b")).unwrap();
+    fs::write(card2.join("roms/nes/b/game.nes"), b"NES\x1aROM_B_CARD2").unwrap();
+    let card2_canon = fs::canonicalize(&card2).unwrap();
+    let vol2 = VolumeInfo {
+        key: "uuid:STABLE-ID-2".into(),
+        label: "TF2".into(),
+        mount_root: card2_canon,
+    };
+    let mounted2 = MountedVolumes::from_volumes(vec![vol2.clone()]);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol2),
+        &mounted2,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mc_card2 = match_mounted_volume_and_save(&base, &rules, &vol2, ScanMode::Fast, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mc_card2.generic_matches.len(), 1);
+    assert_ne!(
+        mc_card2.generic_matches[0].synthetic_id, id_b_before,
+        "different cards with the same relative path must get distinct synthetic IDs"
+    );
+
     // 3. Partial shard sync followed by 404 `/summary` fallback MUST request `since=0` so
     // previously unfetched platforms at older revisions are not skipped.
     let base_fb = temp_dir("partial-404-fallback");

@@ -613,7 +613,7 @@ fn platform_for_distinctive_extension(ext_lower: &str) -> Option<&'static str> {
         ".cso" | ".pbp" => Some("psp"),
         ".cdi" | ".gdi" => Some("dc"),
         ".md" | ".gen" | ".smd" => Some("md"),
-        ".sms" => Some("sms"),
+        ".sms" | ".sg" => Some("sms"),
         ".gg" => Some("gg"),
         ".32x" => Some("sega32x"),
         ".n64" | ".z64" | ".v64" => Some("n64"),
@@ -621,10 +621,13 @@ fn platform_for_distinctive_extension(ext_lower: &str) -> Option<&'static str> {
         ".a26" => Some("atari2600"),
         ".lnx" => Some("lynx"),
         ".ngp" | ".ngc" => Some("ngp"),
+        ".mx1" | ".mx2" | ".dsk" | ".cas" => Some("msx"),
         ".vb" => Some("vb"),
+        ".mgw" => Some("gw"),
         ".p8" => Some("pico8"),
         ".jar" | ".jad" => Some("j2me"),
         ".pak" => Some("openbor"),
+        ".ldb" | ".lmu" => Some("easyrpg"),
         _ => None,
     }
 }
@@ -990,21 +993,30 @@ pub fn sync_rom_rules_for_platforms(
         };
         let mut final_rev = since;
         let mut shard_changed = need_full_refetch;
+        let mut did_epoch_retry = false;
 
         for _ in 0..MAX_RULE_DIFF_PAGES {
             let page = store
                 .asset_rules_diff_scoped(since, 500, Some(&plat), true)
                 .map_err(|e| e.to_string())?;
-            if page.reset || (since > 0 && page.epoch != index.epoch) {
+            if since > 0 && page.epoch != index.epoch && !did_epoch_retry {
+                did_epoch_retry = true;
                 plat_map.clear();
+                index.shards.clear();
+                index.rev = 0;
+                index.global_complete_rev = 0;
+                index.epoch = page.epoch.max(1);
                 since = 0;
                 final_rev = 0;
                 shard_changed = true;
+                changed = true;
+                continue;
+            }
+            if page.reset {
+                plat_map.clear();
+                final_rev = 0;
+                shard_changed = true;
                 index.epoch = page.epoch.max(1);
-                if page.entries.is_empty() && page.deleted.is_empty() && !page.has_more {
-                    final_rev = page.rev;
-                    break;
-                }
             }
             for del in page.deleted {
                 if plat_map
@@ -1397,6 +1409,7 @@ fn generic_rom_title(display_path: &str, zip_entry: Option<&str>) -> String {
 
 fn generic_rom_synthetic_id(
     platform: &str,
+    volume_key: &str,
     display_path: &str,
     zip_entry: Option<&str>,
 ) -> String {
@@ -1415,13 +1428,14 @@ fn generic_rom_synthetic_id(
     if plat_seg.is_empty() {
         plat_seg = "rom".into();
     }
+    let vol_norm = volume_key.trim().to_ascii_lowercase();
     let rel_norm = display_path.replace('\\', "/").to_ascii_lowercase();
     let key = match zip_entry {
         Some(ze) => format!(
-            "{plat_seg}\0{rel_norm}\0{}",
+            "{plat_seg}\0{vol_norm}\0{rel_norm}\0{}",
             ze.replace('\\', "/").to_ascii_lowercase()
         ),
-        None => format!("{plat_seg}\0{rel_norm}"),
+        None => format!("{plat_seg}\0{vol_norm}\0{rel_norm}"),
     };
     let digest = Sha256::digest(key.as_bytes());
     let mut hash_hex = String::with_capacity(12);
@@ -1515,8 +1529,12 @@ fn match_generic_volume_entries(
             if let Some(zip_entry) = matched_zip_entry {
                 claimed_paths.insert(rel_lower);
                 let title = generic_rom_title(&f.p, zip_entry.as_deref());
-                let synthetic_id =
-                    generic_rom_synthetic_id(&platform, &f.p, zip_entry.as_deref());
+                let synthetic_id = generic_rom_synthetic_id(
+                    &platform,
+                    &file_idx.volume_key,
+                    &f.p,
+                    zip_entry.as_deref(),
+                );
                 matches.push(GenericRomMatch {
                     synthetic_id,
                     platform: platform.clone(),
