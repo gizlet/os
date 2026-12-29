@@ -2567,6 +2567,25 @@ impl CompiledStatelessMatcher {
     where
         F: FnMut(&ScanProgress),
     {
+        let empty_known: HashSet<String> = HashSet::new();
+        self.match_volume_with_known(vol, file_idx, mode, &empty_known, cancel, on_progress)
+    }
+
+    /// Like [`Self::match_volume`], also revalidating previously matched relative paths
+    /// (`known_rel_paths`) so Deep-Scan-discovered hash-only or numeric-named ROM variants
+    /// survive subsequent Fast Scan / Rematch passes.
+    pub fn match_volume_with_known<F>(
+        &self,
+        vol: &VolumeInfo,
+        file_idx: &VolumeFileIndex,
+        mode: ScanMode,
+        known_rel_paths: &HashSet<String>,
+        cancel: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<Vec<StatelessRuleResult>, ScanRunError>
+    where
+        F: FnMut(&ScanProgress),
+    {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanRunError::Cancelled);
         }
@@ -2581,12 +2600,11 @@ impl CompiledStatelessMatcher {
         if !is_existing_dir(&resolve_root) {
             return Ok(Vec::new());
         }
-        let empty_known: HashSet<String> = HashSet::new();
         let (mut matches, _) = tree.match_file_index_with_control(
             file_idx,
             &resolve_root,
             match_mode,
-            &empty_known,
+            known_rel_paths,
             cancel,
             on_progress,
         )?;
@@ -6854,5 +6872,101 @@ mod rules_v2_tests {
             Some(StoreAssetReadiness::Missing { slot_title: "ROM".into(), manual_only: false }),
             "Store readiness must revalidate hinted numeric ZIP against the offered release's rules"
         );
+    }
+
+    #[test]
+    fn deep_then_fast_and_rematch_preserve_redundant_sha_binding() {
+        let tmp = TempPrefix::new("deep-fast-rematch-sha");
+        let library = Library::new(tmp.path().to_path_buf());
+        let card = tmp.path().join("card");
+        fs::create_dir_all(card.join("roms/n64")).unwrap();
+
+        let v64_bytes = vec![0x33u8; 4096];
+        let v64_sha = apps::hex(&Sha256::digest(&v64_bytes));
+        let v64_path = card.join("roms/n64/dezaemon_alt.v64");
+        fs::write(&v64_path, &v64_bytes).unwrap();
+
+        write_app_manifest(
+            &library,
+            "io.gizlet.n64.dezaemon",
+            "Dezaemon 3D",
+            serde_json::json!([{
+                "name": "rom",
+                "title": "ROM",
+                "kind": "file",
+                "mount": "rom/game.z64",
+                "download": false,
+                "required": true,
+                "detect": [
+                    {
+                        "extensions": [".z64", ".v64"],
+                        "checks": [{ "offset": 59, "equals": "CDZJ" }]
+                    },
+                    {
+                        "extensions": [".z64", ".v64"],
+                        "sha256": [v64_sha]
+                    }
+                ]
+            }]),
+        );
+
+        let card_canon = fs::canonicalize(&card).unwrap();
+        let vol = VolumeInfo {
+            key: "uuid:N64-DEEP".into(),
+            label: "N64_DEEP".into(),
+            mount_root: card_canon.clone(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+
+        // 1) Deep scan finds the byte-swapped `.v64` and creates an Auto binding.
+        let empty_rules = AssetRulesFile::default();
+        scan_roots_with_options(
+            &library,
+            &empty_rules,
+            std::slice::from_ref(&card_canon),
+            &mounted,
+            ScanMode::Deep,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let deep_bindings = load_bindings(tmp.path());
+        assert!(
+            deep_bindings
+                .apps
+                .get("io.gizlet.n64.dezaemon")
+                .and_then(|s| s.get("rom"))
+                .is_some_and(|b| b.mode == BindingMode::Auto && b.path.ends_with("dezaemon_alt.v64")),
+            "Deep scan must auto-bind the byte-swapped .v64 variant"
+        );
+
+        // 2) Subsequent Fast scan and Rematch MUST preserve both the match and Auto binding.
+        for mode in [ScanMode::Fast, ScanMode::Rematch] {
+            scan_roots_with_options(
+                &library,
+                &empty_rules,
+                std::slice::from_ref(&card_canon),
+                &mounted,
+                mode,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+            let b = load_bindings(tmp.path());
+            assert!(
+                b.apps
+                    .get("io.gizlet.n64.dezaemon")
+                    .and_then(|s| s.get("rom"))
+                    .is_some_and(|slot| slot.mode == BindingMode::Auto && slot.path.ends_with("dezaemon_alt.v64")),
+                "{mode:?} must preserve Deep-discovered hash-only ROM Auto binding"
+            );
+            let idx = load_index(tmp.path());
+            assert_eq!(
+                idx.volumes["uuid:N64-DEEP"].matches["io.gizlet.n64.dezaemon"]["rom"].len(),
+                1,
+                "{mode:?} must preserve Deep-discovered hash-only ROM match in asset-index.json"
+            );
+        }
     }
 }

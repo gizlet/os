@@ -417,7 +417,30 @@ fn match_loaded_volume_and_save<F>(
 where
     F: FnMut(&ScanProgress),
 {
-    let results = matcher.match_volume(vol, file_idx, mode, cancel, on_progress)?;
+    // Preserve previously matched relative paths (e.g. Deep-Scan-discovered numeric ZIPs or
+    // hash-only byte-swapped ROM variants) across subsequent Fast Scan / Rematch passes.
+    let mut known_rel_paths: HashSet<String> = HashSet::new();
+    if mode != ScanMode::Deep {
+        if let Some(prev) = load_volume_match_cache(prefix, &vol.key) {
+            if !prev.offline_preview {
+                for r in prev.results {
+                    for m in r.matches {
+                        if file_index::is_safe_relative_path(&m.display_path) {
+                            known_rel_paths.insert(m.display_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let results = matcher.match_volume_with_known(
+        vol,
+        file_idx,
+        mode,
+        &known_rel_paths,
+        cancel,
+        on_progress,
+    )?;
     let label = if !vol.label.is_empty() {
         vol.label.clone()
     } else if !file_idx.label.is_empty() {
@@ -2727,6 +2750,125 @@ mod tests {
         assert!(
             matches!(cancel_err, Err(ScanRunError::Cancelled)),
             "mid-phase-2 cancel must return Cancelled, got {cancel_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rom_catalog_deep_then_fast_and_rematch_preserve_hash_only_variant() {
+        use sha2::{Digest, Sha256};
+
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rom-deep-fast-rematch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let card = base.join("tf2");
+        fs::create_dir_all(card.join("roms/n64")).unwrap();
+        let v64_bytes = vec![0x66u8; 4096];
+        let v64_sha = apps::hex(&Sha256::digest(&v64_bytes));
+        fs::write(card.join("roms/n64/dezaemon_swapped.v64"), &v64_bytes).unwrap();
+        let card_canon = fs::canonicalize(&card).unwrap();
+        let vol = VolumeInfo {
+            key: "uuid:ROM-DEEP-PRESERVE".into(),
+            label: "TF2".into(),
+            mount_root: card_canon,
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let rules = RomRulesCache {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            rev: 1,
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            entries: vec![RomRuleEntry {
+                repo: "github.com/gizlet/dezaemon".into(),
+                id: "io.gizlet.n64.dezaemon".into(),
+                platform: Some("n64".into()),
+                name: "Dezaemon 3D".into(),
+                names: BTreeMap::new(),
+                tags: Vec::new(),
+                color: None,
+                device_icon_url: None,
+                runner: Some("io.gizlet.runtime.rag".into()),
+                args: Vec::new(),
+                entry: Some("n64".into()),
+                can_direct_launch: true,
+                asset: "rom".into(),
+                kind: AssetKind::File,
+                mount: "rom/game.z64".into(),
+                required: true,
+                download: false,
+                detect: vec![
+                    DetectRule {
+                        extensions: vec![".z64".into(), ".v64".into()],
+                        checks: vec![crate::apps::DetectCheck {
+                            offset: Some(59),
+                            equals: Some(apps::StringOrVec(vec!["CDZJ".into()])),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    DetectRule {
+                        extensions: vec![".z64".into(), ".v64".into()],
+                        sha256: vec![v64_sha],
+                        ..Default::default()
+                    },
+                ],
+            }],
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1) Deep scan discovers the byte-swapped `.v64`.
+        refresh_and_match_vols(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            &mounted,
+            Some(&vol.key),
+            ScanMode::Deep,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let deep_cache = load_volume_match_cache(&base, &vol.key).unwrap();
+        assert_eq!(deep_cache.results.len(), 1);
+
+        // 2) Subsequent Fast scan and Rematch MUST preserve it in `rom-matches/*.json`.
+        refresh_and_match_vols(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            &mounted,
+            Some(&vol.key),
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let fast_cache = load_volume_match_cache(&base, &vol.key).unwrap();
+        assert_eq!(
+            fast_cache.results.len(),
+            1,
+            "My ROMs Fast scan must preserve Deep-discovered hash-only ROM variant"
+        );
+
+        rematch_vols_with_progress(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            Some(&vol.key),
+            ScanMode::Rematch,
+            true,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let rematch_cache = load_volume_match_cache(&base, &vol.key).unwrap();
+        assert_eq!(
+            rematch_cache.results.len(),
+            1,
+            "My ROMs Rematch must preserve Deep-discovered hash-only ROM variant"
         );
 
         let _ = fs::remove_dir_all(&base);

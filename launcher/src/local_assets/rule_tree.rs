@@ -384,9 +384,9 @@ impl FileBucket {
             .is_none_or(|f| f.allows(size))
     }
 
-    fn has_unbounded_sha(&self, mode: ScanMode) -> bool {
+    fn has_unbounded_sha(&self, include_redundant_sha: bool) -> bool {
         !self.sha256_unbounded_primary.is_empty()
-            || (mode == ScanMode::Deep && !self.sha256_unbounded_redundant.is_empty())
+            || (include_redundant_sha && !self.sha256_unbounded_redundant.is_empty())
     }
 
     fn needs_head_sha(&self, size: u64) -> bool {
@@ -1078,6 +1078,7 @@ impl CompiledRuleTree {
                                     inspect_any_zip,
                                     ScanMode::Deep,
                                     true,
+                                    true,
                                     None,
                                     cancel,
                                     &mut matches,
@@ -1098,7 +1099,7 @@ impl CompiledRuleTree {
                                         &path,
                                         bucket,
                                         &mut probe,
-                                        ScanMode::Deep,
+                                        true,
                                         true,
                                         cancel,
                                         &mut matches,
@@ -1433,6 +1434,7 @@ impl CompiledRuleTree {
                                 want_outer_zip.then_some(zip_bucket).flatten(),
                                 want_inner_zip,
                                 mode,
+                                is_known,
                                 outer_unbounded,
                                 (!inspect_all_files && !is_known).then_some((stem, stem_norm.as_str())),
                                 cancel,
@@ -1535,7 +1537,7 @@ impl CompiledRuleTree {
                                         &full_path,
                                         bucket,
                                         &mut probe,
-                                        mode,
+                                        mode == ScanMode::Deep || is_known,
                                         effective_unbounded,
                                         cancel,
                                         &mut matches,
@@ -1592,8 +1594,8 @@ impl CompiledRuleTree {
     }
 
     /// Evaluates an already-opened `.zip` archive in a single pass, parsing its central
-    /// directory at most once and sharing it between outer `.zip` bucket rules (arcade ROMs,
-    /// BIOS `zip_entries`, DOS/NAOMI) and inner single-ROM console rules.
+    /// directory at most once and sharing it between inner single-ROM console rules and
+    /// outer `.zip` bucket rules (arcade ROMs, BIOS `zip_entries`, DOS/NAOMI).
     #[allow(clippy::too_many_arguments)]
     fn inspect_zip_unified(
         &self,
@@ -1603,6 +1605,7 @@ impl CompiledRuleTree {
         outer_bucket: Option<&FileBucket>,
         inspect_inner: bool,
         mode: ScanMode,
+        is_known: bool,
         outer_allow_unbounded_sha: bool,
         fast_outer_stem: Option<(&str, &str)>,
         cancel: &AtomicBool,
@@ -1612,42 +1615,20 @@ impl CompiledRuleTree {
         if len == 0 {
             return Ok(());
         }
+        let include_redundant_sha = mode == ScanMode::Deep || is_known;
         let mut probe = FileProbe::new(file, len);
 
-        // Parse the ZIP central directory at most once up front when needed by inner inspection
-        // or outer zip_entries / single-ROM suppression.
-        let single_rom = if inspect_inner || (outer_bucket.is_some() && mode != ScanMode::Deep) {
-            probe.zip_cd().and_then(|cd| {
+        // 1) Transparent inner single-ROM rule matching first (parsing the ZIP central
+        //    directory at most once and keeping `probe` alive for outer `.zip` rules).
+        let mut inner_matched = false;
+        if inspect_inner {
+            let single_rom = probe.zip_cd().and_then(|cd| {
                 zip_inspect::find_single_rom_in_entries(&cd.entries, |ext| {
                     ext != ".zip" && self.file_buckets.contains_key(ext)
                 })
                 .ok()
                 .flatten()
-            })
-        } else {
-            None
-        };
-
-        // 1) Outer `.zip` bucket rules (e.g. arcade FBNeo/NeoGeo/MAME, BIOS `zip_entries`, DOS).
-        if let Some(zb) = outer_bucket {
-            // In Fast/Rematch mode, a ZIP containing a single non-zip console ROM (e.g. `.nes`,
-            // `.gba`, `.sfc`) never triggers unbounded outer arcade SHA-256 hashing.
-            let effective_outer_unbounded =
-                outer_allow_unbounded_sha && (mode == ScanMode::Deep || single_rom.is_none());
-            self.match_bucket_and_record(
-                path,
-                zb,
-                &mut probe,
-                mode,
-                effective_outer_unbounded,
-                cancel,
-                matches,
-                stats,
-            )?;
-        }
-
-        // 2) Transparent inner single-ROM rule matching using the same already-open `File`.
-        if inspect_inner {
+            });
             if let Some(single) = single_rom {
                 if let Some(inner_bucket) = self.file_buckets.get(&single.ext_lower) {
                     let allow_inner_unbounded = match fast_outer_stem {
@@ -1672,15 +1653,16 @@ impl CompiledRuleTree {
                                 }
                         }
                     };
-                    let mut reader = LazyZipEntryReader::new(probe.into_file(), &single.entry);
+                    let mut reader = LazyZipEntryReader::new(probe.file_mut(), &single.entry);
                     let matched_refs = self.match_bucket(
                         inner_bucket,
                         &mut reader,
-                        mode,
+                        include_redundant_sha,
                         allow_inner_unbounded,
                         cancel,
                     )?;
                     if !matched_refs.is_empty() {
+                        inner_matched = true;
                         let zip_entry_b64 = if std::str::from_utf8(&single.entry.raw_name).is_ok() {
                             None
                         } else {
@@ -1706,6 +1688,25 @@ impl CompiledRuleTree {
                 }
             }
         }
+
+        // 2) Outer `.zip` bucket rules (arcade FBNeo/NeoGeo/MAME, BIOS `zip_entries`, DOS).
+        //    Only suppress outer unbounded arcade SHA-256 in Fast/Rematch when an inner console
+        //    ROM rule actually matched (not merely because an archive has one file whose
+        //    extension happens to appear in another bucket) and the path is not already known.
+        if let Some(zb) = outer_bucket {
+            let effective_outer_unbounded = outer_allow_unbounded_sha
+                && (mode == ScanMode::Deep || is_known || !inner_matched);
+            self.match_bucket_and_record(
+                path,
+                zb,
+                &mut probe,
+                include_redundant_sha,
+                effective_outer_unbounded,
+                cancel,
+                matches,
+                stats,
+            )?;
+        }
         Ok(())
     }
 
@@ -1715,13 +1716,19 @@ impl CompiledRuleTree {
         path: &Path,
         bucket: &FileBucket,
         source: &mut R,
-        mode: ScanMode,
+        include_redundant_sha: bool,
         allow_unbounded_sha: bool,
         cancel: &AtomicBool,
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
     ) -> Result<(), ScanRunError> {
-        let matched_refs = self.match_bucket(bucket, source, mode, allow_unbounded_sha, cancel)?;
+        let matched_refs = self.match_bucket(
+            bucket,
+            source,
+            include_redundant_sha,
+            allow_unbounded_sha,
+            cancel,
+        )?;
         for rr in matched_refs {
             let src = &self.rules[rr];
             let entry = IndexMatch {
@@ -1750,7 +1757,7 @@ impl CompiledRuleTree {
         &self,
         bucket: &FileBucket,
         source: &mut R,
-        mode: ScanMode,
+        include_redundant_sha: bool,
         allow_unbounded_sha: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<usize>, ScanRunError> {
@@ -1816,7 +1823,8 @@ impl CompiledRuleTree {
 
         // 5) Full SHA-256: exact-size table (always O(1) size-gated) + optional unbounded table.
         let exact_sha_hit = bucket.sha256_by_exact_size.contains_key(&size);
-        let unbounded_sha_active = allow_unbounded_sha && bucket.has_unbounded_sha(mode);
+        let unbounded_sha_active =
+            allow_unbounded_sha && bucket.has_unbounded_sha(include_redundant_sha);
         if size <= MAX_SHA256_BYTES && (exact_sha_hit || unbounded_sha_active) {
             let sha = source.full_sha256(cancel).map(|s| s.to_owned());
             if cancel.load(Ordering::Acquire) {
@@ -1832,7 +1840,7 @@ impl CompiledRuleTree {
                     if let Some(refs) = bucket.sha256_unbounded_primary.get(&sha) {
                         candidates.extend(refs.iter().copied());
                     }
-                    if mode == ScanMode::Deep {
+                    if include_redundant_sha {
                         if let Some(refs) = bucket.sha256_unbounded_redundant.get(&sha) {
                             candidates.extend(refs.iter().copied());
                         }
@@ -2015,7 +2023,7 @@ impl<'a> FileProbe<'a> {
         }
     }
 
-    fn into_file(self) -> &'a mut File {
+    fn file_mut(&mut self) -> &mut File {
         self.file
     }
 
@@ -3447,5 +3455,205 @@ mod tests {
         assert!(!hits("CustomHomebrew_nes_0001 (Unl)"), "must not match 'tom' inside 'Custom'");
         assert!(!hits("000120"), "must not match '120' inside '000120'");
         assert!(!hits("Cheetahmen II (USA)"));
+    }
+
+    #[test]
+    fn deep_fast_rematch_preserves_previously_discovered_redundant_sha_variant() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rule-tree-deep-fast-rematch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("roms/n64")).unwrap();
+
+        // Byte-swapped N64 ROM that matches ONLY the unbounded sha256 fallback rule,
+        // NOT the faster offset-59 rule on the same (app_id, asset) slot.
+        let v64_bytes = vec![0x77u8; 4096];
+        let v64_sha = apps::hex(&Sha256::digest(&v64_bytes));
+        fs::write(base.join("roms/n64/dezaemon_swapped.v64"), &v64_bytes).unwrap();
+
+        let sources = vec![
+            RuleSource {
+                app_id: "io.gizlet.n64.dezaemon".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".z64".into(), ".v64".into()],
+                    checks: vec![DetectCheck {
+                        offset: Some(59),
+                        equals: Some(crate::apps::StringOrVec(vec!["CDZJ".into()])),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                mount: "rom/game.z64".into(),
+            },
+            RuleSource {
+                app_id: "io.gizlet.n64.dezaemon".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 1,
+                rule: DetectRule {
+                    extensions: vec![".z64".into(), ".v64".into()],
+                    sha256: vec![v64_sha],
+                    ..Default::default()
+                },
+                mount: "rom/game.z64".into(),
+            },
+        ];
+        let hints = HashMap::from([(
+            "io.gizlet.n64.dezaemon".into(),
+            vec!["dezaemon".into()],
+        )]);
+        let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+        let vol = super::super::VolumeInfo {
+            key: "uuid:PRESERVE".into(),
+            label: "PRESERVE".into(),
+            mount_root: fs::canonicalize(&base).unwrap(),
+        };
+        let cancel = AtomicBool::new(false);
+        let idx = super::super::file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            &vol,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // 1) Initial Fast scan without known paths skips redundant unbounded SHA-256.
+        let (initial_fast, _) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Fast,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(
+            initial_fast.is_empty(),
+            "initial Fast scan should skip redundant unbounded sha256"
+        );
+
+        // 2) Deep scan discovers the byte-swapped `.v64` variant.
+        let (deep_hits, _) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Deep,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(deep_hits["io.gizlet.n64.dezaemon"]["rom"].len(), 1);
+
+        // 3) Subsequent Fast and Rematch with `known_zip_rel_paths` MUST preserve the variant.
+        let known = HashSet::from(["roms/n64/dezaemon_swapped.v64".to_string()]);
+        for mode in [ScanMode::Fast, ScanMode::Rematch] {
+            let (preserved, _) = tree
+                .match_file_index_with_control(
+                    &idx,
+                    &vol.mount_root,
+                    mode,
+                    &known,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(
+                preserved["io.gizlet.n64.dezaemon"]["rom"].len(),
+                1,
+                "{mode:?} must revalidate and preserve previously known hash-only ROM variant"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_bin_inside_arcade_zip_is_not_suppressed_by_unrelated_bin_bucket() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rule-tree-arcade-single-bin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("roms/mame")).unwrap();
+
+        // Arcade ZIP containing a single `.bin` ROM chip.
+        let arcade_zip = make_test_zip(&[("pong.bin", &[0x99u8; 2048])]);
+        let arcade_sha = apps::hex(&Sha256::digest(&arcade_zip));
+        fs::write(base.join("roms/mame/pong.zip"), &arcade_zip).unwrap();
+
+        // Also include an unrelated `.bin` BIOS rule so the `.bin` extension bucket is active.
+        let sources = vec![
+            RuleSource {
+                app_id: "io.gizlet.mame.pong".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".zip".into()],
+                    sha256: vec![arcade_sha],
+                    ..Default::default()
+                },
+                mount: "rom/pong.zip".into(),
+            },
+            RuleSource {
+                app_id: "io.gizlet.psx.other".into(),
+                asset_name: "bios".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".bin".into()],
+                    checks: vec![DetectCheck {
+                        min_bytes: Some(524_288),
+                        max_bytes: Some(524_288),
+                        ..Default::default()
+                    }],
+                    sha256: vec!["0".repeat(64)],
+                    ..Default::default()
+                },
+                mount: "bios/scph5501.bin".into(),
+            },
+        ];
+        let hints = HashMap::from([
+            ("io.gizlet.mame.pong".into(), vec!["pong".into()]),
+            ("io.gizlet.psx.other".into(), vec!["other".into()]),
+        ]);
+        let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+        let vol = super::super::VolumeInfo {
+            key: "uuid:ARCBIN".into(),
+            label: "ARCBIN".into(),
+            mount_root: fs::canonicalize(&base).unwrap(),
+        };
+        let cancel = AtomicBool::new(false);
+        let idx = super::super::file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            &vol,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let (fast_hits, _) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Fast,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            fast_hits["io.gizlet.mame.pong"]["rom"].len(),
+            1,
+            "arcade ZIP with a single .bin entry must not be suppressed by unrelated .bin bucket"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
