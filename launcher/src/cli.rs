@@ -1755,6 +1755,8 @@ fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool
     .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
     drop(active);
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    crate::drm_reset::clear_non_primary_planes();
     let status = match outcome {
         crate::supervise::Outcome::Ended(status) => status,
         // Quitting the profile's launcher from the FN menu leaves the person on the built-in home.

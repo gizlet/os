@@ -22,6 +22,7 @@ pub mod compatibility;
 pub mod diagnostics;
 #[cfg(unix)]
 pub mod downloads;
+pub mod drm_reset;
 pub mod freq;
 pub mod gpu_driver;
 pub mod handoff;

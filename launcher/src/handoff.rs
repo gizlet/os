@@ -861,7 +861,7 @@ impl Runner for System {
         cmd.args(args).env("GIZLET_RUNNING_RUNTIME", runtime);
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if matches!(args, [run, id, ..] if run == "run" && id == XFCE_ID) {
-            return status_of(cmd.spawn().and_then(|mut child| {
+            let status = status_of(cmd.spawn().and_then(|mut child| {
                 let result = child.wait();
                 if result.is_ok() {
                     // A killed supervisor cannot run its Drop handlers.
@@ -869,8 +869,16 @@ impl Runner for System {
                 }
                 result
             }));
+            crate::drm_reset::clear_non_primary_planes();
+            return status;
         }
-        status_of(cmd.status())
+        let status = status_of(cmd.status());
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        if status >= 128 {
+            // If `gizlet run` itself was killed by a signal, its own exit cleanup did not run.
+            crate::drm_reset::clear_non_primary_planes();
+        }
+        status
     }
 
     fn launchable(&mut self, id: &str) -> Result<(), String> {

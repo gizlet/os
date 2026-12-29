@@ -178,13 +178,13 @@ pub mod linux {
     const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
         ioc(IOC_READ | IOC_WRITE, ty, nr, std::mem::size_of::<T>())
     }
-    #[allow(dead_code)]
     const fn io_none(ty: u8, nr: u8) -> libc::c_ulong {
         ioc(IOC_NONE, ty, nr, 0)
     }
 
     // DRM ioctls (`'d' = 0x64`)
     const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = iow::<DrmSetClientCap>(b'd', 0x0d);
+    const DRM_IOCTL_DROP_MASTER: libc::c_ulong = io_none(b'd', 0x1f);
     const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = iow::<DrmGemClose>(b'd', 0x09);
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = iowr::<DrmPrimeHandle>(b'd', 0x2d);
     const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = iowr::<DrmModeGetPlaneRes>(b'd', 0xb5);
@@ -659,6 +659,9 @@ pub mod linux {
             if drm_fd < 0 {
                 return Err(format!("open /dev/dri/card0 failed: {}", std::io::Error::last_os_error()));
             }
+            // Drop master immediately if we happened to open while no client held it,
+            // so screen casting never blocks foreground app or handoff DRM master acquisition.
+            let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_DROP_MASTER, 0 as libc::c_ulong) };
             let cap = DrmSetClientCap {
                 capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
                 value: 1,
