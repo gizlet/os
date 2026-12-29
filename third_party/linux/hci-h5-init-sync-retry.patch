@@ -343,9 +343,9 @@ Fix this in drivers/bluetooth/hci_h5.c:
  	hci_uart_unregister_device(&h5->serdev_hu);
  }
  
-+static void h5_serdev_shutdown(struct serdev_device *serdev)
++static void h5_serdev_shutdown(struct device *dev)
 +{
-+	struct h5 *h5 = serdev_device_get_drvdata(serdev);
++	struct h5 *h5 = dev_get_drvdata(dev);
 +
 +	if (!h5)
 +		return;
@@ -451,11 +451,11 @@ Fix this in drivers/bluetooth/hci_h5.c:
  	SET_RUNTIME_PM_OPS(h5_serdev_suspend, h5_serdev_resume, NULL)
  };
  
-@@ -1155,6 +1407,7 @@
- static struct serdev_device_driver h5_serdev_driver = {
- 	.probe = h5_serdev_probe,
- 	.remove = h5_serdev_remove,
-+	.shutdown = h5_serdev_shutdown,
- 	.driver = {
- 		.name = "hci_uart_h5",
+@@ -1160,6 +1412,7 @@
  		.acpi_match_table = ACPI_PTR(h5_acpi_match),
+ 		.pm = &h5_serdev_pm_ops,
+ 		.of_match_table = rtl_bluetooth_of_match,
++		.shutdown = h5_serdev_shutdown,
+ 	},
+ };
+ 
