@@ -136,6 +136,7 @@ test_suite(
         "//soc/allwinner/common:boot_reason_test",
         "//soc/rockchip/rk3326:adc_keys_test",
         "//soc/rockchip/rk3326:diag_parser_test",
+        "//soc/rockchip/rk3326:rk915_sdio_test",
         "//soc/rockchip/rk3326:storage_test",
         "//soc/rockchip/rk3326:wifi_power_test",
         "//third_party/linux:hci_h5_retry_test",

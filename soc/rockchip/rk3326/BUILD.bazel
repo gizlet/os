@@ -258,6 +258,13 @@ sh_test(
 )
 
 sh_test(
+    name = "rk915_sdio_test",
+    srcs = ["kernel/rk915_sdio_test.sh"],
+    args = ["$(rootpath kernel/rk915-sdio.patch)"],
+    data = ["kernel/rk915-sdio.patch"],
+)
+
+sh_test(
     name = "wifi_power_test",
     srcs = ["boards/r36/r36s-v30/wifi_power_test.sh"],
     args = ["$(rootpath boards/r36/r36s-v30/wifi-power.c)"],
