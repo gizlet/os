@@ -22,8 +22,21 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+
+static HTTP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct MockApiGuard {
+    stop: Arc<AtomicBool>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for MockApiGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -41,7 +54,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn spawn_mock_api(
     handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
-) -> (String, String, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+) -> (String, String, Arc<Mutex<Vec<String>>>, MockApiGuard) {
+    let lock = HTTP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -89,7 +103,12 @@ fn spawn_mock_api(
         }
     });
 
-    (origin, format!("http://{addr}/api"), requests, stop)
+    (
+        origin,
+        format!("http://{addr}/api"),
+        requests,
+        MockApiGuard { stop, _lock: lock },
+    )
 }
 
 fn install_mock_runtime(prefix: &Path, id: &str, repo: &str) {
@@ -384,7 +403,7 @@ fn sharded_sync_fetches_only_candidate_platforms_skips_unchanged_and_handles_upd
     assert_eq!(cache3.entries.len(), 4);
     assert!(load_rom_rules(&base).entries.iter().any(|e| e.id == "io.gizlet.nes.zelda"));
 
-    stop.store(true, Ordering::Release);
+    drop(stop);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -483,7 +502,7 @@ fn legacy_rom_rules_migrates_and_404_summary_falls_back_cleanly() {
     assert!(!rom_rules_path(&base).exists(), "legacy rom-rules.json should be replaced by sharded rom-rules/");
     assert!(migrated.entries.iter().any(|e| e.generic));
     assert!(requests.lock().unwrap().iter().any(|p| p.contains("platform=nes") && p.contains("since=0")));
-    stop.store(true, Ordering::Release);
+    drop(stop);
     let _ = fs::remove_dir_all(&base);
 
     // 2. 404 on `/summary` falls back cleanly to legacy unscoped `/api/v1/asset-rules`.
@@ -526,7 +545,7 @@ fn legacy_rom_rules_migrates_and_404_summary_falls_back_cleanly() {
     assert!(fb_changed);
     assert_eq!(fb.entries.len(), 1);
     assert!(requests2.lock().unwrap().iter().any(|p| p.starts_with("/api/v1/asset-rules?since=0")));
-    stop2.store(true, Ordering::Release);
+    drop(stop2);
     let _ = fs::remove_dir_all(&base2);
 }
 
@@ -725,4 +744,299 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
     assert!(local_assets::check_launch_readiness(&library, pkg, &mounted).is_ok());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn codex_regressions_dir_ports_stable_ids_can_direct_launch_and_partial_404_fallback() {
+    // 1. Directory-based port (`games/Undertale/data.win`) keeps `port` eligible in candidate set.
+    let base = temp_dir("codex-regressions");
+    let port_idx = VolumeFileIndex {
+        version: FILE_INDEX_VERSION,
+        volume_key: "uuid:PORT-1".into(),
+        label: "TF2".into(),
+        root: "/media/tf2".into(),
+        scanned_roots: vec!["/media/tf2".into()],
+        indexed_at: "2026-12-30T00:00:00Z".into(),
+        scan_mode: ScanMode::Fast,
+        dirs_count: 2,
+        zips_count: 0,
+        dirs: vec!["games".into(), "games/Undertale".into()],
+        files: vec![IndexedFileEntry {
+            p: "games/Undertale/data.win".into(),
+            s: 0,
+            m: 0,
+        }],
+    };
+    let cands = detect_candidate_platforms(&base, &[&port_idx], &[]).expect("candidate set");
+    assert!(cands.contains("port"), "directory-based port must stay eligible: {cands:?}");
+    assert!(!cands.contains("snes"), "unrelated console shard should still be skipped");
+
+    // 2. Two same-named generic ROMs in different folders keep completely stable IDs when one disappears.
+    let card = base.join("card");
+    fs::create_dir_all(card.join("roms/nes/a")).unwrap();
+    fs::create_dir_all(card.join("roms/nes/b")).unwrap();
+    fs::write(card.join("roms/nes/a/game.nes"), b"NES\x1aROM_A").unwrap();
+    fs::write(card.join("roms/nes/b/game.nes"), b"NES\x1aROM_B").unwrap();
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:STABLE-ID".into(),
+        label: "TF2".into(),
+        mount_root: card_canon.clone(),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    // Non-direct-launch generic descriptor (`can_direct_launch = false`, e.g. extra required BIOS)
+    // must be ignored in favor of a valid direct-launch descriptor (or skipped when alone).
+    let bad_generic = RomRuleEntry {
+        repo: "gizlet.io/idy/platform-nes-needs-bios".into(),
+        id: "io.gizlet.platform.nes.bios".into(),
+        platform: Some("nes".into()),
+        name: "NES With Required BIOS".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: None,
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runtimes: Vec::new(),
+        args: Vec::new(),
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: false,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 9999,
+        fame: 9999,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            dirs: vec!["nes".into()],
+            ..Default::default()
+        }],
+    };
+    let good_generic = RomRuleEntry {
+        repo: "gizlet.io/idy/platform-nes".into(),
+        id: "io.gizlet.platform.nes".into(),
+        platform: Some("nes".into()),
+        name: "NES Runner".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: None,
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runtimes: Vec::new(),
+        args: Vec::new(),
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 10,
+        fame: 5,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            dirs: vec!["nes".into()],
+            ..Default::default()
+        }],
+    };
+
+    // Alone, `can_direct_launch = false` produces 0 generic matches.
+    let only_bad = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 1,
+        updated_at: String::new(),
+        entries: vec![bad_generic.clone()],
+        shard_revs: BTreeMap::from([("nes".into(), 1)]),
+    };
+    let mc_bad = match_mounted_volume_and_save(&base, &only_bad, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .unwrap();
+    assert!(mc_bad.generic_matches.is_empty());
+
+    // With both present, `good_generic` wins and both `a/game.nes` and `b/game.nes` get distinct IDs.
+    let rules = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 2,
+        updated_at: String::new(),
+        entries: vec![bad_generic, good_generic],
+        shard_revs: BTreeMap::from([("nes".into(), 2)]),
+    };
+    let mc1 = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mc1.generic_matches.len(), 2);
+    let id_a = mc1
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("a/game.nes"))
+        .unwrap()
+        .synthetic_id
+        .clone();
+    let id_b_before = mc1
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("b/game.nes"))
+        .unwrap()
+        .synthetic_id
+        .clone();
+    assert_ne!(id_a, id_b_before);
+
+    // Delete `a/game.nes` and rescan: `b/game.nes` MUST keep the exact same synthetic_id!
+    fs::remove_file(card.join("roms/nes/a/game.nes")).unwrap();
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mc2 = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mc2.generic_matches.len(), 1);
+    assert_eq!(mc2.generic_matches[0].synthetic_id, id_b_before);
+
+    // 3. Partial shard sync followed by 404 `/summary` fallback MUST request `since=0` so
+    // previously unfetched platforms at older revisions are not skipped.
+    let base_fb = temp_dir("partial-404-fallback");
+    let mode = Arc::new(Mutex::new("summary"));
+    let mode_h = Arc::clone(&mode);
+    let fallback_since = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fb_h = Arc::clone(&fallback_since);
+    let (_origin, api_url, _requests, stop) = spawn_mock_api(move |path| {
+        let cur = *mode_h.lock().unwrap();
+        if path == "/api/v1/platforms" {
+            return (404, "{}".into());
+        }
+        if path == "/api/v1/asset-rules/summary" {
+            if cur == "summary" {
+                return (
+                    200,
+                    serde_json::json!({
+                        "schema": 1,
+                        "epoch": 1,
+                        "latest_rev": 50,
+                        "platforms": [
+                            { "platform": "nes", "rule_count": 1, "generic_count": 0, "latest_rev": 50 },
+                            { "platform": "gba", "rule_count": 1, "generic_count": 0, "latest_rev": 20 }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            return (404, "{}".into());
+        }
+        if path.starts_with("/api/v1/asset-rules?") {
+            if cur == "legacy" {
+                fb_h.lock().unwrap().push(path.to_string());
+                return (
+                    200,
+                    serde_json::json!({
+                        "epoch": 1,
+                        "rev": 50,
+                        "latest_rev": 50,
+                        "has_more": false,
+                        "upserts": [
+                            {
+                                "repo": "gizlet.io/idy/nes-1",
+                                "id": "io.gizlet.nes.one",
+                                "platform": "nes",
+                                "name": "NES 1",
+                                "names": {},
+                                "asset": "rom",
+                                "kind": "file",
+                                "mount": "rom/game.nes",
+                                "required": true,
+                                "download": false,
+                                "detect": [{ "extensions": [".nes"] }]
+                            },
+                            {
+                                "repo": "gizlet.io/idy/gba-1",
+                                "id": "io.gizlet.gba.one",
+                                "platform": "gba",
+                                "name": "GBA 1",
+                                "names": {},
+                                "asset": "rom",
+                                "kind": "file",
+                                "mount": "rom/game.gba",
+                                "required": true,
+                                "download": false,
+                                "detect": [{ "extensions": [".gba"] }]
+                            }
+                        ],
+                        "deletes": []
+                    })
+                    .to_string(),
+                );
+            }
+            if path.contains("platform=nes") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "epoch": 1,
+                        "rev": 50,
+                        "latest_rev": 50,
+                        "has_more": false,
+                        "upserts": [{
+                            "repo": "gizlet.io/idy/nes-1",
+                            "id": "io.gizlet.nes.one",
+                            "platform": "nes",
+                            "name": "NES 1",
+                            "names": {},
+                            "asset": "rom",
+                            "kind": "file",
+                            "mount": "rom/game.nes",
+                            "required": true,
+                            "download": false,
+                            "detect": [{ "extensions": [".nes"] }]
+                        }],
+                        "deletes": []
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        (404, "{}".into())
+    });
+
+    let lib_fb = Library::new(base_fb.clone());
+    let store_fb = Store::with_api(&lib_fb, &api_url);
+    let only_nes = std::collections::BTreeSet::from(["nes".to_string()]);
+    let (partial, _) = sync_rom_rules_for_platforms(&base_fb, &store_fb, Some(&only_nes)).unwrap();
+    assert_eq!(partial.rev, 50);
+    assert_eq!(partial.entries.len(), 1);
+
+    // Switch to legacy 404 mirror: fallback MUST request `since=0` and pull in `gba` (rev 20).
+    *mode.lock().unwrap() = "legacy";
+    let (full, _) = sync_rom_rules_for_platforms(&base_fb, &store_fb, Some(&only_nes)).unwrap();
+    let reqs = fallback_since.lock().unwrap().clone();
+    assert!(
+        reqs.iter().any(|p| p.contains("since=0")),
+        "fallback from partial shard cache must use since=0, got: {reqs:?}"
+    );
+    assert!(full.entries.iter().any(|e| e.id == "io.gizlet.gba.one"));
+
+    drop(stop);
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir_all(&base_fb);
 }

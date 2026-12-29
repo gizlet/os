@@ -248,6 +248,10 @@ pub struct RomRulesIndex {
     pub epoch: u64,
     #[serde(default)]
     pub rev: u64,
+    /// Highest revision known to cover ALL platforms globally (not just a partial subset of
+    /// synced shards). Used as `since` if we ever fall back to an older mirror without `/summary`.
+    #[serde(default)]
+    pub global_complete_rev: u64,
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
@@ -260,6 +264,7 @@ impl Default for RomRulesIndex {
             schema: ROM_RULES_SCHEMA,
             epoch: 1,
             rev: 0,
+            global_complete_rev: 0,
             updated_at: String::new(),
             shards: BTreeMap::new(),
         }
@@ -513,6 +518,20 @@ pub fn load_rom_rules(prefix: &Path) -> RomRulesCache {
 }
 
 pub fn save_rom_rules(prefix: &Path, cache: &RomRulesCache) -> Result<(), String> {
+    let prev_global = load_rom_rules_index(prefix).map_or(0, |idx| idx.global_complete_rev);
+    let global_rev = if cache.shard_revs.is_empty() {
+        cache.rev
+    } else {
+        prev_global.min(cache.rev)
+    };
+    save_rom_rules_with_global_rev(prefix, cache, global_rev)
+}
+
+fn save_rom_rules_with_global_rev(
+    prefix: &Path,
+    cache: &RomRulesCache,
+    global_complete_rev: u64,
+) -> Result<(), String> {
     let mut by_plat: BTreeMap<String, Vec<RomRuleEntry>> = BTreeMap::new();
     for entry in &cache.entries {
         let plat = normalized_rule_platform(entry.platform.as_deref());
@@ -571,6 +590,7 @@ pub fn save_rom_rules(prefix: &Path, cache: &RomRulesCache) -> Result<(), String
         schema: ROM_RULES_SCHEMA,
         epoch: cache.epoch.max(1),
         rev: cache.rev,
+        global_complete_rev,
         updated_at,
         shards: shards_meta,
     };
@@ -662,9 +682,13 @@ pub fn detect_candidate_platforms(
         .collect();
 
     let mut saw_any_files = false;
+    let mut saw_any_dirs = false;
     for file_idx in indices {
         if !file_idx.files.is_empty() || !file_idx.dirs.is_empty() {
             saw_any_files = true;
+        }
+        if !file_idx.dirs.is_empty() {
+            saw_any_dirs = true;
         }
         // 1. Folder hints from indexed directories.
         for dir in &file_idx.dirs {
@@ -682,6 +706,9 @@ pub fn detect_candidate_platforms(
         // 2. File extensions and parent directory hints.
         for f in &file_idx.files {
             let pl = format!("/{}", f.p.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase());
+            if f.p.contains('/') || f.p.contains('\\') {
+                saw_any_dirs = true;
+            }
             let mut matched_hint = false;
             for (plat_id, hints) in &hint_entries {
                 if hints.iter().any(|h| pl.contains(h.as_str())) {
@@ -698,6 +725,9 @@ pub fn detect_candidate_platforms(
                 let ext = &fname[dot..];
                 if let Some(plat) = platform_for_distinctive_extension(ext) {
                     candidates.insert(plat.to_string());
+                    if ext == ".pak" {
+                        candidates.insert("port".to_string());
+                    }
                 } else if matches!(ext, ".exe" | ".bat" | ".com") {
                     candidates.insert("dos".to_string());
                     candidates.insert("port".to_string());
@@ -713,6 +743,20 @@ pub fn detect_candidate_platforms(
         }
     }
 
+    // Directory-based game layouts (e.g. `games/Undertale/data.win`, arbitrary DOS/ScummVM/EasyRPG
+    // folders, or future DB platforms without folder hints) do not rely on console ROM extensions
+    // or fixed folder names, so keep them eligible whenever storage has any directories.
+    if saw_any_dirs {
+        for dir_plat in ["port", "portmaster", "dos", "scummvm", "easyrpg", "native"] {
+            candidates.insert(dir_plat.to_string());
+        }
+        for e in reg.enabled_entries() {
+            if e.folder_hints.is_empty() {
+                candidates.insert(e.id.clone());
+            }
+        }
+    }
+
     if !saw_any_files && candidates.is_empty() {
         return None;
     }
@@ -721,9 +765,28 @@ pub fn detect_candidate_platforms(
 
 fn sync_rom_rules_legacy(prefix: &Path, store: &Store) -> Result<(RomRulesCache, bool), String> {
     let mut cache = load_rom_rules(prefix);
-    let mut since = if cache.entries.is_empty() { 0 } else { cache.rev };
+    // Only use an incremental cursor if it is proven globally complete across all platforms.
+    // A partial sharded cache has `global_complete_rev == 0`, forcing a clean full fetch so
+    // previously unfetched platforms at older revisions are never skipped.
+    let initial_global_rev = match load_rom_rules_index(prefix) {
+        Some(idx) => idx.global_complete_rev,
+        None => {
+            if cache.entries.is_empty() {
+                0
+            } else {
+                cache.rev
+            }
+        }
+    };
+    let mut since = initial_global_rev;
+    if since == 0 {
+        cache.entries.clear();
+        cache.shard_revs.clear();
+        cache.rev = 0;
+    }
     let mut changed = false;
     let mut did_reset_retry = false;
+    let mut reached_end = false;
 
     for _ in 0..MAX_RULE_DIFF_PAGES {
         let page = store
@@ -746,6 +809,7 @@ fn sync_rom_rules_legacy(prefix: &Path, store: &Store) -> Result<(RomRulesCache,
             changed = true;
         }
         if !has_more {
+            reached_end = true;
             break;
         }
         let Some(next_since) = next.filter(|&n| n > since) else {
@@ -758,8 +822,12 @@ fn sync_rom_rules_legacy(prefix: &Path, store: &Store) -> Result<(RomRulesCache,
         since = next_since;
     }
 
-    if changed || (!rom_rules_index_path(prefix).exists() && !rom_rules_path(prefix).exists()) {
-        save_rom_rules(prefix, &cache)?;
+    let global_complete_rev = if reached_end { cache.rev } else { initial_global_rev };
+    if changed
+        || global_complete_rev != initial_global_rev
+        || (!rom_rules_index_path(prefix).exists() && !rom_rules_path(prefix).exists())
+    {
+        save_rom_rules_with_global_rev(prefix, &cache, global_complete_rev)?;
     }
     Ok((cache, changed))
 }
@@ -821,6 +889,7 @@ pub fn sync_rom_rules_for_platforms(
                     schema: ROM_RULES_SCHEMA,
                     epoch: legacy.epoch.max(1),
                     rev: legacy.rev,
+                    global_complete_rev: legacy.rev,
                     updated_at,
                     shards,
                 }
@@ -829,6 +898,7 @@ pub fn sync_rom_rules_for_platforms(
                     schema: ROM_RULES_SCHEMA,
                     epoch: summary.epoch.max(1),
                     rev: 0,
+                    global_complete_rev: 0,
                     updated_at: String::new(),
                     shards: BTreeMap::new(),
                 }
@@ -842,6 +912,7 @@ pub fn sync_rom_rules_for_platforms(
         index.shards.clear();
         index.epoch = server_epoch;
         index.rev = 0;
+        index.global_complete_rev = 0;
         changed = true;
     } else if index.epoch == 0 {
         index.epoch = server_epoch;
@@ -1001,6 +1072,17 @@ pub fn sync_rom_rules_for_platforms(
     let next_rev = index.shards.values().map(|s| s.rev).max().unwrap_or(0);
     if next_rev != index.rev {
         index.rev = next_rev;
+        changed = true;
+    }
+    let covers_all_nonempty = server_by_plat.iter().all(|(plat, srv)| {
+        (srv.rule_count == 0 && srv.generic_count == 0)
+            || index
+                .shards
+                .get(plat)
+                .is_some_and(|m| m.rev >= srv.latest_rev)
+    });
+    if covers_all_nonempty && next_rev > index.global_complete_rev {
+        index.global_complete_rev = next_rev;
         changed = true;
     }
     if changed || migrated_from_legacy || !rom_rules_index_path(prefix).exists() {
@@ -1222,7 +1304,12 @@ fn select_winning_generic_descriptors<'a>(
 ) -> Vec<(String, &'a RomRuleEntry)> {
     let mut by_plat: BTreeMap<String, Vec<&'a RomRuleEntry>> = BTreeMap::new();
     for entry in &rules.entries {
-        if !entry.generic || entry.detect.is_empty() {
+        if !entry.generic
+            || !entry.can_direct_launch
+            || entry.detect.is_empty()
+            || entry.runner.as_deref().is_none_or(|r| r.trim().is_empty())
+            || entry.entry.as_deref().is_none_or(|e| e.trim().is_empty())
+        {
             continue;
         }
         let plat = normalized_rule_platform(entry.platform.as_deref());
@@ -1312,7 +1399,6 @@ fn generic_rom_synthetic_id(
     platform: &str,
     display_path: &str,
     zip_entry: Option<&str>,
-    used_ids: &mut HashSet<String>,
 ) -> String {
     let mut plat_seg: String = platform
         .bytes()
@@ -1329,43 +1415,21 @@ fn generic_rom_synthetic_id(
     if plat_seg.is_empty() {
         plat_seg = "rom".into();
     }
-    let hash_hex = |key: &str| -> String {
-        let digest = Sha256::digest(key.as_bytes());
-        let mut out = String::with_capacity(12);
-        for b in &digest[..6] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
-    };
-    let fname = display_path.rsplit('/').next().unwrap_or(display_path).to_ascii_lowercase();
-    let primary_key = match zip_entry {
-        Some(ze) => format!("{plat_seg}\0{fname}\0{}", ze.to_ascii_lowercase()),
-        None => format!("{plat_seg}\0{fname}"),
-    };
-    let primary_id = format!("io.gizlet.rom.{plat_seg}.{}", hash_hex(&primary_key));
-    if used_ids.insert(primary_id.clone()) {
-        return primary_id;
-    }
-    let full_key = match zip_entry {
+    let rel_norm = display_path.replace('\\', "/").to_ascii_lowercase();
+    let key = match zip_entry {
         Some(ze) => format!(
-            "{plat_seg}\0{}\0{}",
-            display_path.to_ascii_lowercase(),
-            ze.to_ascii_lowercase()
+            "{plat_seg}\0{rel_norm}\0{}",
+            ze.replace('\\', "/").to_ascii_lowercase()
         ),
-        None => format!("{plat_seg}\0{}", display_path.to_ascii_lowercase()),
+        None => format!("{plat_seg}\0{rel_norm}"),
     };
-    let fallback_id = format!("io.gizlet.rom.{plat_seg}.{}", hash_hex(&full_key));
-    if used_ids.insert(fallback_id.clone()) {
-        return fallback_id;
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hash_hex = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hash_hex, "{b:02x}");
     }
-    for n in 2usize..=999 {
-        let cand = format!("{fallback_id}_{n}");
-        if used_ids.insert(cand.clone()) {
-            return cand;
-        }
-    }
-    fallback_id
+    format!("io.gizlet.rom.{plat_seg}.{hash_hex}")
 }
 
 fn match_generic_volume_entries(
@@ -1390,7 +1454,6 @@ fn match_generic_volume_entries(
     }
 
     let mut matches: Vec<GenericRomMatch> = Vec::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
 
     for (platform, desc) in winners {
         for (idx, f) in file_idx.files.iter().enumerate() {
@@ -1453,7 +1516,7 @@ fn match_generic_volume_entries(
                 claimed_paths.insert(rel_lower);
                 let title = generic_rom_title(&f.p, zip_entry.as_deref());
                 let synthetic_id =
-                    generic_rom_synthetic_id(&platform, &f.p, zip_entry.as_deref(), &mut used_ids);
+                    generic_rom_synthetic_id(&platform, &f.p, zip_entry.as_deref());
                 matches.push(GenericRomMatch {
                     synthetic_id,
                     platform: platform.clone(),
@@ -2834,8 +2897,12 @@ pub fn build_rom_games_with_runtimes(
                 let installed_app = installed_by_id.get(gm.synthetic_id.as_str()).copied();
                 let installed = installed_app.is_some();
                 let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs);
-                let can_direct_launch = desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
+                let can_direct_launch = desc.can_direct_launch
+                    && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
                     && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
+                if !can_direct_launch && !installed {
+                    continue;
+                }
                 let is_installing = installing_ids.contains(&gm.synthetic_id)
                     || installing_ids.contains(&desc.id);
                 let state = if is_installing {
@@ -2928,6 +2995,19 @@ pub fn provision_direct_launch_shell(
     }
 
     let generic_binding = if let Some(src) = &game.generic_source {
+        if let Some(desc_app) = library.scan().into_iter().find(|a| a.id() == src.descriptor_id) {
+            if desc_app
+                .manifest
+                .assets
+                .iter()
+                .any(|a| a.required && a.name != src.asset)
+            {
+                return Err(
+                    "generic descriptor requires additional assets that cannot be provisioned in a single-slot shell"
+                        .into(),
+                );
+            }
+        }
         let Some(vol) = mounted.volumes.iter().find(|v| v.key == src.volume_key) else {
             return Err("storage card containing this ROM is not mounted".into());
         };
