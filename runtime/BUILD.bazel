@@ -225,6 +225,9 @@ runtime_library(
     copyright_out = "sdl2/sdl2.copyright",
     mnemonic = "SDL2",
     out = "sdl2/libSDL2-2.0.so.0",
+    patches = [
+        ":sdl2-kmsdrm-xrgb8888-fb.patch",
+    ],
     script = "build_sdl2.sh",
 )
 

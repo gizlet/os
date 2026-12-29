@@ -1,0 +1,59 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] kmsdrm: add opaque scanout DRM framebuffers for alpha-bearing GBM BOs
+
+Backport of upstream SDL2 PR #16928 (with safe fallback to the original BO
+format): SDL's KMSDRM backend allocates an ARGB8888 GBM surface for the
+primary window, but primary-plane fullscreen scanout is opaque. Display
+controllers that honor per-pixel alpha on primary planes (such as Allwinner
+sun4i/DE33 on H700) blend pixels with alpha=0 to black, and planes that only
+accept XRGB8888 (such as virtio-gpu) reject AR24 with EINVAL.
+
+Register alpha-bearing scanout BOs with their matching opaque fourcc
+(identical memory layout), falling back to the original BO format if the
+plane rejects the opaque fourcc.
+
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -332,6 +332,22 @@ static void KMSDRM_FBDestroyCallback(struct gbm_bo *bo, void *data)
+     SDL_free(fb_info);
+ }
+ 
++static uint32_t KMSDRM_OpaqueScanoutFormat(uint32_t format)
++{
++    switch (format) {
++    case GBM_FORMAT_ARGB8888:
++        return GBM_FORMAT_XRGB8888;
++    case GBM_FORMAT_ABGR8888:
++        return GBM_FORMAT_XBGR8888;
++    case GBM_FORMAT_RGBA8888:
++        return GBM_FORMAT_RGBX8888;
++    case GBM_FORMAT_BGRA8888:
++        return GBM_FORMAT_BGRX8888;
++    default:
++        return format;
++    }
++}
++
+ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo)
+ {
+     SDL_VideoData *viddata = ((SDL_VideoData *)_this->driverdata);
+@@ -364,6 +380,7 @@ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo)
+     w = KMSDRM_gbm_bo_get_width(bo);
+     h = KMSDRM_gbm_bo_get_height(bo);
+     format = KMSDRM_gbm_bo_get_format(bo);
++    uint32_t fb_format = KMSDRM_OpaqueScanoutFormat(format);
+ 
+     if (KMSDRM_drmModeAddFB2WithModifiers &&
+         KMSDRM_gbm_bo_get_modifier &&
+@@ -385,7 +402,10 @@ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo)
+             flags = DRM_MODE_FB_MODIFIERS;
+         }
+ 
+-        rc = KMSDRM_drmModeAddFB2WithModifiers(viddata->drm_fd, w, h, format, handles, strides, offsets, modifiers, &fb_info->fb_id, flags);
++        rc = KMSDRM_drmModeAddFB2WithModifiers(viddata->drm_fd, w, h, fb_format, handles, strides, offsets, modifiers, &fb_info->fb_id, flags);
++        if (rc < 0 && fb_format != format) {
++            rc = KMSDRM_drmModeAddFB2WithModifiers(viddata->drm_fd, w, h, format, handles, strides, offsets, modifiers, &fb_info->fb_id, flags);
++        }
+     }
+ 
+     if (rc < 0) {

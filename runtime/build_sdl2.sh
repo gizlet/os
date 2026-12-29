@@ -14,6 +14,15 @@ src=$(echo /tmp/sdl2-unpack/*)
 [ -d "$src" ] || { echo "SDL2 archive sources missing" >&2; exit 1; }
 mv "$src" /tmp/sdl2
 
+patch_names=""
+if [ -d /in/patches ]; then
+    for patch_file in /in/patches/*/*; do
+        [ -f "$patch_file" ] || continue
+        patch --batch --fuzz=0 -d /tmp/sdl2 -p1 < "$patch_file"
+        patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+    done
+fi
+
 cmake -S /tmp/sdl2 -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc \
     -DCMAKE_C_FLAGS='-ffile-prefix-map=/tmp/sdl2/=sdl2/' \
     -DCMAKE_SHARED_LINKER_FLAGS='-Wl,--as-needed' \
@@ -108,7 +117,11 @@ if [ -n "$copyright_out" ]; then
     mkdir -p "$(dirname "/out/$copyright_out")"
     {
         echo "SDL2 $version ($soname), built from https://github.com/libsdl-org/SDL/releases/download/release-$version/SDL2-$version.tar.gz"
-        echo "by runtime/build_sdl2.sh in https://github.com/gizlet/os:"
+        if [ -n "$patch_names" ]; then
+            echo "by runtime/build_sdl2.sh in https://github.com/gizlet/os with $patch_names:"
+        else
+            echo "by runtime/build_sdl2.sh in https://github.com/gizlet/os:"
+        fi
         echo
         cat /tmp/sdl2/LICENSE.txt
     } > "/out/$copyright_out"

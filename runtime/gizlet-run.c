@@ -63,18 +63,26 @@ static bool uevent_has_driver(const char *path, const char *driver) {
     return found;
 }
 
-static void find_panfrost_render_node(char out[64]) {
+static bool find_drm_render_node(const char *driver, char out[64]) {
     for (int i = 128; i <= 191; i++) {
         char uevent[96];
         char dev[64];
         snprintf(uevent, sizeof(uevent), "/sys/class/drm/renderD%d/device/uevent", i);
         snprintf(dev, sizeof(dev), "/dev/dri/renderD%d", i);
-        if (uevent_has_driver(uevent, "panfrost") && is_char_dev(dev)) {
-            strcpy(out, dev);
-            return;
+        if (uevent_has_driver(uevent, driver) && is_char_dev(dev)) {
+            if (out) {
+                strcpy(out, dev);
+            }
+            return true;
         }
     }
-    strcpy(out, "/dev/dri/renderD128");
+    return false;
+}
+
+static void find_panfrost_render_node(char out[64]) {
+    if (!find_drm_render_node("panfrost", out)) {
+        strcpy(out, "/dev/dri/renderD128");
+    }
 }
 
 static bool has_g31_driver_bundle(const char *runtime) {
@@ -369,6 +377,12 @@ int main(int argc, char **argv) {
         unsetenv("GIZLET_FONT_DIR");
     }
 
+    const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
+    bool force_sw = (sw && strcmp(sw, "1") == 0);
+    bool has_panfrost = find_drm_render_node("panfrost", NULL);
+    bool has_powervr = is_dir("/sys/module/powervr") || find_drm_render_node("powervr", NULL);
+    bool has_hw_vk = !force_sw && (has_panfrost || has_powervr);
+
     bool forced_mesa = false;
     bool use_g31 = resolve_use_g31(runtime, &forced_mesa);
     setenv("GIZLET_GPU_DRIVER_ACTIVE", use_g31 ? "g31" : "mesa", 1);
@@ -389,10 +403,15 @@ int main(int argc, char **argv) {
         }
         const char *vk = getenv("VK_DRIVER_FILES");
         if (!vk || !vk[0] || strstr(vk, "panfrost_icd.json") != NULL) {
-            int n = snprintf(
-                path, sizeof(path),
-                "%s/drivers/g31/share/vulkan/icd.d/g31_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
-                runtime, runtime);
+            int n = has_panfrost
+                ? snprintf(
+                    path, sizeof(path),
+                    "%s/drivers/g31/share/vulkan/icd.d/g31_icd.json",
+                    runtime)
+                : snprintf(
+                    path, sizeof(path),
+                    "%s/drivers/g31/share/vulkan/icd.d/g31_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
+                    runtime, runtime);
             if (n > 0 && (size_t)n < sizeof(path)) {
                 setenv("VK_DRIVER_FILES", path, 1);
             }
@@ -408,19 +427,46 @@ int main(int argc, char **argv) {
             unsetenv("__GLX_VENDOR_LIBRARY_NAME");
         }
         const char *vk = getenv("VK_DRIVER_FILES");
-        if (!vk || !vk[0] || (forced_mesa && strstr(vk, "g31_icd.json") != NULL)) {
-            int n = snprintf(
-                path, sizeof(path),
-                "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
-                runtime, runtime, runtime);
+        bool inherited_runtime_vk = (vk && strncmp(vk, runtime, strlen(runtime)) == 0);
+        if (!vk || !vk[0] ||
+            (forced_mesa && strstr(vk, "g31_icd.json") != NULL) ||
+            (force_sw && inherited_runtime_vk && strstr(vk, "lvp_icd.json") == NULL)) {
+            int n;
+            if (has_hw_vk) {
+                if (has_panfrost && !has_powervr) {
+                    n = snprintf(
+                        path, sizeof(path),
+                        "%s/share/vulkan/icd.d/panfrost_icd.json",
+                        runtime);
+                } else if (has_powervr && !has_panfrost) {
+                    n = snprintf(
+                        path, sizeof(path),
+                        "%s/share/vulkan/icd.d/powervr_mesa_icd.json",
+                        runtime);
+                } else {
+                    n = snprintf(
+                        path, sizeof(path),
+                        "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json",
+                        runtime, runtime);
+                }
+            } else {
+                n = snprintf(
+                    path, sizeof(path),
+                    "%s/share/vulkan/icd.d/panfrost_icd.json:%s/share/vulkan/icd.d/powervr_mesa_icd.json:%s/share/vulkan/icd.d/lvp_icd.json",
+                    runtime, runtime, runtime);
+            }
             if (n > 0 && (size_t)n < sizeof(path)) {
                 setenv("VK_DRIVER_FILES", path, 1);
             }
         }
+        const char *pan = getenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER");
+        if ((!pan || !pan[0]) && !force_sw && has_panfrost) {
+            setenv("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
+        }
     }
 
     const char *pvr = getenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER");
-    if ((!pvr || !pvr[0]) && is_dir("/sys/module/powervr")) {
+    if ((!pvr || !pvr[0]) && !force_sw && has_powervr) {
         setenv("PVR_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 1);
     }
 

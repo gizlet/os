@@ -17,6 +17,8 @@ test "${GBM_BACKENDS_PATH-unset}" = "${expected_gbm-unset}"
 test "$__EGL_VENDOR_LIBRARY_DIRS" = "$expected_egl"
 test "$VK_DRIVER_FILES" = "$expected_vk"
 test "$GIZLET_GPU_DRIVER_ACTIVE" = "$expected_driver"
+test "${PAN_I_WANT_A_BROKEN_VULKAN_DRIVER-unset}" = "${expected_pan_vk-unset}"
+test "${PVR_I_WANT_A_BROKEN_VULKAN_DRIVER-unset}" = "${expected_pvr_vk-unset}"
 test "${G31_DIAGNOSTIC-unset}" = "${expected_g31_diag-unset}"
 test "${G31_RENDER_NODE-unset}" = "${expected_g31_node-unset}"
 test "${DRIRC_CONFIGDIR-unset}" = "${expected_config-unset}"
@@ -31,7 +33,7 @@ LOADER
 chmod +x "$rt/lib/ld-linux-aarch64.so.1"
 
 run() { "$rt/bin/gizlet-run" /bin/example "two words"; }
-unset mesa_glthread expected_glthread PIPEWIRE_RUNTIME_DIR LD_LIBRARY_PATH LOCPATH expected_locpath LANG expected_lang GIZLET_GPU_DRIVER LIBGL_ALWAYS_SOFTWARE VK_DRIVER_FILES __GLX_VENDOR_LIBRARY_NAME G31_DIAGNOSTIC G31_RENDER_NODE expected_g31_diag expected_g31_node
+unset mesa_glthread expected_glthread PIPEWIRE_RUNTIME_DIR LD_LIBRARY_PATH LOCPATH expected_locpath LANG expected_lang GIZLET_GPU_DRIVER LIBGL_ALWAYS_SOFTWARE VK_DRIVER_FILES __GLX_VENDOR_LIBRARY_NAME G31_DIAGNOSTIC G31_RENDER_NODE expected_g31_diag expected_g31_node PAN_I_WANT_A_BROKEN_VULKAN_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER expected_pan_vk expected_pvr_vk
 export expected="$rt" expected_libpath="$rt/lib" DRIRC_CONFIGDIR=original expected_config=original expected_pw_runtime=/run/pipewire
 export expected_gbm="$rt/lib/gbm"
 export expected_egl="$rt/share/glvnd/egl_vendor.d"
@@ -139,4 +141,64 @@ if [ "$(id -u)" -eq 0 ] && [ -e /proc/self/exe ] && command -v setpriv >/dev/nul
     expected_vk="$rt/drivers/g31/share/vulkan/icd.d/g31_icd.json:$rt/share/vulkan/icd.d/lvp_icd.json" \
     setpriv --reuid=65534 --regid=65534 --clear-groups \
     "$rt/bin/gizlet-run" /bin/example "two words"
+
+  # Simulate a Mali-G31 Panfrost render node in a private mount namespace:
+  # Mesa auto-enables PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 and omits Lavapipe;
+  # explicit PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=0 is preserved; G31 drops Lavapipe
+  # without enabling PanVK; LIBGL_ALWAYS_SOFTWARE=1 restores Lavapipe without PanVK.
+  if command -v unshare >/dev/null 2>&1; then
+    unshare -m bash -euo pipefail -c '
+      rt=$1
+      mount -t tmpfs tmpfs /sys
+      mkdir -p /sys/class/drm/renderD129/device /sys/module
+      printf "DRIVER=panfrost\n" > /sys/class/drm/renderD129/device/uevent
+      mkdir -p /dev/dri
+      mount -t tmpfs tmpfs /dev/dri
+      mknod -m 0666 /dev/dri/renderD129 c 226 129
+      rm -f /run/gizlet/gpu-driver
+
+      expected_driver="mesa" \
+        expected_pan_vk="1" \
+        expected_vk="$rt/share/vulkan/icd.d/panfrost_icd.json" \
+        "$rt/bin/gizlet-run" /bin/example "two words"
+
+      PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=0 \
+        expected_driver="mesa" \
+        expected_pan_vk="0" \
+        expected_vk="$rt/share/vulkan/icd.d/panfrost_icd.json" \
+        "$rt/bin/gizlet-run" /bin/example "two words"
+
+      GIZLET_GPU_DRIVER=g31 \
+        expected_driver="g31" \
+        expected_pan_vk="unset" \
+        expected_g31_diag="1" \
+        expected_g31_node="/dev/dri/renderD129" \
+        expected_config="original" \
+        expected_libpath="$rt/drivers/g31/lib:$rt/lib" \
+        expected_gbm="unset" \
+        expected_egl="$rt/drivers/g31/share/glvnd/egl_vendor.d" \
+        expected_vk="$rt/drivers/g31/share/vulkan/icd.d/g31_icd.json" \
+        "$rt/bin/gizlet-run" /bin/example "two words"
+
+      LIBGL_ALWAYS_SOFTWARE=1 \
+        VK_DRIVER_FILES="$rt/share/vulkan/icd.d/panfrost_icd.json" \
+        expected_driver="mesa" \
+        expected_pan_vk="unset" \
+        expected_vk="$rt/share/vulkan/icd.d/panfrost_icd.json:$rt/share/vulkan/icd.d/powervr_mesa_icd.json:$rt/share/vulkan/icd.d/lvp_icd.json" \
+        "$rt/bin/gizlet-run" /bin/example "two words"
+
+      # Simulate PowerVR hardware render node: auto-enable PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
+      # and route VK_DRIVER_FILES strictly to powervr_mesa_icd.json without Lavapipe.
+      rm -rf /sys/class/drm/renderD129 /dev/dri/renderD129
+      mkdir -p /sys/class/drm/renderD128/device
+      printf "DRIVER=powervr\n" > /sys/class/drm/renderD128/device/uevent
+      mknod -m 0666 /dev/dri/renderD128 c 226 128
+
+      expected_driver="mesa" \
+        expected_pan_vk="unset" \
+        expected_pvr_vk="1" \
+        expected_vk="$rt/share/vulkan/icd.d/powervr_mesa_icd.json" \
+        "$rt/bin/gizlet-run" /bin/example "two words"
+    ' _ "$rt"
+  fi
 fi

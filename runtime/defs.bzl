@@ -117,13 +117,18 @@ def _runtime_library_impl(ctx):
     out = ctx.outputs.out
     copyright = ctx.outputs.copyright_out
     archive = ctx.file.archive
+    inputs = {
+        ctx.file.script: ctx.file.script.basename,
+        archive: archive.basename,
+    }
+    if len(ctx.files.patches) > 999:
+        fail("Too many patches: %d" % len(ctx.files.patches))
+    for i, patch in enumerate(ctx.files.patches):
+        inputs[patch] = "patches/%s/%s" % (str(1000 + i)[1:], patch.basename)
     krun_action(
         ctx,
         root_disk = ctx.file._rootfs,
-        inputs = {
-            ctx.file.script: ctx.file.script.basename,
-            archive: archive.basename,
-        },
+        inputs = inputs,
         outputs = [out, copyright],
         command = [
             "/bin/sh",
@@ -151,6 +156,7 @@ runtime_library = rule(
         "copyright_out": attr.output(mandatory = True),
         "mnemonic": attr.string(mandatory = True),
         "out": attr.output(mandatory = True),
+        "patches": attr.label_list(allow_files = [".patch"], doc = "Ordered patches applied with patch --batch --fuzz=0 -p1."),
         "script": attr.label(mandatory = True, allow_single_file = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),

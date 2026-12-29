@@ -87,10 +87,10 @@ ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 2 -c:v libx264 \
 
 ```sh
 /data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-gl-info
-PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 /data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info
+/data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info
 ```
 
-`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU reports Lavapipe (`llvmpipe`), while R36S with `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` exposes `Mali-G31` via PanVK alongside Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
+`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU (and `LIBGL_ALWAYS_SOFTWARE=1`) reports Lavapipe (`llvmpipe`), while hardware Panfrost/PowerVR boards auto-enable `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` / `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and omit `lvp_icd.json` so Vulkan applications target the hardware GPU instead of falling back to CPU Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
 
 ```sh
 bazel build --config=rk3326 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1
