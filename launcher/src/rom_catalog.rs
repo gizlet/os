@@ -6,8 +6,8 @@
 use crate::apps::{self, App, AssetKind, DetectRule, Library, Manifest};
 use crate::local_assets::file_index::{self, VolumeFileIndex, VolumeFileIndexSummary};
 use crate::local_assets::{
-    self, AssetRuleEntry, AssetRuleSource, MountedVolumes, ScanMode, ScanProgress, ScanRunError,
-    StatelessMatch, StatelessRuleResult, VolumeInfo,
+    self, AssetRuleEntry, AssetRuleSource, CompiledStatelessMatcher, MountedVolumes, ScanMode,
+    ScanPhase, ScanProgress, ScanRunError, StatelessMatch, StatelessRuleResult, VolumeInfo,
 };
 use crate::store::{Channel, Origin, Store};
 use serde::{Deserialize, Serialize};
@@ -404,34 +404,20 @@ pub fn save_volume_match_cache(prefix: &Path, cache: &VolumeMatchCache) -> Resul
     crate::write_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
-/// Evaluates `rules` against one mounted volume's cached L1 `VolumeFileIndex` and saves
-/// `VolumeMatchCache`. Returns `Ok(None)` if the volume has not been indexed yet.
-pub fn match_mounted_volume_and_save(
+fn match_loaded_volume_and_save<F>(
     prefix: &Path,
     rules: &RomRulesCache,
+    matcher: &CompiledStatelessMatcher,
     vol: &VolumeInfo,
+    file_idx: &VolumeFileIndex,
     mode: ScanMode,
     cancel: &AtomicBool,
-) -> Result<Option<VolumeMatchCache>, ScanRunError> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(ScanRunError::Cancelled);
-    }
-    let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
-        return Ok(None);
-    };
-    let asset_entries: Vec<AssetRuleEntry> = rules
-        .entries
-        .iter()
-        .map(RomRuleEntry::to_asset_rule_entry)
-        .collect();
-    let scan = local_assets::match_rules_against_file_index(
-        prefix,
-        &asset_entries,
-        std::slice::from_ref(vol),
-        Some(&vol.key),
-        mode,
-        cancel,
-    )?;
+    on_progress: &mut F,
+) -> Result<VolumeMatchCache, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    let results = matcher.match_volume(vol, file_idx, mode, cancel, on_progress)?;
     let label = if !vol.label.is_empty() {
         vol.label.clone()
     } else if !file_idx.label.is_empty() {
@@ -451,10 +437,178 @@ pub fn match_mounted_volume_and_save(
         rules_epoch: rules.epoch,
         rules_rev: rules.rev,
         offline_preview: false,
-        results: scan.results,
+        results,
     };
     save_volume_match_cache(prefix, &cache).map_err(ScanRunError::Message)?;
-    Ok(Some(cache))
+    Ok(cache)
+}
+
+/// Evaluates `rules` against one mounted volume's cached L1 `VolumeFileIndex` and saves
+/// `VolumeMatchCache`. Returns `Ok(None)` if the volume has not been indexed yet.
+pub fn match_mounted_volume_and_save(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    vol: &VolumeInfo,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+) -> Result<Option<VolumeMatchCache>, ScanRunError> {
+    match_mounted_volume_and_save_with_progress(prefix, rules, vol, mode, cancel, &mut |_| {})
+}
+
+/// Like [`match_mounted_volume_and_save`], forwarding live matching progress callbacks.
+pub fn match_mounted_volume_and_save_with_progress<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    vol: &VolumeInfo,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<Option<VolumeMatchCache>, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
+        return Ok(None);
+    };
+    let asset_entries: Vec<AssetRuleEntry> = rules
+        .entries
+        .iter()
+        .map(RomRuleEntry::to_asset_rule_entry)
+        .collect();
+    let matcher = CompiledStatelessMatcher::compile(&asset_entries);
+    match_loaded_volume_and_save(
+        prefix,
+        rules,
+        &matcher,
+        vol,
+        &file_idx,
+        mode,
+        cancel,
+        on_progress,
+    )
+    .map(Some)
+}
+
+fn match_volume_batch_and_save<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    targets: &[(VolumeInfo, VolumeFileIndex)],
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<usize, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ScanRunError::Cancelled);
+    }
+    let grand_total_files: usize = targets.iter().map(|(_, fi)| fi.files.len()).sum();
+    let total_dirs: usize = targets.iter().map(|(_, fi)| fi.dirs_count).sum();
+    on_progress(&ScanProgress {
+        phase: ScanPhase::Matching,
+        current_dir: targets
+            .first()
+            .map(|(v, _)| v.label.clone())
+            .unwrap_or_default(),
+        dirs_visited: total_dirs,
+        files_visited: grand_total_files,
+        files_checked: 0,
+        files_total: grand_total_files,
+        zips_inspected: 0,
+        matches_found: 0,
+    });
+    let asset_entries: Vec<AssetRuleEntry> = rules
+        .entries
+        .iter()
+        .map(RomRuleEntry::to_asset_rule_entry)
+        .collect();
+    let matcher = CompiledStatelessMatcher::compile(&asset_entries);
+    let mut base_dirs = 0usize;
+    let mut base_checked = 0usize;
+    let mut base_zips = 0usize;
+    let mut base_matches = 0usize;
+    let mut matched_vols = 0usize;
+
+    for (vol, file_idx) in targets {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let mut vol_zips = 0usize;
+        let mut vol_matches = 0usize;
+        match_loaded_volume_and_save(
+            prefix,
+            rules,
+            &matcher,
+            vol,
+            file_idx,
+            mode,
+            cancel,
+            &mut |p| {
+                vol_zips = p.zips_inspected;
+                vol_matches = p.matches_found;
+                on_progress(&ScanProgress {
+                    phase: ScanPhase::Matching,
+                    current_dir: p.current_dir.clone(),
+                    dirs_visited: base_dirs + p.dirs_visited,
+                    files_visited: grand_total_files,
+                    files_checked: base_checked + p.files_checked,
+                    files_total: grand_total_files,
+                    zips_inspected: base_zips + p.zips_inspected,
+                    matches_found: base_matches + p.matches_found,
+                });
+            },
+        )?;
+        base_dirs += file_idx.dirs_count;
+        base_checked += file_idx.files.len();
+        base_zips += vol_zips;
+        base_matches += vol_matches;
+        matched_vols += 1;
+    }
+    Ok(matched_vols)
+}
+
+fn generate_offline_preview_caches(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    mounted_vols: &[VolumeInfo],
+    cancel: &AtomicBool,
+) -> Result<(), ScanRunError> {
+    if rules.entries.is_empty() {
+        return Ok(());
+    }
+    let mounted_keys: HashSet<&str> = mounted_vols.iter().map(|v| v.key.as_str()).collect();
+    for summary in file_index::list_volume_file_index_summaries(prefix) {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        if mounted_keys.contains(summary.volume_key.as_str()) {
+            continue;
+        }
+        let needs_preview = match load_volume_match_cache(prefix, &summary.volume_key) {
+            None => true,
+            Some(existing) => {
+                existing.offline_preview
+                    && (existing.rules_epoch != rules.epoch
+                        || existing.rules_rev != rules.rev
+                        || existing.indexed_at != summary.indexed_at)
+            }
+        };
+        if needs_preview {
+            if let Some(file_idx) = file_index::load_volume_file_index(prefix, &summary.volume_key)
+            {
+                let cache = build_offline_preview_match_cache(rules, &file_idx);
+                let _ = save_volume_match_cache(prefix, &cache);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Matches all mounted volumes that have an L1 file index (and optionally only those
@@ -468,12 +622,84 @@ pub fn rematch_volumes(
     force: bool,
     cancel: &AtomicBool,
 ) -> Result<usize, ScanRunError> {
+    rematch_volumes_with_progress(
+        prefix,
+        rules,
+        mounted,
+        volume_key,
+        mode,
+        force,
+        cancel,
+        &mut |_| {},
+    )
+}
+
+/// Like [`rematch_volumes`], compiling the rule tree once across all target volumes
+/// and streaming live Phase 2 matching progress via `on_progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn rematch_volumes_with_progress<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    mounted: &MountedVolumes,
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    force: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<usize, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
     let vols = mounted.scannable_volumes(prefix);
-    let mut matched_vols = 0usize;
-    for vol in &vols {
+    rematch_vols_with_progress(prefix, rules, &vols, volume_key, mode, force, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rematch_vols_with_progress<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    vols: &[VolumeInfo],
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    force: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<usize, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    let summary_by_key: HashMap<String, VolumeFileIndexSummary> = if force {
+        HashMap::new()
+    } else {
+        file_index::list_volume_file_index_summaries(prefix)
+            .into_iter()
+            .map(|s| (s.volume_key.clone(), s))
+            .collect()
+    };
+
+    let mut targets: Vec<(VolumeInfo, VolumeFileIndex)> = Vec::new();
+    for vol in vols {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
         if let Some(k) = volume_key {
             if vol.key != k {
                 continue;
+            }
+        }
+        if !force {
+            if let (Some(sum), Some(existing)) = (
+                summary_by_key.get(&vol.key),
+                load_volume_match_cache(prefix, &vol.key),
+            ) {
+                let up_to_date = !existing.offline_preview
+                    && existing.indexed_at == sum.indexed_at
+                    && existing.rules_epoch == rules.epoch
+                    && existing.rules_rev == rules.rev
+                    && (mode != ScanMode::Deep || existing.scan_mode == ScanMode::Deep);
+                if up_to_date {
+                    continue;
+                }
             }
         }
         let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
@@ -491,44 +717,23 @@ pub fn rematch_volumes(
                 }
             }
         }
-        if match_mounted_volume_and_save(prefix, rules, vol, mode, cancel)?.is_some() {
-            matched_vols += 1;
-        }
+        targets.push((vol.clone(), file_idx));
     }
+
+    let matched_vols =
+        match_volume_batch_and_save(prefix, rules, &targets, mode, cancel, on_progress)?;
+
     // Also generate pure-memory filename previews for offline cards that already have an L1
     // index on disk (e.g. from an earlier OS version) but no `rom-matches/*.json` cache yet.
-    if volume_key.is_none() && !rules.entries.is_empty() {
-        let mounted_keys: HashSet<&str> = vols.iter().map(|v| v.key.as_str()).collect();
-        for summary in file_index::list_volume_file_index_summaries(prefix) {
-            if cancel.load(Ordering::Acquire) {
-                return Err(ScanRunError::Cancelled);
-            }
-            if mounted_keys.contains(summary.volume_key.as_str()) {
-                continue;
-            }
-            let needs_preview = match load_volume_match_cache(prefix, &summary.volume_key) {
-                None => true,
-                Some(existing) => {
-                    existing.offline_preview
-                        && (existing.rules_epoch != rules.epoch
-                            || existing.rules_rev != rules.rev
-                            || existing.indexed_at != summary.indexed_at)
-                }
-            };
-            if needs_preview {
-                if let Some(file_idx) = file_index::load_volume_file_index(prefix, &summary.volume_key)
-                {
-                    let cache = build_offline_preview_match_cache(rules, &file_idx);
-                    let _ = save_volume_match_cache(prefix, &cache);
-                }
-            }
-        }
+    if volume_key.is_none() {
+        generate_offline_preview_caches(prefix, rules, vols, cancel)?;
     }
     Ok(matched_vols)
 }
 
 /// Rebuilds L1 file indices for mounted volumes (or one specific `volume_key`),
-/// then matches `rules` against them and saves `VolumeMatchCache`.
+/// then matches `rules` against them in-memory (without re-reading `.json.gz` or
+/// recompiling rules per volume) and saves `VolumeMatchCache`.
 pub fn refresh_and_match_volumes<F>(
     prefix: &Path,
     rules: &RomRulesCache,
@@ -542,16 +747,38 @@ where
     F: FnMut(&ScanProgress),
 {
     let vols = mounted.scannable_volumes(prefix);
-    local_assets::refresh_volume_file_index(
+    refresh_and_match_vols(prefix, rules, &vols, mounted, volume_key, mode, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_and_match_vols<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    vols: &[VolumeInfo],
+    mounted: &MountedVolumes,
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<usize, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    let (_, built_indices) = local_assets::refresh_volume_file_index_with_indices(
         prefix,
-        &vols,
+        vols,
         mounted,
         volume_key,
         mode,
         cancel,
         on_progress,
     )?;
-    rematch_volumes(prefix, rules, mounted, volume_key, mode, true, cancel)
+    let matched_vols =
+        match_volume_batch_and_save(prefix, rules, &built_indices, mode, cancel, on_progress)?;
+    if volume_key.is_none() {
+        generate_offline_preview_caches(prefix, rules, vols, cancel)?;
+    }
+    Ok(matched_vols)
 }
 
 /// Pure-memory filename/directory preview matcher for an offline (unplugged) volume
@@ -2402,5 +2629,106 @@ mod tests {
         assert_eq!(rows[0].slots.len(), 1);
         let cloned = rows[0].clone();
         assert!(Arc::ptr_eq(&rows[0].slots, &cloned.slots), "cloning RomGameRow must share slots via Arc");
+    }
+
+    #[test]
+    fn refresh_and_match_volumes_streams_indexing_and_matching_progress() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rom-progress-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let card = base.join("tf2");
+        fs::create_dir_all(card.join("roms/nes")).unwrap();
+        fs::write(card.join("roms/nes/contra.nes"), b"NES\x1a123456789012").unwrap();
+        for i in 0..40 {
+            fs::write(card.join(format!("roms/nes/extra_{i}.txt")), b"note").unwrap();
+        }
+        let card_canon = fs::canonicalize(&card).unwrap();
+        let vol = VolumeInfo {
+            key: "uuid:PROG-TF2".into(),
+            label: "PROG_TF2".into(),
+            mount_root: card_canon,
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let rules = RomRulesCache {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            rev: 1,
+            updated_at: "2026-12-29T00:00:00Z".into(),
+            entries: vec![sample_nes_rule()],
+        };
+        let cancel = AtomicBool::new(false);
+        let mut events: Vec<ScanProgress> = Vec::new();
+        let updated = refresh_and_match_vols(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            &mounted,
+            Some(&vol.key),
+            ScanMode::Fast,
+            &cancel,
+            &mut |p| events.push(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(updated, 1);
+
+        let saw_indexing = events.iter().any(|p| p.phase == ScanPhase::IndexingFiles);
+        let matching_events: Vec<&ScanProgress> = events
+            .iter()
+            .filter(|p| p.phase == ScanPhase::Matching)
+            .collect();
+        assert!(saw_indexing, "must emit Phase 1 IndexingFiles progress");
+        assert!(
+            !matching_events.is_empty(),
+            "must emit Phase 2 Matching progress (never swallow callbacks)"
+        );
+        let last_match = matching_events.last().unwrap();
+        assert_eq!(last_match.files_total, 41);
+        assert_eq!(last_match.files_checked, 41);
+        assert!(last_match.matches_found >= 1);
+
+        // `rematch_vols_with_progress` must also emit Phase 2 Matching progress.
+        let mut rematch_events: Vec<ScanProgress> = Vec::new();
+        rematch_vols_with_progress(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            Some(&vol.key),
+            ScanMode::Fast,
+            true,
+            &cancel,
+            &mut |p| rematch_events.push(p.clone()),
+        )
+        .unwrap();
+        assert!(
+            rematch_events
+                .iter()
+                .any(|p| p.phase == ScanPhase::Matching && p.files_checked == 41 && p.files_total == 41),
+            "rematch_vols_with_progress must report live Matching progress"
+        );
+
+        // Cancellation during Phase 2 matching must abort cleanly with ScanRunError::Cancelled.
+        let cancel_mid = AtomicBool::new(false);
+        let cancel_err = rematch_vols_with_progress(
+            &base,
+            &rules,
+            std::slice::from_ref(&vol),
+            Some(&vol.key),
+            ScanMode::Fast,
+            true,
+            &cancel_mid,
+            &mut |p| {
+                if p.phase == ScanPhase::Matching {
+                    cancel_mid.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(
+            matches!(cancel_err, Err(ScanRunError::Cancelled)),
+            "mid-phase-2 cancel must return Cancelled, got {cancel_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

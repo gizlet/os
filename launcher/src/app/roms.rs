@@ -1118,9 +1118,10 @@ impl App {
         std::thread::spawn(move || {
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
+            let tx_prog = tx.clone();
             match rom_catalog::sync_rom_rules_incremental(&prefix, &store) {
                 Ok((rules, changed)) => {
-                    let _ = rom_catalog::rematch_volumes(
+                    let _ = rom_catalog::rematch_volumes_with_progress(
                         &prefix,
                         &rules,
                         &mounted,
@@ -1128,6 +1129,9 @@ impl App {
                         ScanMode::Fast,
                         changed,
                         &cancel_bg,
+                        &mut |p| {
+                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                        },
                     );
                     let snapshot = finish_roms_worker_snapshot(
                         &prefix,
@@ -1148,7 +1152,7 @@ impl App {
                 }
                 Err(err) => {
                     // Even if offline or API not yet deployed, still rematch locally cached rules.
-                    let _ = rom_catalog::rematch_volumes(
+                    let _ = rom_catalog::rematch_volumes_with_progress(
                         &prefix,
                         &fallback_rules,
                         &mounted,
@@ -1156,6 +1160,9 @@ impl App {
                         ScanMode::Fast,
                         false,
                         &cancel_bg,
+                        &mut |p| {
+                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                        },
                     );
                     let snapshot = finish_roms_worker_snapshot(
                         &prefix,

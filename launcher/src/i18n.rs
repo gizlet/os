@@ -1498,7 +1498,8 @@ strings! {
     RomsAutoInitEmptyToast => "初始化完成，暂未发现匹配的游戏", "Initialized: no matching games found";
     RomsWelcomeSubtitle => "打开页面不自动扫描，零卡顿；按需一键建库", "Never scans on open. Tap below to set up your library.";
     RomsWelcomeSyncStep => "① 正在同步最新游戏规则…", "1/2 Syncing latest game rules…";
-    RomsWelcomeScanStep => "② 扫描中 · {} 文件 / {} ZIP", "2/2 Scanning · {} files / {} ZIPs";
+    RomsWelcomeScanStep => "② 扫描文件 · {} 文件", "2/2 Indexing · {} files";
+    RomsWelcomeMatchStep => "② 匹配中 · {}/{} · 已匹配 {}", "2/2 Matching · {}/{} · {} matched";
     RomsWelcomeDoneBadge => "初始化完成 · 发现 {} 款可玩游戏", "Ready · {} playable games found";
     RomsWelcomeDoneEmpty => "初始化完成 · 暂未发现匹配的游戏", "Done · No matching games found";
     RomsWelcomeCardInserted => "已插入", "Inserted";
@@ -1532,7 +1533,8 @@ strings! {
     RomsOfflineNeedNetToast => "当前离线，首次游玩需联网下载启动器或运行时", "Offline: internet needed to download launcher or runtime";
     RomsBannerSyncing => "正在同步最新规则库…", "Syncing latest ROM rules…";
     RomsBannerRematching => "正在匹配本地索引…", "Matching local card index…";
-    RomsBannerScanning => "扫描中 · {} 文件 / {} ZIP", "Scanning · {} files / {} ZIPs";
+    RomsBannerScanning => "扫描文件 · {} 文件", "Indexing · {} files";
+    RomsBannerMatching => "匹配中 · {}/{} · 已匹配 {}", "Matching · {}/{} · {} matched";
     RomsHintCards => "存储卡", "Cards";
     RomsHintPlatform => "平台", "System";
     RomsHintScan => "扫描", "Scan";

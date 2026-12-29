@@ -20,7 +20,9 @@ pub mod zip_inspect;
 use crate::apps::{App, AssetKind, DetectRule, Library, Manifest, ManifestAsset};
 use base64::Engine as _;
 use file_index::VolumeFileIndex;
-use rule_tree::{extract_name_tokens, CompiledRuleTree, RootScanStats, RuleSource};
+use rule_tree::{
+    extract_exact_title_stems, extract_name_tokens, CompiledRuleTree, RootScanStats, RuleSource,
+};
 pub use rule_tree::{ScanMode, ScanPhase, ScanProgress, ScanRunError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1334,9 +1336,21 @@ pub fn collect_rule_sources(rules_file: &AssetRulesFile) -> Vec<RuleSource> {
 pub fn collect_rule_sources_and_hints(
     rules_file: &AssetRulesFile,
 ) -> (Vec<RuleSource>, HashMap<String, Vec<String>>) {
+    let (sources, hints, _) = collect_rule_sources_and_match_hints(rules_file);
+    (sources, hints)
+}
+
+fn collect_rule_sources_and_match_hints(
+    rules_file: &AssetRulesFile,
+) -> (
+    Vec<RuleSource>,
+    HashMap<String, Vec<String>>,
+    HashMap<String, Vec<String>>,
+) {
     let mut seen_slots: BTreeSet<(String, String)> = BTreeSet::new();
     let mut out = Vec::new();
     let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut exact_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
 
     let ordered = rules_file
         .entries
@@ -1351,10 +1365,20 @@ pub fn collect_rule_sources_and_hints(
 
     for entry in ordered {
         let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
-        hint_sets
-            .entry(entry.id.clone())
-            .or_default()
-            .extend(tokens);
+        if !tokens.is_empty() {
+            hint_sets
+                .entry(entry.id.clone())
+                .or_default()
+                .extend(tokens);
+        } else {
+            let stems = extract_exact_title_stems(&entry.id, &entry.name, &entry.names);
+            if !stems.is_empty() {
+                exact_sets
+                    .entry(entry.id.clone())
+                    .or_default()
+                    .extend(stems);
+            }
+        }
         if entry.detect.is_empty() || !seen_slots.insert((entry.id.clone(), entry.asset.clone())) {
             continue;
         }
@@ -1365,6 +1389,7 @@ pub fn collect_rule_sources_and_hints(
                 kind: entry.kind,
                 rule_index: idx,
                 rule: rule.clone(),
+                mount: entry.mount.clone(),
             });
         }
     }
@@ -1372,7 +1397,11 @@ pub fn collect_rule_sources_and_hints(
         .into_iter()
         .map(|(id, set)| (id, set.into_iter().collect()))
         .collect();
-    (out, name_hints)
+    let exact_hints = exact_sets
+        .into_iter()
+        .map(|(id, set)| (id, set.into_iter().collect()))
+        .collect();
+    (out, name_hints, exact_hints)
 }
 
 fn merge_rules_for_scan(mut synced: AssetRulesFile, extra: &AssetRulesFile) -> AssetRulesFile {
@@ -1480,9 +1509,9 @@ where
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    let (sources, name_hints) = collect_rule_sources_and_hints(rules_file);
+    let (sources, name_hints, exact_hints) = collect_rule_sources_and_match_hints(rules_file);
     let t_compile = Instant::now();
-    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
+    let tree = CompiledRuleTree::compile_with_match_hints(sources, &name_hints, &exact_hints);
     let compile_ms = t_compile.elapsed().as_millis() as u64;
 
     let mut summary = ScanSummary {
@@ -1562,6 +1591,8 @@ where
                         current_dir: p.current_dir.clone(),
                         dirs_visited: base_dirs + p.dirs_visited,
                         files_visited: base_files + p.files_visited,
+                        files_checked: 0,
+                        files_total: 0,
                         zips_inspected: base_zips,
                         matches_found: base_matches,
                     });
@@ -1601,6 +1632,8 @@ where
                     current_dir: p.current_dir.clone(),
                     dirs_visited: base_dirs + p.dirs_visited,
                     files_visited: base_files + p.files_visited,
+                    files_checked: base_files + p.files_checked,
+                    files_total: base_files + p.files_total,
                     zips_inspected: base_zips + p.zips_inspected,
                     matches_found: base_matches + p.matches_found,
                 });
@@ -1923,7 +1956,7 @@ fn match_indexed_package<'a>(
     id: &str,
     name: &str,
     names: &BTreeMap<String, String>,
-    slots: impl Iterator<Item = (&'a str, AssetKind, &'a [DetectRule])>,
+    slots: impl Iterator<Item = (&'a str, AssetKind, &'a str, &'a [DetectRule])>,
     index: &AssetIndex,
     mounted: &MountedVolumes,
     cancel: &AtomicBool,
@@ -1931,7 +1964,7 @@ fn match_indexed_package<'a>(
     let mut checked = BTreeMap::new();
     let mut sources = Vec::new();
     let mut to_check = Vec::new();
-    for (slot, kind, rules) in slots {
+    for (slot, kind, mount, rules) in slots {
         if rules.is_empty() {
             continue;
         }
@@ -1943,6 +1976,7 @@ fn match_indexed_package<'a>(
                 kind,
                 rule_index,
                 rule: rule.clone(),
+                mount: mount.to_owned(),
             });
         }
     }
@@ -1950,11 +1984,29 @@ fn match_indexed_package<'a>(
         return Some(checked);
     }
     let mut tokens: BTreeSet<_> = extract_name_tokens(id, name, names).into_iter().collect();
-    for entry in load_rules(prefix).entries.iter().filter(|e| e.id == id) {
-        tokens.extend(extract_name_tokens(id, &entry.name, &entry.names));
+    let mut exact: BTreeSet<_> = BTreeSet::new();
+    if tokens.is_empty() {
+        exact.extend(extract_exact_title_stems(id, name, names));
     }
-    let hints = HashMap::from([(id.to_owned(), tokens.into_iter().collect())]);
-    let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+    for entry in load_rules(prefix).entries.iter().filter(|e| e.id == id) {
+        let et = extract_name_tokens(id, &entry.name, &entry.names);
+        if !et.is_empty() {
+            tokens.extend(et);
+        } else {
+            exact.extend(extract_exact_title_stems(id, &entry.name, &entry.names));
+        }
+    }
+    let hints = if tokens.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(id.to_owned(), tokens.into_iter().collect())])
+    };
+    let exact_hints = if exact.is_empty() {
+        HashMap::new()
+    } else {
+        HashMap::from([(id.to_owned(), exact.into_iter().collect())])
+    };
+    let tree = CompiledRuleTree::compile_with_match_hints(sources, &hints, &exact_hints);
     for (key, volume) in &index.volumes {
         if cancel.load(Ordering::Acquire) {
             return None;
@@ -2078,7 +2130,7 @@ pub fn bind_installed_app_from_cache(
             (a.required && !a.download)
                 || pick_best_index_binding(&before, id, &a.name, a.kind, mounted, None).is_none()
         })
-        .map(|a| (a.name.as_str(), a.kind, a.detect.as_slice()));
+        .map(|a| (a.name.as_str(), a.kind, a.mount.as_str(), a.detect.as_slice()));
     let checked = match_indexed_package(
         prefix,
         id,
@@ -2262,6 +2314,33 @@ pub fn refresh_volume_file_index<F>(
 where
     F: FnMut(&ScanProgress),
 {
+    refresh_volume_file_index_with_indices(
+        prefix,
+        volumes,
+        mounted,
+        volume_key,
+        mode,
+        cancel,
+        on_progress,
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// Like [`refresh_volume_file_index`], also returning the freshly built in-memory
+/// `(VolumeInfo, VolumeFileIndex)` pairs so callers can run Phase 2 matching immediately
+/// without gunzipping and re-parsing the just-written `.json.gz` files.
+pub fn refresh_volume_file_index_with_indices<F>(
+    prefix: &Path,
+    volumes: &[VolumeInfo],
+    mounted: &MountedVolumes,
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(RefreshIndexSummary, Vec<(VolumeInfo, VolumeFileIndex)>), ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
@@ -2283,13 +2362,13 @@ where
             .collect(),
     };
     if targets.is_empty() {
-        return Ok(RefreshIndexSummary::default());
+        return Ok((RefreshIndexSummary::default(), Vec::new()));
     }
 
     let usb_mounts = mounted.usb_for_roots(
         &targets.iter().map(|v| v.mount_root.clone()).collect::<Vec<_>>(),
     );
-    let mut built_indices: Vec<(&VolumeInfo, VolumeFileIndex)> = Vec::with_capacity(targets.len());
+    let mut built_indices: Vec<(VolumeInfo, VolumeFileIndex)> = Vec::with_capacity(targets.len());
     let mut base_dirs = 0usize;
     let mut base_files = 0usize;
 
@@ -2307,6 +2386,8 @@ where
                     current_dir: p.current_dir.clone(),
                     dirs_visited: base_dirs + p.dirs_visited,
                     files_visited: base_files + p.files_visited,
+                    files_checked: 0,
+                    files_total: 0,
                     zips_inspected: 0,
                     matches_found: 0,
                 });
@@ -2315,7 +2396,7 @@ where
         idx.scan_mode = effective_mode;
         base_dirs += idx.dirs_count;
         base_files += idx.files.len();
-        built_indices.push((vol, idx));
+        built_indices.push((vol.clone(), idx));
     }
 
     if cancel.load(Ordering::Acquire) {
@@ -2326,14 +2407,14 @@ where
     }
 
     let mut summary = RefreshIndexSummary::default();
-    for (vol, idx) in built_indices {
-        file_index::save_volume_file_index(prefix, &idx).map_err(ScanRunError::Message)?;
+    for (vol, idx) in &built_indices {
+        file_index::save_volume_file_index(prefix, idx).map_err(ScanRunError::Message)?;
         summary.volumes_refreshed += 1;
         summary.indexed_files += idx.files.len();
         summary.indexed_zips += idx.zips_count;
-        summary.volumes.push(volume_status_from_index(vol, Some(&idx)));
+        summary.volumes.push(volume_status_from_index(vol, Some(idx)));
     }
-    Ok(summary)
+    Ok((summary, built_indices))
 }
 
 fn sanitize_display_path(
@@ -2391,6 +2472,169 @@ fn sanitize_display_path(
     None
 }
 
+struct StatelessSlotMeta {
+    rule_key: String,
+    id: String,
+    asset: String,
+    repo: String,
+}
+
+/// Reusable compiled matcher for stateless rule matching across one or more volumes,
+/// avoiding redundant rule-tree compilation and `.json.gz` reloads.
+pub struct CompiledStatelessMatcher {
+    tree: Option<CompiledRuleTree>,
+    slots: Vec<StatelessSlotMeta>,
+}
+
+impl CompiledStatelessMatcher {
+    pub fn compile(entries: &[AssetRuleEntry]) -> Self {
+        let mut sources: Vec<RuleSource> = Vec::new();
+        let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut exact_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+        let mut slots: Vec<StatelessSlotMeta> = Vec::new();
+
+        let make_rule_key = |entry: &AssetRuleEntry| {
+            format!("{}\0{}", entry.repo.to_ascii_lowercase(), entry.id)
+        };
+
+        for entry in entries {
+            let key = make_rule_key(entry);
+            if seen_keys.insert((key.clone(), entry.asset.clone())) {
+                slots.push(StatelessSlotMeta {
+                    rule_key: key.clone(),
+                    id: entry.id.clone(),
+                    asset: entry.asset.clone(),
+                    repo: entry.repo.clone(),
+                });
+            }
+            if entry.detect.is_empty() {
+                continue;
+            }
+            let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
+            if !tokens.is_empty() {
+                hint_sets.entry(key.clone()).or_default().extend(tokens);
+            } else {
+                let stems = extract_exact_title_stems(&entry.id, &entry.name, &entry.names);
+                if !stems.is_empty() {
+                    exact_sets.entry(key.clone()).or_default().extend(stems);
+                }
+            }
+            for (rule_index, rule) in entry.detect.iter().enumerate() {
+                sources.push(RuleSource {
+                    app_id: key.clone(),
+                    asset_name: entry.asset.clone(),
+                    kind: entry.kind,
+                    rule_index,
+                    rule: rule.clone(),
+                    mount: entry.mount.clone(),
+                });
+            }
+        }
+        let tree = if sources.is_empty() {
+            None
+        } else {
+            let name_hints: HashMap<String, Vec<String>> = hint_sets
+                .into_iter()
+                .map(|(k, set)| (k, set.into_iter().collect()))
+                .collect();
+            let exact_hints: HashMap<String, Vec<String>> = exact_sets
+                .into_iter()
+                .map(|(k, set)| (k, set.into_iter().collect()))
+                .collect();
+            Some(CompiledRuleTree::compile_with_match_hints(
+                sources,
+                &name_hints,
+                &exact_hints,
+            ))
+        };
+        Self { tree, slots }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tree.is_none()
+    }
+
+    /// Matches a single already-loaded [`VolumeFileIndex`] and streams live [`ScanProgress`].
+    pub fn match_volume<F>(
+        &self,
+        vol: &VolumeInfo,
+        file_idx: &VolumeFileIndex,
+        mode: ScanMode,
+        cancel: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<Vec<StatelessRuleResult>, ScanRunError>
+    where
+        F: FnMut(&ScanProgress),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        let Some(tree) = &self.tree else {
+            return Ok(Vec::new());
+        };
+        let match_mode = match mode {
+            ScanMode::Deep => ScanMode::Deep,
+            ScanMode::Fast | ScanMode::Rematch => ScanMode::Fast,
+        };
+        let resolve_root = resolve_file_index_root(vol, file_idx);
+        if !is_existing_dir(&resolve_root) {
+            return Ok(Vec::new());
+        }
+        let empty_known: HashSet<String> = HashSet::new();
+        let (mut matches, _) = tree.match_file_index_with_control(
+            file_idx,
+            &resolve_root,
+            match_mode,
+            &empty_known,
+            cancel,
+            on_progress,
+        )?;
+        let label = volume_display_label(vol, Some(file_idx));
+        let mut per_slot: BTreeMap<(String, String), Vec<StatelessMatch>> = BTreeMap::new();
+        for (app_id, slots) in &mut matches {
+            for (asset_name, hits) in slots {
+                sort_index_matches(hits);
+                let out = per_slot
+                    .entry((app_id.clone(), asset_name.clone()))
+                    .or_default();
+                for hit in hits.iter() {
+                    let eff = hit.effective_path();
+                    let Some(display_path) =
+                        sanitize_display_path(&eff, vol, &resolve_root, file_idx)
+                    else {
+                        continue;
+                    };
+                    let item = StatelessMatch {
+                        volume: vol.key.clone(),
+                        label: label.clone(),
+                        display_path,
+                        zip_entry: hit.zip_entry.clone(),
+                    };
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        let mut results = Vec::new();
+        for slot in &self.slots {
+            let key = (slot.rule_key.clone(), slot.asset.clone());
+            if let Some(hits) = per_slot.remove(&key) {
+                if !hits.is_empty() {
+                    results.push(StatelessRuleResult {
+                        id: slot.id.clone(),
+                        asset: slot.asset.clone(),
+                        repo: slot.repo.clone(),
+                        matches: hits,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
 /// Pure, stateless in-memory matcher for temporary rule entries (e.g. from an installer's
 /// `rules/asset-rules.json`) against cached L1 `VolumeFileIndex` files on `volumes`.
 ///
@@ -2403,13 +2647,33 @@ pub fn match_rules_against_file_index(
     mode: ScanMode,
     cancel: &AtomicBool,
 ) -> Result<StatelessScanResult, ScanRunError> {
+    match_rules_against_file_index_with_progress(
+        prefix,
+        entries,
+        volumes,
+        volume_key,
+        mode,
+        cancel,
+        &mut |_| {},
+    )
+}
+
+/// Like [`match_rules_against_file_index`], forwarding live matching progress callbacks.
+pub fn match_rules_against_file_index_with_progress<F>(
+    prefix: &Path,
+    entries: &[AssetRuleEntry],
+    volumes: &[VolumeInfo],
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<StatelessScanResult, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
     if cancel.load(Ordering::Acquire) {
         return Err(ScanRunError::Cancelled);
     }
-    let match_mode = match mode {
-        ScanMode::Deep => ScanMode::Deep,
-        ScanMode::Fast | ScanMode::Rematch => ScanMode::Fast,
-    };
     let targets: Vec<&VolumeInfo> = match volume_key {
         Some(key) => {
             let found = volumes
@@ -2444,100 +2708,69 @@ pub fn match_rules_against_file_index(
         });
     }
 
-    let mut sources: Vec<RuleSource> = Vec::new();
-    let mut hint_sets: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let rule_key = |entry: &AssetRuleEntry| format!("{}\0{}", entry.repo.to_ascii_lowercase(), entry.id);
-    for entry in entries {
-        if entry.detect.is_empty() {
-            continue;
-        }
-        let key = rule_key(entry);
-        let tokens = extract_name_tokens(&entry.id, &entry.name, &entry.names);
-        if !tokens.is_empty() {
-            hint_sets.entry(key.clone()).or_default().extend(tokens);
-        }
-        for (rule_index, rule) in entry.detect.iter().enumerate() {
-            sources.push(RuleSource {
-                app_id: key.clone(),
-                asset_name: entry.asset.clone(),
-                kind: entry.kind,
-                rule_index,
-                rule: rule.clone(),
-            });
-        }
-    }
-    if sources.is_empty() {
+    let matcher = CompiledStatelessMatcher::compile(entries);
+    if matcher.is_empty() {
         return Ok(StatelessScanResult {
             unindexed_volumes,
             results: Vec::new(),
         });
     }
-    let name_hints: HashMap<String, Vec<String>> = hint_sets
-        .into_iter()
-        .map(|(k, set)| (k, set.into_iter().collect()))
-        .collect();
-    let tree = CompiledRuleTree::compile_with_hints(sources, &name_hints);
 
+    let grand_total_files: usize = indexed.iter().map(|(_, fi)| fi.files.len()).sum();
     let mut per_slot: BTreeMap<(String, String), Vec<StatelessMatch>> = BTreeMap::new();
-    let empty_known: HashSet<String> = HashSet::new();
+    let mut base_dirs = 0usize;
+    let mut base_checked = 0usize;
+    let mut base_zips = 0usize;
+    let mut base_matches = 0usize;
 
     for (vol, file_idx) in &indexed {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanRunError::Cancelled);
         }
-        let resolve_root = resolve_file_index_root(vol, file_idx);
-        if !is_existing_dir(&resolve_root) {
-            continue;
-        }
-        let (mut matches, _) = tree.match_file_index_with_control(
-            file_idx,
-            &resolve_root,
-            match_mode,
-            &empty_known,
-            cancel,
-            &mut |_| {},
-        )?;
-        let label = volume_display_label(vol, Some(file_idx));
-        for (app_id, slots) in &mut matches {
-            for (asset_name, hits) in slots {
-                sort_index_matches(hits);
-                let out = per_slot
-                    .entry((app_id.clone(), asset_name.clone()))
-                    .or_default();
-                for hit in hits.iter() {
-                    let eff = hit.effective_path();
-                    let Some(display_path) =
-                        sanitize_display_path(&eff, vol, &resolve_root, file_idx)
-                    else {
-                        continue;
-                    };
-                    let item = StatelessMatch {
-                        volume: vol.key.clone(),
-                        label: label.clone(),
-                        display_path,
-                        zip_entry: hit.zip_entry.clone(),
-                    };
-                    if !out.contains(&item) {
-                        out.push(item);
-                    }
+        let mut vol_zips = 0usize;
+        let mut vol_matches = 0usize;
+        let vol_results = matcher.match_volume(vol, file_idx, mode, cancel, &mut |p| {
+            vol_zips = p.zips_inspected;
+            vol_matches = p.matches_found;
+            on_progress(&ScanProgress {
+                phase: ScanPhase::Matching,
+                current_dir: p.current_dir.clone(),
+                dirs_visited: base_dirs + p.dirs_visited,
+                files_visited: grand_total_files,
+                files_checked: base_checked + p.files_checked,
+                files_total: grand_total_files,
+                zips_inspected: base_zips + p.zips_inspected,
+                matches_found: base_matches + p.matches_found,
+            });
+        })?;
+        base_dirs += file_idx.dirs_count;
+        base_checked += file_idx.files.len();
+        base_zips += vol_zips;
+        base_matches += vol_matches;
+
+        for res in vol_results {
+            let key = (
+                format!("{}\0{}", res.repo.to_ascii_lowercase(), res.id),
+                res.asset,
+            );
+            let out = per_slot.entry(key).or_default();
+            for item in res.matches {
+                if !out.contains(&item) {
+                    out.push(item);
                 }
             }
         }
     }
 
-    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
-    let mut results: Vec<StatelessRuleResult> = Vec::new();
-    for entry in entries {
-        let key = (rule_key(entry), entry.asset.clone());
-        if !seen_keys.insert(key.clone()) {
-            continue;
-        }
+    let mut results = Vec::new();
+    for slot in &matcher.slots {
+        let key = (slot.rule_key.clone(), slot.asset.clone());
         if let Some(matches) = per_slot.remove(&key) {
             if !matches.is_empty() {
                 results.push(StatelessRuleResult {
-                    id: entry.id.clone(),
-                    asset: entry.asset.clone(),
-                    repo: entry.repo.clone(),
+                    id: slot.id.clone(),
+                    asset: slot.asset.clone(),
+                    repo: slot.repo.clone(),
                     matches,
                 });
             }
@@ -2586,6 +2819,7 @@ pub fn bind_single_app_from_file_index(
                 kind: asset.kind,
                 rule_index,
                 rule: rule.clone(),
+                mount: asset.mount.clone(),
             });
         }
     }
@@ -2623,7 +2857,17 @@ pub fn bind_single_app_from_file_index(
     } else {
         HashMap::from([(id.clone(), tokens)])
     };
-    let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+    let exact_hints = if hints.is_empty() {
+        let stems = extract_exact_title_stems(id, &manifest.name, &manifest.names);
+        if stems.is_empty() {
+            HashMap::new()
+        } else {
+            HashMap::from([(id.clone(), stems)])
+        }
+    } else {
+        HashMap::new()
+    };
+    let tree = CompiledRuleTree::compile_with_match_hints(sources, &hints, &exact_hints);
     let cancel = AtomicBool::new(false);
     let empty_known: HashSet<String> = HashSet::new();
 
@@ -2720,11 +2964,13 @@ pub fn bind_single_app_from_file_index(
                 kind: asset.kind,
                 rule_index,
                 rule: rule.clone(),
+                mount: asset.mount.clone(),
             })
         })
         .collect();
     if !missing_sources.is_empty() {
-        let deep_tree = CompiledRuleTree::compile_with_hints(missing_sources, &hints);
+        let deep_tree =
+            CompiledRuleTree::compile_with_match_hints(missing_sources, &hints, &exact_hints);
         for vol in &candidate_volumes {
             let Some(file_idx) = file_index::load_volume_file_index(prefix, &vol.key) else {
                 continue;
@@ -3599,7 +3845,7 @@ pub fn probe_store_package_readiness(
     let slots = required_local
         .iter()
         .filter(|a| !saved.and_then(|m| m.get(&a.name)).is_some_and(|b| b.mode.is_protected()))
-        .map(|a| (a.name.as_str(), a.kind, a.detect.as_slice()));
+        .map(|a| (a.name.as_str(), a.kind, a.mount.as_str(), a.detect.as_slice()));
     let checked = match_indexed_package(prefix, app_id, app_name, app_names, slots, &index, mounted, cancel)?;
     if cancel.load(Ordering::Acquire) {
         return None;

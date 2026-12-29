@@ -1,6 +1,8 @@
 //! Compiled in-memory rule dispatch tree (`CompiledRuleTree`) for O(1) ROM/file
-//! routing, single-pass Aho-Corasick scanning, rarest-anchor directory matching,
-//! and transparent `.zip` single-ROM inspection.
+//! routing, single-open `FileProbe` inspection, cost-ordered inverted indices
+//! (offset tables, `zip_entries` rarest-anchor index, exact-size SHA-256,
+//! single-pass Aho-Corasick), rarest-anchor directory matching, and transparent
+//! `.zip` single-ROM inspection.
 
 use super::aho_corasick::AhoCorasickTrie;
 use super::file_index::{is_safe_relative_path, VolumeFileIndex};
@@ -30,15 +32,17 @@ pub enum ScanPhase {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanMode {
-    /// Build/refresh the per-UUID filename index, then locate `.zip` ROM candidates
-    /// by normalized multilingual game names before inspecting ZIP contents (default).
+    /// Build/refresh the per-UUID filename index, then locate candidates using
+    /// O(1) bounded checks and per-bucket filename matching before opening files
+    /// or `.zip` archives (default).
     #[default]
     Fast,
-    /// Build/refresh the per-UUID filename index, then inspect every `.zip` archive
-    /// (for unnamed or numerically named `.zip` ROM collections).
+    /// Build/refresh the per-UUID filename index, then inspect every matching
+    /// file and `.zip` archive (including renamed/numerically named ROMs and
+    /// unbounded full-file SHA-256 rules).
     Deep,
     /// Skip directory traversal and reuse the cached per-UUID filename index on disk,
-    /// running fast filename-first matching against the current rules & installed apps.
+    /// running fast matching against the current rules & installed apps.
     Rematch,
 }
 
@@ -49,6 +53,10 @@ pub struct ScanProgress {
     pub current_dir: String,
     pub dirs_visited: usize,
     pub files_visited: usize,
+    /// Indexed entries evaluated so far during [`ScanPhase::Matching`].
+    pub files_checked: usize,
+    /// Total indexed entries to evaluate during [`ScanPhase::Matching`].
+    pub files_total: usize,
     pub zips_inspected: usize,
     pub matches_found: usize,
 }
@@ -77,14 +85,16 @@ impl From<String> for ScanRunError {
 
 /// Maximum directory traversal depth from each scan root (inclusive).
 pub const MAX_SCAN_DEPTH: usize = 5;
-/// Directories with more than this many direct files use filename-first candidate filtering
-/// for bare ROM files in `Fast` / `Rematch` mode to avoid FAT32 O(N^2) `openat` scans
-/// inside multi-thousand-file flat ROM collections.
+/// Directories with more than this many direct files use per-bucket filename-first
+/// candidate filtering for bare files in `Fast` / `Rematch` mode to avoid FAT32
+/// $O(N^2)$ `vfat_lookup` scans inside multi-thousand-file flat folders.
 const MEGA_DIR_FILE_THRESHOLD: usize = 256;
 /// Maximum prefix bytes read into the shared head buffer (64 KiB).
 const HEAD_BUF_LEN: usize = 65_536;
 /// Maximum file size eligible for full-file SHA-256 matching (64 MiB).
 const MAX_SHA256_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum file size eligible for BIOS-directory unbounded SHA-256 probing in Fast mode (2 MiB).
+const MAX_FAST_BIOS_SHA256_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Flattened input rule compiled into [`CompiledRuleTree`].
 #[derive(Clone, Debug)]
@@ -94,6 +104,9 @@ pub struct RuleSource {
     pub kind: AssetKind,
     pub rule_index: usize,
     pub rule: DetectRule,
+    /// Optional target mount path (e.g. `rom/kof98.zip`, `bios/awbios.zip`) whose
+    /// non-generic basename stem serves as an exact-match filename hint for this slot.
+    pub mount: String,
 }
 
 #[derive(Debug)]
@@ -103,32 +116,285 @@ struct OffsetTable {
     by_bytes: HashMap<Vec<u8>, Vec<usize>>,
 }
 
+/// O(1) exact byte-size set combined with coalesced bounded `(min, max)` intervals.
+#[derive(Debug, Default)]
+struct SizeFilter {
+    exact_sizes: HashSet<u64>,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl SizeFilter {
+    fn allows(&self, size: u64) -> bool {
+        self.exact_sizes.contains(&size)
+            || self.ranges.iter().any(|&(min, max)| size >= min && size <= max)
+    }
+}
+
+#[derive(Default)]
+struct SizeFilterBuilder {
+    exact_sizes: HashSet<u64>,
+    ranges: Vec<(u64, u64)>,
+    unbounded: bool,
+}
+
+impl SizeFilterBuilder {
+    fn record(&mut self, exact: Option<u64>, range: Option<(u64, u64)>) {
+        if let Some(sz) = exact {
+            self.exact_sizes.insert(sz);
+        } else if let Some((min, max)) = range {
+            self.ranges.push((min, max));
+        } else {
+            self.unbounded = true;
+        }
+    }
+
+    fn finish(mut self) -> Option<SizeFilter> {
+        if self.unbounded || (self.exact_sizes.is_empty() && self.ranges.is_empty()) {
+            return None;
+        }
+        if self.ranges.len() > 1 {
+            self.ranges.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len());
+            for (min, max) in self.ranges {
+                if let Some(last) = merged.last_mut() {
+                    if min <= last.1.saturating_add(1) {
+                        last.1 = last.1.max(max);
+                        continue;
+                    }
+                }
+                merged.push((min, max));
+            }
+            self.ranges = merged;
+        }
+        Some(SizeFilter {
+            exact_sizes: self.exact_sizes,
+            ranges: self.ranges,
+        })
+    }
+}
+
+/// Rarest-entry inverted index for `zip_entries` rules inside a [`FileBucket`].
+#[derive(Debug, Default)]
+struct ZipEntriesIndex {
+    /// Normalized lowercase entry path -> rule_refs anchored on that rarest entry.
+    by_anchor: HashMap<String, Vec<usize>>,
+    /// Union size bounds across all indexed `zip_entries` rules.
+    size_filter: Option<SizeFilter>,
+}
+
+impl ZipEntriesIndex {
+    fn is_empty(&self) -> bool {
+        self.by_anchor.is_empty()
+    }
+
+    fn allows_size(&self, size: u64) -> bool {
+        self.size_filter.as_ref().is_none_or(|f| f.allows(size))
+    }
+}
+
+/// Scoped filename pre-filter combining three tiers:
+/// 1. O(1) exact normalized stems (arcade MAME shortnames, BIOS filenames, short titles),
+/// 2. O(1) word-boundary tokens for short ASCII (<= 4 chars) and all-digit tokens
+///    (prevents `"tom"` matching `"CustomHomebrew"` or `"120"` matching `"000120"`),
+/// 3. Single-pass Aho-Corasick substring trie for distinctive tokens (>= 5-char non-digit
+///    ASCII and CJK) evaluated on the tag-stripped stem (prevents `"Pictionary (USA)"`
+///    concatenating across tags into `"pictionaryusa"` and hitting `"ryu"`).
+#[derive(Debug, Default)]
+struct NameMatcher {
+    exact_stems: HashSet<String>,
+    word_tokens: HashSet<String>,
+    substring_ac: AhoCorasickTrie,
+}
+
+impl NameMatcher {
+    fn build(exact_stems: HashSet<String>, tokens: BTreeSet<String>) -> Self {
+        let mut word_tokens = HashSet::new();
+        let mut patterns: Vec<Vec<u8>> = Vec::new();
+        for tok in tokens {
+            if tok.is_empty() {
+                continue;
+            }
+            let is_short_or_numeric_ascii =
+                tok.is_ascii() && (tok.len() <= 4 || tok.bytes().all(|b| b.is_ascii_digit()));
+            if is_short_or_numeric_ascii {
+                word_tokens.insert(tok);
+            } else {
+                patterns.push(tok.into_bytes());
+            }
+        }
+        let substring_ac = AhoCorasickTrie::build(&patterns);
+        Self { exact_stems, word_tokens, substring_ac }
+    }
+
+    fn matches(&self, raw_stem: &str, normalized_stem: &str) -> bool {
+        if normalized_stem.is_empty() {
+            return false;
+        }
+        if self.exact_stems.contains(normalized_stem) {
+            return true;
+        }
+        let stripped = strip_bracketed_tags(raw_stem);
+        let effective_raw = if stripped.is_empty() { raw_stem } else { stripped.as_str() };
+        let effective_norm = if effective_raw.len() == raw_stem.len() {
+            std::borrow::Cow::Borrowed(normalized_stem)
+        } else {
+            let n = normalize_match_key(effective_raw);
+            if n.is_empty() {
+                std::borrow::Cow::Borrowed(normalized_stem)
+            } else {
+                std::borrow::Cow::Owned(n)
+            }
+        };
+        if !self.exact_stems.is_empty() && self.exact_stems.contains(effective_norm.as_ref()) {
+            return true;
+        }
+        if !self.word_tokens.is_empty() && stem_matches_any_word(effective_raw, &self.word_tokens) {
+            return true;
+        }
+        self.substring_ac.matches_any(effective_norm.as_bytes())
+    }
+}
+
+/// Removes parenthesized/bracketed region & dump tags (`(USA)`, `[!]`, `（日版）`, `【汉化】`)
+/// anywhere in a filename stem while preserving surrounding words.
+fn strip_bracketed_tags(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut depth = 0usize;
+    for ch in stem.chars() {
+        match ch {
+            '(' | '[' | '（' | '【' => {
+                if depth == 0 && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                depth += 1;
+            }
+            ')' | ']' | '）' | '】' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Checks if any delimiter-, CamelCase-, or alpha/digit-bounded word in `stem`
+/// appears in `word_tokens` (all lowercase).
+fn stem_matches_any_word(stem: &str, word_tokens: &HashSet<String>) -> bool {
+    let mut chunk_start = None;
+    for (idx, ch) in stem.char_indices() {
+        if ch.is_alphanumeric() {
+            if chunk_start.is_none() {
+                chunk_start = Some(idx);
+            }
+        } else if let Some(start) = chunk_start.take() {
+            if chunk_matches_any_word(&stem[start..idx], word_tokens) {
+                return true;
+            }
+        }
+    }
+    if let Some(start) = chunk_start {
+        if chunk_matches_any_word(&stem[start..], word_tokens) {
+            return true;
+        }
+    }
+    false
+}
+
+fn chunk_matches_any_word(chunk: &str, word_tokens: &HashSet<String>) -> bool {
+    let lower = chunk.to_ascii_lowercase();
+    if word_tokens.contains(&lower) {
+        return true;
+    }
+    if !chunk.is_ascii() || chunk.len() <= 2 {
+        return false;
+    }
+    // Split CamelCase (`CustomHomebrew` -> `custom`, `homebrew`) and alpha/digit runs (`mario3` -> `mario`, `3`).
+    let bytes = chunk.as_bytes();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let cur = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let camel = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()));
+        let alpha_digit = prev.is_ascii_alphabetic() != cur.is_ascii_alphabetic();
+        if camel || alpha_digit {
+            if i - start >= 2 && word_tokens.contains(&lower[start..i]) {
+                return true;
+            }
+            start = i;
+        }
+    }
+    start > 0 && bytes.len() - start >= 2 && word_tokens.contains(&lower[start..])
+}
+
 #[derive(Debug)]
 struct FileBucket {
     offset_tables: Vec<OffsetTable>,
-    sha256_by_size: HashMap<Option<u64>, HashMap<String, Vec<usize>>>,
+    zip_entries_index: ZipEntriesIndex,
+    sha256_by_exact_size: HashMap<u64, HashMap<String, Vec<usize>>>,
+    /// Unbounded `sha256` rules whose `(app_id, asset_name)` has NO faster O(1) rule.
+    sha256_unbounded_primary: HashMap<String, Vec<usize>>,
+    /// Unbounded `sha256` rules whose `(app_id, asset_name)` ALREADY has a faster O(1)
+    /// rule (e.g. N64/NDS header offset, DOS head_sha256, BIOS zip_entries); skipped in
+    /// `Fast`/`Rematch` mode and evaluated only in `Deep` mode.
+    sha256_unbounded_redundant: HashMap<String, Vec<usize>>,
     head_sha256_map: HashMap<String, Vec<usize>>,
+    head_sha256_size_filter: Option<SizeFilter>,
     head_ac: AhoCorasickTrie,
     /// For each pattern ID in `head_ac`: `(rule_ref, max_head_bytes)`.
     ac_targets: Vec<Vec<(usize, usize)>>,
     fallback_rules: Vec<usize>,
-    /// Maximum head buffer size needed by any rule in this bucket.
+    /// Maximum head buffer size needed by `head_ac` / `offset_tables` (capped at 64 KiB).
     max_head_needed: usize,
-    /// When `Some`, every rule in this bucket declares a byte-size range; any file/zip-entry
-    /// whose uncompressed byte size falls outside all ranges is skipped in O(1) with zero I/O.
-    allowed_size_ranges: Option<Vec<(u64, u64)>>,
+    /// Union size filter across ALL rules in this bucket (used when unbounded SHA-256 is enabled).
+    all_size_filter: Option<SizeFilter>,
+    /// Union size filter across all NON-unbounded-SHA-256 rules in this bucket.
+    /// Used in `Fast`/`Rematch` when unbounded SHA-256 is not active for the current file.
+    bounded_size_filter: Option<SizeFilter>,
+    /// True if this bucket has at least one rule outside unbounded `sha256`.
+    has_bounded_rules: bool,
+    /// Filename matcher scoped strictly to apps that declare a rule in THIS bucket.
+    name_matcher: NameMatcher,
+    /// Filename matcher scoped strictly to apps with a `sha256_unbounded_primary` rule in THIS bucket.
+    unbounded_sha_matcher: NameMatcher,
+    /// True if any `sha256_unbounded_primary` rule in this bucket belongs to a `bios*` slot.
+    has_unbounded_bios: bool,
+    /// True if any rule in this bucket had zero substring, exact-title, and mount-stem hints.
+    has_hintless_rule: bool,
 }
 
 impl FileBucket {
-    fn needs_head(&self) -> bool {
-        !self.head_ac.is_empty() || !self.head_sha256_map.is_empty()
+    fn size_filter(&self, allow_unbounded_sha: bool) -> Option<&SizeFilter> {
+        if allow_unbounded_sha {
+            self.all_size_filter.as_ref()
+        } else {
+            self.bounded_size_filter.as_ref()
+        }
     }
 
-    fn allows_size(&self, size: u64) -> bool {
-        match &self.allowed_size_ranges {
-            None => true,
-            Some(ranges) => ranges.iter().any(|&(min, max)| size >= min && size <= max),
+    fn allows_size(&self, size: u64, allow_unbounded_sha: bool) -> bool {
+        if !allow_unbounded_sha && !self.has_bounded_rules {
+            return false;
         }
+        self.size_filter(allow_unbounded_sha)
+            .is_none_or(|f| f.allows(size))
+    }
+
+    fn has_unbounded_sha(&self, mode: ScanMode) -> bool {
+        !self.sha256_unbounded_primary.is_empty()
+            || (mode == ScanMode::Deep && !self.sha256_unbounded_redundant.is_empty())
+    }
+
+    fn needs_head_sha(&self, size: u64) -> bool {
+        !self.head_sha256_map.is_empty()
+            && self
+                .head_sha256_size_filter
+                .as_ref()
+                .is_none_or(|f| f.allows(size))
     }
 }
 
@@ -147,19 +413,21 @@ struct DirRuleIndex {
     anchor_map: HashMap<String, Vec<AnchorEntry>>,
 }
 
-/// Compiled rule dispatch structure built in memory right before a manual scan.
-/// Avoids linear `O(files * rules)` evaluation.
+/// Compiled rule dispatch structure built in memory before scanning/matching.
+/// Avoids linear `O(files * rules)` evaluation and repeated file opens.
 #[derive(Debug)]
 pub struct CompiledRuleTree {
     rules: Vec<RuleSource>,
     file_buckets: HashMap<String, FileBucket>,
+    /// True when any bucket key contains more than one dot (e.g. `.p8.png`).
+    has_multi_dot_ext: bool,
     dir_index: DirRuleIndex,
-    /// Aho-Corasick trie over normalized multilingual game-title tokens for filename-first
-    /// `.zip` candidate selection in [`ScanMode::Fast`] and [`ScanMode::Rematch`].
-    zip_name_ac: AhoCorasickTrie,
-    /// True when at least one single-file rule (for a non-`.zip` extension) has no name tokens,
-    /// requiring fallback inspection of all `.zip` archives even in fast mode.
-    zip_has_unnamed_rules: bool,
+    /// Filename matcher over non-`.zip` file rules for transparent single-ROM `.zip`
+    /// selection in [`ScanMode::Fast`] and [`ScanMode::Rematch`].
+    inner_zip_name_matcher: NameMatcher,
+    /// True ONLY when compiled without any hints (e.g. [`Self::compile`]), falling back
+    /// to inspecting all files/ZIPs even in Fast mode.
+    hintless: bool,
 }
 
 /// Matches keyed by `app_id -> asset_name -> Vec<IndexMatch>`.
@@ -175,43 +443,108 @@ pub struct RootScanStats {
 }
 
 impl CompiledRuleTree {
-    /// Compiles flattened rules without filename hints (all `.zip` archives remain eligible).
+    /// Compiles flattened rules without filename hints (all files and `.zip` archives remain eligible).
     pub fn compile(rules: Vec<RuleSource>) -> Self {
-        Self::compile_with_hints(rules, &HashMap::new())
+        Self::compile_with_match_hints(rules, &HashMap::new(), &HashMap::new())
     }
 
-    /// Compiles flattened rules into extension buckets, O(1) offset/hash tables,
-    /// Aho-Corasick multi-pattern tries, rarest-anchor directory indices, and
-    /// filename-first `.zip` candidate tokens keyed by `app_id`.
+    /// Compiles flattened rules into extension buckets, O(1) offset/zip-entry/hash tables,
+    /// Aho-Corasick tries, rarest-anchor directory indices, and per-bucket filename hints.
     pub fn compile_with_hints(
         rules: Vec<RuleSource>,
         name_hints: &HashMap<String, Vec<String>>,
     ) -> Self {
+        Self::compile_with_match_hints(rules, name_hints, &HashMap::new())
+    }
+
+    /// Like [`Self::compile_with_hints`], also accepting exact-match normalized stem hints
+    /// (for short/numeric/stopword-only game titles such as `B.O.B.`, `1942`, `Legend`).
+    pub fn compile_with_match_hints(
+        rules: Vec<RuleSource>,
+        name_hints: &HashMap<String, Vec<String>>,
+        exact_hints: &HashMap<String, Vec<String>>,
+    ) -> Self {
         #[derive(Default)]
         struct BucketBuilder {
             offset_groups: BTreeMap<(u64, usize), HashMap<Vec<u8>, Vec<usize>>>,
-            sha256_by_size: HashMap<Option<u64>, HashMap<String, Vec<usize>>>,
+            zip_entries_anchors: HashMap<String, Vec<usize>>,
+            zip_entries_size: SizeFilterBuilder,
+            sha256_by_exact_size: HashMap<u64, HashMap<String, Vec<usize>>>,
+            sha256_unbounded_primary: HashMap<String, Vec<usize>>,
+            sha256_unbounded_redundant: HashMap<String, Vec<usize>>,
             head_sha256_map: HashMap<String, Vec<usize>>,
+            head_sha256_size: SizeFilterBuilder,
             ac_patterns: HashMap<Vec<u8>, Vec<(usize, usize)>>,
             fallback_rules: Vec<usize>,
             max_head_needed: usize,
-            size_ranges: Vec<(u64, u64)>,
-            has_unbounded_size: bool,
+            all_size: SizeFilterBuilder,
+            bounded_size: SizeFilterBuilder,
+            has_bounded_rules: bool,
+            name_exact: HashSet<String>,
+            name_substrings: BTreeSet<String>,
+            unbounded_exact: HashSet<String>,
+            unbounded_substrings: BTreeSet<String>,
+            has_unbounded_bios: bool,
+            has_hintless_rule: bool,
         }
 
+        let hintless = name_hints.is_empty() && exact_hints.is_empty();
         let mut builders: HashMap<String, BucketBuilder> = HashMap::new();
         let mut dir_index = DirRuleIndex::default();
 
-        // Count global lowercase filename frequency across all dir rules to select the rarest anchor.
-        let mut file_freq: HashMap<String, usize> = HashMap::new();
+        // Pre-pass 1: count global filename frequencies for dir anchors & zip_entries anchors,
+        // and identify `(app_id, asset_name)` slots that already have at least one fast O(1) rule.
+        let mut dir_file_freq: HashMap<String, usize> = HashMap::new();
+        let mut zip_entry_freq: HashMap<String, usize> = HashMap::new();
+        let mut slots_with_fast_rule: HashSet<(&str, &str)> = HashSet::new();
+
         for src in &rules {
-            if src.kind == AssetKind::Dir {
-                for rel in &src.rule.files {
-                    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-                    *file_freq.entry(base).or_insert(0) += 1;
+            match src.kind {
+                AssetKind::Dir => {
+                    for rel in &src.rule.files {
+                        let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+                        *dir_file_freq.entry(base).or_insert(0) += 1;
+                    }
+                }
+                AssetKind::File => {
+                    let exact_size = exact_size_constraint(&src.rule.checks);
+                    let has_offset = src
+                        .rule
+                        .checks
+                        .iter()
+                        .any(|c| c.offset.is_some() && c.equals.is_some());
+                    let has_zip_entries = src
+                        .rule
+                        .checks
+                        .iter()
+                        .any(|c| !c.zip_entries.is_empty());
+                    let has_head_sha = src
+                        .rule
+                        .checks
+                        .iter()
+                        .any(|c| !c.head_sha256.is_empty());
+                    let has_contains = src.rule.checks.iter().any(|c| c.contains.is_some());
+                    if has_offset
+                        || has_zip_entries
+                        || has_head_sha
+                        || has_contains
+                        || (!src.rule.sha256.is_empty() && exact_size.is_some())
+                    {
+                        slots_with_fast_rule.insert((src.app_id.as_str(), src.asset_name.as_str()));
+                    }
+                    for c in &src.rule.checks {
+                        for ze in &c.zip_entries {
+                            *zip_entry_freq
+                                .entry(normalize_zip_entry_name(ze))
+                                .or_insert(0) += 1;
+                        }
+                    }
                 }
             }
         }
+
+        let mut inner_zip_exact: HashSet<String> = HashSet::new();
+        let mut inner_zip_substrings: BTreeSet<String> = BTreeSet::new();
 
         for (rule_ref, src) in rules.iter().enumerate() {
             match src.kind {
@@ -223,23 +556,127 @@ impl CompiledRuleTree {
                         .checks
                         .iter()
                         .find_map(|c| Some((c.offset?, c.equals.as_ref()?)));
+                    let first_zip_entries = src
+                        .rule
+                        .checks
+                        .iter()
+                        .find(|c| !c.zip_entries.is_empty());
                     let first_head_sha = src
                         .rule
                         .checks
                         .iter()
                         .find(|c| !c.head_sha256.is_empty());
-                    let first_contains = src
+                    let first_contains = src.rule.checks.iter().find_map(|c| {
+                        Some((
+                            c.contains.as_ref()?,
+                            c.head_bytes.unwrap_or(4096).min(HEAD_BUF_LEN as u64) as usize,
+                        ))
+                    });
+                    let mount_stem = extract_mount_stem(&src.mount);
+                    let is_bios_slot = src
+                        .asset_name
+                        .to_ascii_lowercase()
+                        .starts_with("bios");
+
+                    let has_non_zip_ext = src
                         .rule
-                        .checks
+                        .extensions
                         .iter()
-                        .find_map(|c| Some((c.contains.as_ref()?, c.head_bytes.unwrap_or(4096).min(HEAD_BUF_LEN as u64) as usize)));
+                        .any(|e| !e.eq_ignore_ascii_case(".zip"));
+                    if has_non_zip_ext {
+                        if let Some(tokens) = name_hints.get(&src.app_id) {
+                            for tok in tokens {
+                                if !tok.is_empty() {
+                                    inner_zip_substrings.insert(tok.clone());
+                                }
+                            }
+                        }
+                        if let Some(stems) = exact_hints.get(&src.app_id) {
+                            for stem in stems {
+                                if !stem.is_empty() {
+                                    inner_zip_exact.insert(stem.clone());
+                                }
+                            }
+                        }
+                        if let Some(ref ms) = mount_stem {
+                            inner_zip_exact.insert(ms.clone());
+                        }
+                    }
+
+                    // Determine primary selector in strict cost order:
+                    // 1) Exact-size SHA-256 (0 I/O on size mismatch)
+                    // 2) Fixed offset + equals (4..64 B read)
+                    // 3) zip_entries rarest-anchor (single 512 B CD parse, handles BIOS + J2ME .jar)
+                    // 4) head_sha256 (64 KiB head, size-gated)
+                    // 5) contains (single-pass Aho-Corasick over <= 64 KiB head)
+                    // 6) Unbounded SHA-256 (split into redundant vs primary)
+                    // 7) Fallback (size-only)
+                    enum PrimarySelector<'a> {
+                        ExactSha256(u64),
+                        Offset(u64, &'a crate::apps::StringOrVec),
+                        ZipEntries(String),
+                        HeadSha256(&'a DetectCheck),
+                        Contains(&'a crate::apps::StringOrVec, usize),
+                        UnboundedSha256 { redundant: bool },
+                        Fallback,
+                    }
+
+                    let selector = if !src.rule.sha256.is_empty() && exact_size.is_some() {
+                        PrimarySelector::ExactSha256(exact_size.unwrap())
+                    } else if let Some((offset, equals)) = first_offset {
+                        PrimarySelector::Offset(offset, equals)
+                    } else if let Some(zc) = first_zip_entries {
+                        let rarest = zc
+                            .zip_entries
+                            .iter()
+                            .map(|z| normalize_zip_entry_name(z))
+                            .min_by_key(|norm| {
+                                let freq = zip_entry_freq.get(norm).copied().unwrap_or(usize::MAX);
+                                (freq, std::cmp::Reverse(norm.len()), norm.clone())
+                            })
+                            .unwrap_or_default();
+                        PrimarySelector::ZipEntries(rarest)
+                    } else if let Some(hc) = first_head_sha {
+                        PrimarySelector::HeadSha256(hc)
+                    } else if let Some((contains, head_bytes)) = first_contains {
+                        PrimarySelector::Contains(contains, head_bytes)
+                    } else if !src.rule.sha256.is_empty() {
+                        let redundant = slots_with_fast_rule
+                            .contains(&(src.app_id.as_str(), src.asset_name.as_str()));
+                        PrimarySelector::UnboundedSha256 { redundant }
+                    } else {
+                        PrimarySelector::Fallback
+                    };
 
                     for ext in &src.rule.extensions {
                         let ext_lower = ext.to_ascii_lowercase();
                         let b = builders.entry(ext_lower).or_default();
-                        match rule_size_range {
-                            Some(range) => b.size_ranges.push(range),
-                            None => b.has_unbounded_size = true,
+                        b.all_size.record(exact_size, rule_size_range);
+
+                        // Populate per-bucket filename matcher.
+                        let mut rule_has_hint = false;
+                        if let Some(tokens) = name_hints.get(&src.app_id) {
+                            for tok in tokens {
+                                if !tok.is_empty() {
+                                    b.name_substrings.insert(tok.clone());
+                                    rule_has_hint = true;
+                                }
+                            }
+                        }
+                        if let Some(stems) = exact_hints.get(&src.app_id) {
+                            for stem in stems {
+                                if !stem.is_empty() {
+                                    b.name_exact.insert(stem.clone());
+                                    rule_has_hint = true;
+                                }
+                            }
+                        }
+                        if let Some(ref ms) = mount_stem {
+                            b.name_exact.insert(ms.clone());
+                            rule_has_hint = true;
+                        }
+                        if !rule_has_hint {
+                            b.has_hintless_rule = true;
                         }
 
                         // Track max head needed for fast in-memory slice serving.
@@ -247,9 +684,6 @@ impl CompiledRuleTree {
                             if c.contains.is_some() {
                                 let hb = c.head_bytes.unwrap_or(4096).min(HEAD_BUF_LEN as u64) as usize;
                                 b.max_head_needed = b.max_head_needed.max(hb);
-                            }
-                            if !c.head_sha256.is_empty() {
-                                b.max_head_needed = HEAD_BUF_LEN;
                             }
                             if let (Some(off), Some(eq)) = (c.offset, &c.equals) {
                                 let max_pat = eq.0.iter().map(String::len).max().unwrap_or(0) as u64;
@@ -261,38 +695,100 @@ impl CompiledRuleTree {
                             }
                         }
 
-                        // Index under the strongest primary O(1)/single-pass selector.
-                        if !src.rule.sha256.is_empty() {
-                            let size_map = b.sha256_by_size.entry(exact_size).or_default();
-                            for h in &src.rule.sha256 {
-                                size_map.entry(h.to_ascii_lowercase()).or_default().push(rule_ref);
+                        match &selector {
+                            PrimarySelector::ExactSha256(sz) => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                let by_hash = b.sha256_by_exact_size.entry(*sz).or_default();
+                                for h in &src.rule.sha256 {
+                                    by_hash.entry(h.to_ascii_lowercase()).or_default().push(rule_ref);
+                                }
                             }
-                        } else if let Some((offset, equals)) = first_offset {
-                            for lit in &equals.0 {
-                                let bytes = lit.as_bytes().to_vec();
-                                b.offset_groups
-                                    .entry((offset, bytes.len()))
-                                    .or_default()
-                                    .entry(bytes)
+                            PrimarySelector::Offset(offset, equals) => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                for lit in &equals.0 {
+                                    let bytes = lit.as_bytes().to_vec();
+                                    b.offset_groups
+                                        .entry((*offset, bytes.len()))
+                                        .or_default()
+                                        .entry(bytes)
+                                        .or_default()
+                                        .push(rule_ref);
+                                }
+                            }
+                            PrimarySelector::ZipEntries(anchor) => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                b.zip_entries_size.record(exact_size, rule_size_range);
+                                b.zip_entries_anchors
+                                    .entry(anchor.clone())
                                     .or_default()
                                     .push(rule_ref);
                             }
-                        } else if let Some(check) = first_head_sha {
-                            for h in &check.head_sha256 {
-                                b.head_sha256_map
-                                    .entry(h.to_ascii_lowercase())
-                                    .or_default()
-                                    .push(rule_ref);
+                            PrimarySelector::HeadSha256(check) => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                b.head_sha256_size.record(exact_size, rule_size_range);
+                                for h in &check.head_sha256 {
+                                    b.head_sha256_map
+                                        .entry(h.to_ascii_lowercase())
+                                        .or_default()
+                                        .push(rule_ref);
+                                }
                             }
-                        } else if let Some((contains, head_bytes)) = first_contains {
-                            for lit in &contains.0 {
-                                b.ac_patterns
-                                    .entry(lit.as_bytes().to_vec())
-                                    .or_default()
-                                    .push((rule_ref, head_bytes));
+                            PrimarySelector::Contains(contains, head_bytes) => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                for lit in &contains.0 {
+                                    b.ac_patterns
+                                        .entry(lit.as_bytes().to_vec())
+                                        .or_default()
+                                        .push((rule_ref, *head_bytes));
+                                }
                             }
-                        } else {
-                            b.fallback_rules.push(rule_ref);
+                            PrimarySelector::UnboundedSha256 { redundant } => {
+                                if *redundant {
+                                    for h in &src.rule.sha256 {
+                                        b.sha256_unbounded_redundant
+                                            .entry(h.to_ascii_lowercase())
+                                            .or_default()
+                                            .push(rule_ref);
+                                    }
+                                } else {
+                                    for h in &src.rule.sha256 {
+                                        b.sha256_unbounded_primary
+                                            .entry(h.to_ascii_lowercase())
+                                            .or_default()
+                                            .push(rule_ref);
+                                    }
+                                    if is_bios_slot {
+                                        b.has_unbounded_bios = true;
+                                    }
+                                    if let Some(tokens) = name_hints.get(&src.app_id) {
+                                        for tok in tokens {
+                                            if !tok.is_empty() {
+                                                b.unbounded_substrings.insert(tok.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(stems) = exact_hints.get(&src.app_id) {
+                                        for stem in stems {
+                                            if !stem.is_empty() {
+                                                b.unbounded_exact.insert(stem.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref ms) = mount_stem {
+                                        b.unbounded_exact.insert(ms.clone());
+                                    }
+                                }
+                            }
+                            PrimarySelector::Fallback => {
+                                b.has_bounded_rules = true;
+                                b.bounded_size.record(exact_size, rule_size_range);
+                                b.fallback_rules.push(rule_ref);
+                            }
                         }
                     }
                 }
@@ -307,9 +803,13 @@ impl CompiledRuleTree {
                     // Pick the globally rarest file in `files[]` as the anchor.
                     if let Some(rarest) = src.rule.files.iter().min_by_key(|rel| {
                         let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-                        let freq = file_freq.get(&base).copied().unwrap_or(usize::MAX);
-                        // Break ties by preferring deeper nested paths and longer basenames.
-                        (freq, std::cmp::Reverse(rel.matches('/').count()), std::cmp::Reverse(base.len()), base)
+                        let freq = dir_file_freq.get(&base).copied().unwrap_or(usize::MAX);
+                        (
+                            freq,
+                            std::cmp::Reverse(rel.matches('/').count()),
+                            std::cmp::Reverse(base.len()),
+                            base,
+                        )
                     }) {
                         let rel_parts_lower: Vec<String> = rarest
                             .split('/')
@@ -329,7 +829,11 @@ impl CompiledRuleTree {
         }
 
         let mut file_buckets = HashMap::with_capacity(builders.len());
+        let mut has_multi_dot_ext = false;
         for (ext, b) in builders {
+            if ext.bytes().filter(|&ch| ch == b'.').count() > 1 {
+                has_multi_dot_ext = true;
+            }
             let offset_tables = b
                 .offset_groups
                 .into_iter()
@@ -342,59 +846,48 @@ impl CompiledRuleTree {
                 ac_targets.push(targets);
             }
             let head_ac = AhoCorasickTrie::build(&pat_bytes);
-            let allowed_size_ranges = if !b.has_unbounded_size && !b.size_ranges.is_empty() {
-                Some(b.size_ranges)
-            } else {
-                None
+            let zip_entries_index = ZipEntriesIndex {
+                by_anchor: b.zip_entries_anchors,
+                size_filter: b.zip_entries_size.finish(),
             };
+            let name_matcher = NameMatcher::build(b.name_exact, b.name_substrings);
+            let unbounded_sha_matcher =
+                NameMatcher::build(b.unbounded_exact, b.unbounded_substrings);
+
             file_buckets.insert(
                 ext,
                 FileBucket {
                     offset_tables,
-                    sha256_by_size: b.sha256_by_size,
+                    zip_entries_index,
+                    sha256_by_exact_size: b.sha256_by_exact_size,
+                    sha256_unbounded_primary: b.sha256_unbounded_primary,
+                    sha256_unbounded_redundant: b.sha256_unbounded_redundant,
                     head_sha256_map: b.head_sha256_map,
+                    head_sha256_size_filter: b.head_sha256_size.finish(),
                     head_ac,
                     ac_targets,
                     fallback_rules: b.fallback_rules,
                     max_head_needed: b.max_head_needed,
-                    allowed_size_ranges,
+                    all_size_filter: b.all_size.finish(),
+                    bounded_size_filter: b.bounded_size.finish(),
+                    has_bounded_rules: b.has_bounded_rules,
+                    name_matcher,
+                    unbounded_sha_matcher,
+                    has_unbounded_bios: b.has_unbounded_bios,
+                    has_hintless_rule: b.has_hintless_rule,
                 },
             );
         }
 
-        let mut zip_token_set: BTreeSet<String> = BTreeSet::new();
-        let mut zip_has_unnamed_rules = false;
-        for src in &rules {
-            if src.kind == AssetKind::File
-                && src
-                    .rule
-                    .extensions
-                    .iter()
-                    .any(|e| !e.eq_ignore_ascii_case(".zip"))
-            {
-                match name_hints.get(&src.app_id) {
-                    Some(tokens) if !tokens.is_empty() => {
-                        for tok in tokens {
-                            if !tok.is_empty() {
-                                zip_token_set.insert(tok.clone());
-                            }
-                        }
-                    }
-                    _ => {
-                        zip_has_unnamed_rules = true;
-                    }
-                }
-            }
-        }
-        let zip_patterns: Vec<Vec<u8>> = zip_token_set.into_iter().map(String::into_bytes).collect();
-        let zip_name_ac = AhoCorasickTrie::build(&zip_patterns);
+        let inner_zip_name_matcher = NameMatcher::build(inner_zip_exact, inner_zip_substrings);
 
         Self {
             rules,
             file_buckets,
+            has_multi_dot_ext,
             dir_index,
-            zip_name_ac,
-            zip_has_unnamed_rules,
+            inner_zip_name_matcher,
+            hintless,
         }
     }
 
@@ -412,6 +905,25 @@ impl CompiledRuleTree {
         let mut keys: Vec<&str> = self.dir_index.anchor_map.keys().map(String::as_str).collect();
         keys.sort();
         keys
+    }
+
+    fn buckets_for_filename(&self, basename: &str) -> Vec<(&str, &FileBucket, usize)> {
+        let mut out = Vec::with_capacity(2);
+        if self.has_multi_dot_ext {
+            if let Some(two) = file_two_dot_ext_lower(basename) {
+                if let Some((k, b)) = self.file_buckets.get_key_value(&two) {
+                    out.push((k.as_str(), b, two.len()));
+                }
+            }
+        }
+        if let Some(one) = file_ext_lower(basename) {
+            if let Some((k, b)) = self.file_buckets.get_key_value(&one) {
+                if !out.iter().any(|(existing, _, _)| *existing == k.as_str()) {
+                    out.push((k.as_str(), b, one.len()));
+                }
+            }
+        }
+        out
     }
 
     /// Manually traverses `root` (up to [`MAX_SCAN_DEPTH`]) without following symlinks,
@@ -458,6 +970,7 @@ impl CompiledRuleTree {
         let mut matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> = BTreeMap::new();
         let mut stats = RootScanStats::default();
         let mut dir_candidates: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
+        let inspect_any_zip = self.file_buckets.keys().any(|k| k != ".zip");
         let mut last_report = Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
@@ -488,6 +1001,8 @@ impl CompiledRuleTree {
                 current_dir: rel,
                 dirs_visited: stats.dirs_visited,
                 files_visited: stats.files_visited,
+                files_checked: stats.files_visited,
+                files_total: 0,
                 zips_inspected: stats.zips_inspected,
                 matches_found: stats.matches_found,
             });
@@ -546,16 +1061,51 @@ impl CompiledRuleTree {
                         }
                     }
                     // 2) Single-file ROM bucket dispatch (bare file or transparent `.zip`).
-                    if let Some(ext) = file_ext_lower(&name_lossy) {
-                        if let Some(bucket) = self.file_buckets.get(&ext) {
-                            self.inspect_regular_file(&path, bucket, &mut matches, &mut stats);
-                        }
-                        if ext == ".zip" && self.file_buckets.keys().any(|k| k != ".zip") {
+                    let is_zip = file_ext_lower(&name_lossy).as_deref() == Some(".zip");
+                    if is_zip {
+                        let zip_bucket = self.file_buckets.get(".zip");
+                        if zip_bucket.is_some() || inspect_any_zip {
                             if cancel.load(Ordering::Acquire) {
                                 return Err(ScanRunError::Cancelled);
                             }
-                            stats.zips_inspected += 1;
-                            self.inspect_zip_file(&path, &mut matches, &mut stats);
+                            if let Some((mut file, len)) = open_regular_nofollow(&path) {
+                                stats.zips_inspected += 1;
+                                self.inspect_zip_unified(
+                                    &path,
+                                    &mut file,
+                                    len,
+                                    zip_bucket,
+                                    inspect_any_zip,
+                                    ScanMode::Deep,
+                                    true,
+                                    None,
+                                    cancel,
+                                    &mut matches,
+                                    &mut stats,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let matched_buckets = self.buckets_for_filename(&name_lossy);
+                        if !matched_buckets.is_empty() {
+                            if cancel.load(Ordering::Acquire) {
+                                return Err(ScanRunError::Cancelled);
+                            }
+                            if let Some((mut file, len)) = open_regular_nofollow(&path) {
+                                let mut probe = FileProbe::new(&mut file, len);
+                                for &(_, bucket, _) in &matched_buckets {
+                                    self.match_bucket_and_record(
+                                        &path,
+                                        bucket,
+                                        &mut probe,
+                                        ScanMode::Deep,
+                                        true,
+                                        cancel,
+                                        &mut matches,
+                                        &mut stats,
+                                    )?;
+                                }
+                            }
                         }
                     }
                     if stats.matches_found != prev_matches || stats.files_visited & 63 == 0 {
@@ -594,14 +1144,14 @@ impl CompiledRuleTree {
     /// Evaluates compiled rules against a persisted [`VolumeFileIndex`] without traversing
     /// directories on disk.
     ///
-    /// - Port directory rules locate candidate directories directly in memory via `anchor_map`
-    ///   and `dir_name_map` before calling `verify_dir_rule`.
-    /// - Loose ROM files check extension + `bucket.allows_size(entry.s)` in memory BEFORE
-    ///   opening the file.
-    /// - `.zip` ROM archives in [`ScanMode::Fast`] / [`ScanMode::Rematch`] filter by
-    ///   normalized multilingual game-title tokens (`zip_name_ac`) AND revalidate any archive
-    ///   listed in `known_zip_rel_paths` (so previously discovered Deep Scan bindings are never
-    ///   lost by a subsequent Fast Scan or Rematch); [`ScanMode::Deep`] inspects all `.zip`s.
+    /// - Reuses opened parent directory descriptors (`openat(..., O_NOFOLLOW)`) across
+    ///   consecutive files in the same directory.
+    /// - Opens each candidate file or `.zip` archive at most once (`FileProbe`) and parses
+    ///   each `.zip` central directory at most once across outer `.zip` rules (`zip_entries`,
+    ///   `head_sha256`, `sha256`) and inner single-ROM rules.
+    /// - Uses per-bucket filename filtering inside giant flat folders (`> 256` files) and
+    ///   for `.zip` single-ROM archives in `Fast` / `Rematch` mode while always revalidating
+    ///   `known_zip_rel_paths`.
     pub fn match_file_index_with_control<F>(
         &self,
         file_index: &VolumeFileIndex,
@@ -640,21 +1190,22 @@ impl CompiledRuleTree {
             Vec::new()
         };
 
+        let total_files = file_index.files.len();
         let mut matches: BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>> = BTreeMap::new();
         let mut stats = RootScanStats {
             dirs_visited: file_index.dirs_count,
-            files_visited: file_index.files.len(),
+            files_visited: total_files,
             zips_inspected: 0,
             matches_found: 0,
         };
         let mut dir_candidates: BTreeSet<(PathBuf, usize)> = BTreeSet::new();
         let mut seen_dirs: HashSet<&str> = HashSet::new();
         let inspect_any_zip = self.file_buckets.keys().any(|k| k != ".zip");
-        let inspect_all_files = mode == ScanMode::Deep || self.zip_has_unnamed_rules;
+        let inspect_all_files = mode == ScanMode::Deep || self.hintless;
 
         // Pre-count direct files per parent directory (pure in-memory pass, <2ms for 50k files)
-        // so giant flat FAT32 directories (e.g. 4,000+ loose `.nes` ROMs) apply filename-first
-        // filtering before `openat` in `Fast`/`Rematch` mode while normal folders check all bare ROMs.
+        // so giant flat FAT32 directories (>256 files) apply per-bucket filename-first filtering
+        // before `stat`/`openat` in `Fast`/`Rematch` mode.
         let mut dir_file_counts: HashMap<&str, usize> = HashMap::new();
         if !inspect_all_files {
             for entry in &file_index.files {
@@ -702,6 +1253,7 @@ impl CompiledRuleTree {
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(Instant::now);
         let emit = |dir_label: &str,
+                    checked: usize,
                     stats: &RootScanStats,
                     last_report: &mut Instant,
                     force: bool,
@@ -721,12 +1273,14 @@ impl CompiledRuleTree {
                 current_dir,
                 dirs_visited: stats.dirs_visited,
                 files_visited: stats.files_visited,
+                files_checked: checked.min(total_files),
+                files_total: total_files,
                 zips_inspected: stats.zips_inspected,
                 matches_found: stats.matches_found,
             });
         };
 
-        emit(&root_label, &stats, &mut last_report, true, on_progress);
+        emit(&root_label, 0, &stats, &mut last_report, true, on_progress);
 
         // 0) Evaluate all persisted directory paths (including dirs at `MAX_SCAN_DEPTH` whose
         //    children were not traversed) against `dir_name_map`.
@@ -753,13 +1307,15 @@ impl CompiledRuleTree {
             }
         }
 
+        let mut dir_cache = DirFdCache::new(&canonical_root);
+
         for (idx, entry) in file_index.files.iter().enumerate() {
-            if idx & 127 == 0 {
+            if idx & 63 == 0 {
                 if cancel.load(Ordering::Acquire) {
                     return Err(ScanRunError::Cancelled);
                 }
                 let parent_rel = entry.p.rsplit_once('/').map_or("", |(dir, _)| dir);
-                emit(parent_rel, &stats, &mut last_report, false, on_progress);
+                emit(parent_rel, idx, &stats, &mut last_report, false, on_progress);
             }
             if !is_safe_relative_path(&entry.p) {
                 continue;
@@ -825,59 +1381,68 @@ impl CompiledRuleTree {
                 }
             }
 
-            // 3) Single-file ROM rules (opened component-by-component with `O_NOFOLLOW | O_NONBLOCK`).
-            //    When `entry.s > 0`, pre-filter by size before opening; when `entry.s == 0`
-            //    (pure filename index), `inspect_regular_opened` enforces `allows_size(fstat_len)`
-            //    before reading any file bytes. Inside giant flat directories (>256 files), apply
-            //    filename-first filtering in Fast/Rematch mode to avoid FAT32 O(N^2) lookups.
+            // 3) Single-file ROM rules (unified single-open `FileProbe` with cached parent dir fd).
             let prev_matches = stats.matches_found;
-            if let Some(ext) = file_ext_lower(basename) {
-                if let Some(bucket) = self.file_buckets.get(&ext) {
-                    let size_ok = entry.s == 0 || bucket.allows_size(entry.s);
-                    let in_mega_dir = !inspect_all_files
-                        && dir_file_counts
-                            .get(parent_rel)
-                            .copied()
-                            .unwrap_or(0)
-                            > MEGA_DIR_FILE_THRESHOLD;
-                    let name_ok = !in_mega_dir
-                        || known_zip_rel_paths.contains(entry.p.as_str())
-                        || {
-                            let stem = &basename[..basename.len().saturating_sub(ext.len())];
-                            let norm = normalize_match_key(stem);
-                            !norm.is_empty() && self.zip_name_ac.matches_any(norm.as_bytes())
-                        };
-                    if size_ok && name_ok {
-                        let full_path = entry_full
-                            .clone()
-                            .unwrap_or_else(|| canonical_root.join(&entry.p));
-                        if let Some((file, len)) = open_regular_under_root(&canonical_root, &entry.p) {
-                            self.inspect_regular_opened(&full_path, file, len, bucket, &mut matches, &mut stats);
-                        }
-                    }
-                }
-                if ext == ".zip" && inspect_any_zip {
-                    let should_inspect = if inspect_all_files
-                        || known_zip_rel_paths.contains(entry.p.as_str())
-                    {
-                        true
-                    } else {
-                        let stem = &basename[..basename.len().saturating_sub(4)];
-                        let norm = normalize_match_key(stem);
-                        !norm.is_empty() && self.zip_name_ac.matches_any(norm.as_bytes())
-                    };
-                    if should_inspect {
+            let single_ext = file_ext_lower(basename);
+            let is_zip = single_ext.as_deref() == Some(".zip");
+
+            if is_zip {
+                let zip_bucket = self.file_buckets.get(".zip");
+                if zip_bucket.is_some() || inspect_any_zip {
+                    let is_known = known_zip_rel_paths.contains(entry.p.as_str());
+                    let stem = &basename[..basename.len().saturating_sub(4)];
+                    let stem_norm = normalize_match_key(stem);
+                    let bios_path_hint = is_bios_hint_path(parent_rel, &base_lower);
+
+                    // In Fast/Rematch mode, opening a `.zip` always requires a filename/mount
+                    // hint, a BIOS directory hint, or a previously-matched path (unless this
+                    // bucket contains a hintless rule). This avoids opening thousands of
+                    // unrelated console `.zip`s in small (< 256 file) folders on slow FAT32 SDs.
+                    let want_outer_zip = zip_bucket.is_some_and(|zb| {
+                        inspect_all_files
+                            || is_known
+                            || zb.has_hintless_rule
+                            || zb.name_matcher.matches(stem, &stem_norm)
+                            || ((zb.has_unbounded_bios || !zb.zip_entries_index.is_empty())
+                                && bios_path_hint)
+                    });
+                    let want_inner_zip = inspect_any_zip
+                        && (inspect_all_files
+                            || is_known
+                            || self.inner_zip_name_matcher.matches(stem, &stem_norm));
+
+                    if want_outer_zip || want_inner_zip {
                         if cancel.load(Ordering::Acquire) {
                             return Err(ScanRunError::Cancelled);
                         }
-                        stats.zips_inspected += 1;
-                        let full_path = entry_full
-                            .unwrap_or_else(|| canonical_root.join(&entry.p));
-                        if let Some((file, len)) = open_regular_under_root(&canonical_root, &entry.p) {
-                            self.inspect_zip_opened(&full_path, file, len, &mut matches, &mut stats);
+                        let outer_unbounded = zip_bucket.is_some_and(|zb| {
+                            inspect_all_files
+                                || is_known
+                                || zb.unbounded_sha_matcher.matches(stem, &stem_norm)
+                                || (zb.has_unbounded_bios && bios_path_hint)
+                        });
+                        if let Some((mut file, len)) = dir_cache.open_regular(parent_rel, basename)
+                        {
+                            stats.zips_inspected += 1;
+                            let full_path = entry_full
+                                .unwrap_or_else(|| canonical_root.join(&entry.p));
+                            self.inspect_zip_unified(
+                                &full_path,
+                                &mut file,
+                                len,
+                                want_outer_zip.then_some(zip_bucket).flatten(),
+                                want_inner_zip,
+                                mode,
+                                outer_unbounded,
+                                (!inspect_all_files && !is_known).then_some((stem, stem_norm.as_str())),
+                                cancel,
+                                &mut matches,
+                                &mut stats,
+                            )?;
                         }
                         emit(
                             parent_rel,
+                            idx + 1,
                             &stats,
                             &mut last_report,
                             stats.matches_found != prev_matches,
@@ -885,9 +1450,113 @@ impl CompiledRuleTree {
                         );
                     }
                 }
+            } else if single_ext.is_some() {
+                let matched_buckets = self.buckets_for_filename(basename);
+                if !matched_buckets.is_empty() {
+                    let is_known = known_zip_rel_paths.contains(entry.p.as_str());
+                    let in_mega_dir = !inspect_all_files
+                        && dir_file_counts.get(parent_rel).copied().unwrap_or(0)
+                            > MEGA_DIR_FILE_THRESHOLD;
+                    let bios_path_hint = is_bios_hint_path(parent_rel, &base_lower);
+
+                    // Evaluate which buckets actually need this file (in pure RAM first).
+                    let mut active: Vec<(&FileBucket, bool, usize)> =
+                        Vec::with_capacity(matched_buckets.len());
+                    for &(_, bucket, ext_len) in &matched_buckets {
+                        let stem = &basename[..basename.len().saturating_sub(ext_len)];
+                        let stem_norm = normalize_match_key(stem);
+                        let name_ok = !in_mega_dir
+                            || is_known
+                            || bucket.name_matcher.matches(stem, &stem_norm)
+                            || (bucket.has_unbounded_bios && bios_path_hint);
+                        if !name_ok {
+                            continue;
+                        }
+                        let allow_unbounded = inspect_all_files
+                            || is_known
+                            || bucket.unbounded_sha_matcher.matches(stem, &stem_norm)
+                            || (bucket.has_unbounded_bios && bios_path_hint);
+                        if !allow_unbounded && !bucket.has_bounded_rules {
+                            continue;
+                        }
+                        if entry.s > 0 && !bucket.allows_size(entry.s, allow_unbounded) {
+                            continue;
+                        }
+                        active.push((bucket, allow_unbounded, ext_len));
+                    }
+
+                    if !active.is_empty() {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(ScanRunError::Cancelled);
+                        }
+                        // If every active bucket has an O(1) size filter and `entry.s == 0`,
+                        // check `fstatat` on the cached dir_fd BEFORE opening the file.
+                        let all_size_filtered = entry.s == 0
+                            && active
+                                .iter()
+                                .all(|&(b, unb, _)| b.size_filter(unb).is_some());
+                        let should_open = if all_size_filtered {
+                            dir_cache
+                                .stat_regular(parent_rel, basename)
+                                .is_some_and(|len| {
+                                    len > 0
+                                        && active
+                                            .iter()
+                                            .any(|&(b, unb, _)| b.allows_size(len, unb))
+                                })
+                        } else {
+                            true
+                        };
+                        if should_open {
+                            if let Some((mut file, len)) =
+                                dir_cache.open_regular(parent_rel, basename)
+                            {
+                                let full_path = entry_full
+                                    .unwrap_or_else(|| canonical_root.join(&entry.p));
+                                let mut probe = FileProbe::new(&mut file, len);
+                                for (bucket, allow_unbounded, ext_len) in active {
+                                    // For BIOS-hint-only unbounded probes in Fast mode, cap at 2 MiB
+                                    // so multi-hundred-MiB PSX disc `.bin`s never get hashed.
+                                    let effective_unbounded = if allow_unbounded
+                                        && !inspect_all_files
+                                        && !is_known
+                                        && bucket.has_unbounded_bios
+                                        && bios_path_hint
+                                        && len > MAX_FAST_BIOS_SHA256_BYTES
+                                    {
+                                        let stem =
+                                            &basename[..basename.len().saturating_sub(ext_len)];
+                                        let stem_norm = normalize_match_key(stem);
+                                        bucket.unbounded_sha_matcher.matches(stem, &stem_norm)
+                                    } else {
+                                        allow_unbounded
+                                    };
+                                    self.match_bucket_and_record(
+                                        &full_path,
+                                        bucket,
+                                        &mut probe,
+                                        mode,
+                                        effective_unbounded,
+                                        cancel,
+                                        &mut matches,
+                                        &mut stats,
+                                    )?;
+                                }
+                            }
+                            emit(
+                                parent_rel,
+                                idx + 1,
+                                &stats,
+                                &mut last_report,
+                                stats.matches_found != prev_matches,
+                                on_progress,
+                            );
+                        }
+                    }
+                }
             }
             if stats.matches_found != prev_matches {
-                emit(parent_rel, &stats, &mut last_report, true, on_progress);
+                emit(parent_rel, idx + 1, &stats, &mut last_report, true, on_progress);
             }
         }
 
@@ -913,40 +1582,146 @@ impl CompiledRuleTree {
                         .ok()
                         .map(|r| r.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    emit(&rel, &stats, &mut last_report, true, on_progress);
+                    emit(&rel, total_files, &stats, &mut last_report, true, on_progress);
                 }
             }
         }
 
-        emit(&root_label, &stats, &mut last_report, true, on_progress);
+        emit(&root_label, total_files, &stats, &mut last_report, true, on_progress);
         Ok((matches, stats))
     }
 
-    fn inspect_regular_file(
+    /// Evaluates an already-opened `.zip` archive in a single pass, parsing its central
+    /// directory at most once and sharing it between outer `.zip` bucket rules (arcade ROMs,
+    /// BIOS `zip_entries`, DOS/NAOMI) and inner single-ROM console rules.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_zip_unified(
         &self,
         path: &Path,
-        bucket: &FileBucket,
+        file: &mut File,
+        len: u64,
+        outer_bucket: Option<&FileBucket>,
+        inspect_inner: bool,
+        mode: ScanMode,
+        outer_allow_unbounded_sha: bool,
+        fast_outer_stem: Option<(&str, &str)>,
+        cancel: &AtomicBool,
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
-    ) {
-        let Some((file, len)) = open_regular_nofollow(path) else { return };
-        self.inspect_regular_opened(path, file, len, bucket, matches, stats);
+    ) -> Result<(), ScanRunError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let mut probe = FileProbe::new(file, len);
+
+        // Parse the ZIP central directory at most once up front when needed by inner inspection
+        // or outer zip_entries / single-ROM suppression.
+        let single_rom = if inspect_inner || (outer_bucket.is_some() && mode != ScanMode::Deep) {
+            probe.zip_cd().and_then(|cd| {
+                zip_inspect::find_single_rom_in_entries(&cd.entries, |ext| {
+                    ext != ".zip" && self.file_buckets.contains_key(ext)
+                })
+                .ok()
+                .flatten()
+            })
+        } else {
+            None
+        };
+
+        // 1) Outer `.zip` bucket rules (e.g. arcade FBNeo/NeoGeo/MAME, BIOS `zip_entries`, DOS).
+        if let Some(zb) = outer_bucket {
+            // In Fast/Rematch mode, a ZIP containing a single non-zip console ROM (e.g. `.nes`,
+            // `.gba`, `.sfc`) never triggers unbounded outer arcade SHA-256 hashing.
+            let effective_outer_unbounded =
+                outer_allow_unbounded_sha && (mode == ScanMode::Deep || single_rom.is_none());
+            self.match_bucket_and_record(
+                path,
+                zb,
+                &mut probe,
+                mode,
+                effective_outer_unbounded,
+                cancel,
+                matches,
+                stats,
+            )?;
+        }
+
+        // 2) Transparent inner single-ROM rule matching using the same already-open `File`.
+        if inspect_inner {
+            if let Some(single) = single_rom {
+                if let Some(inner_bucket) = self.file_buckets.get(&single.ext_lower) {
+                    let allow_inner_unbounded = match fast_outer_stem {
+                        None => true,
+                        Some((outer_raw, outer_norm)) => {
+                            inner_bucket
+                                .unbounded_sha_matcher
+                                .matches(outer_raw, outer_norm)
+                                || {
+                                    let inner_base = single
+                                        .entry
+                                        .display_name
+                                        .rsplit(['/', '\\'])
+                                        .next()
+                                        .unwrap_or(&single.entry.display_name);
+                                    let inner_stem = &inner_base
+                                        [..inner_base.len().saturating_sub(single.ext_lower.len())];
+                                    let inner_norm = normalize_match_key(inner_stem);
+                                    inner_bucket
+                                        .unbounded_sha_matcher
+                                        .matches(inner_stem, &inner_norm)
+                                }
+                        }
+                    };
+                    let mut reader = LazyZipEntryReader::new(probe.into_file(), &single.entry);
+                    let matched_refs = self.match_bucket(
+                        inner_bucket,
+                        &mut reader,
+                        mode,
+                        allow_inner_unbounded,
+                        cancel,
+                    )?;
+                    if !matched_refs.is_empty() {
+                        let zip_entry_b64 = if std::str::from_utf8(&single.entry.raw_name).is_ok() {
+                            None
+                        } else {
+                            Some(
+                                base64::engine::general_purpose::STANDARD
+                                    .encode(&single.entry.raw_name),
+                            )
+                        };
+                        for rr in matched_refs {
+                            let src = &self.rules[rr];
+                            let entry = IndexMatch {
+                                path: path.to_string_lossy().into_owned(),
+                                root: String::new(),
+                                zip_entry: Some(single.entry.display_name.clone()),
+                                zip_entry_b64: zip_entry_b64.clone(),
+                                rule_index: src.rule_index,
+                            };
+                            if record_match(matches, &src.app_id, &src.asset_name, entry) {
+                                stats.matches_found += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn inspect_regular_opened(
+    #[allow(clippy::too_many_arguments)]
+    fn match_bucket_and_record<R: ByteSource>(
         &self,
         path: &Path,
-        mut file: File,
-        len: u64,
         bucket: &FileBucket,
+        source: &mut R,
+        mode: ScanMode,
+        allow_unbounded_sha: bool,
+        cancel: &AtomicBool,
         matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
         stats: &mut RootScanStats,
-    ) {
-        if len == 0 {
-            return;
-        }
-        let mut reader = LazyFileReader::new(path, &mut file, len);
-        let matched_refs = self.match_bucket(bucket, &mut reader);
+    ) -> Result<(), ScanRunError> {
+        let matched_refs = self.match_bucket(bucket, source, mode, allow_unbounded_sha, cancel)?;
         for rr in matched_refs {
             let src = &self.rules[rr];
             let entry = IndexMatch {
@@ -960,87 +1735,35 @@ impl CompiledRuleTree {
                 stats.matches_found += 1;
             }
         }
+        Ok(())
     }
 
-    fn inspect_zip_file(
+    /// Cost-ordered rule evaluation against `source`:
+    /// 1. O(1) size filter (0 bytes read)
+    /// 2. Fixed-offset byte tables (4..64 B read)
+    /// 3. `zip_entries` rarest-anchor inverted index (single 512 B CD parse)
+    /// 4. Shared <= 64 KiB head buffer (`head_sha256` size-gated + Aho-Corasick)
+    /// 5. Exact-size-gated full SHA-256 (0 bytes read unless exact byte size matches)
+    /// 6. Fallback rules
+    /// 7. Unbounded full SHA-256 (only when `allow_unbounded_sha` is true)
+    fn match_bucket<R: ByteSource>(
         &self,
-        path: &Path,
-        matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
-        stats: &mut RootScanStats,
-    ) {
-        let Some((file, len)) = open_regular_nofollow(path) else { return };
-        self.inspect_zip_opened(path, file, len, matches, stats);
-    }
-
-    fn inspect_zip_opened(
-        &self,
-        path: &Path,
-        mut file: File,
-        len: u64,
-        matches: &mut BTreeMap<String, BTreeMap<String, Vec<IndexMatch>>>,
-        stats: &mut RootScanStats,
-    ) {
-        if len == 0 {
-            return;
+        bucket: &FileBucket,
+        source: &mut R,
+        mode: ScanMode,
+        allow_unbounded_sha: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<usize>, ScanRunError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
         }
-        let Ok(Some(single)) =
-            zip_inspect::find_single_rom_in_zip(&mut file, |ext| self.file_buckets.contains_key(ext))
-        else {
-            return;
-        };
-        let Some(bucket) = self.file_buckets.get(&single.ext_lower) else { return };
-        let mut reader = LazyZipEntryReader::new(&mut file, &single.entry);
-        let matched_refs = self.match_bucket(bucket, &mut reader);
-        if matched_refs.is_empty() {
-            return;
-        }
-        let zip_entry_b64 = if std::str::from_utf8(&single.entry.raw_name).is_ok() {
-            None
-        } else {
-            Some(base64::engine::general_purpose::STANDARD.encode(&single.entry.raw_name))
-        };
-        for rr in matched_refs {
-            let src = &self.rules[rr];
-            let entry = IndexMatch {
-                path: path.to_string_lossy().into_owned(),
-                root: String::new(),
-                zip_entry: Some(single.entry.display_name.clone()),
-                zip_entry_b64: zip_entry_b64.clone(),
-                rule_index: src.rule_index,
-            };
-            if record_match(matches, &src.app_id, &src.asset_name, entry) {
-                stats.matches_found += 1;
-            }
-        }
-    }
-
-    fn match_bucket<R: ByteSource>(&self, bucket: &FileBucket, source: &mut R) -> Vec<usize> {
         let size = source.size();
-        if !bucket.allows_size(size) {
-            return Vec::new();
+        if size == 0 || !bucket.allows_size(size, allow_unbounded_sha) {
+            return Ok(Vec::new());
         }
         let mut candidates: BTreeSet<usize> = BTreeSet::new();
 
-        // 1) O(1) size-gated SHA-256 table (hashes the file at most ONCE, only if <= 64 MiB).
-        if size <= MAX_SHA256_BYTES
-            && (bucket.sha256_by_size.contains_key(&Some(size))
-                || bucket.sha256_by_size.contains_key(&None))
-        {
-            if let Some(sha) = source.full_sha256() {
-                if let Some(by_hash) = bucket.sha256_by_size.get(&Some(size)) {
-                    if let Some(refs) = by_hash.get(sha) {
-                        candidates.extend(refs.iter().copied());
-                    }
-                }
-                if let Some(by_hash) = bucket.sha256_by_size.get(&None) {
-                    if let Some(refs) = by_hash.get(sha) {
-                        candidates.extend(refs.iter().copied());
-                    }
-                }
-            }
-        }
-
-        // 2) O(1) fixed-offset lookup tables (GBA 0xA0/0xAC, GB 0x134, SNES 0x7FC0/0xFFC0).
+        // 1) O(1) fixed-offset lookup tables (GBA 0xA0/0xAC, GB 0x134, SNES 0x7FC0/0xFFC0, N64 0x3B, NDS 0x0C).
         for table in &bucket.offset_tables {
             if let Some(bytes) = source.read_at(table.offset, table.len) {
                 if let Some(refs) = table.by_bytes.get(&bytes) {
@@ -1049,21 +1772,34 @@ impl CompiledRuleTree {
             }
         }
 
-        // 3) Shared <= 64 KiB head buffer: head_sha256 + single-pass Aho-Corasick trie.
-        if bucket.needs_head() {
-            let want_head = if !bucket.head_sha256_map.is_empty() {
+        // 2) O(1) `zip_entries` rarest-anchor index against cached central directory.
+        if !bucket.zip_entries_index.is_empty() && bucket.zip_entries_index.allows_size(size) {
+            if let Some(names) = source.zip_entry_names() {
+                for entry_name in names {
+                    if let Some(refs) = bucket.zip_entries_index.by_anchor.get(entry_name) {
+                        candidates.extend(refs.iter().copied());
+                    }
+                }
+            }
+        }
+
+        // 3) Shared <= 64 KiB head buffer: size-gated `head_sha256` + single-pass Aho-Corasick.
+        let need_head_sha = bucket.needs_head_sha(size);
+        let need_head_ac = !bucket.head_ac.is_empty();
+        if need_head_sha || need_head_ac {
+            let want_head = if need_head_sha {
                 HEAD_BUF_LEN
             } else {
                 bucket.max_head_needed.clamp(1, HEAD_BUF_LEN)
             };
             if let Some(head) = source.head(want_head) {
-                if !bucket.head_sha256_map.is_empty() {
+                if need_head_sha {
                     let h = apps::hex(&Sha256::digest(head));
                     if let Some(refs) = bucket.head_sha256_map.get(&h) {
                         candidates.extend(refs.iter().copied());
                     }
                 }
-                if !bucket.head_ac.is_empty() {
+                if need_head_ac {
                     bucket.head_ac.find_all(head, |pat_id, end_exclusive| {
                         for &(rr, max_head) in &bucket.ac_targets[pat_id] {
                             if end_exclusive <= max_head {
@@ -1075,19 +1811,69 @@ impl CompiledRuleTree {
             }
         }
 
-        // 4) Fallback rules (size-only or zip_entries-only).
+        // 4) Fallback rules (size-only).
         candidates.extend(bucket.fallback_rules.iter().copied());
+
+        // 5) Full SHA-256: exact-size table (always O(1) size-gated) + optional unbounded table.
+        let exact_sha_hit = bucket.sha256_by_exact_size.contains_key(&size);
+        let unbounded_sha_active = allow_unbounded_sha && bucket.has_unbounded_sha(mode);
+        if size <= MAX_SHA256_BYTES && (exact_sha_hit || unbounded_sha_active) {
+            let sha = source.full_sha256(cancel).map(|s| s.to_owned());
+            if cancel.load(Ordering::Acquire) {
+                return Err(ScanRunError::Cancelled);
+            }
+            if let Some(sha) = sha {
+                if let Some(by_hash) = bucket.sha256_by_exact_size.get(&size) {
+                    if let Some(refs) = by_hash.get(&sha) {
+                        candidates.extend(refs.iter().copied());
+                    }
+                }
+                if unbounded_sha_active {
+                    if let Some(refs) = bucket.sha256_unbounded_primary.get(&sha) {
+                        candidates.extend(refs.iter().copied());
+                    }
+                    if mode == ScanMode::Deep {
+                        if let Some(refs) = bucket.sha256_unbounded_redundant.get(&sha) {
+                            candidates.extend(refs.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
 
         // Exact verification of every check on each surviving candidate.
         let mut matched = Vec::new();
         for rr in candidates {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ScanRunError::Cancelled);
+            }
             let rule = &self.rules[rr].rule;
-            if verify_file_rule(rule, source) {
+            if verify_file_rule(rule, source, cancel) {
                 matched.push(rr);
             }
         }
-        matched
+        if cancel.load(Ordering::Acquire) {
+            return Err(ScanRunError::Cancelled);
+        }
+        Ok(matched)
     }
+}
+
+fn normalize_zip_entry_name(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_bios_hint_path(parent_rel: &str, base_lower: &str) -> bool {
+    if base_lower.contains("bios") || base_lower.starts_with("scph") {
+        return true;
+    }
+    parent_rel.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase();
+        s == "bios" || s == "system"
+    })
 }
 
 fn exact_size_constraint(checks: &[DetectCheck]) -> Option<u64> {
@@ -1124,6 +1910,16 @@ fn file_ext_lower(name: &str) -> Option<String> {
     let dot = name.rfind('.')?;
     let ext = &name[dot..];
     if ext.len() < 2 || ext.len() > 16 {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn file_two_dot_ext_lower(name: &str) -> Option<String> {
+    let last_dot = name.rfind('.')?;
+    let prev_dot = name[..last_dot].rfind('.')?;
+    let ext = &name[prev_dot..];
+    if ext.len() < 4 || ext.len() > 24 {
         return None;
     }
     Some(ext.to_ascii_lowercase())
@@ -1179,25 +1975,67 @@ trait ByteSource {
     fn size(&self) -> u64;
     fn head(&mut self, len: usize) -> Option<&[u8]>;
     fn read_at(&mut self, offset: u64, len: usize) -> Option<Vec<u8>>;
-    fn full_sha256(&mut self) -> Option<&str>;
-    fn has_zip_entries(&self, required: &[String]) -> bool;
+    fn full_sha256(&mut self, cancel: &AtomicBool) -> Option<&str>;
+    fn zip_entry_names(&mut self) -> Option<&HashSet<String>>;
+
+    fn has_zip_entries(&mut self, required: &[String]) -> bool {
+        let Some(names) = self.zip_entry_names() else {
+            return false;
+        };
+        required
+            .iter()
+            .all(|want| names.contains(&normalize_zip_entry_name(want)))
+    }
 }
 
-struct LazyFileReader<'a> {
-    path: &'a Path,
+struct ParsedZipCd {
+    entries: Vec<ZipEntryInfo>,
+    entry_names: HashSet<String>,
+}
+
+/// Single-open lazy probe for one regular file on disk.
+/// Caches head bytes, full SHA-256, and parsed ZIP central directory so a `.zip`
+/// is opened once and its central directory is parsed at most once across all rules.
+struct FileProbe<'a> {
     file: &'a mut File,
     len: u64,
     head_buf: Option<Vec<u8>>,
     sha256: Option<Option<String>>,
+    zip_cd: Option<Option<ParsedZipCd>>,
 }
 
-impl<'a> LazyFileReader<'a> {
-    fn new(path: &'a Path, file: &'a mut File, len: u64) -> Self {
-        Self { path, file, len, head_buf: None, sha256: None }
+impl<'a> FileProbe<'a> {
+    fn new(file: &'a mut File, len: u64) -> Self {
+        Self {
+            file,
+            len,
+            head_buf: None,
+            sha256: None,
+            zip_cd: None,
+        }
+    }
+
+    fn into_file(self) -> &'a mut File {
+        self.file
+    }
+
+    fn zip_cd(&mut self) -> Option<&ParsedZipCd> {
+        if self.zip_cd.is_none() {
+            let parsed = zip_inspect::read_central_directory(self.file).ok().map(|entries| {
+                let entry_names = entries
+                    .iter()
+                    .filter(|e| !e.is_dir && !e.is_symlink && !e.encrypted)
+                    .map(ZipEntryInfo::normalized_lower)
+                    .collect();
+                ParsedZipCd { entries, entry_names }
+            });
+            self.zip_cd = Some(parsed);
+        }
+        self.zip_cd.as_ref().and_then(Option::as_ref)
     }
 }
 
-impl ByteSource for LazyFileReader<'_> {
+impl ByteSource for FileProbe<'_> {
     fn size(&self) -> u64 {
         self.len
     }
@@ -1229,17 +2067,22 @@ impl ByteSource for LazyFileReader<'_> {
         Some(buf)
     }
 
-    fn full_sha256(&mut self) -> Option<&str> {
+    fn full_sha256(&mut self, cancel: &AtomicBool) -> Option<&str> {
         if self.sha256.is_none() {
             if self.len > MAX_SHA256_BYTES {
                 self.sha256 = Some(None);
             } else {
+                let mut cancelled = false;
                 let res = (|| -> Option<String> {
                     self.file.seek(SeekFrom::Start(0)).ok()?;
                     let mut hasher = Sha256::new();
                     let mut buf = vec![0u8; 64 * 1024];
                     let mut total = 0u64;
                     loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            cancelled = true;
+                            return None;
+                        }
                         let n = self.file.read(&mut buf).ok()?;
                         if n == 0 {
                             break;
@@ -1252,14 +2095,17 @@ impl ByteSource for LazyFileReader<'_> {
                     }
                     Some(apps::hex(&hasher.finalize()))
                 })();
+                if cancelled {
+                    return None;
+                }
                 self.sha256 = Some(res);
             }
         }
         self.sha256.as_ref().and_then(Option::as_deref)
     }
 
-    fn has_zip_entries(&self, required: &[String]) -> bool {
-        zip_inspect::has_zip_entries(self.path, required)
+    fn zip_entry_names(&mut self) -> Option<&HashSet<String>> {
+        self.zip_cd().map(|cd| &cd.entry_names)
     }
 }
 
@@ -1304,23 +2150,33 @@ impl ByteSource for LazyZipEntryReader<'_> {
         Some(buf[offset as usize..end as usize].to_vec())
     }
 
-    fn full_sha256(&mut self) -> Option<&str> {
+    fn full_sha256(&mut self, cancel: &AtomicBool) -> Option<&str> {
         if self.sha256.is_none() {
-            let res = zip_inspect::sha256_zip_entry(self.file, self.entry).ok();
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let res = zip_inspect::sha256_zip_entry_with_cancel(self.file, self.entry, cancel).ok();
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             self.sha256 = Some(res);
         }
         self.sha256.as_ref().and_then(Option::as_deref)
     }
 
-    fn has_zip_entries(&self, _required: &[String]) -> bool {
+    fn zip_entry_names(&mut self) -> Option<&HashSet<String>> {
         // Nested zip archives inside a zip are forbidden by spec.
-        false
+        None
     }
 }
 
-fn verify_file_rule<R: ByteSource>(rule: &DetectRule, source: &mut R) -> bool {
+fn verify_file_rule<R: ByteSource>(
+    rule: &DetectRule,
+    source: &mut R,
+    cancel: &AtomicBool,
+) -> bool {
     if !rule.sha256.is_empty() {
-        let Some(actual) = source.full_sha256() else { return false };
+        let Some(actual) = source.full_sha256(cancel) else { return false };
         if !rule.sha256.iter().any(|want| want.eq_ignore_ascii_case(actual)) {
             return false;
         }
@@ -1595,32 +2451,57 @@ fn has_no_symlink_ancestor(root: &Path, rel: &str) -> bool {
     true
 }
 
-/// Opens `rel` beneath `root` component-by-component with `openat(..., O_NOFOLLOW)` on Unix
-/// so an ancestor directory replaced with a symlink after indexing can NEVER escape `root`
-/// (and `O_NONBLOCK` + `fstat` prevents hanging on FIFOs).
-fn open_regular_under_root(root: &Path, rel: &str) -> Option<(File, u64)> {
-    #[cfg(unix)]
-    {
+/// Single-slot cached parent directory descriptor for safe `O_NOFOLLOW` `fstatat`/`openat`
+/// across consecutive files in the same directory.
+#[cfg(unix)]
+struct DirFdCache {
+    root_fd: Option<std::os::fd::OwnedFd>,
+    cached_rel: Option<String>,
+    cached_fd: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+impl DirFdCache {
+    fn new(root: &Path) -> Self {
         use std::ffi::CString;
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
 
-        let parts: Vec<&str> = rel.split('/').collect();
-        if parts.is_empty() {
-            return None;
+        let root_fd = CString::new(root.as_os_str().as_bytes())
+            .ok()
+            .and_then(|c_root| {
+                let fd = unsafe {
+                    libc::open(
+                        c_root.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+            });
+        Self {
+            root_fd,
+            cached_rel: None,
+            cached_fd: None,
         }
-        let c_root = CString::new(root.as_os_str().as_bytes()).ok()?;
-        let root_fd = unsafe {
-            libc::open(
-                c_root.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if root_fd < 0 {
-            return None;
+    }
+
+    fn resolve_dir_fd(&mut self, parent_rel: &str) -> Option<libc::c_int> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let root_raw = self.root_fd.as_ref()?.as_raw_fd();
+        if parent_rel.is_empty() {
+            return Some(root_raw);
         }
-        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
-        for &seg in &parts[..parts.len() - 1] {
+        if self.cached_rel.as_deref() == Some(parent_rel) {
+            return self.cached_fd.as_ref().map(AsRawFd::as_raw_fd);
+        }
+        self.cached_rel = Some(parent_rel.to_owned());
+        self.cached_fd = None;
+
+        let mut cur_raw = root_raw;
+        let mut owned: Option<OwnedFd> = None;
+        for seg in parent_rel.split('/') {
             if seg.is_empty()
                 || seg == "."
                 || seg == ".."
@@ -1631,7 +2512,7 @@ fn open_regular_under_root(root: &Path, rel: &str) -> Option<(File, u64)> {
             let c_seg = CString::new(seg.as_bytes()).ok()?;
             let next_fd = unsafe {
                 libc::openat(
-                    dir_fd.as_raw_fd(),
+                    cur_raw,
                     c_seg.as_ptr(),
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
@@ -1639,17 +2520,45 @@ fn open_regular_under_root(root: &Path, rel: &str) -> Option<(File, u64)> {
             if next_fd < 0 {
                 return None;
             }
-            dir_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            owned = Some(unsafe { OwnedFd::from_raw_fd(next_fd) });
+            cur_raw = owned.as_ref().unwrap().as_raw_fd();
         }
-        let last = *parts.last()?;
-        if last.is_empty() || last == "." || last == ".." {
+        self.cached_fd = owned;
+        self.cached_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    fn stat_regular(&mut self, parent_rel: &str, basename: &str) -> Option<u64> {
+        use std::ffi::CString;
+
+        if basename.is_empty() || basename == "." || basename == ".." {
             return None;
         }
-        let c_last = CString::new(last.as_bytes()).ok()?;
+        let dir_fd = self.resolve_dir_fd(parent_rel)?;
+        let c_name = CString::new(basename.as_bytes()).ok()?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0
+        {
+            return None;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        u64::try_from(st.st_size).ok()
+    }
+
+    fn open_regular(&mut self, parent_rel: &str, basename: &str) -> Option<(File, u64)> {
+        use std::ffi::CString;
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        if basename.is_empty() || basename == "." || basename == ".." {
+            return None;
+        }
+        let dir_fd = self.resolve_dir_fd(parent_rel)?;
+        let c_name = CString::new(basename.as_bytes()).ok()?;
         let file_fd = unsafe {
             libc::openat(
-                dir_fd.as_raw_fd(),
-                c_last.as_ptr(),
+                dir_fd,
+                c_name.as_ptr(),
                 libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
@@ -1663,12 +2572,42 @@ fn open_regular_under_root(root: &Path, rel: &str) -> Option<(File, u64)> {
         }
         Some((file, meta.len()))
     }
-    #[cfg(not(unix))]
-    {
-        if !has_no_symlink_ancestor(root, rel) {
+}
+
+#[cfg(not(unix))]
+struct DirFdCache {
+    root: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl DirFdCache {
+    fn new(root: &Path) -> Self {
+        Self { root: root.to_path_buf() }
+    }
+
+    fn rel_path(&self, parent_rel: &str, basename: &str) -> String {
+        if parent_rel.is_empty() {
+            basename.to_owned()
+        } else {
+            format!("{parent_rel}/{basename}")
+        }
+    }
+
+    fn stat_regular(&mut self, parent_rel: &str, basename: &str) -> Option<u64> {
+        let rel = self.rel_path(parent_rel, basename);
+        if !has_no_symlink_ancestor(&self.root, &rel) {
             return None;
         }
-        open_regular_nofollow(&root.join(rel))
+        let meta = fs::symlink_metadata(self.root.join(&rel)).ok()?;
+        meta.file_type().is_file().then_some(meta.len())
+    }
+
+    fn open_regular(&mut self, parent_rel: &str, basename: &str) -> Option<(File, u64)> {
+        let rel = self.rel_path(parent_rel, basename);
+        if !has_no_symlink_ancestor(&self.root, &rel) {
+            return None;
+        }
+        open_regular_nofollow(&self.root.join(&rel))
     }
 }
 
@@ -1685,8 +2624,8 @@ fn is_cjk_or_kana(c: char) -> bool {
     )
 }
 
-/// Normalizes a game title or `.zip` filename stem into a compact lowercase key
-/// keeping only ASCII alphanumerics and CJK/kana characters (dropping spaces & punctuation).
+/// Normalizes a game title or filename stem into a compact lowercase key keeping only
+/// ASCII alphanumerics and CJK/kana characters (dropping spaces & punctuation).
 pub fn normalize_match_key(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
@@ -1752,6 +2691,20 @@ fn is_en_stopword(w: &str) -> bool {
             | "remake"
             | "classic"
             | "collection"
+            | "japan"
+            | "europe"
+            | "beta"
+            | "demo"
+            | "proto"
+            | "hack"
+            | "image"
+            | "video"
+            | "audio"
+            | "pack"
+            | "disc"
+            | "disk"
+            | "bios"
+            | "roms"
     )
 }
 
@@ -1811,6 +2764,41 @@ fn is_cjk_stopword(s: &str) -> bool {
     )
 }
 
+fn is_generic_mount_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "game" | "rom" | "roms" | "cart" | "disc" | "disk" | "data" | "main" | "index" | "file"
+            | "asset" | "content"
+    )
+}
+
+/// Extracts an exact-match normalized stem from a slot's `mount` path (e.g.
+/// `rom/kof98.zip` -> `"kof98"`, `bios/awbios.zip` -> `"awbios"`, `rom/game.nes` -> `None`).
+pub fn extract_mount_stem(mount: &str) -> Option<String> {
+    let base = mount.rsplit('/').next()?.trim();
+    if base.is_empty() {
+        return None;
+    }
+    let stem = if let Some(two) = file_two_dot_ext_lower(base) {
+        if two == ".p8.png" {
+            &base[..base.len() - two.len()]
+        } else if let Some(dot) = base.rfind('.') {
+            &base[..dot]
+        } else {
+            base
+        }
+    } else if let Some(dot) = base.rfind('.') {
+        &base[..dot]
+    } else {
+        base
+    };
+    let norm = normalize_match_key(stem);
+    if norm.len() < 2 || is_generic_mount_stem(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
 fn push_cjk_variants(segment: &str, out: &mut BTreeSet<String>) {
     let compact = normalize_match_key(segment);
     let cjk = cjk_char_count(&compact);
@@ -1857,8 +2845,8 @@ fn push_cjk_variants(segment: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Extracts normalized lowercase search tokens from an app's ID and multilingual titles
-/// for filename-first `.zip` candidate selection.
+/// Extracts normalized lowercase substring search tokens from an app's ID and multilingual
+/// titles for filename-first candidate selection.
 pub fn extract_name_tokens(
     app_id: &str,
     name: &str,
@@ -1947,6 +2935,31 @@ pub fn extract_name_tokens(
     out.into_iter().collect()
 }
 
+/// Extracts exact-match normalized title stems (e.g. `B.O.B.` -> `"bob"`, `1942` -> `"1942"`,
+/// `Legend / 传说` -> `"legend"`, `"传说"`) so short, numeric, or stopword-only game titles
+/// still match exact filenames in O(1) without polluting substring tries.
+pub fn extract_exact_title_stems(
+    app_id: &str,
+    name: &str,
+    names: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for title in std::iter::once(name).chain(names.values().map(String::as_str)) {
+        let norm = normalize_match_key(title);
+        if norm.chars().count() >= 2 {
+            out.insert(norm);
+        }
+    }
+    if out.is_empty() {
+        let slug = app_id.rsplit('.').next().unwrap_or(app_id);
+        let norm = normalize_match_key(slug);
+        if norm.chars().count() >= 2 {
+            out.insert(norm);
+        }
+    }
+    out.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1962,6 +2975,7 @@ mod tests {
                 files: vec!["data.win".into(), rare.into()],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         };
         let tree = CompiledRuleTree::compile(vec![
             mk("io.gizlet.g1", "unique_alpha.pak"),
@@ -2004,5 +3018,434 @@ mod tests {
                 "{id} tokens {tokens:?} falsely matched unrelated filename"
             );
         }
+    }
+
+    fn make_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = crate::remote::zip::ZipWriter::new(&mut cursor);
+            for (name, data) in entries {
+                let mut reader = std::io::Cursor::new(*data);
+                zw.add_file(
+                    name,
+                    std::time::SystemTime::UNIX_EPOCH,
+                    data.len() as u64,
+                    &mut reader,
+                    &mut |_| {},
+                )
+                .unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn short_and_stopword_titles_do_not_downgrade_fast_scan_to_deep() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rt-unnamed-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("roms")).unwrap();
+
+        let rom_1942 = b"NES\x1aROM_1942_PAYLOAD";
+        let rom_legend = b"GB_LEGEND_PAYLOAD_DATA";
+        let rom_contra = b"NES\x1aCONTRA_NUMERIC_ZIP_TEST";
+        let rom_other = b"NES\x1aUNRELATED_ZELDA_PAYLOAD";
+
+        fs::write(base.join("roms/1942 (Japan).zip"), make_test_zip(&[("1942.nes", rom_1942)])).unwrap();
+        fs::write(base.join("roms/Legend (USA).zip"), make_test_zip(&[("Legend.gb", rom_legend)])).unwrap();
+        fs::write(base.join("roms/The Legend of Zelda (USA).zip"), make_test_zip(&[("Zelda.nes", rom_other)])).unwrap();
+        fs::write(base.join("roms/999999.zip"), make_test_zip(&[("Contra.nes", rom_contra)])).unwrap();
+
+        let entries: &[(&str, &str, &str, &str, &[u8])] = &[
+            ("io.gizlet.nes.1942", "1942", "1942", ".nes", rom_1942),
+            ("io.gizlet.gb.legend", "Legend", "传说", ".gb", rom_legend),
+            ("io.gizlet.nes.contra", "Contra", "魂斗罗", ".nes", rom_contra),
+        ];
+        let mut sources = Vec::new();
+        let mut hints: HashMap<String, Vec<String>> = HashMap::new();
+        let mut exact: HashMap<String, Vec<String>> = HashMap::new();
+        for &(id, en, zh, ext, payload) in entries {
+            let mut names = BTreeMap::new();
+            names.insert("zh-CN".into(), zh.into());
+            let toks = extract_name_tokens(id, en, &names);
+            if !toks.is_empty() {
+                hints.insert(id.into(), toks);
+            } else {
+                exact.insert(id.into(), extract_exact_title_stems(id, en, &names));
+            }
+            sources.push(RuleSource {
+                app_id: id.into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![ext.into()],
+                    sha256: vec![apps::hex(&Sha256::digest(payload))],
+                    checks: vec![DetectCheck {
+                        min_bytes: Some(payload.len() as u64),
+                        max_bytes: Some(payload.len() as u64),
+                        ..DetectCheck::default()
+                    }],
+                    ..DetectRule::default()
+                },
+                mount: format!("rom/game{ext}"),
+            });
+        }
+
+        let tree = CompiledRuleTree::compile_with_match_hints(sources, &hints, &exact);
+        assert!(!tree.hintless, "short/stopword titles must never poison tree into hintless mode");
+
+        let vol = super::super::VolumeInfo {
+            key: "path:test".into(),
+            label: "TEST".into(),
+            mount_root: fs::canonicalize(&base).unwrap(),
+        };
+        let cancel = AtomicBool::new(false);
+        let idx = super::super::file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            &vol,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let (fast_matches, fast_stats) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Fast,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(fast_matches.contains_key("io.gizlet.nes.1942"), "exact stem with (Japan) tag should match");
+        assert!(fast_matches.contains_key("io.gizlet.gb.legend"), "stopword-only title Legend (USA) should match");
+        assert!(
+            !fast_matches.contains_key("io.gizlet.nes.contra"),
+            "unrelated numeric 999999.zip must remain skipped in Fast mode"
+        );
+        assert_eq!(
+            fast_stats.zips_inspected, 2,
+            "The Legend of Zelda and 999999.zip must not be opened in Fast mode"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zip_entries_bios_uses_inverted_index_and_per_bucket_p8_png_isolation() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rt-zip-entries-p8png-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("bios")).unwrap();
+        fs::create_dir_all(base.join("pico8")).unwrap();
+        fs::create_dir_all(base.join("nes/images")).unwrap();
+
+        let neogeo_zip = make_test_zip(&[
+            ("000-lo.lo", &[1u8; 64]),
+            ("sfix.sfix", &[2u8; 64]),
+            ("sm1.sm1", &[3u8; 64]),
+        ]);
+        fs::write(base.join("bios/neogeo.zip"), &neogeo_zip).unwrap();
+
+        let p8_cart = b"\x89PNG\r\n\x1a\nCELESTE_PICO8_CART_DATA";
+        let p8_sha = apps::hex(&Sha256::digest(p8_cart));
+        fs::write(base.join("pico8/celeste.p8.png"), p8_cart).unwrap();
+        fs::write(base.join("pico8/celeste.png"), p8_cart).unwrap();
+        // 300 scraped NES boxart PNGs in a mega-dir (>256 files) with NES game names.
+        for i in 0..300 {
+            fs::write(base.join(format!("nes/images/Super Mario Bros {i}.png")), b"BOXART").unwrap();
+        }
+
+        let mut sources = Vec::new();
+        let mut hints: HashMap<String, Vec<String>> = HashMap::new();
+        for i in 0..80 {
+            let id = format!("io.gizlet.neogeo.g{i}");
+            hints.insert(id.clone(), vec![format!("neogame{i}")]);
+            sources.push(RuleSource {
+                app_id: id,
+                asset_name: "bios".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".zip".into()],
+                    checks: vec![DetectCheck {
+                        min_bytes: Some(100),
+                        max_bytes: Some(4_000_000),
+                        zip_entries: vec!["000-lo.lo".into(), "sfix.sfix".into(), "sm1.sm1".into()],
+                        ..DetectCheck::default()
+                    }],
+                    ..DetectRule::default()
+                },
+                mount: "bios/neogeo.zip".into(),
+            });
+        }
+        hints.insert("io.gizlet.nes.mario".into(), vec!["mario".into(), "supermariobros".into()]);
+        sources.push(RuleSource {
+            app_id: "io.gizlet.nes.mario".into(),
+            asset_name: "rom".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".nes".into()],
+                checks: vec![DetectCheck { contains: Some(crate::apps::StringOrVec(vec!["MARIO".into()])), ..DetectCheck::default() }],
+                ..DetectRule::default()
+            },
+            mount: "rom/game.nes".into(),
+        });
+        hints.insert("io.gizlet.pico8.celeste".into(), vec!["celeste".into()]);
+        sources.push(RuleSource {
+            app_id: "io.gizlet.pico8.celeste".into(),
+            asset_name: "rom".into(),
+            kind: AssetKind::File,
+            rule_index: 0,
+            rule: DetectRule {
+                extensions: vec![".p8.png".into()],
+                sha256: vec![p8_sha],
+                checks: vec![DetectCheck {
+                    min_bytes: Some(p8_cart.len() as u64),
+                    max_bytes: Some(p8_cart.len() as u64),
+                    ..DetectCheck::default()
+                }],
+                ..DetectRule::default()
+            },
+            mount: "rom/game.p8.png".into(),
+        });
+
+        let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+        let zb = &tree.file_buckets[".zip"];
+        assert!(zb.fallback_rules.is_empty(), "zip_entries BIOS rules must be indexed, never fallback");
+        assert_eq!(zb.zip_entries_index.by_anchor.len(), 1, "80 identical BIOS rules collapse to 1 anchor");
+        assert!(tree.has_multi_dot_ext);
+
+        let vol = super::super::VolumeInfo {
+            key: "path:p8".into(),
+            label: "P8".into(),
+            mount_root: fs::canonicalize(&base).unwrap(),
+        };
+        let cancel = AtomicBool::new(false);
+        let idx = super::super::file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            &vol,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let (matches, _) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Fast,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(matches["io.gizlet.neogeo.g0"]["bios"].len(), 1);
+        assert_eq!(matches["io.gizlet.neogeo.g79"]["bios"].len(), 1);
+        let p8_hits = &matches["io.gizlet.pico8.celeste"]["rom"];
+        assert_eq!(p8_hits.len(), 1, "only .p8.png should match, not plain .png");
+        assert!(p8_hits[0].path.ends_with("celeste.p8.png"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redundant_unbounded_sha_and_mount_stem_arcade_and_bios_behave_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rt-redundant-mount-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("n64")).unwrap();
+        fs::create_dir_all(base.join("fbneo")).unwrap();
+        fs::create_dir_all(base.join("bios")).unwrap();
+
+        // N64 ROM with offset 59 = "CDZJ" + byte-swapped variant only matching unbounded sha256.
+        let mut n64_std = vec![0u8; 256];
+        n64_std[59..63].copy_from_slice(b"CDZJ");
+        let n64_swapped = vec![0xABu8; 256];
+        let n64_swapped_sha = apps::hex(&Sha256::digest(&n64_swapped));
+        fs::write(base.join("n64/dezaemon.z64"), &n64_std).unwrap();
+        fs::write(base.join("n64/swapped.v64"), &n64_swapped).unwrap();
+
+        // FBNeo arcade ROM inside a 300-file mega-dir (>256 files), matched by mount stem `kof98`.
+        let kof98_zip = make_test_zip(&[("242-p1.p1", b"KOF98_ROM_DATA"), ("242-s1.s1", b"S1")]);
+        let kof98_sha = apps::hex(&Sha256::digest(&kof98_zip));
+        fs::write(base.join("fbneo/kof98.zip"), &kof98_zip).unwrap();
+        for i in 0..300 {
+            fs::write(base.join(format!("fbneo/other_{i:03}.zip")), b"NOT_A_MATCH").unwrap();
+        }
+
+        // PSX BIOS variant (`scph1001.bin`) inside `bios/` when mount names `bios/scph5501.bin`.
+        let psx_bios = vec![0x55u8; 4096];
+        let psx_bios_sha = apps::hex(&Sha256::digest(&psx_bios));
+        fs::write(base.join("bios/scph1001.bin"), &psx_bios).unwrap();
+
+        let sources = vec![
+            RuleSource {
+                app_id: "io.gizlet.n64.dezaemon".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".z64".into(), ".v64".into()],
+                    sha256: vec![n64_swapped_sha],
+                    ..DetectRule::default()
+                },
+                mount: "rom/game.z64".into(),
+            },
+            RuleSource {
+                app_id: "io.gizlet.n64.dezaemon".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 1,
+                rule: DetectRule {
+                    extensions: vec![".z64".into(), ".v64".into()],
+                    checks: vec![DetectCheck {
+                        offset: Some(59),
+                        equals: Some(crate::apps::StringOrVec(vec!["CDZJ".into()])),
+                        ..DetectCheck::default()
+                    }],
+                    ..DetectRule::default()
+                },
+                mount: "rom/game.z64".into(),
+            },
+            RuleSource {
+                app_id: "io.gizlet.fbneo.kof98".into(),
+                asset_name: "rom".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".zip".into()],
+                    sha256: vec![kof98_sha],
+                    ..DetectRule::default()
+                },
+                mount: "rom/kof98.zip".into(),
+            },
+            RuleSource {
+                app_id: "io.gizlet.psx.tekken3".into(),
+                asset_name: "bios".into(),
+                kind: AssetKind::File,
+                rule_index: 0,
+                rule: DetectRule {
+                    extensions: vec![".bin".into()],
+                    sha256: vec![psx_bios_sha],
+                    ..DetectRule::default()
+                },
+                mount: "bios/scph5501.bin".into(),
+            },
+        ];
+        let hints = HashMap::from([
+            ("io.gizlet.n64.dezaemon".into(), vec!["dezaemon".into()]),
+            ("io.gizlet.fbneo.kof98".into(), vec!["kingoffighters".into(), "拳皇98".into()]),
+            ("io.gizlet.psx.tekken3".into(), vec!["tekken".into()]),
+        ]);
+        let tree = CompiledRuleTree::compile_with_hints(sources, &hints);
+        assert!(
+            tree.file_buckets[".z64"].sha256_unbounded_primary.is_empty(),
+            "N64 unbounded sha256 must be classified as redundant when an offset rule exists"
+        );
+        assert!(!tree.file_buckets[".z64"].sha256_unbounded_redundant.is_empty());
+
+        let vol = super::super::VolumeInfo {
+            key: "path:red".into(),
+            label: "RED".into(),
+            mount_root: fs::canonicalize(&base).unwrap(),
+        };
+        let cancel = AtomicBool::new(false);
+        let idx = super::super::file_index::build_volume_file_index_with_control(
+            std::slice::from_ref(&vol.mount_root),
+            &vol,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let (fast_matches, fast_stats) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Fast,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            fast_matches["io.gizlet.n64.dezaemon"]["rom"].len(),
+            1,
+            "Fast mode matches offset-59 .z64 without hashing redundant unbounded .v64"
+        );
+        assert_eq!(
+            fast_matches["io.gizlet.fbneo.kof98"]["rom"].len(),
+            1,
+            "Fast mode matches kof98.zip in mega-dir via mount stem"
+        );
+        assert_eq!(
+            fast_stats.zips_inspected, 1,
+            "300 unrelated arcade zips in mega-dir must not be opened in Fast mode"
+        );
+        assert_eq!(
+            fast_matches["io.gizlet.psx.tekken3"]["bios"].len(),
+            1,
+            "Fast mode matches bios/scph1001.bin variant"
+        );
+
+        let (deep_matches, _) = tree
+            .match_file_index_with_control(
+                &idx,
+                &vol.mount_root,
+                ScanMode::Deep,
+                &HashSet::new(),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            deep_matches["io.gizlet.n64.dezaemon"]["rom"].len(),
+            2,
+            "Deep mode matches both offset-59 .z64 and byte-swapped .v64 via unbounded sha256"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn name_matcher_avoids_short_substring_and_tag_boundary_false_positives() {
+        let exact: HashSet<String> = ["1942", "bob", "kof98"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let tokens: BTreeSet<String> = ["tom", "ryu", "120", "mario", "castlevania", "魂斗罗"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let matcher = NameMatcher::build(exact, tokens);
+        let hits = |raw: &str| matcher.matches(raw, &normalize_match_key(raw));
+
+        // Positive cases: exact stems, tag-wrapped titles, word-bounded short tokens,
+        // CamelCase/alpha-digit splits, 5+ char substrings, and CJK substrings.
+        assert!(hits("[001] 1942 (Japan)"));
+        assert!(hits("B.O.B. (USA) [!]"));
+        assert!(hits("kof98"));
+        assert!(hits("Tom Clancy's Splinter Cell (USA)"));
+        assert!(hits("SuperMarioBros"));
+        assert!(hits("supermario"));
+        assert!(hits("mario3"));
+        assert!(hits("0123 - Castlevania - Aria of Sorrow (USA)"));
+        assert!(hits("001魂斗罗无敌版"));
+
+        // Negative cases: short tokens inside larger words, numeric prefixes, and tag-boundary concatenation.
+        assert!(!hits("Pictionary (USA)"), "must not join Pictionary + USA into 'ryu'");
+        assert!(!hits("CustomHomebrew_nes_0001 (Unl)"), "must not match 'tom' inside 'Custom'");
+        assert!(!hits("000120"), "must not match '120' inside '000120'");
+        assert!(!hits("Cheetahmen II (USA)"));
     }
 }

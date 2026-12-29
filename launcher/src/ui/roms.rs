@@ -23,6 +23,8 @@ use crate::app::roms::{
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
+use crate::settings::Language;
+use gizlet_launcher::local_assets::{ScanPhase, ScanProgress};
 use gizlet_launcher::rom_catalog::{RomGameRow, RomGameState};
 use rayui::ffi::{Color, Texture2D};
 use rayui::geom::Rect;
@@ -30,6 +32,49 @@ use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
 use rayui::theme::{alpha, mix, rgb};
+
+/// Formats live two-phase scan progress (`IndexingFiles` -> `Matching`) consistently
+/// across the welcome cover, empty hero, banner, and bottom caption.
+pub(crate) fn format_scan_progress(prog: &ScanProgress, welcome: bool, l: Language) -> String {
+    match prog.phase {
+        ScanPhase::IndexingFiles => {
+            let files = prog.files_visited.to_string();
+            if welcome {
+                T::RomsWelcomeScanStep.fmt(l, &[&files])
+            } else {
+                T::RomsBannerScanning.fmt(l, &[&files])
+            }
+        }
+        ScanPhase::Matching => {
+            let total = prog.files_total.max(prog.files_visited);
+            let checked = prog.files_checked.min(total);
+            let checked_s = checked.to_string();
+            let total_s = total.to_string();
+            let found_s = prog.matches_found.to_string();
+            if welcome {
+                T::RomsWelcomeMatchStep.fmt(l, &[&checked_s, &total_s, &found_s])
+            } else {
+                T::RomsBannerMatching.fmt(l, &[&checked_s, &total_s, &found_s])
+            }
+        }
+    }
+}
+
+/// Formats the active ROM job's status string consistently across the empty-state
+/// hero, top job banner, and bottom scene caption (never mislabeling Fast/Deep scan
+/// as rule syncing before the first progress event arrives).
+pub(crate) fn format_active_job_status(app: &App, l: Language) -> String {
+    if let Some(prog) = &app.roms.job_progress {
+        return format_scan_progress(prog, false, l);
+    }
+    match app.roms.active_job {
+        Some(RomsJobKind::AutoInit) => T::RomsAutoInitSyncing.get(l).to_string(),
+        Some(RomsJobKind::SyncRules) => T::RomsBannerSyncing.get(l).to_string(),
+        Some(RomsJobKind::DeepScan) => T::RomsDeepScanStarted.get(l).to_string(),
+        Some(RomsJobKind::FastScan) => T::RomsFastScanStarted.get(l).to_string(),
+        None => T::RomsToolRunningBtn.get(l).to_string(),
+    }
+}
 
 const LEFT_W: f32 = 176.0;
 const LEFT_ROW_H: f32 = 38.0;
@@ -143,6 +188,9 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsWelcomeSubtitle,
             T::RomsWelcomeSyncStep,
             T::RomsWelcomeScanStep,
+            T::RomsWelcomeMatchStep,
+            T::RomsBannerScanning,
+            T::RomsBannerMatching,
             T::RomsWelcomeDoneBadge,
             T::RomsWelcomeDoneEmpty,
             T::RomsWelcomeCardInserted,
@@ -1011,10 +1059,7 @@ fn draw_welcome_cover(p: &mut Painter, app: &App, cover_alpha: f32, y_shift: f32
     } else if busy {
         let morph = ease_out(((now - app.roms.init_started_at).max(0.0) as f32) / 0.36);
         let status_txt = if let Some(prog) = &app.roms.job_progress {
-            T::RomsWelcomeScanStep.fmt(
-                l,
-                &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-            )
+            format_scan_progress(prog, true, l)
         } else {
             T::RomsWelcomeSyncStep.get(l).to_string()
         };
@@ -1024,8 +1069,17 @@ fn draw_welcome_cover(p: &mut Painter, app: &App, cover_alpha: f32, y_shift: f32
         p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, if pal.dark { 0.16 } else { 0.11 }));
         // Subtle animated sweep fill inside progress pill.
         let fill_frac = if let Some(prog) = &app.roms.job_progress {
-            let f = prog.files_visited as f32;
-            (0.28 + 0.64 * (f / (f + 420.0))).clamp(0.28, 0.94)
+            match prog.phase {
+                ScanPhase::IndexingFiles => {
+                    let f = prog.files_visited as f32;
+                    (0.18 + 0.27 * (f / (f + 420.0))).clamp(0.18, 0.45)
+                }
+                ScanPhase::Matching => {
+                    let total = prog.files_total.max(prog.files_visited).max(1) as f32;
+                    let ratio = (prog.files_checked as f32 / total).clamp(0.0, 1.0);
+                    0.45 + 0.50 * ratio
+                }
+            }
         } else {
             0.14 + 0.12 * (((now * 1.8).sin() as f32) * 0.5 + 0.5)
         };
@@ -1213,30 +1267,7 @@ fn draw_empty_hero(
         let btn_focused = in_pane && panel_none;
 
         if busy {
-            let status_txt = match app.roms.active_job {
-                Some(RomsJobKind::AutoInit) => {
-                    if let Some(prog) = &app.roms.job_progress {
-                        T::RomsBannerScanning.fmt(
-                            l,
-                            &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                        )
-                    } else {
-                        T::RomsAutoInitSyncing.get(l).to_string()
-                    }
-                }
-                Some(RomsJobKind::SyncRules) => T::RomsBannerSyncing.get(l).to_string(),
-                Some(RomsJobKind::FastScan | RomsJobKind::DeepScan) => {
-                    if let Some(prog) = &app.roms.job_progress {
-                        T::RomsBannerScanning.fmt(
-                            l,
-                            &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                        )
-                    } else {
-                        T::RomsToolRunningBtn.get(l).to_string()
-                    }
-                }
-                None => T::RomsToolRunningBtn.get(l).to_string(),
-            };
+            let status_txt = format_active_job_status(app, l);
             let max_bw = hero_w - 36.0;
             let txt_fit = fit_line(p, &status_txt, (max_bw - 44.0).max(80.0), SMALL, Weight::Bold);
             let bw = (p.measure(&txt_fit, SMALL, Weight::Bold) + 46.0).clamp(164.0, max_bw);
@@ -1283,40 +1314,16 @@ fn draw_empty_hero(
 }
 
 fn draw_job_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32, top_y: f32) -> f32 {
-    let Some(job) = app.roms.active_job else {
+    if app.roms.active_job.is_none() {
         return top_y;
-    };
+    }
     let pal = p.colors();
     let l = app.lang();
     let bcy = top_y + BANNER_H * 0.5;
     p.rect(pane_x, top_y, pane_w, BANNER_H, 0.0, alpha(pal.primary, 0.12));
     p.rect(pane_x, top_y + BANNER_H - 1.0, pane_w, 1.0, 0.0, alpha(pal.primary, 0.25));
     icons::spinner(p, pane_x + LIST_PAD_X + 8.0, bcy, 6.5, 2.0, pal.primary);
-    let msg = match job {
-        RomsJobKind::AutoInit => {
-            if let Some(prog) = &app.roms.job_progress {
-                T::RomsBannerScanning.fmt(
-                    l,
-                    &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                )
-            } else {
-                T::RomsAutoInitSyncing.get(l).to_string()
-            }
-        }
-        RomsJobKind::SyncRules => T::RomsBannerSyncing.get(l).to_string(),
-        RomsJobKind::FastScan | RomsJobKind::DeepScan => {
-            if let Some(prog) = &app.roms.job_progress {
-                T::RomsBannerScanning.fmt(
-                    l,
-                    &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                )
-            } else if job == RomsJobKind::DeepScan {
-                T::RomsDeepScanStarted.get(l).to_string()
-            } else {
-                T::RomsFastScanStarted.get(l).to_string()
-            }
-        }
-    };
+    let msg = format_active_job_status(app, l);
     let fit = fit_line(p, &msg, (pane_w - LIST_PAD_X * 2.0 - 28.0).max(60.0), SMALL, Weight::Bold);
     p.text_mid(&fit, pane_x + LIST_PAD_X + 22.0, bcy, SMALL, Weight::Bold, pal.primary);
     top_y + BANNER_H

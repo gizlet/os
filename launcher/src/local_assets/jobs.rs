@@ -42,6 +42,10 @@ pub enum ScanJobState {
         current_dir: String,
         dirs_visited: usize,
         files_visited: usize,
+        #[serde(default)]
+        files_checked: usize,
+        #[serde(default)]
+        files_total: usize,
         zips_inspected: usize,
         matches_found: usize,
         cancelling: bool,
@@ -234,6 +238,8 @@ impl Worker {
                 current_dir: String::new(),
                 dirs_visited: 0,
                 files_visited: 0,
+                files_checked: 0,
+                files_total: 0,
                 zips_inspected: 0,
                 matches_found: 0,
                 cancelling: false,
@@ -322,6 +328,8 @@ impl Worker {
                             current_dir,
                             dirs_visited,
                             files_visited,
+                            files_checked,
+                            files_total,
                             zips_inspected,
                             matches_found,
                             ..
@@ -331,6 +339,8 @@ impl Worker {
                             current_dir.clone_from(&p.current_dir);
                             *dirs_visited = p.dirs_visited;
                             *files_visited = p.files_visited;
+                            *files_checked = p.files_checked;
+                            *files_total = p.files_total;
                             *zips_inspected = p.zips_inspected;
                             *matches_found = p.matches_found;
                         }
@@ -729,6 +739,8 @@ mod tests {
                     current_dir: "Roms/GBA".into(),
                     dirs_visited: 4,
                     files_visited: 42,
+                    files_checked: 0,
+                    files_total: 0,
                     zips_inspected: 0,
                     matches_found: 0,
                     cancelling: false,

@@ -3470,14 +3470,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                             .active_card()
                             .is_some_and(|c| c.online && !c.indexed);
                         if app.roms.busy() {
-                            let status = if let Some(prog) = &app.roms.job_progress {
-                                T::RomsBannerScanning.fmt(
-                                    l,
-                                    &[&prog.files_visited.to_string(), &prog.zips_inspected.to_string()],
-                                )
-                            } else {
-                                T::RomsAutoInitSyncing.get(l).into()
-                            };
+                            let status = super::roms::format_active_job_status(app, l);
                             (status, T::RomsEmptyCancelHint.get(l).into())
                         } else if card_unindexed {
                             (

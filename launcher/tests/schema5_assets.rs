@@ -377,6 +377,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 ],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         // Multi-match: second app matching the same GBA ROM!
         RuleSource {
@@ -389,6 +390,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 checks: vec![DetectCheck { offset: Some(160), equals: Some(StringOrVec(vec!["CASTLEVANIA2".into()])), ..DetectCheck::default() }],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         RuleSource {
             app_id: "io.gizlet.mario".into(),
@@ -401,6 +403,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 checks: vec![DetectCheck { min_bytes: Some(nes_rom.len() as u64), max_bytes: Some(nes_rom.len() as u64), ..DetectCheck::default() }],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         RuleSource {
             app_id: "io.gizlet.mhp2g".into(),
@@ -416,6 +419,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 }],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         RuleSource {
             app_id: "io.gizlet.gtasa".into(),
@@ -427,6 +431,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 root: "data".into(),
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         RuleSource {
             app_id: "io.gizlet.undertale".into(),
@@ -438,6 +443,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 exclude: vec!["demo.flag".into()],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
         RuleSource {
             app_id: "io.gizlet.balatro".into(),
@@ -453,6 +459,7 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
                 }],
                 ..DetectRule::default()
             },
+            mount: String::new(),
         },
     ];
 
@@ -765,6 +772,7 @@ fn security_blacklist_and_symlink_blocking() {
         kind: AssetKind::Dir,
         rule_index: 0,
         rule: DetectRule { files: vec!["main.scm".into()], ..DetectRule::default() },
+        mount: String::new(),
     }]);
     let (matches, _) = tree.scan_root(&root).unwrap();
     let hits = &matches["io.gizlet.sec"]["gamedata"];

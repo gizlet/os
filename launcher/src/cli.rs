@@ -2041,6 +2041,8 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                                 phase,
                                 current_dir,
                                 files_visited,
+                                files_checked,
+                                files_total,
                                 zips_inspected,
                                 matches_found,
                                 cancelling,
@@ -2054,10 +2056,17 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
                                         local_assets::ScanPhase::Matching => "matching",
                                     }
                                 };
-                                println!(
-                                    "job #{} {state}: dir={current_dir:?} files={files_visited} zips={zips_inspected} matches={matches_found}",
-                                    job.id
-                                );
+                                if phase == local_assets::ScanPhase::Matching && files_total > 0 {
+                                    println!(
+                                        "job #{} {state}: dir={current_dir:?} progress={files_checked}/{files_total} zips={zips_inspected} matches={matches_found}",
+                                        job.id
+                                    );
+                                } else {
+                                    println!(
+                                        "job #{} {state}: dir={current_dir:?} files={files_visited} zips={zips_inspected} matches={matches_found}",
+                                        job.id
+                                    );
+                                }
                             }
                             local_assets::jobs::ScanJobState::Completed(summary) => {
                                 let games = if summary.matched_installable_games > 0 {

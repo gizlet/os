@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -65,6 +65,29 @@ impl ZipEntryInfo {
         let dot = base.iter().rposition(|&b| b == b'.')?;
         let ext = &base[dot..];
         if ext.len() < 2 || ext.len() > 16 || !ext[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return None;
+        }
+        Some(String::from_utf8_lossy(ext).to_ascii_lowercase())
+    }
+
+    /// Lowercase ASCII two-segment dot-prefixed extension (e.g. `".p8.png"`), if any.
+    pub fn two_dot_ext_lower(&self) -> Option<String> {
+        if self.is_dir {
+            return None;
+        }
+        let base_start = self
+            .raw_name
+            .iter()
+            .rposition(|&b| b == b'/' || b == b'\\')
+            .map_or(0, |i| i + 1);
+        let base = &self.raw_name[base_start..];
+        let last_dot = base.iter().rposition(|&b| b == b'.')?;
+        let prev_dot = base[..last_dot].iter().rposition(|&b| b == b'.')?;
+        let ext = &base[prev_dot..];
+        if ext.len() < 4
+            || ext.len() > 24
+            || !ext[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
             return None;
         }
         Some(String::from_utf8_lossy(ext).to_ascii_lowercase())
@@ -214,7 +237,7 @@ pub struct SingleRomZipEntry {
     pub ext_lower: String,
 }
 
-/// Inspects a `.zip` file's central directory for transparent single-ROM scanning.
+/// Inspects an already-parsed central directory for transparent single-ROM scanning.
 ///
 /// Rejects:
 /// - encrypted entries
@@ -223,11 +246,13 @@ pub struct SingleRomZipEntry {
 /// - missing or multiple regular files matching `active_extensions`
 /// - unsupported compression methods (anything other than Stored=0 or Deflate=8)
 /// - uncompressed size == 0 or > `MAX_ZIP_ROM_BYTES` (64 MiB zip-bomb protection)
-pub fn find_single_rom_in_zip<F>(file: &mut File, is_active_ext: F) -> Result<Option<SingleRomZipEntry>, String>
+pub fn find_single_rom_in_entries<F>(
+    entries: &[ZipEntryInfo],
+    is_active_ext: F,
+) -> Result<Option<SingleRomZipEntry>, String>
 where
     F: Fn(&str) -> bool,
 {
-    let entries = read_central_directory(file)?;
     let mut matched: Option<SingleRomZipEntry> = None;
     for entry in entries {
         if entry.encrypted {
@@ -239,29 +264,46 @@ where
         if entry.is_dir {
             continue;
         }
-        if let Some(ext) = entry.ext_lower() {
-            if ext == ".zip" {
-                return Err("zip contains nested .zip archive".into());
+        let Some(single_ext) = entry.ext_lower() else {
+            continue;
+        };
+        if single_ext == ".zip" {
+            return Err("zip contains nested .zip archive".into());
+        }
+        let matched_ext = entry
+            .two_dot_ext_lower()
+            .filter(|e| is_active_ext(e))
+            .or_else(|| is_active_ext(&single_ext).then_some(single_ext));
+        if let Some(ext) = matched_ext {
+            if matched.is_some() {
+                // Multi-ROM archive: not a single-ROM zip.
+                return Ok(None);
             }
-            if is_active_ext(&ext) {
-                if matched.is_some() {
-                    // Multi-ROM archive: not a single-ROM zip.
-                    return Ok(None);
-                }
-                if entry.method != 0 && entry.method != 8 {
-                    return Err(format!("unsupported zip compression method {}", entry.method));
-                }
-                if entry.uncompressed == 0 || entry.uncompressed > MAX_ZIP_ROM_BYTES {
-                    return Err(format!(
-                        "zip ROM entry size {} exceeds limit ({} bytes)",
-                        entry.uncompressed, MAX_ZIP_ROM_BYTES
-                    ));
-                }
-                matched = Some(SingleRomZipEntry { entry, ext_lower: ext });
+            if entry.method != 0 && entry.method != 8 {
+                return Err(format!("unsupported zip compression method {}", entry.method));
             }
+            if entry.uncompressed == 0 || entry.uncompressed > MAX_ZIP_ROM_BYTES {
+                return Err(format!(
+                    "zip ROM entry size {} exceeds limit ({} bytes)",
+                    entry.uncompressed, MAX_ZIP_ROM_BYTES
+                ));
+            }
+            matched = Some(SingleRomZipEntry {
+                entry: entry.clone(),
+                ext_lower: ext,
+            });
         }
     }
     Ok(matched)
+}
+
+/// Inspects a `.zip` file's central directory for transparent single-ROM scanning.
+pub fn find_single_rom_in_zip<F>(file: &mut File, is_active_ext: F) -> Result<Option<SingleRomZipEntry>, String>
+where
+    F: Fn(&str) -> bool,
+{
+    let entries = read_central_directory(file)?;
+    find_single_rom_in_entries(&entries, is_active_ext)
 }
 
 /// Positions `file` at the start of `entry`'s compressed data after checking its local header.
@@ -314,6 +356,19 @@ pub fn read_zip_entry_prefix(file: &mut File, entry: &ZipEntryInfo, max_bytes: u
 /// Streams the full `entry` to compute its SHA-256 while strictly enforcing `MAX_ZIP_ROM_BYTES`
 /// and verifying the actual decompressed byte count matches `entry.uncompressed`.
 pub fn sha256_zip_entry(file: &mut File, entry: &ZipEntryInfo) -> Result<String, String> {
+    let never = AtomicBool::new(false);
+    sha256_zip_entry_with_cancel(file, entry, &never)
+}
+
+/// Like [`sha256_zip_entry`], aborting promptly when `cancel` becomes `true`.
+pub fn sha256_zip_entry_with_cancel(
+    file: &mut File,
+    entry: &ZipEntryInfo,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("scan cancelled".into());
+    }
     if entry.encrypted || entry.is_symlink || entry.is_dir {
         return Err("forbidden zip entry type".into());
     }
@@ -335,6 +390,9 @@ pub fn sha256_zip_entry(file: &mut File, entry: &ZipEntryInfo) -> Result<String,
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("scan cancelled".into());
+        }
         let n = reader.read(&mut buf).map_err(|e| format!("zip inflate error: {e}"))?;
         if n == 0 {
             break;

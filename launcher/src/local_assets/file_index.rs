@@ -459,6 +459,8 @@ where
             current_dir: rel,
             dirs_visited: dirs,
             files_visited: file_count,
+            files_checked: 0,
+            files_total: 0,
             zips_inspected: 0,
             matches_found: 0,
         });
