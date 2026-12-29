@@ -77,9 +77,11 @@ filegroup(
         # ROCKNIX RK3566 fixes: CPU OPP voltages and RG353V-v2 ST7703 panel init.
         _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
         _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
-        # Shared RK817 low-voltage SoC safeguard and RTL8821CS / USB Wi-Fi fixes.
+        # Shared RK817 low-voltage SoC safeguard and RTL8821CS / SDIO / USB Wi-Fi fixes.
         "kernel/rk817-low-voltage-soc.patch",
         "//third_party/linux:hci-h5-init-sync-retry.patch",
+        "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
+        "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
         "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
         "//third_party/linux:rtw88-h2c-sleepable-poll.patch",
     ],

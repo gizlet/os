@@ -6,6 +6,8 @@ exports_files(
         "GPL-2.0",
         "Linux-syscall-note",
         "hci-h5-init-sync-retry.patch",
+        "mmc-sdio-retry-without-uhs.patch",
+        "mmc-sdio-skip-cmd11-at-1v8.patch",
         "rtl8xxxu-reserve-default-key-cam-slots.patch",
         "rtw88-h2c-sleepable-poll.patch",
     ],

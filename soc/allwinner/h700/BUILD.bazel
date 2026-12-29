@@ -126,6 +126,8 @@ filegroup(
         "kernel/h700-hardware-bringup.patch",
         "kernel/h700-sun4i-gizlet-osd.patch",
         "//third_party/linux:hci-h5-init-sync-retry.patch",
+        "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
+        "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
         "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
         "//third_party/linux:rtw88-h2c-sleepable-poll.patch",
     ],

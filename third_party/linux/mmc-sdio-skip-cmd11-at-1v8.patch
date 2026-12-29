@@ -1,0 +1,44 @@
+From: Deomid rojer Ryabkov <rojer@rojer.me>
+Subject: [PATCH] mmc: core: sdio: skip CMD11 if signalling is already 1.8V
+
+Upstream commit 67a97316a31a.
+
+Per the SDIO Simplified Specification Version 3.00, section 3.1.2, a card
+whose signalling is already at 1.8V must report S18A = 0 in the R4
+response, and the core relies on that: it only sends CMD11
+(SD_SWITCH_VOLTAGE) when S18A is set.
+
+Some cards don't follow this. The Realtek RTL8822CS (as fitted on the
+FriendlyElec NanoPi R2S Plus, where the M.2 SDIO bus is wired to a fixed
+1.8V vqmmc) answers CMD5 with S18A = 1 even though the bus is already at
+1.8V. CMD11 then times out and the card ends up in 50 MHz high-speed mode
+instead of SDR104.
+
+When vqmmc can't do 3.3V, mmc_set_initial_signal_voltage() has already
+fallen back to 1.8V by the time CMD5 is sent, so the host knows there is
+nothing to switch. Skip CMD11 in that case.
+
+Reviewed-by: Shawn Lin <shawn.lin@rock-chips.com>
+Tested-by: Longjian Lin <llj@rock-chips.com>
+Signed-off-by: Deomid rojer Ryabkov <rojer@rojer.me>
+Signed-off-by: Ulf Hansson <ulfh@kernel.org>
+---
+ drivers/mmc/core/sdio.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -737,9 +737,11 @@ static int mmc_sdio_init_card(struct mmc_host *host, u32 ocr,
+ 	 * 1.8v, the card sets S18A to 0 in the R4 response. So it will
+ 	 * fails to check rocr & R4_18V_PRESENT,  but we still need to
+ 	 * try to init uhs card. sdio_read_cccr will take over this task
+-	 * to make sure which speed mode should work.
++	 * to make sure which speed mode should work. Some cards (RTL8822CS)
++	 * set S18A regardless, so don't send CMD11 if we are already at 1.8V.
+ 	 */
+-	if (rocr & ocr & R4_18V_PRESENT) {
++	if ((rocr & ocr & R4_18V_PRESENT) &&
++	    host->ios.signal_voltage != MMC_SIGNAL_VOLTAGE_180) {
+ 		err = mmc_set_uhs_voltage(host, ocr_card);
+ 		if (err == -EAGAIN) {
+ 			mmc_sdio_pre_init(host, ocr_card, card);
