@@ -18,6 +18,8 @@
 //! - `GIZLET_FRAME_LOG`: path to write per-frame microsecond timings (CSV) on exit.
 //! - `GIZLET_HIDDEN=1`: on a computer, a hidden window that never takes the
 //!   focus, for scripted screenshots.
+//! - `GIZLET_CUSTOM_BATCH=1`: force the handheld `48×2048` custom `rlgl`
+//!   render batch on desktop builds for parity testing.
 
 mod ai_ui;
 mod app;
@@ -318,6 +320,32 @@ fn seed(app: &app::App) -> Vec<String> {
     seed
 }
 
+/// Loads an `rlgl` render batch with `vertexNormal` (location 2) bound on every
+/// VAO, matching raylib's own `rlglInit()` workaround for `RLGL.defaultBatch`.
+///
+/// Upstream raylib resets `defaultShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL]` to
+/// `-1` right after creating `RLGL.defaultBatch`; calling `rlLoadRenderBatch`
+/// directly while the default shader is active leaves attribute 2 unbound so
+/// `rayui`'s analytical SDF shader reads `(0, 0, 0)` and discards every shape.
+unsafe fn load_render_batch(num_buffers: i32, buffer_elements: i32) -> ffi::rlRenderBatch {
+    let locs = ffi::rlGetShaderLocsDefault();
+    let saved = if !locs.is_null() {
+        let slot = locs.add(ffi::rlShaderLocationIndex::RL_SHADER_LOC_VERTEX_NORMAL as usize);
+        let prev = *slot;
+        if prev < 0 {
+            *slot = ffi::RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL as i32;
+        }
+        Some((slot, prev))
+    } else {
+        None
+    };
+    let batch = ffi::rlLoadRenderBatch(num_buffers, buffer_elements);
+    if let Some((slot, prev)) = saved {
+        *slot = prev;
+    }
+    batch
+}
+
 /// `builtin`: what the session asked for. `after_confirm`: the profile's launcher, which gets the
 /// screen once the system update on trial is confirmed. `after_inbox`: the profile's launcher,
 /// which gets it once a computer's changes to it are made. Either way, once the person is home.
@@ -435,7 +463,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
     // whenever shader, FBO, or scissor switches flush a batch mid-frame.
-    let mut device_batch = KMS.then(|| Box::new(unsafe { ffi::rlLoadRenderBatch(48, 2048) }));
+    // Temporarily expose RL_SHADER_LOC_VERTEX_NORMAL on the default shader
+    // (mirroring raylib's own rlglInit() setup) so custom VAOs bind attribute
+    // location 2 (`vertexNormal`) even on unpatched raylib builds.
+    let use_custom_batch = KMS || std::env::var("GIZLET_CUSTOM_BATCH").is_ok_and(|v| v == "1");
+    let mut device_batch = use_custom_batch.then(|| Box::new(unsafe { load_render_batch(48, 2048) }));
     if let Some(batch) = &mut device_batch {
         unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
     }

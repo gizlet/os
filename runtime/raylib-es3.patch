@@ -36,6 +36,13 @@ which releases the context, so Mesa's glthread finishes what rlglClose()
 queued, and destroys the EGL surface, context and display while Mesa's
 screen is still there.
 
+Fall back to RL_DEFAULT_SHADER_ATTRIB_LOCATION_* in rlLoadRenderBatch() when
+RLGL.State.currentShaderLocs[] has -1 (such as RL_SHADER_LOC_VERTEX_NORMAL on
+the default shader after rlglInit() resets it to -1). Without this, custom
+multi-buffer batches created via rlLoadRenderBatch() leave vertexNormal
+(location 2) disabled and unbound on every VAO, breaking shaders that carry
+per-vertex data in vertexNormal (such as rayui's analytical SDF UiShader).
+
 --- a/src/rcore.c
 +++ b/src/rcore.c
 @@ -1881,6 +1881,21 @@
@@ -415,3 +422,50 @@ screen is still there.
  }
  
  //----------------------------------------------------------------------------------
+--- a/src/rlgl.h
++++ b/src/rlgl.h
+@@ -2864,31 +2864,36 @@
+         // Quads - Vertex buffers binding and attributes enable
++        int posLoc = (RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_POSITION] >= 0)? RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_POSITION] : RL_DEFAULT_SHADER_ATTRIB_LOCATION_POSITION;
++        int texLoc = (RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_TEXCOORD01] >= 0)? RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_TEXCOORD01] : RL_DEFAULT_SHADER_ATTRIB_LOCATION_TEXCOORD;
++        int normLoc = (RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL] >= 0)? RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL] : RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL;
++        int colLoc = (RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_COLOR] >= 0)? RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_COLOR] : RL_DEFAULT_SHADER_ATTRIB_LOCATION_COLOR;
++
+         // Vertex position buffer (shader-location = 0)
+         glGenBuffers(1, &batch.vertexBuffer[i].vboId[0]);
+         glBindBuffer(GL_ARRAY_BUFFER, batch.vertexBuffer[i].vboId[0]);
+         glBufferData(GL_ARRAY_BUFFER, bufferElements*3*4*sizeof(float), batch.vertexBuffer[i].vertices, GL_DYNAMIC_DRAW);
+-        glEnableVertexAttribArray(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_POSITION]);
+-        glVertexAttribPointer(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_POSITION], 3, GL_FLOAT, 0, 0, 0);
++        glEnableVertexAttribArray(posLoc);
++        glVertexAttribPointer(posLoc, 3, GL_FLOAT, 0, 0, 0);
+ 
+         // Vertex texcoord buffer (shader-location = 1)
+         glGenBuffers(1, &batch.vertexBuffer[i].vboId[1]);
+         glBindBuffer(GL_ARRAY_BUFFER, batch.vertexBuffer[i].vboId[1]);
+         glBufferData(GL_ARRAY_BUFFER, bufferElements*2*4*sizeof(float), batch.vertexBuffer[i].texcoords, GL_DYNAMIC_DRAW);
+-        glEnableVertexAttribArray(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_TEXCOORD01]);
+-        glVertexAttribPointer(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_TEXCOORD01], 2, GL_FLOAT, 0, 0, 0);
++        glEnableVertexAttribArray(texLoc);
++        glVertexAttribPointer(texLoc, 2, GL_FLOAT, 0, 0, 0);
+ 
+         // Vertex normal buffer (shader-location = 2)
+         glGenBuffers(1, &batch.vertexBuffer[i].vboId[2]);
+         glBindBuffer(GL_ARRAY_BUFFER, batch.vertexBuffer[i].vboId[2]);
+         glBufferData(GL_ARRAY_BUFFER, bufferElements*3*4*sizeof(float), batch.vertexBuffer[i].normals, GL_DYNAMIC_DRAW);
+-        glEnableVertexAttribArray(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL]);
+-        glVertexAttribPointer(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL], 3, GL_FLOAT, 0, 0, 0);
++        glEnableVertexAttribArray(normLoc);
++        glVertexAttribPointer(normLoc, 3, GL_FLOAT, 0, 0, 0);
+ 
+         // Vertex color buffer (shader-location = 3)
+         glGenBuffers(1, &batch.vertexBuffer[i].vboId[3]);
+         glBindBuffer(GL_ARRAY_BUFFER, batch.vertexBuffer[i].vboId[3]);
+         glBufferData(GL_ARRAY_BUFFER, bufferElements*4*4*sizeof(unsigned char), batch.vertexBuffer[i].colors, GL_DYNAMIC_DRAW);
+-        glEnableVertexAttribArray(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_COLOR]);
+-        glVertexAttribPointer(RLGL.State.currentShaderLocs[RL_SHADER_LOC_VERTEX_COLOR], 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, 0);
++        glEnableVertexAttribArray(colLoc);
++        glVertexAttribPointer(colLoc, 4, GL_UNSIGNED_BYTE, GL_TRUE, 0, 0);
+ 
+         // Fill index buffer
+         glGenBuffers(1, &batch.vertexBuffer[i].vboId[4]);

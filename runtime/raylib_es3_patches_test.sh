@@ -120,3 +120,21 @@ for v in 60 62; do
     fi
 done
 echo "PASS: both ClosePlatform()s take EGL down with GizletDrmClose() before GBM"
+
+# rlLoadRenderBatch() runs while the default shader is active, whose
+# RL_SHADER_LOC_VERTEX_NORMAL was reset to -1 by rlglInit(). Both patched
+# rlgl.h headers must fall back to RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL
+# rather than passing -1 to glEnableVertexAttribArray/glVertexAttribPointer.
+for v in 60 62; do
+    awk '/^rlRenderBatch rlLoadRenderBatch\(/ { body = 1 } body { print } body && /^}/ { exit }' \
+        "$work/$v/patched/src/rlgl.h" > "$work/$v/batch.c"
+    if ! grep -q 'RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL' "$work/$v/batch.c"; then
+        echo "FAIL: raylib $v's rlLoadRenderBatch() does not fall back to RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL" >&2
+        exit 1
+    fi
+    if grep -qE 'gl(EnableVertexAttribArray|VertexAttribPointer)\(RLGL\.State\.currentShaderLocs\[RL_SHADER_LOC_VERTEX_NORMAL\]' "$work/$v/batch.c"; then
+        echo "FAIL: raylib $v's rlLoadRenderBatch() still passes raw currentShaderLocs[RL_SHADER_LOC_VERTEX_NORMAL]" >&2
+        exit 1
+    fi
+done
+echo "PASS: both rlLoadRenderBatch()s fall back to default attrib locations when unset"

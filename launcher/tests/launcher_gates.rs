@@ -490,6 +490,7 @@ fn run_launcher_window(
     let status = Command::new(bin)
         .env("GIZLET_FRAME_LOG", prefix.join("gate-frames.csv"))
         .env("GIZLET_HIDDEN", "1")
+        .env("GIZLET_CUSTOM_BATCH", "1")
         .env("GIZLET_WINDOW", window)
         .env("GIZLET_FAKE_DEVICES", "1")
         .env("GIZLET_PREFIX", prefix)
