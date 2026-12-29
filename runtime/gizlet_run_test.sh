@@ -154,7 +154,10 @@ if [ "$(id -u)" -eq 0 ] && [ -e /proc/self/exe ] && command -v setpriv >/dev/nul
       printf "DRIVER=panfrost\n" > /sys/class/drm/renderD129/device/uevent
       mkdir -p /dev/dri
       mount -t tmpfs tmpfs /dev/dri
-      mknod -m 0666 /dev/dri/renderD129 c 226 129
+      # Bind-mount /dev/null instead of mknod so unprivileged CI user namespaces
+      # (lacking CAP_MKNOD) still expose a real character device at renderD*.
+      : > /dev/dri/renderD129
+      mount --bind /dev/null /dev/dri/renderD129
       rm -f /run/gizlet/gpu-driver
 
       expected_driver="mesa" \
@@ -189,16 +192,19 @@ if [ "$(id -u)" -eq 0 ] && [ -e /proc/self/exe ] && command -v setpriv >/dev/nul
 
       # Simulate PowerVR hardware render node: auto-enable PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
       # and route VK_DRIVER_FILES strictly to powervr_mesa_icd.json without Lavapipe.
+      umount /dev/dri/renderD129
       rm -rf /sys/class/drm/renderD129 /dev/dri/renderD129
       mkdir -p /sys/class/drm/renderD128/device
       printf "DRIVER=powervr\n" > /sys/class/drm/renderD128/device/uevent
-      mknod -m 0666 /dev/dri/renderD128 c 226 128
+      : > /dev/dri/renderD128
+      mount --bind /dev/null /dev/dri/renderD128
 
       expected_driver="mesa" \
         expected_pan_vk="unset" \
         expected_pvr_vk="1" \
         expected_vk="$rt/share/vulkan/icd.d/powervr_mesa_icd.json" \
         "$rt/bin/gizlet-run" /bin/example "two words"
+      umount /dev/dri/renderD128
     ' _ "$rt"
   fi
 fi
