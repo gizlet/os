@@ -1955,6 +1955,40 @@ esac
         assert os.readlink(ota_store / "current") == "v0.37.0.old000"
         assert os.readlink(ota_store / "previous") == "v0.37.1-dev.266.dev266"
         assert not (ota_store / "pending").exists()
+
+        # 11) Factory-slot explicit stable channel switch over a newer manual dev Launcher
+        #     (override-legacy matches legacy_version): `run` must NOT drop pending, `restore`
+        #     keeps the stable OTA Launcher active, and a later PC flash.sh --update to a newer
+        #     factory release (different legacy_version) still overrides cleanly.
+        (ota_store / "v1.10.0.stb110/launcher").mkdir(parents=True)
+        (ota_store / "v1.10.0.stb110/image.sqfs").write_bytes(b"hsqs-stb110")
+        (ota_store / "v1.10.0.stb110/legacy-runtime").write_text("")
+        (ota_store / "v1.10.0.stb110/override-legacy").write_text("1.11.0-dev.2\n")
+        write_exec(
+            ota_store / "v1.10.0.stb110/launcher/start",
+            f'#!/bin/sh\nsh "{script}" confirm || exit 1\necho ran-factory-stable-switch\n',
+        )
+        (run_dir / "gizlet-os-slot").write_text("factory\n")
+        if (boot_mnt / "ota_curb.flg").exists():
+            (boot_mnt / "ota_curb.flg").unlink()
+        (ota_store / "pending").symlink_to("v1.10.0.stb110")
+        r11_run = subprocess.run(
+            ["sh", str(script), "run", str(work / "legacy"), "1.11.0-dev.2"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert r11_run.returncode == 0 and "ran-factory-stable-switch" in r11_run.stdout, f"{r11_run.stdout}{r11_run.stderr}"
+        assert os.readlink(ota_store / "current") == "v1.10.0.stb110"
+        assert not (ota_store / "pending").exists()
+
+        r11_restore = subprocess.run(["sh", str(script), "restore", "1.11.0-dev.2"], env=env, capture_output=True, text=True)
+        assert r11_restore.returncode == 0, f"{r11_restore.stdout}{r11_restore.stderr}"
+        assert os.readlink(run_dir / "gizlet-ota-launcher") == str(ota_store / "v1.10.0.stb110/launcher")
+
+        r11_flash = subprocess.run(["sh", str(script), "restore", "2.1.0"], env=env, capture_output=True, text=True)
+        assert r11_flash.returncode == 0, f"{r11_flash.stdout}{r11_flash.stderr}"
+        assert not (run_dir / "gizlet-ota-launcher").exists()
     print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
 
 

@@ -1410,6 +1410,28 @@ fn fetch_artifact(
     verify_file(artifact, path)
 }
 
+/// The active legacy Launcher version (`launcher-release`'s `legacy_version`),
+/// used when staging a channel-switch generation so `gizlet-ota-boot` does not
+/// let an older manual dev Launcher on the factory slot override the explicit
+/// switch back to stable, while still allowing a newer PC-flashed factory release
+/// to take over later.
+#[cfg(target_os = "linux")]
+fn running_legacy_version() -> Option<String> {
+    let selected = fs::read_to_string("/run/gizlet-launcher-release")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match selected.as_deref() {
+        Some("factory") | None => fs::read_to_string("/run/gizlet-factory-version")
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| version(text).is_some())
+            .or_else(|| factory_version().map(str::to_owned)),
+        Some(ver) if version(ver).is_some() => Some(ver.to_owned()),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn persist(path: &Path) -> Result<(), String> {
     run(Command::new("sync").arg("-f").arg(path), "Cannot save update to the card")
@@ -1583,6 +1605,11 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     fs::create_dir(work.0.join("root")).map_err(error)?;
     let legacy_runtime = fs::read_link(crate::profiles::system_device_path("runtime/1-current")).unwrap_or_default();
     fs::write(work.0.join("legacy-runtime"), legacy_runtime.as_os_str().as_encoded_bytes()).map_err(error)?;
+    if let Some(legacy_ver) = running_legacy_version() {
+        if version(&legacy_ver) > version(&offer.tag[1..]) {
+            fs::write(work.0.join("override-legacy"), format!("{legacy_ver}\n")).map_err(error)?;
+        }
+    }
     run(
         Command::new("/usr/lib/gizlet/gizlet-runtime").arg("trial").arg(&work.0),
         "Runtime and Launcher compatibility check failed",

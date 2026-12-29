@@ -298,6 +298,24 @@ mount_candidate() {
     ln -sfnT -- "$store/$1/launcher" "$launcher"
 }
 
+# Whether the base/manual legacy Launcher ($2) should override OTA generation $1.
+# Only applies on the factory slot (p2) so a newer PC `flash.sh --update` (or manual
+# `gizlet update`) takes over an older OTA generation. On A/B slots (a/b), or when the
+# generation carries an explicit `override-legacy` matching $2 (staged by a channel
+# switch back to stable), the OTA generation stays authoritative.
+legacy_overrides_generation() {
+    gen=$1
+    lv=$2
+    gen_version=${gen%.*}
+    [ "$(os_slot)" = factory ] || return 1
+    newer "$lv" "${gen_version#v}" || return 1
+    if [ -r "$store/$gen/override-legacy" ]; then
+        IFS= read -r overridden < "$store/$gen/override-legacy" || overridden=
+        [ "$overridden" = "$lv" ] && return 1
+    fi
+    return 0
+}
+
 restore() {
     legacy_version=$1
     rm -f "$launcher" "$runtime" "$restored_stamp"
@@ -327,12 +345,7 @@ restore() {
         rm -f "$runtime"
     fi
     slot=$(os_slot)
-    ota_version=${committed%.*}
-    # On factory (p2), a PC `flash.sh --update` replaces p2 without touching p3: let the
-    # newer factory Launcher take over. On A/B OTA slots (a/b), the committed OTA generation
-    # is always authoritative even after switching channels back to an older stable tag with
-    # an unchanged os-base-id.
-    if [ "$slot" = factory ] && newer "$legacy_version" "${ota_version#v}"; then
+    if legacy_overrides_generation "$committed" "$legacy_version"; then
         rm -f "$launcher"
     fi
     printf '%s|%s|%s|%s\n' "$committed" "$slot" "$legacy_version" "$manual_runtime" > "$restored_stamp"
@@ -432,8 +445,7 @@ run() {
     fi
     if [ -n "$pending" ]; then
         attempt=$(pointer attempt || :)
-        pending_version=${pending%.*}
-        if [ "$pending" = "$current" ] || { [ "$(os_slot)" = factory ] && newer "$legacy_version" "${pending_version#v}"; }; then
+        if [ "$pending" = "$current" ] || legacy_overrides_generation "$pending" "$legacy_version"; then
             rm -f "$store/pending" "$store/attempt"
             sync -f "$store"
         elif [ "$pending" = "$attempt" ]; then
