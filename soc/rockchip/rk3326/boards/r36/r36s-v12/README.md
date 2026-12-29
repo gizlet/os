@@ -22,7 +22,7 @@ Both Clone Type 2 display variants share four-lane MIPI DSI, power on `GPIO3_PA3
 
 ## Hardware notes
 
-The board uses the RK817 PMIC (`id=8175`) with an external speaker amplifier on `GPIO3_PA7` (`rk817-sound-amplified`, card `R36SV12`) and headphone jack detect on `GPIO2_PC6`. [route-audio](route-audio) routes `Playback Mux` to `HP` and toggles `Internal Speakers` via `gizlet-audio-jack`. There is no onboard Wi-Fi chip; `usb20_otg` runs in host mode with VBUS enabled via `GPIO3_PA4` (`vcc_host`) for external USB adapters.
+The board uses the RK817 PMIC (`id=8175`) with an external speaker amplifier on `GPIO3_PA7` (`rk817-sound-amplified`, card `R36SV12`) and headphone jack detect on `GPIO2_PC6`. [route-audio](route-audio) routes `Playback Mux` to `HP` and toggles `Internal Speakers` via `gizlet-audio-jack`. There is no onboard Wi-Fi chip; `usb20_otg` (`port-otg`) defaults to `disabled` (0 V, `USB_ROLE_NONE`) so booting with a computer cable attached never back-feeds 5 V. Switch explicitly to `host` (hold `A` for 2 s in **Settings → USB** to enable 5 V VBUS via `GPIO3_PA4` `vcc_host` for external USB adapters) or `device` (CDC-NCM computer mode).
 
 Controls follow the `eeclone` 17-GPIO button layout (`FN` on `GPIO3_PB2`, `R2` on `GPIO3_PB4`, `L2` on `GPIO3_PB6`), `SARADC2` volume ladder (`gpio-keys-vol`), and `SARADC1` dual analog sticks with `amux-en` on `GPIO2_PB3`, channel mapping `<2 3 1 0>`, and `invert-absx` / `invert-absy`. [90-r36-v12-disks.rules](90-r36-v12-disks.rules) mounts TF2 (`ff380000.mmc`) at `/media/tf2` and internal 8 GB eMMC partitions (`ff390000.mmc`, High-Speed without HS200) read-only at `/media/emmc/p<number>`.
 

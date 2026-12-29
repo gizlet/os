@@ -42,6 +42,8 @@ _TREE = {
         ["/gizlet-usb-ports/port-otg", "label", "otg"],
         ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
         ["/gizlet-usb-ports/port-otg", "internal-role", "wifi"],
+        ["/gizlet-usb-ports/port-otg", "route-device", "r36-wifi-power"],
+        ["/gizlet-usb-ports/port-otg", "route-needs-host-probe", ""],
         ["/gizlet-usb-ports/port-otg", "controllers", "ff300000.usb"],
         [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
         [_PMIC + "/regulators/LDO_REG9/regulator-state-mem", "regulator-on-in-suspend", ""],

@@ -1,4 +1,5 @@
 #include <linux/atomic.h>
+#include <linux/build_bug.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -11,6 +12,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -31,6 +33,17 @@
 #define REALTEK_PID_RTL8156		0x8156
 
 /*
+ * Standard USB 2.0 Hub GetPortStatus (wValue = 0) always returns 4 bytes
+ * (wPortStatus + wPortChange). Linux's struct usb_port_status grew to 8 bytes
+ * with USB 3.1 dwExtPortStatus, so requesting sizeof(struct usb_port_status)
+ * on a USB 2.0 DWC2 root hub always receives 4 bytes and fails a length == 8
+ * check.
+ */
+#define R36_USB2_PORT_STATUS_LEN	4
+#define R36_USB_PORT_STAT_CONNECTION	0x0001U
+#define R36_USB_PORT_STAT_C_CONNECTION	0x0001U
+
+/*
  * Realtek rtl8xxxu/rtw88 REG_SYS_FUNC (0x0002) bit layout:
  *   BIT(0): SYS_FUNC_BBRSTB
  *   BIT(1): SYS_FUNC_BB_GLB_RSTN
@@ -46,6 +59,12 @@
 #define RTL_SYS_FUNC_UPLL		(1U << 3)
 #define RTL_SYS_FUNC_USBD		(1U << 4)
 #define RTL_SYS_FUNC_USB_MASK		(RTL_SYS_FUNC_USBD | RTL_SYS_FUNC_USBA)
+
+enum r36_wifi_mode {
+	R36_WIFI_DISABLED = 0,
+	R36_WIFI_HOST,
+	R36_WIFI_DEVICE,
+};
 
 enum r36_onboard_kind {
 	R36_ONBOARD_UNKNOWN = 0,
@@ -63,6 +82,29 @@ enum r36_wifi_error {
 	R36_ERR_UNSUPPORTED_DEVICE,
 	R36_ERR_QUIESCE_FAILED,
 };
+
+static int r36_port_status_is_idle(int xfer_ret, u16 w_port_status,
+				   u16 w_port_change)
+{
+	if (xfer_ret < 0)
+		return xfer_ret;
+	if (xfer_ret < R36_USB2_PORT_STATUS_LEN)
+		return -EIO;
+	return !(w_port_status & R36_USB_PORT_STAT_CONNECTION) &&
+	       !(w_port_change & R36_USB_PORT_STAT_C_CONNECTION);
+}
+
+static bool r36_quiesce_fail_needs_power_cycle(bool quiesce_attempted,
+					       bool wifi_on)
+{
+	return quiesce_attempted && wifi_on;
+}
+
+static bool r36_suspend_should_disable_wifi(enum r36_wifi_mode mode,
+					    bool wifi_on)
+{
+	return mode == R36_WIFI_DISABLED && wifi_on;
+}
 
 static bool r36_rtl_sys_func_supported(u8 val)
 {
@@ -171,12 +213,6 @@ static enum r36_wifi_error r36_non_rtl_child_decision(enum r36_onboard_kind kind
 #define R36_WIFI_POLL_STEP_MS		50
 #define R36_WIFI_CTRL_TIMEOUT_MS	1000
 
-enum r36_wifi_mode {
-	R36_WIFI_DISABLED = 0,
-	R36_WIFI_HOST,
-	R36_WIFI_DEVICE,
-};
-
 struct r36_wifi_power {
 	struct device *dev;
 	struct regulator *wifi;
@@ -193,6 +229,7 @@ struct r36_wifi_power {
 	struct work_struct probe_work;
 	atomic_t probe_cancel;
 	bool probe_allow_retry;
+	bool resume_wifi;
 	enum r36_wifi_mode mode;
 	enum r36_onboard_kind onboard;
 	enum r36_wifi_error last_error;
@@ -343,6 +380,8 @@ static int r36_extcon_vbus_state(struct r36_wifi_power *pwr)
 	return 0;
 }
 
+/* --- Hardware power rail primitives --- */
+
 static int r36_wifi_regulator_enable(struct r36_wifi_power *pwr)
 {
 	bool ever_disabled;
@@ -392,6 +431,16 @@ static int r36_wifi_regulator_disable(struct r36_wifi_power *pwr)
 	return ret;
 }
 
+static int r36_wifi_power_cycle(struct r36_wifi_power *pwr)
+{
+	int ret;
+
+	ret = r36_wifi_regulator_disable(pwr);
+	if (ret)
+		return ret;
+	return r36_wifi_regulator_enable(pwr);
+}
+
 static int r36_vbus_enable(struct r36_wifi_power *pwr)
 {
 	int ret;
@@ -419,6 +468,8 @@ static int r36_vbus_disable(struct r36_wifi_power *pwr)
 		WRITE_ONCE(pwr->vbus_on, false);
 	return ret;
 }
+
+/* --- USB OTG topology & control transfer helpers --- */
 
 static bool r36_otg_in_host_mode(void)
 {
@@ -506,9 +557,40 @@ static bool r36_otg_child_present(void)
 }
 
 /*
+ * Perform a single USB control transfer while holding usb_lock_device() and
+ * waking any autosuspended device/root hub via runtime PM so idle ports do
+ * not fail with -EHOSTUNREACH (-113).
+ */
+static int r36_usb_ctrl_xfer(struct usb_device *udev, bool dir_in,
+			     u8 req, u8 req_type, u16 value, u16 index,
+			     void *buf, u16 size)
+{
+	unsigned int pipe = dir_in ? usb_rcvctrlpipe(udev, 0) :
+				     usb_sndctrlpipe(udev, 0);
+	int pm_ret, ret;
+
+	usb_lock_device(udev);
+	if (udev->state == USB_STATE_NOTATTACHED) {
+		usb_unlock_device(udev);
+		return -ENODEV;
+	}
+	pm_ret = pm_runtime_resume_and_get(&udev->dev);
+	if (pm_ret < 0) {
+		usb_unlock_device(udev);
+		return pm_ret;
+	}
+
+	ret = usb_control_msg(udev, pipe, req, req_type, value, index,
+			      buf, size, R36_WIFI_CTRL_TIMEOUT_MS);
+	usb_mark_last_busy(udev);
+	pm_runtime_put_sync_autosuspend(&udev->dev);
+	usb_unlock_device(udev);
+	return ret;
+}
+
+/*
  * Check whether the OTG root hub Port 1 shows neither a connected device nor a
- * pending connection change. Wakes an autosuspended root hub via runtime PM so
- * idle ports do not fail with -EHOSTUNREACH (-113).
+ * pending connection change.
  *
  * Returns:
  *   1 if Port 1 is genuinely idle
@@ -518,55 +600,37 @@ static bool r36_otg_child_present(void)
 static int r36_otg_port1_idle(struct r36_wifi_power *pwr)
 {
 	struct usb_device *rhdev = r36_find_otg_root_hub();
-	struct usb_port_status *ps;
-	u16 status, change;
-	int pm_ret, ret;
+	__le16 *port_status;
+	u16 status = 0, change = 0;
+	int ret, idle;
+
+	BUILD_BUG_ON(R36_USB_PORT_STAT_CONNECTION != USB_PORT_STAT_CONNECTION);
+	BUILD_BUG_ON(R36_USB_PORT_STAT_C_CONNECTION != USB_PORT_STAT_C_CONNECTION);
 
 	if (!rhdev)
 		return -ENODEV;
 
-	ps = kmalloc(sizeof(*ps), GFP_KERNEL);
-	if (!ps) {
+	port_status = kmalloc(R36_USB2_PORT_STATUS_LEN, GFP_KERNEL);
+	if (!port_status) {
 		usb_put_dev(rhdev);
 		return -ENOMEM;
 	}
 
-	usb_lock_device(rhdev);
-	if (rhdev->state == USB_STATE_NOTATTACHED) {
-		usb_unlock_device(rhdev);
-		kfree(ps);
-		usb_put_dev(rhdev);
-		return -ENODEV;
-	}
-	pm_ret = pm_runtime_resume_and_get(&rhdev->dev);
-	if (pm_ret < 0) {
-		usb_unlock_device(rhdev);
-		dev_warn(pwr->dev, "failed to autoresume OTG root hub (%d)\n", pm_ret);
-		kfree(ps);
-		usb_put_dev(rhdev);
-		return pm_ret;
-	}
-
-	ret = usb_control_msg(rhdev, usb_rcvctrlpipe(rhdev, 0),
-			      USB_REQ_GET_STATUS, USB_DIR_IN | USB_RT_PORT,
-			      0, 1, ps, sizeof(*ps), R36_WIFI_CTRL_TIMEOUT_MS);
-	usb_mark_last_busy(rhdev);
-	pm_runtime_put_sync_autosuspend(&rhdev->dev);
-	usb_unlock_device(rhdev);
+	ret = r36_usb_ctrl_xfer(rhdev, true, USB_REQ_GET_STATUS,
+				USB_DIR_IN | USB_RT_PORT, 0, 1,
+				port_status, R36_USB2_PORT_STATUS_LEN);
 	usb_put_dev(rhdev);
 
-	if (ret != sizeof(*ps)) {
-		dev_warn(pwr->dev, "failed to read OTG root hub port 1 status (%d)\n", ret);
-		kfree(ps);
-		return ret < 0 ? ret : -EIO;
+	if (ret >= R36_USB2_PORT_STATUS_LEN) {
+		status = le16_to_cpu(port_status[0]);
+		change = le16_to_cpu(port_status[1]);
 	}
+	kfree(port_status);
 
-	status = le16_to_cpu(ps->wPortStatus);
-	change = le16_to_cpu(ps->wPortChange);
-	kfree(ps);
-
-	return !(status & USB_PORT_STAT_CONNECTION) &&
-	       !(change & USB_PORT_STAT_C_CONNECTION);
+	idle = r36_port_status_is_idle(ret, status, change);
+	if (idle < 0)
+		dev_warn(pwr->dev, "failed to read OTG root hub port 1 status (%d)\n", ret);
+	return idle;
 }
 
 static bool r36_is_usb_hub(struct usb_device *udev)
@@ -671,33 +735,14 @@ static int r36_probe_rtl_sys_func(struct r36_wifi_power *pwr,
 				  struct usb_device *udev, u8 *out_val)
 {
 	u8 *val;
-	int pm_ret, ret;
+	int ret;
 
 	val = kmalloc(1, GFP_KERNEL);
 	if (!val)
 		return -ENOMEM;
 
-	usb_lock_device(udev);
-	if (udev->state == USB_STATE_NOTATTACHED) {
-		usb_unlock_device(udev);
-		kfree(val);
-		return -ENODEV;
-	}
-	pm_ret = pm_runtime_resume_and_get(&udev->dev);
-	if (pm_ret < 0) {
-		usb_unlock_device(udev);
-		kfree(val);
-		return pm_ret;
-	}
-
-	ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
-			      RTL_USB_CMD_REQ, RTL_USB_READ,
-			      RTL_REG_SYS_FUNC, 0, val, 1,
-			      R36_WIFI_CTRL_TIMEOUT_MS);
-	usb_mark_last_busy(udev);
-	pm_runtime_put_sync_autosuspend(&udev->dev);
-	usb_unlock_device(udev);
-
+	ret = r36_usb_ctrl_xfer(udev, true, RTL_USB_CMD_REQ, RTL_USB_READ,
+				RTL_REG_SYS_FUNC, 0, val, 1);
 	if (ret != 1) {
 		dev_dbg(pwr->dev, "Realtek REG_SYS_FUNC probe failed (%d)\n", ret);
 		kfree(val);
@@ -765,11 +810,14 @@ static int r36_usb_notify(struct notifier_block *nb, unsigned long action, void 
 }
 
 static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev,
-			    bool also_clear_upll)
+			    bool also_clear_upll, bool *wrote_reg)
 {
 	u8 *val;
 	u8 orig, target;
 	int pm_ret, ret;
+
+	if (wrote_reg)
+		*wrote_reg = false;
 
 	val = kmalloc(1, GFP_KERNEL);
 	if (!val)
@@ -793,34 +841,25 @@ static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev,
 			      RTL_REG_SYS_FUNC, 0, val, 1,
 			      R36_WIFI_CTRL_TIMEOUT_MS);
 	if (ret != 1) {
-		usb_mark_last_busy(udev);
-		pm_runtime_put_sync_autosuspend(&udev->dev);
-		usb_unlock_device(udev);
-		kfree(val);
-		return ret < 0 ? ret : -EIO;
+		ret = ret < 0 ? ret : -EIO;
+		goto out_unlock;
 	}
 
 	orig = *val;
 	if (orig == 0xff || (!also_clear_upll && !r36_rtl_sys_func_supported(orig))) {
-		usb_mark_last_busy(udev);
-		pm_runtime_put_sync_autosuspend(&udev->dev);
-		usb_unlock_device(udev);
-		kfree(val);
-		return -EOPNOTSUPP;
+		ret = -EOPNOTSUPP;
+		goto out_unlock;
 	}
 
 	target = r36_rtl_sys_func_quiesce_val(orig, also_clear_upll);
 	*val = target;
+	if (wrote_reg)
+		*wrote_reg = true;
 
 	ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
 			      RTL_USB_CMD_REQ, RTL_USB_WRITE,
 			      RTL_REG_SYS_FUNC, 0, val, 1,
 			      R36_WIFI_CTRL_TIMEOUT_MS);
-	usb_mark_last_busy(udev);
-	pm_runtime_put_sync_autosuspend(&udev->dev);
-	usb_unlock_device(udev);
-	kfree(val);
-
 	/*
 	 * Clearing SYS_FUNC_USBD|SYS_FUNC_USBA drops the chip's D+ pull-up
 	 * immediately, so the status stage commonly fails with a disconnect or
@@ -833,9 +872,17 @@ static int r36_send_quiesce(struct r36_wifi_power *pwr, struct usb_device *udev,
 		dev_warn(pwr->dev,
 			 "Realtek quiesce transfer (0x%02x -> 0x%02x) returned %d\n",
 			 orig, target, ret);
+	ret = 0;
 
-	return 0;
+out_unlock:
+	usb_mark_last_busy(udev);
+	pm_runtime_put_sync_autosuspend(&udev->dev);
+	usb_unlock_device(udev);
+	kfree(val);
+	return ret;
 }
+
+/* --- Asynchronous background OTG probe --- */
 
 static bool r36_probe_sleep_ms(struct r36_wifi_power *pwr, unsigned int ms)
 {
@@ -971,6 +1018,20 @@ static void r36_cancel_probe_work(struct r36_wifi_power *pwr)
 	cancel_work_sync(&pwr->probe_work);
 }
 
+static void r36_schedule_probe_work(struct r36_wifi_power *pwr, bool allow_retry)
+{
+	{
+		guard(mutex)(&pwr->state_lock);
+		pwr->probe_allow_retry = allow_retry;
+	}
+	if (r36_otg_in_host_mode()) {
+		atomic_set(&pwr->probe_cancel, 0);
+		schedule_work(&pwr->probe_work);
+	}
+}
+
+/* --- Mode state machine --- */
+
 /*
  * After dropping external 5 V VBUS (leaving Host mode), wait briefly for
  * external bus-powered peripherals to disconnect before enabling LDO9 or
@@ -992,6 +1053,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	enum r36_wifi_mode prev_mode;
 	enum r36_onboard_kind cached_kind, kind;
 	bool was_wifi_on, was_vbus_on, persisted_absent;
+	bool quiesce_attempted = false;
 	struct usb_device *udev = NULL;
 	ktime_t entry_time = ktime_get_boottime();
 	ktime_t enabled_at, deadline, vbus_deadline;
@@ -1005,6 +1067,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 		was_vbus_on = pwr->vbus_on;
 		cached_kind = pwr->onboard;
 		persisted_absent = pwr->persisted_absent;
+		pwr->resume_wifi = false;
 	}
 
 	/* Always cut external 5 V VBUS before probing/quiescing for device mode. */
@@ -1143,7 +1206,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 			return 0;
 		case R36_ERR_CABLE_ATTACHED:
 			dev_warn(pwr->dev,
-				 "refusing USB device mode: OTG bus not ready for quiesce (vbus=%d port1_idle=%d seen=%d any_child=%d persisted_absent=%d); unplug OTG cable and retry\n",
+				 "refusing USB device mode: external cable/bus activity detected (vbus=%d port1_idle=%d seen=%d any_child=%d persisted_absent=%d)\n",
 				 vbus_state, port_idle, READ_ONCE(pwr->seen_onboard),
 				 any_child, persisted_absent);
 			r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
@@ -1151,7 +1214,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 			goto err_restore;
 		default:
 			dev_warn(pwr->dev,
-				 "refusing USB device mode: OTG bus not ready for quiesce (vbus=%d port1_idle=%d seen=%d any_child=%d persisted_absent=%d); unplug OTG cable and retry\n",
+				 "refusing USB device mode: OTG bus not ready for quiesce (vbus=%d port1_idle=%d seen=%d any_child=%d persisted_absent=%d)\n",
 				 vbus_state, port_idle, READ_ONCE(pwr->seen_onboard),
 				 any_child, persisted_absent);
 			r36_set_error(pwr, R36_ERR_QUIESCE_FAILED);
@@ -1177,7 +1240,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 			usb_put_dev(udev);
 			if (err == R36_ERR_CABLE_ATTACHED) {
 				dev_warn(pwr->dev,
-					 "refusing USB device mode: external powered USB device %04x:%04x attached (VBUS=1); unplug OTG cable and retry\n",
+					 "refusing USB device mode: external powered USB device %04x:%04x attached (VBUS=1)\n",
 					 vid, pid);
 				r36_set_error(pwr, R36_ERR_CABLE_ATTACHED);
 				ret = -EBUSY;
@@ -1209,6 +1272,7 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 
 	for (attempt = 0; attempt < 2; attempt++) {
 		ktime_t disc_deadline;
+		bool wrote_reg = false;
 
 		if (attempt > 0) {
 			udev = r36_find_otg_child(true);
@@ -1222,7 +1286,9 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 			}
 		}
 
-		ret = r36_send_quiesce(pwr, udev, attempt > 0);
+		ret = r36_send_quiesce(pwr, udev, attempt > 0, &wrote_reg);
+		if (wrote_reg)
+			quiesce_attempted = true;
 		usb_put_dev(udev);
 		udev = NULL;
 		if (ret == -EOPNOTSUPP) {
@@ -1267,11 +1333,31 @@ static int r36_wifi_quiesce(struct r36_wifi_power *pwr)
 	return 0;
 
 err_restore:
-	/* Keep external 5 V VBUS off and keep LDO9 powered (safe disabled state). */
+	/*
+	 * Return cleanly to DISABLED with VBUS off. If we already wrote
+	 * REG_SYS_FUNC to soft-disconnect an onboard Realtek chip, power-cycle
+	 * LDO9 so the chip cold-resets and re-enumerates instead of remaining
+	 * stuck in soft-disconnected limbo.
+	 */
+	if (r36_quiesce_fail_needs_power_cycle(quiesce_attempted,
+					       READ_ONCE(pwr->wifi_on))) {
+		int cyc_ret;
+
+		dev_info(pwr->dev,
+			 "power-cycling LDO9 to recover onboard Wi-Fi after failed quiesce\n");
+		cyc_ret = r36_wifi_power_cycle(pwr);
+		if (cyc_ret)
+			dev_warn(pwr->dev,
+				 "failed to power-cycle LDO9 after quiesce failure (%d)\n",
+				 cyc_ret);
+	}
 	{
 		guard(mutex)(&pwr->state_lock);
 		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+		pwr->resume_wifi = false;
 	}
+	if (quiesce_attempted && READ_ONCE(pwr->wifi_on))
+		r36_schedule_probe_work(pwr, true);
 	return ret;
 }
 
@@ -1294,6 +1380,7 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 			was_vbus_on = pwr->vbus_on;
 			ever_disabled = pwr->ever_disabled;
 			pwr->last_error = R36_ERR_NONE;
+			pwr->resume_wifi = false;
 		}
 
 		ret = r36_vbus_disable(pwr);
@@ -1384,8 +1471,6 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 		{
 			guard(mutex)(&pwr->state_lock);
 			WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
-			pwr->probe_allow_retry = !was_wifi_on && !cold_cycled &&
-						 cached_kind != R36_ONBOARD_NONE;
 		}
 
 		/*
@@ -1394,10 +1479,8 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 		 * stalls on Wi-Fi-less boards while V30 cold-boot Wi-Fi stays
 		 * reliable.
 		 */
-		if (r36_otg_in_host_mode()) {
-			atomic_set(&pwr->probe_cancel, 0);
-			schedule_work(&pwr->probe_work);
-		}
+		r36_schedule_probe_work(pwr, !was_wifi_on && !cold_cycled &&
+					     cached_kind != R36_ONBOARD_NONE);
 		return 0;
 	}
 
@@ -1408,6 +1491,7 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 			guard(mutex)(&pwr->state_lock);
 			prev_mode = pwr->mode;
 			pwr->last_error = R36_ERR_NONE;
+			pwr->resume_wifi = false;
 		}
 		if (prev_mode == R36_WIFI_DISABLED &&
 		    r36_otg_child_present() &&
@@ -1432,6 +1516,8 @@ static int r36_wifi_set_mode(struct r36_wifi_power *pwr, enum r36_wifi_mode targ
 	}
 	return -EINVAL;
 }
+
+/* --- Sysfs interface --- */
 
 static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1547,6 +1633,74 @@ static struct attribute *r36_wifi_attrs[] = {
 };
 ATTRIBUTE_GROUPS(r36_wifi);
 
+/* --- Sleep PM & platform lifecycle --- */
+
+static int r36_wifi_suspend(struct device *dev)
+{
+	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
+	enum r36_wifi_mode mode;
+	bool wifi_on;
+	int ret;
+
+	guard(mutex)(&pwr->mode_lock);
+	r36_cancel_probe_work(pwr);
+
+	{
+		guard(mutex)(&pwr->state_lock);
+		mode = pwr->mode;
+		wifi_on = pwr->wifi_on;
+		pwr->resume_wifi = false;
+	}
+
+	/*
+	 * In normal DISABLED mode, power down LDO9 before entering deep sleep
+	 * so onboard Wi-Fi/BT draws 0 mA in standby (rk817_set_suspend_enable
+	 * keeps LDO9_SLP_EN clear whenever the rail is disabled). In DEVICE
+	 * mode with a soft-disconnected Realtek chip, leave LDO9 at 3.3 V so
+	 * waking from sleep does not cold-boot the chip back onto D+/D-.
+	 */
+	if (r36_suspend_should_disable_wifi(mode, wifi_on)) {
+		ret = r36_wifi_regulator_disable(pwr);
+		if (ret) {
+			dev_warn(pwr->dev, "failed to disable LDO9 on suspend (%d)\n", ret);
+			return ret;
+		}
+		guard(mutex)(&pwr->state_lock);
+		pwr->resume_wifi = true;
+	}
+	return 0;
+}
+
+static int r36_wifi_resume(struct device *dev)
+{
+	struct r36_wifi_power *pwr = dev_get_drvdata(dev);
+	enum r36_onboard_kind cached_kind;
+	bool should_resume;
+	int ret;
+
+	guard(mutex)(&pwr->mode_lock);
+	{
+		guard(mutex)(&pwr->state_lock);
+		should_resume = pwr->resume_wifi && pwr->mode == R36_WIFI_DISABLED;
+		cached_kind = pwr->onboard;
+		pwr->resume_wifi = false;
+	}
+
+	if (!should_resume)
+		return 0;
+
+	ret = r36_wifi_regulator_enable(pwr);
+	if (ret) {
+		dev_warn(pwr->dev, "failed to re-enable LDO9 on resume (%d)\n", ret);
+		return ret;
+	}
+
+	r36_schedule_probe_work(pwr, cached_kind != R36_ONBOARD_NONE);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(r36_wifi_pm_ops, r36_wifi_suspend, r36_wifi_resume);
+
 static void r36_wifi_unregister_notify(void *data)
 {
 	struct r36_wifi_power *pwr = data;
@@ -1565,6 +1719,7 @@ static void r36_wifi_shutdown_rails(void *data)
 	{
 		guard(mutex)(&pwr->state_lock);
 		WRITE_ONCE(pwr->mode, R36_WIFI_DISABLED);
+		pwr->resume_wifi = false;
 	}
 }
 
@@ -1585,7 +1740,7 @@ static int r36_wifi_probe(struct platform_device *pdev)
 	pwr->vbus = devm_regulator_get(dev, "vbus");
 	if (IS_ERR(pwr->vbus))
 		return dev_err_probe(dev, PTR_ERR(pwr->vbus), "external VBUS supply\n");
-	if (of_property_read_bool(dev->of_node, "extcon")) {
+	if (of_property_present(dev->of_node, "extcon")) {
 		pwr->edev = extcon_get_edev_by_phandle(dev, 0);
 		if (IS_ERR(pwr->edev)) {
 			if (PTR_ERR(pwr->edev) == -EPROBE_DEFER)
@@ -1643,6 +1798,7 @@ static struct platform_driver r36_wifi_driver = {
 		.name = "r36s-v30-wifi-power",
 		.of_match_table = r36_wifi_ids,
 		.dev_groups = r36_wifi_groups,
+		.pm = pm_sleep_ptr(&r36_wifi_pm_ops),
 	},
 };
 builtin_platform_driver(r36_wifi_driver);

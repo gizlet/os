@@ -1720,6 +1720,8 @@ impl UsbPorts for GizletUsbPorts {
                     "unsupported_onboard_device" => {
                         return Err(UsbModeError::UnsupportedOnboardDevice)
                     }
+                    "device_cable_attached" => return Err(UsbModeError::DeviceCableAttached),
+                    "wifi_quiesce_failed" => return Err(UsbModeError::WifiQuiesceFailed),
                     _ => {}
                 }
                 match status.code() {
@@ -1728,8 +1730,17 @@ impl UsbPorts for GizletUsbPorts {
                     Some(8) => Err(UsbModeError::StorageBusy),
                     Some(9) => Err(UsbModeError::UsbHubConflict),
                     Some(10) => Err(UsbModeError::UnsupportedOnboardDevice),
+                    Some(11) => Err(UsbModeError::DeviceCableAttached),
                     Some(3) => Err(UsbModeError::UnsupportedMode),
-                    Some(5) => Err(UsbModeError::NoHardware),
+                    Some(5) => {
+                        if stderr.is_empty()
+                            || matches!(stderr, "no_role_switch" | "no_udc" | "role_switch_failed")
+                        {
+                            Err(UsbModeError::NoHardware)
+                        } else {
+                            Err(UsbModeError::Message(stderr.to_string()))
+                        }
+                    }
                     _ => Err(UsbModeError::Message(if stderr.is_empty() {
                         format!("gizlet-usb-mode set {port_id} {mode_str} failed")
                     } else {
@@ -2265,9 +2276,17 @@ case "${{1:-}}" in
                 echo 'unsupported_onboard_device' >&2
                 exit 10
                 ;;
+            device_cable_attached)
+                echo 'device_cable_attached' >&2
+                exit 11
+                ;;
             wifi_quiesce_failed)
                 echo 'wifi_quiesce_failed' >&2
                 exit 6
+                ;;
+            not_host)
+                echo 'not_host' >&2
+                exit 5
                 ;;
             *)
                 exit 0
@@ -2304,10 +2323,26 @@ esac
             Some("unsupported_onboard_device")
         );
 
+        fs::write(&err_file, "device_cable_attached").unwrap();
+        assert_eq!(
+            ports.set_mode("port-otg", UsbPortMode::Device),
+            Err(UsbModeError::DeviceCableAttached)
+        );
+        assert_eq!(
+            ports.state().unwrap()[0].error.as_deref(),
+            Some("device_cable_attached")
+        );
+
         fs::write(&err_file, "wifi_quiesce_failed").unwrap();
         assert_eq!(
             ports.set_mode("port-otg", UsbPortMode::Device),
             Err(UsbModeError::WifiQuiesceFailed)
+        );
+
+        fs::write(&err_file, "not_host").unwrap();
+        assert_eq!(
+            ports.set_mode("port-otg", UsbPortMode::Device),
+            Err(UsbModeError::Message("not_host".into()))
         );
 
         let _ = fs::remove_dir_all(&dir);

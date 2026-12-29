@@ -27,7 +27,7 @@ A G80CA reporting `fe 52 02` showed vertical bands with the NV3051D profile. Its
 
 ## Hardware notes
 
-The board uses the RK817 PMIC with its internal speaker output (`SPKO`, no external amplifier) and headphone jack detect on GPIO2_C6, so the default `gizlet-audio-jack` `Playback Mux` routing applies directly. There is no onboard Wi-Fi chip; `usb20_otg` runs in host mode with VBUS enabled via GPIO3_A4 (`vcc_host`) for external USB Wi-Fi, Ethernet, or Bluetooth adapters.
+The board uses the RK817 PMIC with its internal speaker output (`SPKO`, no external amplifier) and headphone jack detect on GPIO2_C6, so the default `gizlet-audio-jack` `Playback Mux` routing applies directly. There is no onboard Wi-Fi chip; `usb20_otg` (`port-otg`) defaults to `disabled` (0 V, `USB_ROLE_NONE`) so booting with a computer cable attached never back-feeds 5 V. Switch explicitly to `host` (hold `A` for 2 s in **Settings → USB** to enable 5 V VBUS via GPIO3_A4 `vcc_host` for external USB Wi-Fi, Ethernet, or Bluetooth adapters) or `device` (CDC-NCM computer mode).
 
 Controls follow the `eeclone` 17-GPIO button layout (FN on GPIO3_B2, R2 on GPIO3_B4, L2 on GPIO3_B6), `SARADC2` volume ladder (`gpio-keys-vol`), and `SARADC1` dual analog sticks with `amux-en` on GPIO2_B3, channel mapping `<2 3 1 0>`, and `invert-absx` / `invert-absy`. The second TF slot (`ff380000.mmc`, CD on GPIO0_A2) mounts via [90-r36-g80c-disks.rules](90-r36-g80c-disks.rules).
 

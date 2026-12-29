@@ -213,7 +213,9 @@ impl UsbPortState {
 pub enum UsbModeError {
     /// Host mode blocked because a computer USB cable is attached (5V conflict guard).
     CableAttached,
-    /// Shared OTG bus Wi-Fi failed to quiesce (typically OTG cable attached).
+    /// Device mode blocked because an external OTG cable or peripheral is attached.
+    DeviceCableAttached,
+    /// Shared OTG bus Wi-Fi failed to soft-disconnect (restored to safe disabled state).
     WifiQuiesceFailed,
     /// An onboard USB hub occupies the shared OTG bus; Device mode is unsupported.
     UsbHubConflict,

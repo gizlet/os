@@ -1,0 +1,41 @@
+Keep RK817 non-always-on regulators powered off in sleep when disabled.
+
+Unlike RK808's SLP_SET_OFF mask (where clearing the bit lets a rail follow its
+active enable state), RK817's POWER_SLP_EN bit directly enables the regulator
+in PMIC SLEEP mode. Unconditionally setting POWER_SLP_EN = 1 for a DT node with
+regulator-on-in-suspend causes RK817 to turn the rail back on during deep sleep
+even after its consumer explicitly called regulator_disable() in .suspend().
+
+Check whether a non-always-on regulator is currently enabled before setting its
+RK817 POWER_SLP_EN bit so consumer PM suspend callbacks (such as R36S V30's
+LDO9 vcc_wifi rail) truly cut sleep power when disabled while retaining 3.3 V
+when intentionally kept enabled across suspend.
+
+--- a/drivers/regulator/rk808-regulator.c
++++ b/drivers/regulator/rk808-regulator.c
+@@ -20,6 +20,7 @@
+ #include <linux/mfd/rk808.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
+ #include <linux/regulator/of_regulator.h>
+ #include <linux/gpio/consumer.h>
+ 
+@@ -719,6 +720,17 @@
+ 
+ static int rk817_set_suspend_enable(struct regulator_dev *rdev)
+ {
++	/*
++	 * Unlike RK808's SLP_SET_OFF mask, RK817's POWER_SLP_EN actively
++	 * enables the rail during SLEEP. When a non-always-on regulator has
++	 * been disabled by its consumer prior to suspend, keep its SLEEP bit
++	 * clear instead of powering it back on during deep sleep.
++	 */
++	if ((!rdev->constraints || !rdev->constraints->always_on) &&
++	    rdev->desc->ops->is_enabled &&
++	    rdev->desc->ops->is_enabled(rdev) == 0)
++		return rk817_set_suspend_enable_ctrl(rdev, 0);
++
+ 	return rk817_set_suspend_enable_ctrl(rdev, 1);
+ }
+ 

@@ -21,9 +21,28 @@ if ! grep -q 'pm_runtime_resume_and_get' "$src" || ! grep -q 'pm_runtime_put_syn
     echo "FAIL: wifi-power.c must use runtime PM resume/put around USB control transfers" >&2
     exit 1
 fi
-# 4. Must read extcon VBUS state rather than guessing cable presence.
+# 4. Must read extcon VBUS state via of_property_present (not of_property_read_bool on phandle).
 if ! grep -q 'extcon_get_edev_by_phandle' "$src" || ! grep -q 'extcon_get_state' "$src"; then
     echo "FAIL: wifi-power.c must query extcon VBUS state" >&2
+    exit 1
+fi
+if grep -q 'of_property_read_bool(dev->of_node, "extcon")' "$src" || ! grep -q 'of_property_present(dev->of_node, "extcon")' "$src"; then
+    echo "FAIL: wifi-power.c must check extcon phandle with of_property_present" >&2
+    exit 1
+fi
+# 5. Must request the 4-byte USB 2.0 port status, never sizeof(*ps) / sizeof(struct usb_port_status) in code.
+if sed '/^[[:space:]]*\/\*/,/\*\//d; /^[[:space:]]*\*/d; s/\/\/.*//' "$src" | grep -qE 'sizeof\(\*ps\)|sizeof\(struct usb_port_status\)' || ! grep -q 'R36_USB2_PORT_STATUS_LEN' "$src"; then
+    echo "FAIL: wifi-power.c must use 4-byte R36_USB2_PORT_STATUS_LEN for USB 2.0 GetPortStatus" >&2
+    exit 1
+fi
+# 6. Must implement sleep PM ops so LDO9 powers down in normal suspend and stays up in quiesced Device mode.
+if ! grep -q 'DEFINE_SIMPLE_DEV_PM_OPS' "$src" || ! grep -q 'pm_sleep_ptr(&r36_wifi_pm_ops)' "$src"; then
+    echo "FAIL: wifi-power.c must register sleep PM ops" >&2
+    exit 1
+fi
+# 7. Must power-cycle LDO9 in err_restore after an attempted REG_SYS_FUNC soft-disconnect write.
+if ! grep -q 'r36_quiesce_fail_needs_power_cycle' "$src" || ! grep -q 'r36_wifi_power_cycle' "$src"; then
+    echo "FAIL: wifi-power.c must power-cycle LDO9 after failed soft-disconnect" >&2
     exit 1
 fi
 
@@ -42,6 +61,7 @@ if [ ! -s "$FIXTURE/logic.inc.c" ]; then
 fi
 
 cat > "$FIXTURE/test.c" <<'EOF'
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +74,14 @@ typedef uint16_t u16;
 #include "logic.inc.c"
 
 static void expect_bool(const char *name, bool got, bool want)
+{
+	if (got != want) {
+		fprintf(stderr, "FAIL %s: got=%d want=%d\n", name, got, want);
+		exit(1);
+	}
+}
+
+static void expect_int(const char *name, int got, int want)
 {
 	if (got != want) {
 		fprintf(stderr, "FAIL %s: got=%d want=%d\n", name, got, want);
@@ -80,6 +108,34 @@ static void expect_err(const char *name, enum r36_wifi_error got,
 
 int main(void)
 {
+	/* USB 2.0 GetPortStatus 4-byte contract (fixes #132) */
+	expect_int("usb2-port-status-len-4", R36_USB2_PORT_STATUS_LEN, 4);
+	expect_int("port1-idle-4byte-empty", r36_port_status_is_idle(4, 0x0100, 0x0000), 1);
+	expect_int("port1-busy-connected", r36_port_status_is_idle(4, 0x0101, 0x0000), 0);
+	expect_int("port1-busy-change", r36_port_status_is_idle(4, 0x0100, 0x0001), 0);
+	expect_int("port1-short-read-eio", r36_port_status_is_idle(3, 0x0000, 0x0000), -EIO);
+	expect_int("port1-zero-read-eio", r36_port_status_is_idle(0, 0x0000, 0x0000), -EIO);
+	expect_int("port1-errno-preserved", r36_port_status_is_idle(-EHOSTUNREACH, 0, 0), -EHOSTUNREACH);
+
+	/* Failed quiesce recovery & sleep PM LDO9 gating (fixes #133, #152) */
+	expect_bool("quiesce-fail-before-write-no-cycle",
+		    r36_quiesce_fail_needs_power_cycle(false, true), false);
+	expect_bool("quiesce-fail-after-write-cycles-ldo9",
+		    r36_quiesce_fail_needs_power_cycle(true, true), true);
+	expect_bool("quiesce-fail-wifi-off-no-cycle",
+		    r36_quiesce_fail_needs_power_cycle(true, false), false);
+
+	expect_bool("suspend-disabled-wifi-on-cuts-ldo9",
+		    r36_suspend_should_disable_wifi(R36_WIFI_DISABLED, true), true);
+	expect_bool("suspend-disabled-wifi-off-noop",
+		    r36_suspend_should_disable_wifi(R36_WIFI_DISABLED, false), false);
+	expect_bool("suspend-device-quiesced-keeps-ldo9",
+		    r36_suspend_should_disable_wifi(R36_WIFI_DEVICE, true), false);
+	expect_bool("suspend-device-wifiless-keeps-off",
+		    r36_suspend_should_disable_wifi(R36_WIFI_DEVICE, false), false);
+	expect_bool("suspend-host-keeps-off",
+		    r36_suspend_should_disable_wifi(R36_WIFI_HOST, false), false);
+
 	/* REG_SYS_FUNC bit definitions and read-only probe validation */
 	expect_u8("usba-bit", RTL_SYS_FUNC_USBA, 0x04);
 	expect_u8("upll-bit", RTL_SYS_FUNC_UPLL, 0x08);

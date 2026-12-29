@@ -6330,6 +6330,16 @@ impl App {
                             opened: self.time,
                         });
                     }
+                    crate::system::UsbModeError::DeviceCableAttached => {
+                        self.dialog = Some(Dialog {
+                            title: self.t(T::UsbErrDeviceCableAttached).into(),
+                            details: Vec::new(),
+            warning: None,
+                            buttons: vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            focus: 0,
+                            opened: self.time,
+                        });
+                    }
                     crate::system::UsbModeError::WifiQuiesceFailed => {
                         self.dialog = Some(Dialog {
                             title: self.t(T::UsbErrQuiesceFailed).into(),
@@ -12107,6 +12117,7 @@ impl App {
 
                 if let Some(err) = &port.error {
                     let msg = match err.as_str() {
+                        "device_cable_attached" => t(T::UsbErrDeviceCableAttached),
                         "wifi_quiesce_failed" => t(T::UsbErrQuiesceFailed),
                         "usb_hub_conflict" => t(T::UsbErrHubConflict),
                         "unsupported_onboard_device" => t(T::UsbErrUnsupportedOnboard),
@@ -19068,9 +19079,14 @@ mod tests {
         let err_dlg = app.dialog.take().expect("quiesce failure dialog");
         assert_eq!(err_dlg.title, app.t(T::UsbErrQuiesceFailed));
 
-        // Onboard USB hub and unsupported onboard device open distinct dialogs
-        // and render matching inline notices instead of blaming the OTG cable.
+        // Device-mode cable conflict, onboard USB hub, and unsupported onboard device
+        // each open distinct dialogs and render matching inline notices.
         for (err_enum, err_code, expected_key) in [
+            (
+                UsbModeError::DeviceCableAttached,
+                "device_cable_attached",
+                T::UsbErrDeviceCableAttached,
+            ),
             (UsbModeError::UsbHubConflict, "usb_hub_conflict", T::UsbErrHubConflict),
             (
                 UsbModeError::UnsupportedOnboardDevice,

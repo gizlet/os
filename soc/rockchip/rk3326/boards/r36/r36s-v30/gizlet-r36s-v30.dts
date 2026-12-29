@@ -15,6 +15,8 @@
 			modes = "disabled", "host", "device";
 			default-mode = "disabled";
 			internal-role = "wifi";
+			route-device = "r36-wifi-power";
+			route-needs-host-probe;
 			controllers = "ff300000.usb";
 		};
 	};
@@ -68,8 +70,11 @@
  * confirmed idle at VBUS=0, or keeps LDO9 at 3.3 V while soft-disconnecting a
  * supported Realtek Wi-Fi chip via REG_SYS_FUNC read-modify-write, and refuses
  * with an explicit reason when a USB Hub or unsupported device occupies OTG).
- * Keep LDO9 on in suspend so waking from sleep in device mode does not
- * power-cycle a soft-disconnected onboard Wi-Fi chip back onto D+/D-.
+ * Mark LDO9 eligible for regulator-on-in-suspend so waking from sleep in USB
+ * Device mode keeps a soft-disconnected onboard Wi-Fi chip at 3.3 V without
+ * power-cycling it back onto D+/D-. In normal disabled mode, r36s-v30-wifi-power
+ * disables LDO9 in .suspend() (and rk817_set_suspend_enable clears LDO9_SLP_EN
+ * whenever the rail is disabled) so standby sleep cuts LDO9 cleanly to 0 V.
  */
 &rk817 {
 	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;

@@ -19,6 +19,7 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "host", "device"]
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "default-mode") == "disabled"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "internal-role") == "wifi"
+    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "route-device") == "r36-usb-route"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["ff300000.usb"]
     try:
         fdt(dtb, "/vcc_host", "regulator-boot-on")

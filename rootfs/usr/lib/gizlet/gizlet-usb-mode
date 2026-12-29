@@ -26,11 +26,7 @@ DT_BASE="$SYS_ROOT/firmware/devicetree/base"
 DT_PORTS_DIR="$DT_BASE/gizlet-usb-ports"
 MAC_FILE="$DATA_ROOT/device/settings/usb-gadget-mac"
 FALLBACK_MAC_FILE="$STATE_DIR/mac"
-MAX2_ROUTE_MODE="$SYS_ROOT/bus/platform/devices/r36-usb-route/mode"
-V30_WIFI_MODE="$SYS_ROOT/bus/platform/devices/r36-wifi-power/mode"
-V30_WIFI_ONBOARD="$SYS_ROOT/bus/platform/devices/r36-wifi-power/onboard_device"
-V30_WIFI_ERROR="$SYS_ROOT/bus/platform/devices/r36-wifi-power/last_error"
-V30_WIFI_PERSISTED_ABSENT="$SYS_ROOT/bus/platform/devices/r36-wifi-power/persisted_absent"
+PLATFORM_DEVICES_DIR="$SYS_ROOT/bus/platform/devices"
 RELAY_UNIT=gizlet-usb-relay.service
 RELAY_STATE="$RUN_ROOT/gizlet/usb-relay.json"
 DNSSD_FILE="$RUN_ROOT/systemd/dnssd/gizlet-usb.dnssd"
@@ -94,6 +90,22 @@ list_ports() {
     fi
 }
 
+# Legacy fallback for older DTBs that predate explicit route-device /
+# route-needs-host-probe properties on /gizlet-usb-ports/<port>.
+discover_legacy_route_device() {
+    for _ld_name in r36-wifi-power r36-usb-route; do
+        if [ -e "$PLATFORM_DEVICES_DIR/$_ld_name/mode" ]; then
+            PORT_ROUTE_DEVICE="$_ld_name"
+            if [ -e "$PLATFORM_DEVICES_DIR/$_ld_name/onboard_device" ] || \
+               [ "$_ld_name" = "r36-wifi-power" ]; then
+                PORT_ROUTE_HOST_PROBE=1
+            fi
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Populates PORT_* globals for <port-id>. Returns non-zero if unknown.
 read_port_meta() {
     _id=$1
@@ -106,6 +118,8 @@ read_port_meta() {
     PORT_ROLE_SWITCH=
     PORT_UDC=
     PORT_UNRELIABLE_VBUS=0
+    PORT_ROUTE_DEVICE=
+    PORT_ROUTE_HOST_PROBE=0
 
     _p="$DT_PORTS_DIR/$_id"
     if [ -d "$_p" ] && { [ -r "$_p/modes" ] || [ -r "$_p/mode" ]; }; then
@@ -147,6 +161,13 @@ read_port_meta() {
         if [ -e "$_p/unreliable-vbus-detect" ]; then
             PORT_UNRELIABLE_VBUS=1
         fi
+        PORT_ROUTE_DEVICE=$(dt_read_str "$_p/route-device" || true)
+        if [ -e "$_p/route-needs-host-probe" ]; then
+            PORT_ROUTE_HOST_PROBE=1
+        fi
+        if [ -z "$PORT_ROUTE_DEVICE" ] && [ "$PORT_INTERNAL_ROLE" = "wifi" ]; then
+            discover_legacy_route_device || true
+        fi
         return 0
     fi
 
@@ -155,7 +176,7 @@ read_port_meta() {
         PORT_LABEL=otg
         PORT_MODES="disabled host device"
         PORT_DEFAULT_MODE=disabled
-        if [ -e "$V30_WIFI_MODE" ] || [ -e "$MAX2_ROUTE_MODE" ]; then
+        if discover_legacy_route_device; then
             PORT_INTERNAL_ROLE=wifi
         fi
         return 0
@@ -196,30 +217,17 @@ port_matches_controller() {
     return 1
 }
 
-port_uses_v30() {
-    [ -e "$V30_WIFI_MODE" ] || return 1
-    if [ "$PORT_INTERNAL_ROLE" = "wifi" ] || [ -z "$PORT_CONTROLLERS" ]; then
-        return 0
-    fi
-    for _ctrl in $PORT_CONTROLLERS; do
-        if [ "$_ctrl" = "ff300000.usb" ]; then
-            return 0
-        fi
-    done
-    return 1
+port_route_dir() {
+    [ -n "${PORT_ROUTE_DEVICE:-}" ] || return 1
+    printf '%s/%s\n' "$PLATFORM_DEVICES_DIR" "$PORT_ROUTE_DEVICE"
 }
 
-port_uses_max2() {
-    [ -e "$MAX2_ROUTE_MODE" ] || return 1
-    if [ "$PORT_INTERNAL_ROLE" = "wifi" ] || [ -z "$PORT_CONTROLLERS" ]; then
-        return 0
-    fi
-    for _ctrl in $PORT_CONTROLLERS; do
-        if [ "$_ctrl" = "ff300000.usb" ]; then
-            return 0
-        fi
-    done
-    return 1
+port_has_route() {
+    [ -n "${PORT_ROUTE_DEVICE:-}" ] && [ -e "$PLATFORM_DEVICES_DIR/$PORT_ROUTE_DEVICE/mode" ]
+}
+
+port_route_needs_host_probe() {
+    port_has_route && [ "${PORT_ROUTE_HOST_PROBE:-0}" -eq 1 ]
 }
 
 find_port_role_switch() {
@@ -338,45 +346,55 @@ port_cable_connected() {
     return 1
 }
 
-read_v30_mode() {
-    if [ -r "$V30_WIFI_MODE" ]; then
-        _raw=$(tr -d '[:space:]' < "$V30_WIFI_MODE" 2>/dev/null || true)
+read_route_mode() {
+    _rm_dir=$(port_route_dir) || return 1
+    if [ -r "$_rm_dir/mode" ]; then
+        _raw=$(tr -d '[:space:]' < "$_rm_dir/mode" 2>/dev/null || true)
         normalize_hw_mode "$_raw" || return 1
         return 0
     fi
     return 1
 }
 
-set_v30_mode() {
-    [ -e "$V30_WIFI_MODE" ] || return 1
-    { printf '%s\n' "$1" > "$V30_WIFI_MODE"; } 2>/dev/null || return 1
+set_route_mode() {
+    _sm_dir=$(port_route_dir) || return 1
+    [ -e "$_sm_dir/mode" ] || return 1
+    { printf '%s\n' "$1" > "$_sm_dir/mode"; } 2>/dev/null || return 1
 }
 
-read_v30_onboard_device() {
-    [ -r "$V30_WIFI_ONBOARD" ] || return 1
-    tr -d '\000-\037' < "$V30_WIFI_ONBOARD" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
+read_route_onboard_device() {
+    _ro_dir=$(port_route_dir) || return 1
+    [ -r "$_ro_dir/onboard_device" ] || return 1
+    tr -d '\000-\037' < "$_ro_dir/onboard_device" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
 }
 
-read_v30_last_error() {
-    [ -r "$V30_WIFI_ERROR" ] || return 1
-    tr -d '[:space:]' < "$V30_WIFI_ERROR" 2>/dev/null || true
+route_has_last_error() {
+    _re_dir=$(port_route_dir) || return 1
+    [ -r "$_re_dir/last_error" ]
 }
 
-set_v30_persisted_absent() {
-    [ -w "$V30_WIFI_PERSISTED_ABSENT" ] || return 0
-    { printf '%s\n' "$1" > "$V30_WIFI_PERSISTED_ABSENT"; } 2>/dev/null || true
+read_route_last_error() {
+    _re_dir=$(port_route_dir) || return 1
+    [ -r "$_re_dir/last_error" ] || return 1
+    tr -d '[:space:]' < "$_re_dir/last_error" 2>/dev/null || true
 }
 
-has_v30_onboard_absent() {
+set_route_persisted_absent() {
+    _sp_dir=$(port_route_dir) || return 0
+    [ -w "$_sp_dir/persisted_absent" ] || return 0
+    { printf '%s\n' "$1" > "$_sp_dir/persisted_absent"; } 2>/dev/null || true
+}
+
+has_port_onboard_absent() {
     _ha_id=$1
     [ -r "$PERSIST_DIR/$_ha_id.onboard-absent" ] && return 0
     [ -r "$STATE_DIR/$_ha_id.onboard-absent" ] && return 0
     return 1
 }
 
-sync_v30_onboard_absent() {
+sync_route_onboard_absent() {
     _sa_id=$1
-    _sa_ob=$(read_v30_onboard_device 2>/dev/null || true)
+    _sa_ob=$(read_route_onboard_device 2>/dev/null || true)
     case "$_sa_ob" in
         none)
             if [ ! -f "$STATE_DIR/$_sa_id.onboard-absent" ] && mkdir -p "$STATE_DIR" 2>/dev/null; then
@@ -389,7 +407,7 @@ sync_v30_onboard_absent() {
                     sync || rm -f "$PERSIST_DIR/$_sa_id.onboard-absent.tmp.$$" 2>/dev/null || true
                 fi
             fi
-            set_v30_persisted_absent 1
+            set_route_persisted_absent 1
             ;;
         rtl8xxxu\ *|hub\ *|unsupported\ *)
             if [ -e "$STATE_DIR/$_sa_id.onboard-absent" ]; then
@@ -398,23 +416,9 @@ sync_v30_onboard_absent() {
             if [ -e "$PERSIST_DIR/$_sa_id.onboard-absent" ]; then
                 rm -f "$PERSIST_DIR/$_sa_id.onboard-absent" 2>/dev/null && sync || true
             fi
-            set_v30_persisted_absent 0
+            set_route_persisted_absent 0
             ;;
     esac
-}
-
-read_max2_mode() {
-    if [ -r "$MAX2_ROUTE_MODE" ]; then
-        _raw=$(tr -d '[:space:]' < "$MAX2_ROUTE_MODE" 2>/dev/null || true)
-        normalize_hw_mode "$_raw" || return 1
-        return 0
-    fi
-    return 1
-}
-
-set_max2_mode() {
-    [ -e "$MAX2_ROUTE_MODE" ] || return 1
-    { printf '%s\n' "$1" > "$MAX2_ROUTE_MODE"; } 2>/dev/null || return 1
 }
 
 read_role_switch() {
@@ -447,9 +451,10 @@ find_port_root_hub() {
     return 1
 }
 
-# After switching DWC2 from peripheral/none to host on R36S V30, wait for the
-# matching root-hub interface (and a brief settle when the role changed) before
-# powering LDO9 so RTL8188EU does not collide with an unready root hub.
+# After switching an OTG controller to host mode on a board declaring
+# route-needs-host-probe, wait for the matching root-hub interface (and a brief
+# settle when the role changed) before asking the board route driver to power or
+# probe its shared onboard device.
 # Fails open on timeout so a sysfs layout mismatch never permanently disables Wi-Fi.
 wait_for_port_root_hub() {
     _wr_prev_role=${1:-}
@@ -532,13 +537,8 @@ read_active_mode() {
             return 0
         fi
     fi
-    if port_uses_v30; then
-        if _m=$(read_v30_mode); then
-            printf '%s\n' "$_m"
-            return 0
-        fi
-    elif port_uses_max2; then
-        if _m=$(read_max2_mode); then
+    if port_has_route; then
+        if _m=$(read_route_mode); then
             printf '%s\n' "$_m"
             return 0
         fi
@@ -814,7 +814,7 @@ apply_port_mode() {
     # ConfigFS gadget disables Device mode cleanly. Any port that can drive
     # host 5 V VBUS or shares an internal USB bus still requires a role switch.
     if [ -z "$_ap_role_sw" ]; then
-        if [ "$_ap_target" = "host" ] || { [ "$_ap_target" = "disabled" ] && { port_uses_v30 || port_uses_max2 || port_supports_mode host; }; }; then
+        if [ "$_ap_target" = "host" ] || { [ "$_ap_target" = "disabled" ] && { port_has_route || port_supports_mode host; }; }; then
             record_port_error "$_ap_id" "no_role_switch"
             echo 'no_role_switch' >&2
             return 5
@@ -826,7 +826,7 @@ apply_port_mode() {
             if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
                 stop_device_services_if_last "$_ap_id"
             fi
-            if port_uses_v30; then
+            if port_route_needs_host_probe; then
                 _ap_prev_role=$(read_role_switch "$_ap_role_sw" 2>/dev/null || true)
                 set_role_switch "$_ap_role_sw" host || {
                     record_port_error "$_ap_id" "role_switch_failed"
@@ -834,16 +834,16 @@ apply_port_mode() {
                     return 5
                 }
                 wait_for_port_root_hub "$_ap_prev_role" "$_ap_persist"
-                if ! set_v30_mode disabled; then
-                    record_port_error "$_ap_id" "v30_mode_failed"
-                    echo 'v30_mode_failed' >&2
+                if ! set_route_mode disabled; then
+                    record_port_error "$_ap_id" "route_mode_failed"
+                    echo 'route_mode_failed' >&2
                     return 5
                 fi
-                sync_v30_onboard_absent "$_ap_id"
-            elif port_uses_max2; then
-                if ! set_max2_mode disabled; then
-                    record_port_error "$_ap_id" "max2_mode_failed"
-                    echo 'max2_mode_failed' >&2
+                sync_route_onboard_absent "$_ap_id"
+            elif port_has_route; then
+                if ! set_route_mode disabled; then
+                    record_port_error "$_ap_id" "route_mode_failed"
+                    echo 'route_mode_failed' >&2
                     return 5
                 fi
                 set_role_switch "$_ap_role_sw" host || {
@@ -892,34 +892,17 @@ apply_port_mode() {
             if [ "$(read_active_mode "$_ap_id")" = "device" ] || [ -d "$GADGET" ]; then
                 stop_device_services_if_last "$_ap_id"
             fi
-            if port_uses_v30; then
-                set_role_switch "$_ap_role_sw" host || {
-                    record_port_error "$_ap_id" "role_switch_failed"
-                    echo 'role_switch_failed' >&2
-                    return 5
-                }
-                if ! set_v30_mode host; then
-                    record_port_error "$_ap_id" "v30_mode_failed"
-                    echo 'v30_mode_failed' >&2
-                    return 5
-                fi
-            elif port_uses_max2; then
-                set_role_switch "$_ap_role_sw" host || {
-                    record_port_error "$_ap_id" "role_switch_failed"
-                    echo 'role_switch_failed' >&2
-                    return 5
-                }
-                if ! set_max2_mode host; then
-                    record_port_error "$_ap_id" "max2_mode_failed"
-                    echo 'max2_mode_failed' >&2
+            set_role_switch "$_ap_role_sw" host || {
+                record_port_error "$_ap_id" "role_switch_failed"
+                echo 'role_switch_failed' >&2
+                return 5
+            }
+            if port_has_route; then
+                if ! set_route_mode host; then
+                    record_port_error "$_ap_id" "route_mode_failed"
+                    echo 'route_mode_failed' >&2
                     return 5
                 fi
-            else
-                set_role_switch "$_ap_role_sw" host || {
-                    record_port_error "$_ap_id" "role_switch_failed"
-                    echo 'role_switch_failed' >&2
-                    return 5
-                }
             fi
             record_active_mode "$_ap_id" host
             # Never persist 5 V Host across reboots on a switchable OTG port:
@@ -936,13 +919,13 @@ apply_port_mode() {
             ;;
 
         device)
-            if port_uses_v30; then
+            if port_route_needs_host_probe; then
                 if [ -z "$_ap_role_sw" ]; then
                     record_port_error "$_ap_id" "no_role_switch"
                     echo 'no_role_switch' >&2
                     return 5
                 fi
-                if [ "$(read_v30_mode 2>/dev/null || true)" != "device" ]; then
+                if [ "$(read_route_mode 2>/dev/null || true)" != "device" ]; then
                     _ap_prev_role=$(read_role_switch "$_ap_role_sw" 2>/dev/null || true)
                     set_role_switch "$_ap_role_sw" host || {
                         record_port_error "$_ap_id" "role_switch_failed"
@@ -950,18 +933,23 @@ apply_port_mode() {
                         return 5
                     }
                     wait_for_port_root_hub "$_ap_prev_role" "$_ap_persist"
-                    if has_v30_onboard_absent "$_ap_id"; then
-                        set_v30_persisted_absent 1
+                    if has_port_onboard_absent "$_ap_id"; then
+                        set_route_persisted_absent 1
                     else
-                        set_v30_persisted_absent 0
+                        set_route_persisted_absent 0
                     fi
-                    if ! set_v30_mode device; then
-                        # Kernel leaves VBUS off and LDO9 powered (safe disabled state).
-                        sync_v30_onboard_absent "$_ap_id"
+                    if ! set_route_mode device; then
+                        sync_route_onboard_absent "$_ap_id"
                         mkdir -p "$STATE_DIR"
                         printf 'disabled\n' > "$STATE_DIR/$_ap_id.mode"
-                        _ap_v30_err=$(read_v30_last_error 2>/dev/null || true)
-                        case "$_ap_v30_err" in
+                        if ! route_has_last_error; then
+                            # Legacy kernel without last_error sysfs.
+                            record_port_error "$_ap_id" "wifi_quiesce_failed"
+                            echo 'wifi_quiesce_failed' >&2
+                            return 6
+                        fi
+                        _ap_rt_err=$(read_route_last_error 2>/dev/null || true)
+                        case "$_ap_rt_err" in
                             usb_hub_conflict)
                                 record_port_error "$_ap_id" "usb_hub_conflict"
                                 echo 'usb_hub_conflict' >&2
@@ -972,29 +960,44 @@ apply_port_mode() {
                                 echo 'unsupported_onboard_device' >&2
                                 return 10
                                 ;;
-                            *)
+                            cable_attached)
+                                record_port_error "$_ap_id" "device_cable_attached"
+                                echo 'device_cable_attached' >&2
+                                return 11
+                                ;;
+                            wifi_quiesce_failed)
                                 record_port_error "$_ap_id" "wifi_quiesce_failed"
                                 echo 'wifi_quiesce_failed' >&2
                                 return 6
                                 ;;
+                            ""|none|unknown)
+                                record_port_error "$_ap_id" "route_mode_failed"
+                                echo 'route_mode_failed' >&2
+                                return 5
+                                ;;
+                            *)
+                                record_port_error "$_ap_id" "$_ap_rt_err"
+                                printf '%s\n' "$_ap_rt_err" >&2
+                                return 5
+                                ;;
                         esac
                     fi
-                    sync_v30_onboard_absent "$_ap_id"
+                    sync_route_onboard_absent "$_ap_id"
                 fi
                 set_role_switch "$_ap_role_sw" device || {
                     record_port_error "$_ap_id" "role_switch_failed"
                     echo 'role_switch_failed' >&2
                     return 5
                 }
-            elif port_uses_max2; then
+            elif port_has_route; then
                 if [ -z "$_ap_role_sw" ]; then
                     record_port_error "$_ap_id" "no_role_switch"
                     echo 'no_role_switch' >&2
                     return 5
                 fi
-                if ! set_max2_mode device; then
-                    record_port_error "$_ap_id" "max2_mode_failed"
-                    echo 'max2_mode_failed' >&2
+                if ! set_route_mode device; then
+                    record_port_error "$_ap_id" "route_mode_failed"
+                    echo 'route_mode_failed' >&2
                     return 5
                 fi
                 set_role_switch "$_ap_role_sw" device || {
@@ -1122,10 +1125,10 @@ cmd_status() {
         _st_internal_role="$PORT_INTERNAL_ROLE"
         _st_quiesce=false
         _st_onboard=
-        if port_uses_v30; then
-            sync_v30_onboard_absent "$_st_pid"
-            _st_onboard=$(read_v30_onboard_device 2>/dev/null || true)
-            if [ "$_st_onboard" = "none" ] || { [ "$_st_onboard" = "unknown" ] && has_v30_onboard_absent "$_st_pid"; }; then
+        if port_route_needs_host_probe; then
+            sync_route_onboard_absent "$_st_pid"
+            _st_onboard=$(read_route_onboard_device 2>/dev/null || true)
+            if [ "$_st_onboard" = "none" ] || { [ "$_st_onboard" = "unknown" ] && has_port_onboard_absent "$_st_pid"; }; then
                 _st_internal_role=
                 _st_quiesce=false
             else
