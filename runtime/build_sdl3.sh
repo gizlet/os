@@ -15,12 +15,14 @@ src=$(echo /tmp/sdl3-unpack/*)
 [ -d "$src" ] || { echo "SDL3 archive sources missing" >&2; exit 1; }
 mv "$src" /tmp/sdl3
 
-patch_names=""
+patch_names=${APPLIED_PATCHES:-}
 if [ -d /in/patches ]; then
     for patch_file in /in/patches/*/*; do
         [ -f "$patch_file" ] || continue
         patch --batch --fuzz=0 -d /tmp/sdl3 -p1 < "$patch_file"
-        patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+        if [ -z "${APPLIED_PATCHES:-}" ]; then
+            patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+        fi
     done
 fi
 

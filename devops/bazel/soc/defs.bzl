@@ -27,10 +27,18 @@ _RESOURCES = {
     "ATF": (4, 2048),
     "Kernel": (8, 8192),
     "LegacyUBoot": (4, 4096),
+    "PatchedArchive": (4, 8192),
     "RockchipUBoot": (4, 4096),
     "SDImage": (2, 2048),
     "SunxiUBoot": (4, 4096),
 }
+
+PatchedArchiveInfo = provider(
+    doc = "Metadata carried by a patched_archive output tarball.",
+    fields = {
+        "patches": "Ordered list of repo-relative patch paths applied to produce this archive.",
+    },
+)
 
 def _params_line(fields):
     for field in fields:
@@ -88,6 +96,28 @@ def _mapping(key, targets):
             fail("%s must provide exactly one file for %s" % (target.label, destination))
         entries.append([key, files[0].path, destination])
     return entries
+
+def _patched_archive(ctx):
+    base = ctx.attr.archive[PatchedArchiveInfo].patches if PatchedArchiveInfo in ctx.attr.archive else []
+    applied = base + [f.short_path for f in ctx.files.patches]
+    providers = _stage(
+        ctx,
+        "PatchedArchive",
+        [ctx.file.archive] + ctx.files.patches,
+        [ctx.outputs.out],
+        _source(ctx),
+        mnemonic_prefix = "Source",
+    )
+    return providers + [PatchedArchiveInfo(patches = applied)]
+
+patched_archive = rule(
+    implementation = _patched_archive,
+    doc = "Unpack a single-root source archive inside the case-sensitive build VM, apply ordered patches, and repack a deterministic .tar.gz.",
+    attrs = _NATIVE | _SOURCE | {
+        "out": attr.output(mandatory = True, doc = "Deterministic gzip-compressed patched source tarball."),
+        "source_date_epoch": attr.int(default = 1704067200, doc = "Fixed Unix timestamp for the repacked tarball."),
+    },
+)
 
 def _kernel(ctx):
     params = _source(ctx) + _kbuild(ctx) + [["config", ctx.file.config.path]] + _mapping("dts", ctx.attr.dts_files) + [

@@ -1,6 +1,6 @@
 /*
  * Host unit tests for miniaudio's patched ALSA suspend/resume and error
- * recovery state machine (runtime/raylib-alsa-resume.patch).
+ * recovery state machine (third_party/raylib/patches/raylib-alsa-resume.patch).
  *
  * Compiles the real patched miniaudio.h with its ALSA backend enabled and
  * drives ma_device_wait__alsa(), ma_device_write__alsa(), and

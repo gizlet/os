@@ -18,12 +18,14 @@ src=$(echo /tmp/raylib-unpack/*)
 [ -d "$src" ] || { echo "raylib archive sources missing" >&2; exit 1; }
 mv "$src" /tmp/raylib
 
-patch_names=""
+patch_names=${APPLIED_PATCHES:-}
 if [ -d /in/patches ]; then
     for patch_file in /in/patches/*/*; do
         [ -f "$patch_file" ] || continue
         patch --batch --fuzz=0 -d /tmp/raylib -p1 < "$patch_file"
-        patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+        if [ -z "${APPLIED_PATCHES:-}" ]; then
+            patch_names="${patch_names:+$patch_names, }runtime/${patch_file##*/}"
+        fi
     done
 fi
 # The ES3 patches include the Gizlet display handoff and app client at the end

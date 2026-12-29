@@ -1,1 +1,17 @@
-exports_files(["repositories.bzl"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "patches/sdl3-kmsdrm-opaque-scanout.patch",
+    "repositories.bzl",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@sdl3//:SDL3-3.4.22.tar.gz",
+    out = "SDL3-3.4.22-patched.tar.gz",
+    patches = [
+        "patches/sdl3-kmsdrm-opaque-scanout.patch",
+    ],
+)

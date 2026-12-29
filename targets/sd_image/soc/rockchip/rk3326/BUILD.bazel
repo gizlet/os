@@ -70,8 +70,8 @@ gizlet_soc_image(
     bl31 = _SOC + "bl31",
     boot_command = _SOC + "boot/boot.cmd",
     trust_checksum = _SOC + "boot/trust.sha256",
-    diag_parser_test = _SOC + "boot/diag_parser_test.sh",
-    diag_patch = _SOC + "boot/gizlet_diag.patch",
+    diag_parser_test = "//third_party/u-boot:diag_parser_test.sh",
+    diag_patch = "//third_party/u-boot:patches/gizlet_diag.patch",
 )
 
 # An offline, disposable QEMU instance exercises actual systemd scopes and
@@ -133,15 +133,15 @@ test_suite(
         "//services/splash:boot_guard_test",
         "//services/splash:render_test",
         "//services/splash:timeline_test",
-        "//soc/allwinner/common:boot_reason_test",
-        "//soc/rockchip/rk3326:adc_keys_test",
-        "//soc/rockchip/rk3326:diag_parser_test",
-        "//soc/rockchip/rk3326:rk915_sdio_test",
         "//soc/rockchip/rk3326:storage_test",
         "//soc/rockchip/rk3326:wifi_power_test",
+        "//third_party/linux:adc_keys_test",
         "//third_party/linux:hci_h5_retry_test",
+        "//third_party/linux:rk915_sdio_test",
         "//third_party/linux:rtl8xxxu_cam_test",
         "//third_party/mesa:glthread_test",
+        "//third_party/u-boot-mainline:boot_reason_test",
+        "//third_party/u-boot:diag_parser_test",
     ],
 )
 

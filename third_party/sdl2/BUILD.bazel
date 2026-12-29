@@ -1,1 +1,17 @@
-exports_files(["repositories.bzl"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "patches/sdl2-kmsdrm-xrgb8888-fb.patch",
+    "repositories.bzl",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@sdl2//:SDL2-2.32.10.tar.gz",
+    out = "SDL2-2.32.10-patched.tar.gz",
+    patches = [
+        "patches/sdl2-kmsdrm-xrgb8888-fb.patch",
+    ],
+)

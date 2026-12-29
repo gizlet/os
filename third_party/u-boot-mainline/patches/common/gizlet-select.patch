@@ -2,7 +2,7 @@ From: Gizlet OS <os@gizlet.io>
 Subject: [PATCH] cmd: add gizlet_select command to read dtbs/selection.txt
 
 Add a small U-Boot command `gizlet_select [dev:part]` (default `0:1`) for
-Allwinner sunxi boards so boot.scr can read GIZLETBOOT/dtbs/selection.txt
+Allwinner sunxi and Rockchip RK3566 boards so boot.scr can read GIZLETBOOT/dtbs/selection.txt
 using the exact same parser rules as RK3326:
 - Strips optional UTF-8 BOM, skips blank lines and '#' comments, trims
   leading/trailing spaces/tabs and CR/LF on the first active line.

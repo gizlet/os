@@ -1,7 +1,32 @@
-exports_files(
-    [
-        "README",
-        "gpl-2.0.txt",
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "README",
+    "diag_parser_test.sh",
+    "gpl-2.0.txt",
+    "patches/gizlet_diag.patch",
+])
+
+_ROCKNIX_UBOOT = "@rocknix//:projects/ROCKNIX/devices/RK3326/packages/u-boot-legacy/"
+
+patched_archive(
+    name = "source",
+    archive = "@hardkernel_uboot//:hardkernel-uboot-2492a3e467e332e2350d987234ce6123700b3392.tar.gz",
+    out = "hardkernel-uboot-patched.tar.gz",
+    patches = [
+        _ROCKNIX_UBOOT + "patches/01-fix-building.patch",
+        "patches/rk3326_trust.patch",
+        "patches/emmc_detect.patch",
+        "patches/gizlet_diag.patch",
     ],
-    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "diag_parser_test",
+    srcs = ["diag_parser_test.sh"],
+    args = ["$(rootpath patches/gizlet_diag.patch)"],
+    data = ["patches/gizlet_diag.patch"],
 )

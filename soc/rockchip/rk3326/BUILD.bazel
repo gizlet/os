@@ -27,9 +27,7 @@ platform(
 )
 
 exports_files([
-    "boot/diag_parser_test.sh",
     "boot/features",
-    "boot/gizlet_diag.patch",
     "boot/trust.sha256",
     "boot/update-models",
     "config/80-gizlet-volume-keys.rules",
@@ -47,86 +45,9 @@ image_templates(BOARDS, RK3326_UBOOT_DTB_NAMES)
 
 _EPOCH = 1704067200
 
-_ROCKNIX_PKG = "@rocknix//:projects/ROCKNIX/packages/linux/patches/"
-
-_ROCKNIX_RK3326 = "@rocknix//:projects/ROCKNIX/devices/RK3326/patches/linux/"
-
 _ROCKNIX_DTS = "@rocknix//:projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/"
 
 _ROCKNIX_UBOOT = "@rocknix//:projects/ROCKNIX/devices/RK3326/packages/u-boot-legacy/"
-
-_GENERIC_DSI = "@rocknix//:projects/ROCKNIX/packages/linux-drivers/generic-dsi/sources/panel-generic-dsi.c"
-
-# The RK3326 kernel patch set of ROCKNIX for Linux 7.1.2, in the order its
-# build applies it: package patch dirs "mainline", "mainline-rockchip" and "7.0"
-# (PKG_PATCH_DIRS order), then the device's own patches; files sorted within
-# each directory. The kernel target applies it with fuzz 2, as ROCKNIX's plain
-# `patch -p1` does.
-filegroup(
-    name = "kernel_patches",
-    srcs = [
-        _ROCKNIX_PKG + "mainline/0003-pwm-add-pwm_set_period.patch",
-        _ROCKNIX_PKG + "mainline/0004-input-adc-keys-redirect-keycode-316-to-rocknix-joypa.patch",
-        _ROCKNIX_PKG + "mainline/0005-Bluetooth-btrtl-Add-the-support-for-RTL8733BU.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/001-power-supply-rk817-charger-Fix-NVRAM-SoC-Value.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/002-power-supply-rk817-battery-resolve-boot-soc-from-counter.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/005-power-supply-rk817-charger-correct-gauge-across-sleep.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/006-dt-bindings-power-supply-rk817-charger-add-rockchip-gate-function-disable.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/007-power-supply-rk817-clear-sys-can-sd-register-by-default.patch",
-        _ROCKNIX_PKG + "mainline-rockchip/008-power-supply-rk817-bound-the-boot-soc-with-the-ocv-table.patch",
-        _ROCKNIX_PKG + "7.0/0006-hid-playstation-expose-DualSense-Edge-Fn-and-back-paddles.patch",
-        _ROCKNIX_PKG + "7.0/0010-msm-resource-cleanup.patch",
-        _ROCKNIX_PKG + "7.0/9998-silence-initramfs-unpack-warn.patch",
-        _ROCKNIX_PKG + "7.0/9999-fix-rust-build-error.patch",
-        _ROCKNIX_RK3326 + "0008-mmc-sd-retry-a-failed-resume-after-a-power-cycle.patch",
-        _ROCKNIX_RK3326 + "001-panel-updates.patch",
-        _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
-        _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
-        _ROCKNIX_RK3326 + "003-usb-dwc2-gadget-fix-null-deref-on-register-restore.patch",
-        _ROCKNIX_RK3326 + "004-input-drivers.patch",
-        _ROCKNIX_RK3326 + "004-usb-dwc2-skip-pm-callbacks-after-failed-core-reset.patch",
-        _ROCKNIX_RK3326 + "005-unigue-gpio-guid.patch",
-        _ROCKNIX_RK3326 + "007-ogs-panel-timings.patch",
-        _ROCKNIX_RK3326 + "008-esp-8089-wifi.patch",
-        _ROCKNIX_RK3326 + "010-dwc2-track-vbus-supply-state.patch",
-        _ROCKNIX_RK3326 + "023-px30s-tsadc-support.patch",
-        _ROCKNIX_RK3326 + "024-px30s-gpu-power-domain-workaround.patch",
-        _ROCKNIX_RK3326 + "025-px30s-dsi-dphy-timing-table.patch",
-        _ROCKNIX_RK3326 + "026-px30s-cpuinfo-soc-detection.patch",
-        _ROCKNIX_RK3326 + "027-px30s-io-domain-pmuio1.patch",
-        _ROCKNIX_RK3326 + "028-px30s-usb2phy-tuning.patch",
-        _ROCKNIX_RK3326 + "030-pwm-vibra-kick-stuck-boot-state.patch",
-        _ROCKNIX_RK3326 + "031-px30s-suspend-wakeup-config.patch",
-        _ROCKNIX_RK3326 + "032-px30s-otp-read-protocol.patch",
-        _ROCKNIX_RK3326 + "033-px30s-ddrphy-clock-topology.patch",
-        _ROCKNIX_RK3326 + "034-px30s-cru-suspend-resume-restore.patch",
-        _ROCKNIX_RK3326 + "035-dwc2-release-vbus-supply-on-role-switch.patch",
-        _ROCKNIX_RK3326 + "036-px30-dmc-devfreq.patch",
-        _ROCKNIX_RK3326 + "037-px30-dmc-pass-dram-settings-to-bl31.patch",
-        _ROCKNIX_RK3326 + "039-drm-rockchip-vop-add-afbc-support-for-px30.patch",
-        "kernel/adc-keys-press-tolerance.patch",
-        "kernel/rk915-sdio.patch",
-        "kernel/display-probe.patch",
-        "kernel/dw-mipi-dsi-wakeup-timing.patch",
-        "kernel/dwc2-role-switch-fix.patch",
-        "kernel/rk817-low-voltage-soc.patch",
-        "kernel/rk817-charger-dc-det-and-calibration.patch",
-        "kernel/rk817-regulator-suspend-follow-active.patch",
-        "kernel/rockchip-i2s-pm-sleep.patch",
-        "kernel/rockchip-px30-frac-max-prate.patch",
-        "kernel/rockchip-usb2phy-role-switch.patch",
-        "kernel/rockchip-vop-gizlet-osd.patch",
-        "//third_party/linux:mmc-sdio-retry-without-uhs.patch",
-        "//third_party/linux:mmc-sdio-skip-cmd11-at-1v8.patch",
-        "//third_party/linux:rtl8xxxu-reserve-default-key-cam-slots.patch",
-        "//third_party/linux:rtl8xxxu-detect-max-channel-width.patch",
-        "//third_party/linux:rtl8xxxu-fix-rx-urb-wq-uaf-on-stop.patch",
-        "//third_party/linux:rtl8xxxu-free-rx-skb-on-submit-fail.patch",
-        "//third_party/linux:rtl8xxxu-unwind-incomplete-rx-startup.patch",
-        "//third_party/linux:rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
-        "//third_party/linux:rtl8xxxu-isolate-usb-reg-buf.patch",
-    ] + [board_file(p, patch) for p in BOARDS for patch in p.patches],
-)
 
 # ROCKNIX's RK3326 device trees that the board profiles build on. rk3326.dtsi
 # replaces the mainline one, as ROCKNIX's build copies the whole directory.
@@ -135,22 +56,14 @@ filegroup(
     srcs = [_ROCKNIX_DTS + base for base in depset(["rk3326.dtsi"] + [base for p in BOARDS for base in p.bases]).to_list()],
 )
 
-genrule(
-    name = "panel_driver",
-    srcs = [_GENERIC_DSI, "kernel/generic-dsi-full-init.patch"],
-    outs = ["parts/panel-generic-dsi.c"],
-    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location kernel/generic-dsi-full-init.patch)" % _GENERIC_DSI,
-    target_compatible_with = [":rk3326"],
-)
-
 soc_linux_kernel(
     name = "kernel",
-    archive = "@linux//:linux-7.1.2.tar.xz",
+    archive = "//third_party/linux:rk3326_source",
     build_user = "gizlet",
     # Built in: ROCKNIX's panel driver that reads its init sequence from the
     # device tree and the joypad driver of the upstream R36S tree.
     builtin_sources = board_paths("builtin_sources") | {
-        ":panel_driver": "drivers/gpu/drm/panel/panel-generic-dsi.c",
+        "//third_party/rocknix:panel_driver_rk3326": "drivers/gpu/drm/panel/panel-generic-dsi.c",
         "@rocknix_joypad//:rocknix-singleadc-joypad.c": "drivers/input/joystick/rocknix-singleadc-joypad.c",
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
     },
@@ -158,7 +71,7 @@ soc_linux_kernel(
     module_archives = [
         "@aic8800dc//:aic8800dc.tar.gz",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
-        "@rk915//:rk915.tar.gz",
+        "//third_party/rk915:source",
     ],
     module_packagers = [
         "//third_party/aic8800dc:package.sh",
@@ -184,9 +97,7 @@ soc_linux_kernel(
     extra_dtbs = [p.dtb for p in BOARDS[1:]],
     image = "Image",
     initramfs = "//services/initramfs:initramfs",
-    # ROCKNIX applies this set with plain `patch -p1`, whose default fuzz is 2.
-    patch_fuzz = 2,
-    patches = [":kernel_patches"],
+    patches = [board_file(p, patch) for p in BOARDS for patch in p.patches],
     source_date_epoch = _EPOCH,
     target_compatible_with = [":rk3326"],
 )
@@ -199,7 +110,7 @@ alias(
 
 rockchip_legacy_uboot(
     name = "bootloader",
-    archive = "@hardkernel_uboot//:hardkernel-uboot-2492a3e467e332e2350d987234ce6123700b3392.tar.gz",
+    archive = "//third_party/u-boot:source",
     bl31 = ":bl31",
     boot_command = "boot/boot.cmd",
     build_user = "gizlet",
@@ -209,12 +120,6 @@ rockchip_legacy_uboot(
     load_address = "0x00200000",
     miniloader = "@rkbin//:bin/rk33/rk3326_miniloader_v1.40.bin",
     mkimage_soc = "px30",
-    patches = [
-        _ROCKNIX_UBOOT + "patches/01-fix-building.patch",
-        "boot/rk3326_trust.patch",
-        "boot/emmc_detect.patch",
-        "boot/gizlet_diag.patch",
-    ],
     script = "boot.scr",
     script_name = "Gizlet R36",
     source_date_epoch = _EPOCH,
@@ -243,25 +148,20 @@ sh_test(
     data = ["storage/r36-mount-disk"],
 )
 
-sh_test(
+# Compatibility aliases for tests that moved next to their third_party patches.
+alias(
     name = "diag_parser_test",
-    srcs = ["boot/diag_parser_test.sh"],
-    args = ["$(rootpath boot/gizlet_diag.patch)"],
-    data = ["boot/gizlet_diag.patch"],
+    actual = "//third_party/u-boot:diag_parser_test",
 )
 
-sh_test(
+alias(
     name = "adc_keys_test",
-    srcs = ["kernel/adc_keys_test.sh"],
-    args = ["$(rootpath kernel/adc-keys-press-tolerance.patch)"],
-    data = ["kernel/adc-keys-press-tolerance.patch"],
+    actual = "//third_party/linux:adc_keys_test",
 )
 
-sh_test(
+alias(
     name = "rk915_sdio_test",
-    srcs = ["kernel/rk915_sdio_test.sh"],
-    args = ["$(rootpath kernel/rk915-sdio.patch)"],
-    data = ["kernel/rk915-sdio.patch"],
+    actual = "//third_party/linux:rk915_sdio_test",
 )
 
 sh_test(

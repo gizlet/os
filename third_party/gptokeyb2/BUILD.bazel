@@ -1,1 +1,19 @@
-exports_files(["repositories.bzl"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "patches/gptokeyb2-legacy-mouse.patch",
+    "patches/gptokeyb2-uinput-sock.patch",
+    "repositories.bzl",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@gptokeyb2//:gptokeyb2-2026.10.05-1355.tar.gz",
+    out = "gptokeyb2-2026.10.05-1355-patched.tar.gz",
+    patches = [
+        "patches/gptokeyb2-uinput-sock.patch",
+        "patches/gptokeyb2-legacy-mouse.patch",
+    ],
+)

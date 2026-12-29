@@ -4,9 +4,6 @@ archive=$1 root=$2 release=$3 jobs=$4
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tar -xf "$archive" --strip-components=1 -C "$work"
-patch -s -d "$work" -p1 <<'PATCH'
-# INSERT_PATCH
-PATCH
 make -s -j"$jobs" M="$work" BUSIF=SDIO ROM=true CHIP=RK915 modules
 modules="$root/usr/lib/modules/$release/extra"
 mkdir -p "$modules" "$root/usr/lib/firmware" "$root/usr/share/licenses/rk915"

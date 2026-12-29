@@ -1,1 +1,59 @@
-# Source manifest only. See repositories.bzl and //third_party/u-boot:gpl-2.0.txt.
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+# Universal mainline U-Boot v2026.10 patches applied once with --fuzz=0.
+patched_archive(
+    name = "source",
+    archive = "@mainline_uboot//:u-boot-v2026.10.tar.gz",
+    out = "u-boot-v2026.10-common.tar.gz",
+    patches = [
+        "patches/common/gizlet-select.patch",
+    ],
+)
+
+patched_archive(
+    name = "h700_source",
+    archive = ":source",
+    out = "u-boot-v2026.10-h700.tar.gz",
+    patches = [
+        "patches/allwinner/gizlet-boot-reason.patch",
+        "patches/h700/0001-dts-h700-allow-dcdc3-lpddr3-voltage.patch",
+    ],
+)
+
+patched_archive(
+    name = "a133_source",
+    archive = ":source",
+    out = "u-boot-v2026.10-a133.tar.gz",
+    patches = [
+        "patches/a133/0001-sunxi-a133-fix-lpddr3-init.patch",
+        "patches/a133/0002-sunxi-a133-bl31-in-dram.patch",
+        "patches/a133/0003-sunxi-a133-dram-nsi-priorities.patch",
+        "patches/allwinner/gizlet-boot-reason.patch",
+    ],
+)
+
+patched_archive(
+    name = "rk3566_source",
+    archive = ":source",
+    out = "u-boot-v2026.10-rk3566.tar.gz",
+    patches = [
+        "patches/rk3566/rgxx3-fix-null-board-name.patch",
+        "patches/rk3566/gizlet-boot-reason.patch",
+    ],
+)
+
+sh_test(
+    name = "boot_reason_test",
+    srcs = ["boot_reason_test.sh"],
+    args = [
+        "$(rootpath patches/allwinner/gizlet-boot-reason.patch)",
+        "$(rootpath patches/rk3566/gizlet-boot-reason.patch)",
+    ],
+    data = [
+        "patches/allwinner/gizlet-boot-reason.patch",
+        "patches/rk3566/gizlet-boot-reason.patch",
+    ],
+)

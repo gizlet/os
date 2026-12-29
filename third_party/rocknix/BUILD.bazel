@@ -1,1 +1,23 @@
-# Source manifest only. See repositories.bzl.
+package(default_visibility = ["//visibility:public"])
+
+_GENERIC_DSI = "@rocknix//:projects/ROCKNIX/packages/linux-drivers/generic-dsi/sources/panel-generic-dsi.c"
+
+genrule(
+    name = "panel_driver_rk3326",
+    srcs = [
+        _GENERIC_DSI,
+        "patches/panel-generic-dsi-rk3326.patch",
+    ],
+    outs = ["rk3326/panel-generic-dsi.c"],
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location patches/panel-generic-dsi-rk3326.patch)" % _GENERIC_DSI,
+)
+
+genrule(
+    name = "panel_driver_a133",
+    srcs = [
+        _GENERIC_DSI,
+        "patches/panel-generic-dsi-a133.patch",
+    ],
+    outs = ["a133/panel-generic-dsi.c"],
+    cmd = "cp $(location %s) $@ && chmod u+w $@ && patch -s $@ < $(location patches/panel-generic-dsi-a133.patch)" % _GENERIC_DSI,
+)
