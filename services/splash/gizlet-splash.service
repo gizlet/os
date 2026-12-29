@@ -5,13 +5,17 @@ Description=Gizlet OS boot splash on the LCD until the Launcher takes over
 # exists, before it opens the framebuffer, so the units after it find the
 # socket without waiting for the display. It ends itself on finish or stop
 # over the socket, or after 45 s; see splash.c.
+# RemainAfterExit=yes keeps this unit active once the splash finishes so later
+# sysinit.target transactions never restart the splash over the Launcher.
 DefaultDependencies=no
-After=systemd-journald.socket
+After=systemd-journald.socket gizlet-boot-guard.service
 Before=gizlet-var.service gizlet-data.service shutdown.target
 Conflicts=shutdown.target
+ConditionPathExists=!/run/gizlet-splash.done
 
 [Service]
 Type=notify
+RemainAfterExit=yes
 ExecStart=/usr/lib/gizlet/gizlet-splash
 # Readiness takes milliseconds; a splash that never gets there holds up the
 # boot no longer than this.

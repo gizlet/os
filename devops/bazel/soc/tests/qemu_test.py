@@ -760,21 +760,37 @@ def check_apps(console):
     console.expect(PROMPT)
     # The kernel provides /dev/fb*, which the boot splash draws on (QEMU's virt machine has no display).
     expect_lines(console, "awk '$2 == \"fb\" { print \"fb-major-\" $1 }' /proc/devices", b"fb-major-29")
-    # Without a framebuffer the boot splash exits at once, and stopping it then does nothing.
-    expect_lines(console, "systemctl show -P Result gizlet-splash; "
-                          "journalctl -b -o cat -u gizlet-splash | grep -x 'gizlet-splash: no framebuffer; nothing to show'; "
+    # Without a framebuffer the boot splash exits at once, stays active (exited) so
+    # later sysinit.target transactions never re-run it, and stopping it does nothing.
+    expect_lines(console, "printf 'splash=%s:%s:%s\\n' \"$(systemctl show -P ActiveState gizlet-splash)\" "
+                          "\"$(systemctl show -P SubState gizlet-splash)\" \"$(systemctl show -P Result gizlet-splash)\"; "
+                          "test -f /run/gizlet-splash.done && echo splash-stamp; "
+                          "printf 'splash-lines=%s\\n' \"$(journalctl -b -o cat -u gizlet-splash | grep -cx 'gizlet-splash: no framebuffer; nothing to show')\"; "
                           "[ -e /run/gizlet-splash.sock ] || echo no-socket; /usr/lib/gizlet/gizlet-splash stop; echo status-$?",
-                 b"success", b"gizlet-splash: no framebuffer; nothing to show", b"no-socket", b"status-0")
-    # Early-boot power guard exits 0 cleanly without a battery (QEMU), and handles
-    # charger, warm-reboot, low-battery, and healthy states against a mock sysfs tree.
+                 b"splash=active:exited:success", b"splash-stamp", b"splash-lines=1", b"no-socket", b"status-0")
+    # Early-boot power guard exits 0 cleanly without a battery (QEMU), stays active (exited)
+    # so udev/sysinit.target transactions never re-activate offline charging on top of
+    # gizlet-splash, enforces both the per-boot stamp and /run/gizlet-splash.lock, and
+    # handles charger, warm-reboot, low-battery, and healthy states against a mock sysfs tree.
     expect_lines(
         console,
-        "systemctl show -P Result gizlet-boot-guard; "
+        "printf 'guard=%s:%s:%s\\n' \"$(systemctl show -P ActiveState gizlet-boot-guard)\" "
+        "\"$(systemctl show -P SubState gizlet-boot-guard)\" \"$(systemctl show -P Result gizlet-boot-guard)\"; "
+        "test -f /run/gizlet-boot-guard.done && echo guard-stamp; "
+        "bg_ts=$(systemctl show -P ExecMainStartTimestampMonotonic gizlet-boot-guard); "
+        "sp_ts=$(systemctl show -P ExecMainStartTimestampMonotonic gizlet-splash); "
+        "[ \"$bg_ts\" -gt 0 ] && [ \"$sp_ts\" -gt 0 ] && systemctl start sysinit.target && "
+        "[ \"$(systemctl show -P ExecMainStartTimestampMonotonic gizlet-boot-guard)\" = \"$bg_ts\" ] && echo guard-once; "
+        "[ \"$(systemctl show -P ExecMainStartTimestampMonotonic gizlet-splash)\" = \"$sp_ts\" ] && echo splash-once; "
         "rm -rf /tmp/bg-sys && mkdir -p /tmp/bg-sys/usb /tmp/bg-sys/bat && "
         "printf 'USB\\n' > /tmp/bg-sys/usb/type && printf '1\\n' > /tmp/bg-sys/usb/online && "
         "printf 'Battery\\n' > /tmp/bg-sys/bat/type && printf '1\\n' > /tmp/bg-sys/bat/present && "
         "printf 'Charging\\n' > /tmp/bg-sys/bat/status && printf '42\\n' > /tmp/bg-sys/bat/capacity && "
         "printf '3900000\\n' > /tmp/bg-sys/bat/voltage_now && "
+        "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE='gizlet.boot_reason=charger' /usr/lib/gizlet/gizlet-splash --boot-guard 2>&1 | grep -qx 'gizlet-boot-guard: already completed this boot; skipping' && echo stamp-skipped && "
+        "rm -f /tmp/bg-stamp /tmp/bg-lock && "
+        "flock /tmp/bg-lock sh -c 'GIZLET_BOOT_GUARD_STAMP=/tmp/bg-stamp GIZLET_SPLASH_LOCK=/tmp/bg-lock GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE=gizlet.boot_reason=charger /usr/lib/gizlet/gizlet-splash --boot-guard' 2>&1 | grep -qx 'gizlet-boot-guard: framebuffer busy (boot splash active); skipping' && "
+        "test ! -e /tmp/bg-stamp && echo lock-skipped && rm -f /tmp/bg-stamp /tmp/bg-lock && "
         "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE='gizlet.boot_reason=charger' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
         "GIZLET_POWER_SYSFS=/tmp/bg-sys GIZLET_BOOT_CMDLINE='gizlet.boot_reason=reboot' /usr/lib/gizlet/gizlet-splash --boot-guard --check && "
         "printf '0\\n' > /tmp/bg-sys/usb/online && printf 'Discharging\\n' > /tmp/bg-sys/bat/status && "
@@ -787,7 +803,12 @@ def check_apps(console):
         "flock /run/gizlet-bootfs.lock sh -c 'mount -o ro \"$(/usr/lib/gizlet/gizlet-boot-device)\" /mnt && test -f /mnt/gizlet-reboot.flag && echo flag-set; umount /mnt' && "
         "/usr/lib/gizlet/save-boot-log clear-reboot-flag && "
         "flock /run/gizlet-bootfs.lock sh -c 'mount -o ro \"$(/usr/lib/gizlet/gizlet-boot-device)\" /mnt && test ! -e /mnt/gizlet-reboot.flag && echo flag-cleared; umount /mnt'",
-        b"success",
+        b"guard=active:exited:success",
+        b"guard-stamp",
+        b"guard-once",
+        b"splash-once",
+        b"stamp-skipped",
+        b"lock-skipped",
         b"boot_guard mode=charging reason=charger present=1 ext=1 pct=42 uv=3900000",
         b"boot_guard mode=normal reason=reboot present=1 ext=1 pct=42 uv=3900000",
         b"boot_guard mode=low_battery reason=button present=1 ext=0 pct=2 uv=3320000",

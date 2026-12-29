@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
@@ -65,6 +66,9 @@
 #include "timeline.h"
 
 #define SOCKET_PATH "/run/gizlet-splash.sock"
+#define FB_LOCK_PATH "/run/gizlet-splash.lock"
+#define BOOT_GUARD_STAMP "/run/gizlet-boot-guard.done"
+#define SPLASH_STAMP "/run/gizlet-splash.done"
 #define FB_PATH "/dev/fb0"
 #define DRM_PATH "/dev/dri/card0"
 #define LAUNCHER_PID "/run/gizlet-launcher.pid"
@@ -98,6 +102,36 @@ static void say(const char *format, ...) {
     vfprintf(stderr, format, args);
     fputc('\n', stderr);
     va_end(args);
+}
+
+static const char *env_or_default(const char *name, const char *fallback) {
+    const char *val = getenv(name);
+    return (val && val[0]) ? val : fallback;
+}
+
+static void touch_stamp(const char *path) {
+    if (!path || !path[0])
+        return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* Non-blocking exclusive advisory lock serializing /dev/fb0 ownership between
+ * `gizlet-splash --boot-guard` and `gizlet-splash`.
+ * Returns: >= 0 lock fd held until close(); -1 if the lock file could not be
+ * opened (fail-open); -2 if another splash/boot-guard instance already owns it. */
+static int acquire_fb_lock(void) {
+    const char *path = env_or_default("GIZLET_SPLASH_LOCK", FB_LOCK_PATH);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int err = errno;
+        close(fd);
+        return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
+    }
+    return fd;
 }
 
 /* ---- The client side: `gizlet-splash stop|finish|keepalive|status ...` ---- */
@@ -476,12 +510,24 @@ static int run(void) {
     sigaction(SIGHUP, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    const char *splash_stamp = env_or_default("GIZLET_SPLASH_STAMP", SPLASH_STAMP);
+
+    int fb_lock = acquire_fb_lock();
+    if (fb_lock == -2) {
+        notify_ready();
+        say("framebuffer busy (boot guard active); exiting");
+        return 0;
+    }
+
     /* The socket first: a stop sent from now on reaches the splash. */
     struct server sv = {.listener = listen_socket()};
     notify_ready();
     if (!wait_for_framebuffer()) {
         say("no framebuffer; nothing to show");
         close_server(&sv);
+        touch_stamp(splash_stamp);
+        if (fb_lock >= 0)
+            close(fb_lock);
         return 0;
     }
     char mode[24];
@@ -489,6 +535,9 @@ static int run(void) {
     struct framebuffer fb;
     if (!open_framebuffer(&fb)) {
         close_server(&sv);
+        touch_stamp(splash_stamp);
+        if (fb_lock >= 0)
+            close(fb_lock);
         return 0;
     }
     if (rate)
@@ -504,6 +553,8 @@ static int run(void) {
         close_server(&sv);
         munmap(fb.map, fb.map_len);
         close(fb.fd);
+        if (fb_lock >= 0)
+            close(fb_lock);
         return 0;
     }
 
@@ -592,6 +643,10 @@ static int run(void) {
     close_server(&sv);
     munmap(fb.map, fb.map_len);
     close(fb.fd);
+    if (!signalled)
+        touch_stamp(splash_stamp);
+    if (fb_lock >= 0)
+        close(fb_lock);
     free(backdrop.px);
     free(canvas.px);
     say("%s after %.2f s", ended, now() - start);
@@ -806,6 +861,12 @@ static void bg_clear_reboot_flag(void) {
 }
 
 static int run_boot_guard(bool check_only) {
+    const char *stamp = env_or_default("GIZLET_BOOT_GUARD_STAMP", BOOT_GUARD_STAMP);
+    if (!check_only && access(stamp, F_OK) == 0) {
+        say_guard("already completed this boot; skipping");
+        return 0;
+    }
+
     char cmdline[2048];
     bg_read_cmdline(cmdline, sizeof cmdline);
     enum boot_reason reason = boot_reason_parse_cmdline(cmdline);
@@ -845,8 +906,15 @@ static int run_boot_guard(bool check_only) {
 
     if (mode == BG_MODE_NORMAL) {
         bg_set_cpufreq_governor("schedutil");
+        touch_stamp(stamp);
         say_guard("reason=%s battery=%d%% (%ld mV) ext=%d -> boot", boot_reason_name(reason), ps.percent,
                   ps.voltage_uv >= 0 ? ps.voltage_uv / 1000L : -1L, ps.external);
+        return 0;
+    }
+
+    int fb_lock = acquire_fb_lock();
+    if (fb_lock == -2) {
+        say_guard("framebuffer busy (boot splash active); skipping");
         return 0;
     }
 
@@ -1001,6 +1069,7 @@ static int run_boot_guard(bool check_only) {
             close(fb.fd);
             free(canvas.px);
         }
+        if (fb_lock >= 0) close(fb_lock);
         if (reason == BOOT_REASON_REBOOT) bg_clear_reboot_flag();
         say_guard("powering off (mode=%s battery=%d%% %ld mV ext=%d)",
                   st.mode == BG_MODE_LOW_BATTERY ? "low-battery" : "unplugged", ps.percent,
@@ -1022,6 +1091,8 @@ static int run_boot_guard(bool check_only) {
         free(canvas.px);
     }
     bg_set_cpufreq_governor("schedutil");
+    if (!signalled) touch_stamp(stamp);
+    if (fb_lock >= 0) close(fb_lock);
     say_guard("%s; continuing normal boot", signalled ? "interrupted by signal" : "power key held");
     return 0;
 }

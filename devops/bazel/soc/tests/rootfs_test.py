@@ -942,8 +942,9 @@ def main():
     # Early-boot battery guard / offline charging starts before gizlet-splash and all writable mounts.
     guard_unit = (root / "usr/lib/systemd/system/gizlet-boot-guard.service").read_text()
     for setting in ("DefaultDependencies=no", "Before=gizlet-splash.service gizlet-var.service gizlet-data.service",
-                    "Type=oneshot", "TimeoutStartSec=0", "ExecStart=/usr/lib/gizlet/gizlet-splash --boot-guard",
-                    "WantedBy=sysinit.target"):
+                    "sysinit.target", "ConditionPathExists=!/run/gizlet-boot-guard.done",
+                    "Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=0",
+                    "ExecStart=/usr/lib/gizlet/gizlet-splash --boot-guard", "WantedBy=sysinit.target"):
         assert setting in guard_unit, f"gizlet-boot-guard.service lacks {setting}"
     reboot_flag_unit = (root / "usr/lib/systemd/system/gizlet-reboot-flag.service").read_text()
     for setting in ("DefaultDependencies=no", "ExecStart=/usr/lib/gizlet/save-boot-log reboot-flag",
@@ -951,7 +952,10 @@ def main():
         assert setting in reboot_flag_unit, f"gizlet-reboot-flag.service lacks {setting}"
     # The boot splash starts beside the early mounts and needs neither the data partition nor runtime 1.
     splash_unit = (root / "usr/lib/systemd/system/gizlet-splash.service").read_text()
-    for setting in ("DefaultDependencies=no", "Before=gizlet-var.service gizlet-data.service", "Type=notify",
+    for setting in ("DefaultDependencies=no", "After=systemd-journald.socket gizlet-boot-guard.service",
+                    "Before=gizlet-var.service gizlet-data.service",
+                    "ConditionPathExists=!/run/gizlet-splash.done",
+                    "Type=notify", "RemainAfterExit=yes",
                     "ExecStart=/usr/lib/gizlet/gizlet-splash", "WantedBy=sysinit.target"):
         assert setting in splash_unit, f"gizlet-splash.service lacks {setting}"
     zram_unit = (root / "usr/lib/systemd/system/gizlet-zram.service").read_text()
