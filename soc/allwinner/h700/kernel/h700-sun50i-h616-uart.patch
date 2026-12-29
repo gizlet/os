@@ -1,0 +1,379 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] serial: 8250_dw: backport Allwinner H616 UART setup and UART1 pull-ups
+
+On Allwinner H616/H700, DesignWare CPR (0xf4) reads as zero while Allwinner's
+debug-divisor (0xb0/0xb4) and RS485 control (0xc0) registers overlap the
+optional DesignWare RS485 and fractional-divisor (DLF) probe offsets in
+dw8250_setup_port(). Under generic "snps,dw-apb-uart" on Linux 7.1.2:
+1. dw8250_setup_port() probes 0xb4 and writes ~0U to 0xc0 (UART_485_CTL),
+   falsely detecting a fractional divisor latch and replacing the BUSY-safe
+   dw8250_set_divisor() with dw8250_dwlib's non-BUSY-safe setter, which then
+   writes non-zero quot_frac values into UART_485_CTL (e.g. at 115200 baud
+   from 24 MHz APB2) and skips dw8250_idle_enter().
+2. The port falls back to a 16-byte FIFO without UART_CAP_AFE, so CRTSCTS
+   never sets MCR.AFE (hardware RTS/CTS stays off at 1.5 Mbps for RTL8821CS
+   Bluetooth) and termios updates gate CLK_BUS_UART1 off/on.
+3. UART1 pins (PG6-PG9) lack internal pull-ups, allowing RX/CTS to float low
+   while RTL8821CS BT_DIS# is held in reset.
+
+Backport the mainline Allwinner H616 UART driver integration from Linux
+commits 89b74afc167a, 6b4dfd2821dd, d22fcf7de3c9, and 3e21201a42fa (adapted
+to Linux 7.1.2's 8250_dw/8250_port interfaces), configuring 256-byte FIFOs,
+UART_CAP_AFE, 16-byte PIO TX load for BUSY-safe draining, software RS485,
+DW_UART_QUIRK_SKIP_SET_RATE, and PIO-only transfers (avoiding sun6i-dma's
+16-transfer burst limit and pause bug), and update sun50i-h616.dtsi to use
+"allwinner,sun50i-h616-uart" with bias-pull-up on uart1_pins and
+uart1_rts_cts_pins.
+
+--- a/drivers/tty/serial/8250/8250_dwlib.h
++++ b/drivers/tty/serial/8250/8250_dwlib.h
+@@ -21,8 +21,10 @@
+ 	bool			hw_rs485_support;
+ };
+ 
++unsigned int dw8250_get_divisor_dlf(struct uart_port *p, unsigned int baud, unsigned int *frac);
++void dw8250_set_divisor_dlf(struct uart_port *p, unsigned int quot_frac);
+ void dw8250_do_set_termios(struct uart_port *p, struct ktermios *termios, const struct ktermios *old);
+-void dw8250_setup_port(struct uart_port *p);
++int dw8250_setup_port(struct uart_port *p);
+ 
+ static inline u32 dw8250_readl_ext(struct uart_port *p, int offset)
+ {
+--- a/drivers/tty/serial/8250/8250_dwlib.c
++++ b/drivers/tty/serial/8250/8250_dwlib.c
+@@ -72,8 +72,8 @@
+  * we have: div(F) * (16 * baud) = rem
+  * so frac = 2^dlf_size * rem / (16 * baud) = (rem << dlf_size) / (16 * baud)
+  */
+-static unsigned int dw8250_get_divisor(struct uart_port *p, unsigned int baud,
+-				       unsigned int *frac)
++unsigned int dw8250_get_divisor_dlf(struct uart_port *p, unsigned int baud,
++				    unsigned int *frac)
+ {
+ 	unsigned int quot, rem, base_baud = baud * 16;
+ 	struct dw8250_port_data *d = p->private_data;
+@@ -83,12 +83,30 @@
+ 	*frac = DIV_ROUND_CLOSEST(rem << d->dlf_size, base_baud);
+ 
+ 	return quot;
++}
++EXPORT_SYMBOL_GPL(dw8250_get_divisor_dlf);
++
++static unsigned int dw8250_get_divisor(struct uart_port *p, unsigned int baud,
++				       unsigned int *frac)
++{
++	return dw8250_get_divisor_dlf(p, baud, frac);
++}
++
++void dw8250_set_divisor_dlf(struct uart_port *p, unsigned int quot_frac)
++{
++	struct dw8250_port_data *pd = p->private_data;
++
++	if (!pd->dlf_size)
++		return;
++
++	dw8250_writel_ext(p, DW_UART_DLF, quot_frac);
+ }
++EXPORT_SYMBOL_GPL(dw8250_set_divisor_dlf);
+ 
+ static void dw8250_set_divisor(struct uart_port *p, unsigned int baud,
+ 			       unsigned int quot, unsigned int quot_frac)
+ {
+-	dw8250_writel_ext(p, DW_UART_DLF, quot_frac);
++	dw8250_set_divisor_dlf(p, quot_frac);
+ 	serial8250_do_set_divisor(p, baud, quot);
+ }
+ 
+@@ -239,7 +257,7 @@
+ 		 SER_RS485_ADDR_DEST,
+ };
+ 
+-void dw8250_setup_port(struct uart_port *p)
++int dw8250_setup_port(struct uart_port *p)
+ {
+ 	struct dw8250_port_data *pd = p->private_data;
+ 	struct uart_8250_port *up = up_to_u8250p(p);
+@@ -281,7 +299,7 @@
+ 		dev_dbg(p->dev, "CPR is not available, using 0x%08x instead\n", reg);
+ 	}
+ 	if (!reg)
+-		return;
++		return 0;
+ 
+ 	/* Select the type based on FIFO */
+ 	if (reg & DW_UART_CPR_FIFO_MODE) {
+@@ -296,5 +314,7 @@
+ 
+ 	if (reg & DW_UART_CPR_SIR_MODE)
+ 		up->capabilities |= UART_CAP_IRDA;
++
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(dw8250_setup_port);
+--- a/drivers/tty/serial/8250/8250_lpss.c
++++ b/drivers/tty/serial/8250/8250_lpss.c
+@@ -350,7 +350,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	dw8250_setup_port(&uart.port);
++	ret = dw8250_setup_port(&uart.port);
++	if (ret)
++		goto err_exit;
+ 
+ 	ret = lpss8250_dma_setup(lpss, &uart);
+ 	if (ret)
+--- a/drivers/tty/serial/8250/8250_dw.c
++++ b/drivers/tty/serial/8250/8250_dw.c
+@@ -17,6 +17,7 @@
+ #include <linux/device.h>
+ #include <linux/io.h>
+ #include <linux/lockdep.h>
++#include <linux/minmax.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/notifier.h>
+@@ -75,7 +76,9 @@
+ struct dw8250_platform_data {
+ 	u8 usr_reg;
+ 	u32 cpr_value;
++	unsigned int fifo_size;
+ 	unsigned int quirks;
++	int (*setup)(struct uart_port *p);
+ };
+ 
+ struct dw8250_data {
+@@ -90,7 +93,6 @@
+ 	struct work_struct	clk_work;
+ 	struct reset_control	*rst;
+ 
+-	unsigned int		skip_autocfg:1;
+ 	unsigned int		uart_16550_compatible:1;
+ 	unsigned int		in_idle:1;
+ 
+@@ -157,6 +159,7 @@
+ 	struct dw8250_data *d = to_dw8250_data(p->private_data);
+ 	unsigned int usr_reg = d->pdata ? d->pdata->usr_reg : DW_UART_USR;
+ 	struct uart_8250_port *up = up_to_u8250p(p);
++	unsigned int tx_count = p->fifosize;
+ 	int retries;
+ 	u32 lsr;
+ 
+@@ -182,7 +185,10 @@
+ 	 *
+ 	 * FIXME: frame_time delay is too long with very low baudrates.
+ 	 */
+-	serial8250_fifo_wait_for_lsr_thre(up, p->fifosize);
++	/* PIO refills an empty FIFO with at most one TX batch. */
++	if (!up->dma && up->tx_loadsz)
++		tx_count = up->tx_loadsz;
++	serial8250_fifo_wait_for_lsr_thre(up, tx_count);
+ 	ndelay(p->frame_time);
+ 
+ 	serial_port_out(p, UART_MCR, up->mcr | UART_MCR_LOOP);
+@@ -225,6 +231,7 @@
+ 	if (!(serial_port_in(p, UART_LCR) & UART_LCR_DLAB))
+ 		goto idle_failed;
+ 
++	dw8250_set_divisor_dlf(p, quot_frac);
+ 	serial_dl_write(up, quot);
+ 	serial_port_out(p, UART_LCR, up->lcr);
+ 
+@@ -656,7 +663,6 @@
+ 		p->serial_out = dw8250_serial_outq;
+ 		p->flags = UPF_SKIP_TEST | UPF_SHARE_IRQ | UPF_FIXED_TYPE;
+ 		p->type = PORT_OCTEON;
+-		data->skip_autocfg = true;
+ 	}
+ #endif
+ 
+@@ -689,6 +695,60 @@
+ 
+ 	serial8250_do_shutdown(port);
+ 	d->no_int_count = 0;
++}
++
++static int dw8250_setup_dma(struct uart_port *p)
++{
++	struct dw8250_data *data = to_dw8250_data(p->private_data);
++	struct uart_8250_port *up = up_to_u8250p(p);
++
++	/* DMA setup requires a FIFO */
++	if (!p->fifosize)
++		return 0;
++
++	data->data.dma.rxconf.src_maxburst = p->fifosize / 4;
++	data->data.dma.txconf.dst_maxburst = p->fifosize / 4;
++	up->dma = &data->data.dma;
++
++	return 0;
++}
++
++static int dw8250_setup(struct uart_port *p)
++{
++	int ret;
++
++	ret = dw8250_setup_port(p);
++	if (ret)
++		return ret;
++
++	return dw8250_setup_dma(p);
++}
++
++static int dw8250_sunxi_setup(struct uart_port *p)
++{
++	struct dw8250_data *data = to_dw8250_data(p->private_data);
++	struct uart_8250_port *up = up_to_u8250p(p);
++
++	p->type = PORT_16550A;
++	p->flags |= UPF_FIXED_TYPE;
++	p->fifosize = data->pdata->fifo_size;
++
++	up->capabilities = UART_CAP_FIFO | UART_CAP_NOTEMT | UART_CAP_AFE;
++
++	/*
++	 * dw8250_idle_enter() drains TX with interrupts disabled. Keep the
++	 * 16550A batch size on ports that need the BUSY workaround.
++	 */
++	if (!data->uart_16550_compatible)
++		up->tx_loadsz = min(p->fifosize, 16U);
++
++	/* Use software RS485 with the Allwinner register layout */
++	p->rs485_config = serial8250_em485_config;
++	p->rs485_supported = serial8250_em485_supported;
++	up->rs485_start_tx = serial8250_em485_start_tx;
++	up->rs485_stop_tx = serial8250_em485_stop_tx;
++
++	return 0;
+ }
+ 
+ static int dw8250_probe(struct platform_device *pdev)
+@@ -712,7 +772,6 @@
+ 
+ 	p->set_ldisc	= dw8250_set_ldisc;
+ 	p->set_termios	= dw8250_set_termios;
+-	p->set_divisor	= dw8250_set_divisor;
+ 
+ 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+@@ -829,15 +888,15 @@
+ 
+ 	dw8250_setup_dma_filter(p, data);
+ 
+-	if (!data->skip_autocfg)
+-		dw8250_setup_port(p);
++	if (data->pdata && data->pdata->setup)
++		err = data->pdata->setup(p);
++	else
++		err = dw8250_setup(p);
++	if (err)
++		return err;
+ 
+-	/* If we have a valid fifosize, try hooking up DMA */
+-	if (p->fifosize) {
+-		data->data.dma.rxconf.src_maxburst = p->fifosize / 4;
+-		data->data.dma.txconf.dst_maxburst = p->fifosize / 4;
+-		up->dma = &data->data.dma;
+-	}
++	/* Use the BUSY-safe sequence for both integer and fractional divisors. */
++	p->set_divisor = dw8250_set_divisor;
+ 
+ 	data->data.line = serial8250_register_8250_port(up);
+ 	if (data->data.line < 0)
+@@ -938,9 +997,17 @@
+ 	.usr_reg = DW_UART_USR,
+ };
+ 
++static const struct dw8250_platform_data dw8250_h616_data = {
++	.usr_reg = DW_UART_USR,
++	.fifo_size = 256,
++	.quirks = DW_UART_QUIRK_SKIP_SET_RATE,
++	.setup = dw8250_sunxi_setup,
++};
++
+ static const struct dw8250_platform_data dw8250_octeon_3860_data = {
+ 	.usr_reg = OCTEON_UART_USR,
+ 	.quirks = DW_UART_QUIRK_OCTEON,
++	.setup = dw8250_setup_dma,
+ };
+ 
+ static const struct dw8250_platform_data dw8250_armada_38x_data = {
+@@ -966,6 +1033,7 @@
+ 
+ static const struct of_device_id dw8250_of_match[] = {
+ 	{ .compatible = "snps,dw-apb-uart", .data = &dw8250_dw_apb },
++	{ .compatible = "allwinner,sun50i-h616-uart", .data = &dw8250_h616_data },
+ 	{ .compatible = "cavium,octeon-3860-uart", .data = &dw8250_octeon_3860_data },
+ 	{ .compatible = "marvell,armada-38x-uart", .data = &dw8250_armada_38x_data },
+ 	{ .compatible = "renesas,rzn1-uart", .data = &dw8250_renesas_rzn1_data },
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h616.dtsi
+@@ -549,12 +549,14 @@
+ 			uart1_pins: uart1-pins {
+ 				pins = "PG6", "PG7";
+ 				function = "uart1";
++				bias-pull-up;
+ 			};
+ 
+ 			/omit-if-no-ref/
+ 			uart1_rts_cts_pins: uart1-rts-cts-pins {
+ 				pins = "PG8", "PG9";
+ 				function = "uart1";
++				bias-pull-up;
+ 			};
+ 
+ 			/omit-if-no-ref/
+@@ -664,7 +666,7 @@
+ 		};
+ 
+ 		uart0: serial@5000000 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05000000 0x400>;
+ 			interrupts = <GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;
+@@ -677,7 +679,7 @@
+ 		};
+ 
+ 		uart1: serial@5000400 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05000400 0x400>;
+ 			interrupts = <GIC_SPI 1 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;
+@@ -690,7 +692,7 @@
+ 		};
+ 
+ 		uart2: serial@5000800 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05000800 0x400>;
+ 			interrupts = <GIC_SPI 2 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;
+@@ -703,7 +705,7 @@
+ 		};
+ 
+ 		uart3: serial@5000c00 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05000c00 0x400>;
+ 			interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;
+@@ -716,7 +718,7 @@
+ 		};
+ 
+ 		uart4: serial@5001000 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05001000 0x400>;
+ 			interrupts = <GIC_SPI 4 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;
+@@ -729,7 +731,7 @@
+ 		};
+ 
+ 		uart5: serial@5001400 {
+-			compatible = "snps,dw-apb-uart";
++			compatible = "allwinner,sun50i-h616-uart", "snps,dw-apb-uart";
+ 			reg = <0x05001400 0x400>;
+ 			interrupts = <GIC_SPI 5 IRQ_TYPE_LEVEL_HIGH>;
+ 			reg-shift = <2>;

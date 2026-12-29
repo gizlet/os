@@ -78,3 +78,7 @@ EOF
 
 cc -std=c99 -Wall -Wextra -Werror -O2 -I "$FIXTURE" "$FIXTURE/test.c" -o "$FIXTURE/test"
 "$FIXTURE/test"
+
+# Verify probe sync completion wait and shutdown callback stay wired in the patch.
+grep -q '^\+.*wait_for_completion_timeout(&h5->init_sync_done,' "$patch"
+grep -q '^\+.*\.shutdown = h5_serdev_shutdown,' "$patch"
