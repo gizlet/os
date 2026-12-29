@@ -3935,7 +3935,7 @@ impl App {
             Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
             Ok(queued) if queued > 1 => self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&queued.to_string()])),
             Ok(_) => {}
-            Err(error) => self.toast(store_error(self.lang(), &error)),
+            Err(error) => self.toast(self.store_error_text(&error)),
         }
         if !without.is_empty() {
             let separator = if self.lang() == Language::ZhCn { "、" } else { ", " };
@@ -6154,6 +6154,9 @@ impl App {
                 }
                 if online && !self.was_online {
                     self.online_epoch = self.online_epoch.saturating_add(1);
+                    if self.store.retry_failed_on_reconnect(self.boot_time()) {
+                        self.revision += 1;
+                    }
                     if !self.dropped_gzl_missing_runtime.is_empty() {
                         let retry: Vec<String> = self.dropped_gzl_missing_runtime.keys().cloned().collect();
                         for id in retry {
@@ -7845,12 +7848,12 @@ impl App {
                 }
                 Note::JobFailed { id, error } => {
                     self.store_last_error = Some(error.to_string());
-                    self.toast(store_error(l, &error));
+                    self.toast(self.store_error_text(&error));
                     self.on_rom_install_failed(&id);
                 }
                 Note::Failed(error) => {
                     self.store_last_error = Some(error.to_string());
-                    self.toast(store_error(l, &error));
+                    self.toast(self.store_error_text(&error));
                 }
                 Note::SignedIn(who) => {
                     self.toast(T::StoreSignedIn.fmt(l, &[&who]));
@@ -7862,7 +7865,7 @@ impl App {
                 Note::SignInFailed(error) => self.toast(match error.code() {
                     Some("expired_token") => T::StoreSignInExpired.get(l).to_string(),
                     Some("access_denied") => T::StoreSignInDenied.get(l).to_string(),
-                    _ => store_error(l, &error),
+                    _ => self.store_error_text(&error),
                 }),
                 Note::SignedOut => self.toast(T::StoreSignedOut.get(l).to_string()),
                 Note::RequestQueued { file, name } => {
@@ -7875,7 +7878,7 @@ impl App {
                 }
                 Note::RequestFailed { file, error } => {
                     self.forget_request(&file);
-                    self.toast(store_error(l, &error));
+                    self.toast(self.store_error_text(&error));
                 }
                 // A link opens its page from where it was entered: the Store or its search.
                 Note::Open(repo) if matches!(self.page(), Page::Store | Page::StoreSearch) => {
@@ -8152,10 +8155,14 @@ impl App {
                     if self.store.shown().is_some_and(|row| row.slots() > 0) {
                         self.store.bar_focused = false;
                     } else {
-                        match self.store.active_catalog_status() {
-                            storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
-                            storefront::CatalogStatus::Failed(_) => self.store.retry_active_catalog(),
-                            _ => {}
+                        let failed_no_network = match self.store.active_catalog_status() {
+                            storefront::CatalogStatus::Failed(err) => Some(self.store_error_is_no_network(err)),
+                            _ => None,
+                        };
+                        match failed_no_network {
+                            Some(true) => self.open_wifi_settings(),
+                            Some(false) => self.store.retry_active_catalog(),
+                            None => {}
                         }
                     }
                     return;
@@ -8165,7 +8172,7 @@ impl App {
                         Ok(1) => self.toast(self.t(T::StoreUpdateQueued)),
                         Ok(queued) if queued > 1 => self.toast(T::StoreUpdatesQueued.fmt(self.lang(), &[&queued.to_string()])),
                         Ok(_) => {}
-                        Err(error) => self.toast(store_error(self.lang(), &error)),
+                        Err(error) => self.toast(self.store_error_text(&error)),
                     }
                     return;
                 }
@@ -8174,16 +8181,24 @@ impl App {
                         return self.open_store_card(card);
                     }
                     if self.store.rows.is_empty() {
-                        match &self.store.home {
-                            storefront::Load::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
-                            storefront::Load::Failed(_) => self.store.reload(self.time),
-                            _ => {}
+                        let failed_no_network = match &self.store.home {
+                            storefront::Load::Failed(err) => Some(self.store_error_is_no_network(err)),
+                            _ => None,
+                        };
+                        match failed_no_network {
+                            Some(true) => self.open_wifi_settings(),
+                            Some(false) => self.store.reload(self.time),
+                            None => {}
                         }
                     } else {
-                        match self.store.active_catalog_status() {
-                            storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => self.open_wifi_settings(),
-                            storefront::CatalogStatus::Failed(_) => self.store.retry_active_catalog(),
-                            _ => {}
+                        let failed_no_network = match self.store.active_catalog_status() {
+                            storefront::CatalogStatus::Failed(err) => Some(self.store_error_is_no_network(err)),
+                            _ => None,
+                        };
+                        match failed_no_network {
+                            Some(true) => self.open_wifi_settings(),
+                            Some(false) => self.store.retry_active_catalog(),
+                            None => {}
                         }
                     }
                     return;
@@ -10416,7 +10431,7 @@ impl App {
         if self.wifi.connecting.is_some() {
             return;
         }
-        let connected = matches!(self.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.link.ssid.as_deref() == Some(ssid));
+        let connected = matches!(self.snapshot.as_ref().map(|s| &s.wifi), Some(Ok(w)) if w.link.active_ssid() == Some(ssid));
         let network = self.wifi.networks.as_ref().and_then(|n| n.iter().find(|n| n.ssid == ssid)).cloned();
         if connected {
             self.network_menu(ssid, true);
@@ -11049,7 +11064,7 @@ impl App {
 
     fn store_job_result<Done>(&mut self, result: Result<Done, gizlet_launcher::store::Error>) {
         if let Err(error) = result {
-            self.toast(store_error(self.lang(), &error));
+            self.toast(self.store_error_text(&error));
         }
     }
 
@@ -13587,13 +13602,18 @@ impl App {
             return;
         }
         items.push(Item::section(t(T::WifiCurrent)));
-        match &w.link.ssid {
-            Some(ssid) => {
+        match (&w.link.ssid, &w.link.connecting) {
+            (Some(ssid), _) => {
                 items.push(Item::info(t(T::Wifi), ssid.clone()));
                 items.extend(self.ip_shortcut(&w.link, T::WifiIp));
                 items.push(Item::new(ItemId::WifiDisconnect, t(T::WifiDisconnect), ItemValue::Button));
             }
-            None => items.push(Item::info(t(T::Wifi), t(T::WifiNotConnected))),
+            (None, Some(ssid)) => {
+                items.push(Item::info(t(T::Wifi), format!("{ssid} · {}", t(T::WifiConnecting))));
+                items.extend(self.ip_shortcut(&w.link, T::WifiIp));
+                items.push(Item::new(ItemId::WifiDisconnect, t(T::WifiDisconnect), ItemValue::Button));
+            }
+            (None, None) => items.push(Item::info(t(T::Wifi), t(T::WifiNotConnected))),
         }
         items.push(Item::section(t(T::WifiAvailable)));
         if self.wifi.scanning && self.wifi.networks.is_none() {
@@ -13604,7 +13624,9 @@ impl App {
                 items.push(Item::notice(t(T::WifiNone), ""));
             }
             for n in nets {
-                let status = if self.wifi.connecting.as_deref() == Some(n.ssid.as_str()) {
+                let status = if self.wifi.connecting.as_deref() == Some(n.ssid.as_str())
+                    || w.link.connecting.as_deref() == Some(n.ssid.as_str())
+                {
                     Some(t(T::WifiConnecting))
                 } else if w.link.ssid.as_deref() == Some(n.ssid.as_str()) {
                     Some(t(T::WifiConnected))
@@ -19686,7 +19708,7 @@ mod tests {
             s.wifi = Ok(WifiState {
                 on: true,
                 adapter: true,
-                link: WifiLink { ssid: Some("Home-5G".into()), ip: None, signal: Some(92) },
+                link: WifiLink { ssid: Some("Home-5G".into()), connecting: None, ip: None, signal: Some(92) },
             });
         }
         app.handle_input(&Input::default(), 0.016);
@@ -22503,6 +22525,116 @@ mod tests {
         app.on_suspend_resume(f64::NAN);
         app.on_suspend_resume(-10.0);
         assert!((app.boot_time() - t1).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn connecting_wifi_is_not_reported_as_connected_but_remains_manageable() {
+        use crate::system::{WifiIp, WifiLink, WifiNetwork, WifiState};
+
+        let prefix = test_prefix("wifi-connecting");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.network.clear();
+        snap.usb_ports = Ok(Vec::new());
+        snap.wifi = Ok(WifiState {
+            on: true,
+            adapter: true,
+            link: WifiLink {
+                ssid: None,
+                connecting: Some("SKYdai1".into()),
+                ip: Some(WifiIp::default()),
+                signal: None,
+            },
+        });
+        app.snapshot = Some(snap);
+        app.wifi.networks = Some(vec![WifiNetwork {
+            ssid: "SKYdai1".into(),
+            signal: 88,
+            secured: true,
+            known: true,
+        }]);
+
+        // Not yet connected (no DHCP lease), so device is offline and OOBE does not treat it as connected.
+        assert!(!app.has_network());
+        assert_eq!(app.welcome_connected_ssid(), None);
+        assert!(!app.welcome_network_online());
+
+        // Still manageable in Settings -> Wi-Fi so the user can configure static IP or disconnect.
+        assert_eq!(app.wifi_ssid(), Some("SKYdai1"));
+        let items = app.settings_items(Category::Wifi);
+        assert!(items.iter().any(|i| i.id == ItemId::WifiIp("SKYdai1".into())));
+        assert!(items.iter().any(|i| i.id == ItemId::WifiDisconnect));
+        assert!(items.iter().any(|i| {
+            i.id == ItemId::WifiNetwork("SKYdai1".into())
+                && matches!(&i.value, ItemValue::Network { status: Some(s), .. } if s == app.t(T::WifiConnecting))
+        }));
+
+        // Choosing the connecting SSID opens the network menu instead of re-prompting for a passphrase.
+        app.choose_network("SKYdai1");
+        let dialog = app.dialog.as_ref().expect("network management dialog");
+        assert!(dialog.buttons.iter().any(|(_, a)| matches!(a, DialogAction::WifiIp(s) if s == "SKYdai1")));
+        assert!(dialog.buttons.iter().any(|(_, a)| matches!(a, DialogAction::WifiDisconnect)));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn store_offline_error_tracks_network_and_retries_on_usb_reconnect() {
+        use crate::system::{Link, LinkKind, UsbPortMode, UsbPortState};
+        use gizlet_launcher::store::Error;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let prefix = test_prefix("store-usb-reconnect");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.set_offline_api_for_test();
+
+        let make_usb_snap = |relay_sharing: bool| {
+            let mut snap = crate::system::probe(prefix.clone());
+            snap.network = vec![Link {
+                name: "usb0".into(),
+                kind: LinkKind::Ethernet,
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 42, 1))],
+                connection: 1,
+            }];
+            snap.usb_ports = Ok(vec![UsbPortState {
+                mode: UsbPortMode::Device,
+                iface: Some("usb0".into()),
+                cable_connected: true,
+                ipv4: Some("169.254.42.1".into()),
+                relay_sharing,
+                ..UsbPortState::default()
+            }]);
+            snap
+        };
+
+        // Direct-cable usb0 without relay sharing is offline.
+        app.on_event(Event::Snapshot(Box::new(make_usb_snap(false))));
+        assert!(!app.has_network());
+        assert!(!app.was_online);
+        assert!(app.store_offline_no_network());
+        assert!(app.store_error_is_no_network(&Error::Offline));
+        assert_eq!(app.store_error_text(&Error::Offline), app.t(T::StoreOffline));
+
+        // Seed a failed Store browse catalog (as happens when opening Store while offline).
+        app.store.fail_browse_for_test(Error::Offline);
+        assert!(matches!(app.store.browse_status(), storefront::CatalogStatus::Failed(Error::Offline)));
+
+        // When USB reverse internet sharing activates, has_network() flips false -> true,
+        // Error::Offline maps to StoreUnreachable instead of StoreOffline, and Store auto-retries.
+        let rev_before = app.revision;
+        app.on_event(Event::Snapshot(Box::new(make_usb_snap(true))));
+        assert!(app.has_network());
+        assert!(app.was_online);
+        assert!(!app.store_offline_no_network());
+        assert!(!app.store_error_is_no_network(&Error::Offline));
+        assert_eq!(app.store_error_text(&Error::Offline), app.t(T::StoreUnreachable));
+        assert!(app.revision > rev_before);
+        assert!(
+            matches!(app.store.browse_status(), storefront::CatalogStatus::Loading),
+            "expected failed Store browse to retry automatically on reconnect"
+        );
 
         let _ = std::fs::remove_dir_all(prefix);
     }

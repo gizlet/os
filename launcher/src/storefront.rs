@@ -1700,6 +1700,40 @@ impl Storefront {
         self.ensure_active_catalog(true);
     }
 
+    /// Retries any Store view currently stuck in a failed state when the device
+    /// transitions from offline to online (e.g. Wi-Fi obtains an IP or USB
+    /// reverse internet sharing comes online).
+    pub fn retry_failed_on_reconnect(&mut self, now: f64) -> bool {
+        self.clock = now;
+        let mut retried = false;
+        if self.update_error.is_some() && !self.checking {
+            self.check_updates();
+            retried = true;
+        }
+        if self.section == StoreSection::Platforms
+            && self.on_platform_picker()
+            && self.platform_counts.is_empty()
+            && self.platform_counts_asked.is_finite()
+            && !self.platform_counts_pending
+        {
+            self.ensure_platform_counts(true);
+            retried = true;
+        }
+        if matches!(self.browse_status(), CatalogStatus::Failed(_)) {
+            self.ensure_browse(true);
+            retried = true;
+        }
+        if matches!(self.home, Load::Failed(_)) && !self.home_pending {
+            self.reload(now);
+            retried = true;
+        }
+        if matches!(self.active_catalog_status(), CatalogStatus::Failed(_)) {
+            self.retry_active_catalog();
+            retried = true;
+        }
+        retried
+    }
+
     /// Ensures the active `Games`, `Apps`, or `Services` catalog bucket is populated and fresh.
     fn ensure_active_catalog(&mut self, force: bool) {
         let Some(row) = self.shown().filter(|r| r.kind.uses_catalog()) else { return };
@@ -3948,6 +3982,25 @@ impl Storefront {
             if key.section == StoreSection::Featured {
                 self.rebuild_featured_shelf();
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn fail_browse_for_test(&mut self, error: Error) {
+        self.browsing = true;
+        if let Some(key) = self.active_browse_key() {
+            self.browse_cache.insert(
+                key,
+                BrowseEntry {
+                    state: Load::Failed(error),
+                    next_cursors: Vec::new(),
+                    loading_more: false,
+                    drain_pages: 0,
+                    fetched_at: 1.0,
+                    more_retry_after: 0.0,
+                },
+            );
+            self.browse_rev += 1;
         }
     }
 

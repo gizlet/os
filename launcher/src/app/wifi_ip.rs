@@ -88,18 +88,18 @@ impl Draft {
 
 impl App {
     pub(super) fn wifi_ssid(&self) -> Option<&str> {
-        self.snapshot.as_ref()?.wifi.as_ref().ok()?.link.ssid.as_deref()
+        self.snapshot.as_ref()?.wifi.as_ref().ok()?.link.active_ssid()
     }
 
     pub(super) fn ip_shortcut(&self, link: &WifiLink, title: T) -> Option<Item> {
-        let ssid = link.ssid.as_ref()?;
+        let ssid = link.active_ssid()?;
         let value = match &link.ip {
             Some(ip) => {
                 ItemValue::Info(self.t(if ip.manual.is_some() { T::WifiIpManual } else { T::WifiIpAuto }).into())
             }
             None => ItemValue::Button,
         };
-        Some(Item::new(ItemId::WifiIp(ssid.clone()), self.t(title), value))
+        Some(Item::new(ItemId::WifiIp(ssid.to_string()), self.t(title), value))
     }
 
     pub(super) fn open_wifi_ip(&mut self, ssid: &str) {
@@ -290,7 +290,7 @@ mod tests {
         snap.wifi = Ok(WifiState {
             on: true,
             adapter: true,
-            link: WifiLink { ssid: Some("Home".into()), ip: Some(WifiIp::default()), signal: Some(90) },
+            link: WifiLink { ssid: Some("Home".into()), connecting: None, ip: Some(WifiIp::default()), signal: Some(90) },
         });
         app.snapshot = Some(snap);
         app.open_settings_cat_focus(Category::Network, true);

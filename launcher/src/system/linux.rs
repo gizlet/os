@@ -116,11 +116,11 @@ mod dbus {
         })
     }
 
-    /// Finds the best active iwd station `(station_path, iface_name, connected_network_path)`
+    /// Finds the best active iwd station `(station_path, iface_name, connected_network_path, state)`
     /// in a single `GetManagedObjects` call, using `select_station` to prefer a connected
     /// station when multiple wireless interfaces exist.
     /// Returns `None` if D-Bus is unreachable, `Some(None)` if iwd has no stations yet.
-    pub fn iwd_active_station() -> Option<Option<(String, String, Option<String>)>> {
+    pub fn iwd_active_station() -> Option<Option<(String, String, Option<String>, String)>> {
         let objects = managed_objects(IWD_BUS)?;
         let mut stations = Vec::new();
         for (path, ifaces) in &objects {
@@ -133,6 +133,11 @@ mod dbus {
         let Some((station_path, iface)) = select_station(&stations) else {
             return Some(None);
         };
+        let state = stations
+            .iter()
+            .find(|(p, _, _)| p == &station_path)
+            .map(|(_, _, s)| s.clone())
+            .unwrap_or_default();
         let connected = objects
             .iter()
             .find(|(p, _)| p.as_str() == station_path)
@@ -140,7 +145,7 @@ mod dbus {
             .and_then(|st| st.get("ConnectedNetwork"))
             .and_then(|v| <&ObjectPath<'_>>::try_from(v).ok())
             .map(|p| p.as_str().to_string());
-        Some(Some((station_path, iface, connected)))
+        Some(Some((station_path, iface, connected, state)))
     }
 
     /// Station path, network path and whether iwd has finished network configuration.
@@ -474,10 +479,10 @@ impl Iwd {
             return Err("Wi-Fi is off".into());
         }
         match dbus::iwd_active_station() {
-            Some(Some((_, iface, _))) => return Ok(iface),
+            Some(Some((_, iface, _, _))) => return Ok(iface),
             Some(None) => {}
             None => {
-                if let Some((_, iface)) = Self::dbus_active_station() {
+                if let Some((_, iface, _)) = Self::dbus_active_station() {
                     return Ok(iface);
                 }
             }
@@ -485,9 +490,9 @@ impl Iwd {
         Self::sysfs_iface().ok_or_else(|| "no Wi-Fi adapter".into())
     }
 
-    /// Best active iwd station as `(object path, interface name)`, preferring a
+    /// Best active iwd station as `(object path, interface name, state)`, preferring a
     /// connected station when multiple wireless interfaces exist.
-    fn dbus_active_station() -> Option<(String, String)> {
+    fn dbus_active_station() -> Option<(String, String, String)> {
         let tree = busctl(&["--list", "tree", IWD_BUS]).ok()?;
         let stations: Vec<(String, String, String)> = dbus_device_paths(&tree)
             .into_iter()
@@ -499,7 +504,13 @@ impl Iwd {
                 Some((path.to_string(), iface, state))
             })
             .collect();
-        select_station(&stations)
+        let (path, iface) = select_station(&stations)?;
+        let state = stations
+            .iter()
+            .find(|(p, _, _)| p == &path)
+            .map(|(_, _, s)| s.clone())
+            .unwrap_or_default();
+        Some((path, iface, state))
     }
 
     /// iwd's station object for `iface`, such as `/net/connman/iwd/0/4`.
@@ -726,6 +737,46 @@ fn network_row(row: &str) -> Option<(String, String, String)> {
     (!ssid.trim().is_empty()).then(|| (ssid.to_string(), security.to_string(), signal.to_string()))
 }
 
+/// Maps iwd's `Station.State` + `ConnectedNetwork` SSID into a [`WifiLink`].
+///
+/// iwd already populates `ConnectedNetwork` during `connecting` / `connecting (netconfig)`
+/// before DHCP completes; only `State == "connected"` counts as connected (`link.ssid`).
+fn wifi_link_from_iwd(iwd_state: Option<&str>, ssid: Option<String>, signal: Option<u8>) -> WifiLink {
+    let ssid = ssid.filter(|s| !s.is_empty());
+    match iwd_state.map(str::trim) {
+        Some("connected") => WifiLink { ssid, connecting: None, ip: None, signal },
+        Some(s) if s == "roaming" || s == "connecting" || s.starts_with("connecting") => {
+            WifiLink { ssid: None, connecting: ssid, ip: None, signal: None }
+        }
+        _ => WifiLink::default(),
+    }
+}
+
+/// Parses `iwctl station <iface> show` output into a [`WifiLink`], honouring `State`.
+fn parse_iwctl_station_show(out: &str) -> WifiLink {
+    let mut iwd_state: Option<String> = None;
+    let mut ssid: Option<String> = None;
+    let mut signal: Option<u8> = None;
+    for line in out.lines() {
+        // The name is the rest of the line, with its spaces.
+        if let Some(name) = line.trim().strip_prefix("Connected network") {
+            ssid = Some(name.trim().to_string()).filter(|n| !n.is_empty());
+            continue;
+        }
+        match columns(line).as_slice() {
+            [k, v] if k == "State" => {
+                iwd_state = Some(v.clone());
+            }
+            [k, v] if k == "RSSI" => {
+                let dbm: i32 = v.trim_end_matches(" dBm").trim().parse().unwrap_or(-100);
+                signal = Some(signal_percent(dbm));
+            }
+            _ => {}
+        }
+    }
+    wifi_link_from_iwd(iwd_state.as_deref(), ssid, signal)
+}
+
 impl Iwd {
     fn station_state(&self) -> Result<WifiState, String> {
         let on = Self::running();
@@ -733,27 +784,42 @@ impl Iwd {
             return Ok(WifiState { on, adapter: Self::sysfs_iface().is_some(), link: WifiLink::default() });
         }
         match dbus::iwd_active_station() {
-            Some(Some((station, _, connected))) => {
-                let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
-                if let Some(path) = connected {
-                    state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
-                    let networks = dbus::iwd_ordered_networks(&station)
-                        .or_else(|| Self::dbus_networks(&station))
-                        .unwrap_or_default();
-                    state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
-                }
-                return Ok(state);
+            Some(Some((station, _, connected, iwd_state))) => {
+                let ssid = connected.as_deref().and_then(network_object).map(|(ssid, _)| ssid);
+                let signal = if iwd_state == "connected" {
+                    connected.as_deref().and_then(|path| {
+                        let networks = dbus::iwd_ordered_networks(&station)
+                            .or_else(|| Self::dbus_networks(&station))
+                            .unwrap_or_default();
+                        networks.iter().find(|(p, _)| p == path).map(|(_, dbm)| signal_percent(*dbm))
+                    })
+                } else {
+                    None
+                };
+                return Ok(WifiState {
+                    on: true,
+                    adapter: true,
+                    link: wifi_link_from_iwd(Some(&iwd_state), ssid, signal),
+                });
             }
             Some(None) => {}
             None => {
-                if let Some((station, _)) = Self::dbus_active_station() {
-                    let mut state = WifiState { on: true, adapter: true, link: WifiLink::default() };
-                    if let Some(path) = Self::dbus_connected(&station) {
-                        state.link.ssid = network_object(&path).map(|(ssid, _)| ssid);
-                        let networks = Self::dbus_networks(&station).unwrap_or_default();
-                        state.link.signal = networks.iter().find(|(p, _)| *p == path).map(|(_, dbm)| signal_percent(*dbm));
-                    }
-                    return Ok(state);
+                if let Some((station, _, iwd_state)) = Self::dbus_active_station() {
+                    let connected = Self::dbus_connected(&station);
+                    let ssid = connected.as_deref().and_then(network_object).map(|(ssid, _)| ssid);
+                    let signal = if iwd_state == "connected" {
+                        connected.as_deref().and_then(|path| {
+                            let networks = Self::dbus_networks(&station).unwrap_or_default();
+                            networks.iter().find(|(p, _)| p == path).map(|(_, dbm)| signal_percent(*dbm))
+                        })
+                    } else {
+                        None
+                    };
+                    return Ok(WifiState {
+                        on: true,
+                        adapter: true,
+                        link: wifi_link_from_iwd(Some(&iwd_state), ssid, signal),
+                    });
                 }
             }
         }
@@ -762,20 +828,7 @@ impl Iwd {
         let Some(iface) = iface else { return Ok(state) };
         // iwd needs a moment after starting before it lists the station.
         let Ok(out) = Self::iwctl(&["station", &iface, "show"], 5) else { return Ok(state) };
-        for line in out.lines() {
-            // The name is the rest of the line, with its spaces.
-            if let Some(name) = line.trim().strip_prefix("Connected network") {
-                state.link.ssid = Some(name.trim().to_string()).filter(|n| !n.is_empty());
-                continue;
-            }
-            match columns(line).as_slice() {
-                [k, v] if k == "RSSI" => {
-                    let dbm: i32 = v.trim_end_matches(" dBm").trim().parse().unwrap_or(-100);
-                    state.link.signal = Some(signal_percent(dbm));
-                }
-                _ => {}
-            }
-        }
+        state.link = parse_iwctl_station_show(&out);
         Ok(state)
     }
 }
@@ -783,7 +836,7 @@ impl Iwd {
 impl Wifi for Iwd {
     fn state(&mut self) -> Result<WifiState, String> {
         let mut state = self.station_state()?;
-        state.link.ip = state.link.ssid.as_deref().and_then(|ssid| self.read_ip(ssid));
+        state.link.ip = state.link.active_ssid().and_then(|ssid| self.read_ip(ssid));
         Ok(state)
     }
 
@@ -2350,5 +2403,64 @@ esac
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wifi_link_from_iwd_requires_connected_state_for_ssid() {
+        let connected = wifi_link_from_iwd(Some("connected"), Some("Home".into()), Some(84));
+        assert_eq!(connected.ssid.as_deref(), Some("Home"));
+        assert_eq!(connected.connecting, None);
+        assert_eq!(connected.signal, Some(84));
+        assert_eq!(connected.active_ssid(), Some("Home"));
+
+        for pending in ["connecting", "connecting (netconfig)", "roaming"] {
+            let link = wifi_link_from_iwd(Some(pending), Some("SKYdai1".into()), Some(92));
+            assert_eq!(link.ssid, None, "state {pending:?} must not populate connected ssid");
+            assert_eq!(link.connecting.as_deref(), Some("SKYdai1"));
+            assert_eq!(link.signal, None);
+            assert_eq!(link.active_ssid(), Some("SKYdai1"));
+        }
+
+        for idle in [Some("disconnected"), Some("disconnecting"), None] {
+            let link = wifi_link_from_iwd(idle, Some("SKYdai1".into()), Some(92));
+            assert_eq!(link, WifiLink::default());
+        }
+    }
+
+    #[test]
+    fn parse_iwctl_station_show_distinguishes_connecting_from_connected() {
+        // Exact state seen during an iwd DHCP loop: Connected network is already
+        // populated while State is still `connecting` / `connecting (netconfig)`.
+        let connecting_out = "\
+                                 Station: wlan0
+--------------------------------------------------------------------------------
+  Settable  Property              Value
+--------------------------------------------------------------------------------
+            Scanning              no
+            State                 connecting (netconfig)
+            Connected network     SKYdai1
+            ConnectedBss          aa:bb:cc:dd:ee:ff
+            Frequency             2437
+            RSSI                  -54 dBm
+";
+        let link = parse_iwctl_station_show(connecting_out);
+        assert_eq!(link.ssid, None);
+        assert_eq!(link.connecting.as_deref(), Some("SKYdai1"));
+        assert_eq!(link.signal, None);
+
+        let connected_out = "\
+                                 Station: wlan0
+--------------------------------------------------------------------------------
+  Settable  Property              Value
+--------------------------------------------------------------------------------
+            Scanning              no
+            State                 connected
+            Connected network     My Home WiFi
+            RSSI                  -60 dBm
+";
+        let link = parse_iwctl_station_show(connected_out);
+        assert_eq!(link.ssid.as_deref(), Some("My Home WiFi"));
+        assert_eq!(link.connecting, None);
+        assert_eq!(link.signal, Some(80));
     }
 }

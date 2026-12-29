@@ -797,12 +797,14 @@ impl App {
     pub(super) fn activate_store_all_row(&mut self) {
         let rows = self.store_all_rows();
         if rows.is_empty() {
-            match self.store.browse_status() {
-                crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline) => {
-                    self.open_settings_cat_focus(super::Category::Wifi, true);
-                }
-                crate::storefront::CatalogStatus::Failed(_) => self.store.ensure_browse(true),
-                _ => {}
+            let failed_no_network = match self.store.browse_status() {
+                crate::storefront::CatalogStatus::Failed(err) => Some(self.store_error_is_no_network(err)),
+                _ => None,
+            };
+            match failed_no_network {
+                Some(true) => self.open_settings_cat_focus(super::Category::Wifi, true),
+                Some(false) => self.store.ensure_browse(true),
+                None => {}
             }
             return;
         }

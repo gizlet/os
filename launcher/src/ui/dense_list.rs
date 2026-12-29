@@ -1410,9 +1410,10 @@ pub fn draw_store_all_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     return;
                 }
                 CatalogStatus::Failed(err) => {
-                    let msg = crate::app::store_error(l, err);
+                    let msg = app.store_error_text(err);
+                    let action = if app.store_error_is_no_network(err) { T::StoreWifi } else { T::StoreRetry };
                     let mf = p.fit(&msg, list_w - 20.0, BODY, Weight::Bold);
-                    let hf = p.fit(app.t(T::StoreRetry), list_w - 20.0, CAPTION, Weight::Regular);
+                    let hf = p.fit(app.t(action), list_w - 20.0, CAPTION, Weight::Regular);
                     p.text_center(&mf, list_x + list_w * 0.5, cy - 14.0, BODY, Weight::Bold, pal.on_surface);
                     p.text_center(&hf, list_x + list_w * 0.5, cy + 16.0, CAPTION, Weight::Regular, pal.on_surface_variant);
                     draw_subbar(p);

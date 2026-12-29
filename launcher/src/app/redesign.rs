@@ -1029,12 +1029,28 @@ impl App {
         self.snapshot.as_ref().is_some_and(|s| s.has_network())
     }
 
-    /// True when `Page::Store` is showing the offline cover specifically because the device is offline.
+    /// True when a Store error should be presented as "no network" (prompting
+    /// Wi-Fi / offline guidance) rather than "connected, but the Store could not
+    /// be reached" (prompting retry).
+    pub fn store_error_is_no_network(&self, err: &gizlet_launcher::store::Error) -> bool {
+        matches!(err, gizlet_launcher::store::Error::Offline) && !self.has_network()
+    }
+
+    /// Human-readable Store error copy aligned with current connectivity: when a
+    /// network link is up, `Error::Offline` (DNS/timeout/5xx) reports that the
+    /// Store could not be reached rather than claiming the device has no network.
+    pub fn store_error_text(&self, err: &gizlet_launcher::store::Error) -> String {
+        let l = self.lang();
+        if matches!(err, gizlet_launcher::store::Error::Offline) && self.has_network() {
+            T::StoreUnreachable.get(l).to_string()
+        } else {
+            super::store_error(l, err)
+        }
+    }
+
+    /// True when `Page::Store` is showing the offline cover specifically because the device has no network.
     pub fn store_offline_no_network(&self) -> bool {
-        matches!(
-            self.store.browse_status(),
-            crate::storefront::CatalogStatus::Failed(gizlet_launcher::store::Error::Offline)
-        ) || !self.has_network()
+        !self.has_network()
     }
 
     /// Primary button action for `Page::Store` when `store_shows_offline_cover()` is true.

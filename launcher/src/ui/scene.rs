@@ -1157,7 +1157,7 @@ fn draw_store_offline_cover(
             rgb(0x4b93e6),
             rgb(0x233b7a),
             T::StoreFailedTitle.get(l).into(),
-            super::super::app::store_error(l, err),
+            app.store_error_text(err),
             T::StoreFailedRetryBtn.get(l),
             2, // Cloud / retry emblem
         )
@@ -2060,7 +2060,6 @@ fn draw_home_services(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_rin
 
 fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
     let pal = p.colors();
-    let l = app.lang();
     let lc = app.lang_code();
     let subbar_h = super::dense_list::SUBBAR_H;
     let draw_subbar = |p: &mut Painter| {
@@ -2083,7 +2082,7 @@ fn draw_home_updates(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring
             icons::spinner(p, p.w * 0.5, cy - 18.0, 14.0, 3.0, pal.primary);
             p.text_center(app.t(T::OtaChecking), p.w * 0.5, cy + 20.0, LABEL, Weight::Regular, pal.on_surface_variant);
         } else if let Some(err) = &app.store.update_error {
-            let msg = super::super::app::store_error(l, err);
+            let msg = app.store_error_text(err);
             draw_empty(p, &msg, app.t(T::StoreRetry));
         } else {
             draw_empty(p, app.t(T::StoreUpToDate), app.t(T::StoreUpToDateBody));
@@ -2524,7 +2523,6 @@ fn draw_store_shelf(ui: &mut Ui, p: &mut Painter, app: &App, show_ring: bool) {
 
 fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool) {
     let pal = p.colors();
-    let l = app.lang();
     let lc = app.lang_code();
     let is_updates = app.store.section == StoreSection::Updates;
     let has_sort_bar = app.store.section.is_list();
@@ -2678,9 +2676,9 @@ fn draw_store(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: bool)
     }
 
     if let Some(err) = retry {
-        let action = if matches!(err, gizlet_launcher::store::Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        let action = if app.store_error_is_no_network(err) { T::StoreWifi } else { T::StoreRetry };
         let cy = grid_y + tile * 0.5 - scroll;
-        let error = super::super::app::store_error(l, err);
+        let error = app.store_error_text(err);
         let msg = super::fit_line(p, &error, grid_w - 24.0, CAPTION, Weight::Regular);
         p.text_center(&msg, p.w * 0.5, cy - 15.0, CAPTION, Weight::Regular, pal.on_surface_variant);
         p.text_center(app.t(action), p.w * 0.5, cy + 14.0, BODY, Weight::Bold, pal.primary);
@@ -3178,7 +3176,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                     let meta = if app.store.checking {
                         T::OtaChecking.get(l).into()
                     } else if let Some(err) = &app.store.update_error {
-                        super::super::app::store_error(l, err)
+                        app.store_error_text(err)
                     } else {
                         T::StoreUpToDate.get(l).into()
                     };

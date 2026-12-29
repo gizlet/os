@@ -82,11 +82,21 @@ impl Battery {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct WifiLink {
+    /// Connected SSID once iwd reports `State == "connected"` (network config complete).
     pub ssid: Option<String>,
+    /// SSID currently associating or awaiting DHCP/netconfig (`State == "connecting"` / `"roaming"`).
+    pub connecting: Option<String>,
     /// The saved profile, independent of the addresses currently assigned.
     pub ip: Option<WifiIp>,
     /// 0–100.
     pub signal: Option<u8>,
+}
+
+impl WifiLink {
+    /// The SSID currently connected, or actively connecting / awaiting DHCP.
+    pub fn active_ssid(&self) -> Option<&str> {
+        self.ssid.as_deref().or(self.connecting.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -480,9 +490,21 @@ impl Snapshot {
         })
     }
 
-    /// Whether any network link or USB reverse internet sharing is active.
+    /// Whether any routable network link or USB reverse internet sharing is active.
+    ///
+    /// Plain direct-cable USB gadget links carrying only an IPv4 link-local
+    /// (`169.254.x.x`) address without Gizlet Desktop relay sharing or host DHCP
+    /// do not count as internet connectivity.
     pub fn has_network(&self) -> bool {
-        !self.network.is_empty() || self.usb_internet()
+        if self.usb_internet() || gizlet_launcher::network::usb_routable(&self.network) {
+            return true;
+        }
+        let gadget = self
+            .active_usb_device_port()
+            .and_then(|u| u.iface.as_deref());
+        self.network.iter().any(|link| {
+            Some(link.name.as_str()) != gadget && !gizlet_launcher::network::is_usb_gadget(link)
+        })
     }
 }
 
@@ -541,10 +563,11 @@ pub trait Wifi: Send {
         // A scan or another connection may have completed while editing.
         // Never tear down a different network to apply an old request.
         let Ok(state) = self.state() else { return IpOutcome::ReconnectFailed };
-        if state.link.ssid.as_deref().is_some_and(|current| current != ssid) {
+        let active = state.link.active_ssid();
+        if active.is_some_and(|current| current != ssid) {
             return IpOutcome::Saved;
         }
-        self.rejoin(ssid, state.link.ssid.is_some())
+        self.rejoin(ssid, active.is_some())
     }
 
     fn rejoin(&mut self, ssid: &str, active: bool) -> IpOutcome {
@@ -2957,5 +2980,53 @@ mod tests {
         );
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "in-flight probe must not survive System::drop");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_has_network_ignores_link_local_only_usb0() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut snap = probe(std::env::temp_dir());
+        snap.network.clear();
+        snap.usb_ports = Ok(vec![UsbPortState {
+            mode: UsbPortMode::Device,
+            iface: Some("usb0".into()),
+            cable_connected: true,
+            ipv4: Some("169.254.42.1".into()),
+            relay_sharing: false,
+            ..UsbPortState::default()
+        }]);
+        assert!(!snap.has_network());
+
+        // Direct-cable usb0 with only an IPv4 link-local address and no relay is not internet.
+        snap.network.push(Link {
+            name: "usb0".into(),
+            kind: LinkKind::Ethernet,
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(169, 254, 42, 1))],
+            connection: 1,
+        });
+        assert!(!snap.usb_internet());
+        assert!(!snap.has_network());
+
+        // Enabling Gizlet Desktop reverse internet sharing brings the snapshot online.
+        snap.usb_ports.as_mut().unwrap()[0].relay_sharing = true;
+        assert!(snap.usb_internet());
+        assert!(snap.has_network());
+
+        // Or a host-assigned routable DHCP address on usb0 counts even without relay_sharing.
+        snap.usb_ports.as_mut().unwrap()[0].relay_sharing = false;
+        snap.network[0].addresses.push(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 5)));
+        assert!(snap.usb_internet());
+        assert!(snap.has_network());
+
+        // A non-gadget link such as wlan0 always counts as connected.
+        snap.network.clear();
+        snap.network.push(Link {
+            name: "wlan0".into(),
+            kind: LinkKind::Wifi,
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))],
+            connection: 2,
+        });
+        assert!(snap.has_network());
     }
 }

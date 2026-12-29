@@ -1097,6 +1097,11 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                             let wifi_snap = app.snapshot.as_ref().and_then(|s| s.wifi.as_ref().ok());
                             let adapter = wifi_snap.is_some_and(|w| w.adapter);
                             let ssid = wifi_snap.and_then(|w| w.link.ssid.as_deref());
+                            let connecting = app
+                                .wifi
+                                .connecting
+                                .as_deref()
+                                .or_else(|| wifi_snap.and_then(|w| w.link.connecting.as_deref()));
                             let (st, desc) = if !adapter {
                                 ((t(T::QuickOff), super::glyphs::GREY), t(T::WifiNoHardware))
                             } else if let Some(target) = app.wifi.switching {
@@ -1105,9 +1110,10 @@ fn side_info(app: &App, drawer: Drawer) -> Option<(Option<(Glyph, u32)>, String,
                                     t(if target { T::WifiNotConnected } else { T::QuickOff }),
                                 )
                             } else if on {
-                                match ssid {
-                                    Some(name) => ((t(T::WifiConnected), BLUE), name.to_string()),
-                                    None => ((t(T::QuickOn), BLUE), t(T::WifiNotConnected)),
+                                match (ssid, connecting) {
+                                    (Some(name), _) => ((t(T::WifiConnected), BLUE), name.to_string()),
+                                    (None, Some(name)) => ((t(T::WifiConnecting), BLUE), name.to_string()),
+                                    (None, None) => ((t(T::QuickOn), BLUE), t(T::WifiNotConnected)),
                                 }
                             } else {
                                 ((t(T::QuickOff), super::glyphs::GREY), t(T::QuickOff))

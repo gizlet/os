@@ -159,7 +159,7 @@ impl Wifi for FakeWifi {
             adapter: true,
             link: if self.on {
                 let ip = self.connected.as_deref().and_then(|ssid| self.read_ip(ssid));
-                WifiLink { ssid: self.connected.clone(), signal, ip }
+                WifiLink { ssid: self.connected.clone(), connecting: None, signal, ip }
             } else {
                 WifiLink::default()
             },

@@ -8,7 +8,7 @@ use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use super::home::focus_ring;
 use super::tile::Tile;
 use super::{approach, ease_out, initial_font_size, Shape, Ui};
-use crate::app::{store_error, App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS, STORE_PAGE_SIZE};
+use crate::app::{App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
 use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
 use gizlet_launcher::local_assets::StoreAssetReadiness;
@@ -604,7 +604,11 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         hints.extend([("X", app.t(T::StoreLink)), ("Y", app.t(T::Search))]);
         state_card(p, app, &store.home);
         if matches!(store.home, Load::Failed(_)) {
-            let retry = if matches!(store.home, Load::Failed(Error::Offline)) { T::StoreWifi } else { T::StoreRetry };
+            let retry = if matches!(&store.home, Load::Failed(err) if app.store_error_is_no_network(err)) {
+                T::StoreWifi
+            } else {
+                T::StoreRetry
+            };
             hints.push(("A", app.t(retry)));
         }
         chrome::hints(p, app, &hints);
@@ -694,7 +698,7 @@ pub fn home(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let open = if store.update_all_focused() { T::StoreUpdateAll } else { T::StoreDetails };
         hints.push(("A", app.t(open)));
     } else if let CatalogStatus::Failed(error) = catalog_status {
-        let retry = if matches!(error, Error::Offline) { T::StoreWifi } else { T::StoreRetry };
+        let retry = if app.store_error_is_no_network(error) { T::StoreWifi } else { T::StoreRetry };
         hints.push(("A", app.t(retry)));
     }
     chrome::hints(p, app, &hints);
@@ -782,15 +786,12 @@ fn loading_tab(p: &mut Painter, app: &App, top: f32, bottom: f32) {
 fn failed_tab(p: &mut Painter, app: &App, error: &Error, top: f32, bottom: f32) {
     let pal = p.colors();
     let (cx, cy) = (p.w / 2.0, (top + bottom) / 2.0 - 46.0);
-    let (title, body) = match error {
-        Error::Offline => {
-            icons::wifi(p, cx, cy, 62.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3));
-            (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string())
-        }
-        _ => {
-            icons::bag(p, cx, cy, 62.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
-            (app.t(T::StoreUnreachable).to_string(), error.to_string())
-        }
+    let (title, body) = if app.store_error_is_no_network(error) {
+        icons::wifi(p, cx, cy, 62.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3));
+        (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string())
+    } else {
+        icons::bag(p, cx, cy, 62.0, alpha(pal.on_surface_variant, 0.8), mix(pal.background_bottom, pal.background_top, 0.5));
+        (app.t(T::StoreUnreachable).to_string(), error.to_string())
     };
     p.text_center(&title, cx, cy + 70.0, 26.0, Weight::Display, pal.on_surface);
     let w = (p.w - MARGIN * 2.0).min(640.0);
@@ -855,7 +856,9 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<Vec<Summary>>) {
     let cx = x + w / 2.0;
     let (title, body, is_spinner) = match home {
         Load::Loading => (app.t(T::StoreLoading).to_string(), String::new(), true),
-        Load::Failed(Error::Offline) => (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string(), false),
+        Load::Failed(error) if app.store_error_is_no_network(error) => {
+            (app.t(T::StoreOffline).to_string(), app.t(T::StoreOfflineBody).to_string(), false)
+        }
         Load::Failed(error) => (app.t(T::StoreUnreachable).to_string(), error.to_string(), false),
         Load::Ready(_) => (app.t(T::StoreNoResults).to_string(), String::new(), false),
     };
@@ -876,7 +879,7 @@ fn state_card(p: &mut Painter, app: &App, home: &Load<Vec<Summary>>) {
     let icon_cy = y + (h - total_h) * 0.5 + icon_half;
     match home {
         Load::Loading => icons::spinner(p, cx, icon_cy, 22.0, 5.0, pal.primary),
-        Load::Failed(Error::Offline) => {
+        Load::Failed(error) if app.store_error_is_no_network(error) => {
             icons::wifi(p, cx, icon_cy, 72.0, 0, pal.on_surface_variant, alpha(pal.on_surface_variant, 0.3))
         }
         Load::Failed(_) | Load::Ready(_) => {
@@ -1827,7 +1830,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         end = end.max(cy - 38.0 + 16.0);
     }
     if let Load::Failed(error) = &view.data {
-        let err_lines = p.wrap(&store_error(app.lang(), error), full, 21.0, Weight::Regular);
+        let err_lines = p.wrap(&app.store_error_text(error), full, 21.0, Weight::Regular);
         let mut ey = if ui.detail_cache.desc_lines.is_empty() && g.tags.is_empty() {
             y + 38.0
         } else {
@@ -2153,7 +2156,7 @@ fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_launcher::st
     match data {
         Load::Failed(error) => {
             let lines: Vec<String> = p
-                .wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 21.0, Weight::Regular)
+                .wrap(&app.store_error_text(error), p.w - MARGIN * 4.0, 21.0, Weight::Regular)
                 .into_iter()
                 .take(3)
                 .collect();
@@ -2208,7 +2211,7 @@ pub fn search(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         Some(Load::Failed(error)) => {
             let lines: Vec<String> = p
-                .wrap(&store_error(app.lang(), error), p.w - MARGIN * 4.0, 24.0, Weight::Display)
+                .wrap(&app.store_error_text(error), p.w - MARGIN * 4.0, 24.0, Weight::Display)
                 .into_iter()
                 .take(3)
                 .collect();
