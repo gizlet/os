@@ -1682,11 +1682,30 @@ mod tests {
     }
 
     fn mk_pkg(id: &str, en: &str, zh: &str, platform: Option<&str>, category: &str) -> apps::App {
+        mk_pkg_assets(id, en, zh, platform, category, false)
+    }
+
+    fn mk_pkg_assets(
+        id: &str,
+        en: &str,
+        zh: &str,
+        platform: Option<&str>,
+        category: &str,
+        requires_local_assets: bool,
+    ) -> apps::App {
         let plat_json = platform
             .map(|p| format!(r#","platform":"{p}""#))
             .unwrap_or_default();
+        let (schema, assets_json) = if requires_local_assets {
+            (
+                5,
+                r#","assets":[{"name":"rom","kind":"file","mount":"rom/game.bin","download":false,"required":true}]"#,
+            )
+        } else {
+            (3, "")
+        };
         let raw = format!(
-            r#"{{"schema":3,"kind":"app","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"category":"{category}","version":"1.0.0","runtime":1,"tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/run"{plat_json}}}"#
+            r#"{{"schema":{schema},"kind":"app","id":"{id}","name":"{en}","names":{{"zh-CN":"{zh}"}},"category":"{category}","version":"1.0.0","runtime":1,"tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/run"{plat_json}{assets_json}}}"#
         );
         let manifest: apps::Manifest = serde_json::from_str(&raw).unwrap();
         apps::App {
@@ -1721,7 +1740,7 @@ mod tests {
         let mut lpkg = mk_pkg("io.g.launch", "ES-DE", "ES-DE", Some("native"), "app");
         lpkg.manifest.tags = vec!["launcher".into()];
         app.apps.push(lpkg);
-        app.apps.push(mk_pkg("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game"));
+        app.apps.push(mk_pkg_assets("io.g.b", "Pokemon Emerald", "宝可梦 绿宝石", Some("gba"), "game", true));
         app.apps_revision += 1;
 
         // Order: Shelf (最近使用) -> Games (游戏) -> Apps (应用) -> Services (服务) -> Launchers (启动器) -> Updates (可更新) -> Shelf.
@@ -1831,12 +1850,12 @@ mod tests {
             mk_pkg("io.g.emerald", "Pokemon Emerald", "宝可梦 绿宝石", Some("native"), "game"),
             mk_pkg("io.g.metalmax", "Metal Max", "重装机兵", Some("native"), "game"),
             mk_pkg("io.g.gtasa", "GTA: San Andreas", "GTA: San Andreas", Some("native"), "game"),
-            mk_pkg("io.g.nes-contra", "Contra", "魂斗罗", Some("nes"), "game"),
-            mk_pkg("io.g.port-pal", "Sword and Fairy", "仙剑奇侠传四合一", Some("port"), "game"),
+            mk_pkg_assets("io.g.nes-contra", "Contra", "魂斗罗", Some("nes"), "game", true),
+            mk_pkg_assets("io.g.port-pal", "Sword and Fairy", "仙剑奇侠传四合一", Some("port"), "game", true),
         ];
         app.apps_revision += 1;
         // Even while Home is scoped to a single bucket, Select searches ALL Home-visible
-        // apps (excluding emulator ROM & port apps like NES/Port, which live in My ROMs).
+        // apps (excluding local-asset ROM & port apps, which live in My ROMs).
         app.redesign.home_view = HomeView::Platforms;
         app.redesign.home_platform = Some("native");
         app.enter_quick_list();
@@ -2221,21 +2240,31 @@ mod tests {
     #[test]
     fn installed_installers_are_excluded_from_home_shelves_grids_lists_and_launchers() {
         let (mut app, prefix) = test_app("home-excludes-installers");
-        let write_pkg = |id: &str, name: &str, platform: &str, tags: &[&str], perms: &[&str]| {
+        let write_pkg = |id: &str, name: &str, platform: &str, tags: &[&str], perms: &[&str], local_asset: bool| {
             let dir = prefix.join("device/packages/apps").join(id);
             std::fs::create_dir_all(&dir).unwrap();
-            let manifest = serde_json::json!({
-                "schema": 3, "kind": "app", "id": id, "name": name, "version": "1.0.0",
-                "target": apps::device_target(), "tier": "lite", "entry": "bin/run",
-                "platform": platform, "tags": tags, "permissions": perms,
-            });
+            let manifest = if local_asset {
+                serde_json::json!({
+                    "schema": 5, "kind": "app", "id": id, "name": name, "version": "1.0.0",
+                    "target": apps::device_target(), "tier": "lite", "entry": "bin/run",
+                    "platform": platform, "tags": tags, "permissions": perms,
+                    "assets": [{"name": "data", "kind": "dir", "mount": "data", "download": false, "required": true}],
+                })
+            } else {
+                serde_json::json!({
+                    "schema": 3, "kind": "app", "id": id, "name": name, "version": "1.0.0",
+                    "target": apps::device_target(), "tier": "lite", "entry": "bin/run",
+                    "platform": platform, "tags": tags, "permissions": perms,
+                })
+            };
             std::fs::write(dir.join(apps::MANIFEST), manifest.to_string()).unwrap();
         };
-        write_pkg("io.gizlet.installer-nes", "NES Installer", "native", &["installer"], &["apps.read", "apps.launch", "assets.scan", "store.install"]);
+        write_pkg("io.gizlet.installer-nes", "NES Installer", "native", &["installer"], &["apps.read", "apps.launch", "assets.scan", "store.install"], false);
         // Also install an installer whose manifest omits tags (tagged only via Store origins.json).
-        write_pkg("io.gizlet.installer-origin", "Origin Installer", "native", &[], &["apps.read", "apps.launch", "assets.scan", "store.install"]);
-        write_pkg("io.gizlet.normal-game", "Normal Game", "native", &["action"], &[]);
-        write_pkg("io.gizlet.legacy-pm", "Legacy PM", "portmaster", &["rpg"], &[]);
+        write_pkg("io.gizlet.installer-origin", "Origin Installer", "native", &[], &["apps.read", "apps.launch", "assets.scan", "store.install"], false);
+        write_pkg("io.gizlet.normal-game", "Normal Game", "native", &["action"], &[], false);
+        write_pkg("io.gizlet.legacy-pm", "Legacy PM", "portmaster", &["rpg"], &[], true);
+        write_pkg("io.gizlet.self-contained-port", "Open Port", "port", &["rpg"], &[], false);
         app.store.origins.insert(
             "io.gizlet.installer-origin".into(),
             serde_json::from_value(serde_json::json!({
@@ -2250,25 +2279,29 @@ mod tests {
         app.apps = app.library.scan();
         app.apps_revision += 1;
 
-        assert_eq!(app.apps.len(), 4, "installers and ports remain in app.apps for My ROMs/Settings");
+        assert_eq!(app.apps.len(), 5, "installers and local-asset ports remain in app.apps for My ROMs/Settings");
         // Excluded from Home shelf, grid, list, platform cards, and launcher candidates.
         let shelf_ids: Vec<&str> = app.home_shelf_items().into_iter().map(|i| i.id()).collect();
         assert!(!shelf_ids.contains(&"io.gizlet.installer-nes"));
         assert!(!shelf_ids.contains(&"io.gizlet.installer-origin"));
-        assert!(!shelf_ids.contains(&"io.gizlet.legacy-pm"), "port/portmaster apps belong in My ROMs");
+        assert!(!shelf_ids.contains(&"io.gizlet.legacy-pm"), "local-asset port/portmaster apps belong in My ROMs");
         assert!(shelf_ids.contains(&"io.gizlet.normal-game"));
+        assert!(shelf_ids.contains(&"io.gizlet.self-contained-port"), "self-contained ports stay visible on Home");
 
         let grid_ids: Vec<&str> = app.home_grid_items().into_iter().map(|i| i.id()).collect();
         assert!(!grid_ids.contains(&"io.gizlet.installer-nes"));
         assert!(!grid_ids.contains(&"io.gizlet.installer-origin"));
         assert!(!grid_ids.contains(&"io.gizlet.legacy-pm"));
         assert!(grid_ids.contains(&"io.gizlet.normal-game"));
+        assert!(grid_ids.contains(&"io.gizlet.self-contained-port"));
 
         app.sync_search_indices();
         let list_ids: Vec<&str> = app.home_list_rows().into_iter().map(|r| r.item.id()).collect();
         assert!(!list_ids.contains(&"io.gizlet.installer-nes"));
         assert!(!list_ids.contains(&"io.gizlet.installer-origin"));
+        assert!(!list_ids.contains(&"io.gizlet.legacy-pm"));
         assert!(list_ids.contains(&"io.gizlet.normal-game"));
+        assert!(list_ids.contains(&"io.gizlet.self-contained-port"));
 
         let plat_keys: Vec<&str> = app
             .home_installed_platform_indices()

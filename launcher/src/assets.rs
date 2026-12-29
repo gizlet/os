@@ -166,22 +166,32 @@ pub const ROM_PLATFORMS: [PlatformSpec; 23] = [
 ];
 
 /// Match Home's exclusive platform buckets for installed apps, downloads and inbox previews.
-/// Installers, PortMaster packages, and emulator ROM platforms are excluded from Home platform cards
-/// (emulator ROMs live exclusively in `我的 ROM`).
-pub fn app_card_key(platform: Option<&str>, tags: &[String]) -> Option<&'static str> {
-    if crate::app::installer_tagged(tags) || crate::app::is_emulator_platform(platform) {
+/// Installers and apps requiring user-supplied local assets are excluded from Home platform cards
+/// (local-asset games live exclusively in `我的 ROM`). Self-contained download-and-play apps on any
+/// platform stay on Home, mapping to their dedicated Home card or `"native"` when no Home card exists.
+pub fn app_card_key(
+    platform: Option<&str>,
+    tags: &[String],
+    requires_local_assets: bool,
+) -> Option<&'static str> {
+    if crate::app::installer_tagged(tags) || requires_local_assets {
         return None;
     }
     if crate::app::launcher_tagged(tags) {
         return Some(LAUNCHER_CARD);
     }
-    match platform.map(str::trim) {
-        None | Some("" | "native") => Some("native"),
-        other => match crate::app::PlatformFilter::from_platform(other)? {
-            crate::app::PlatformFilter::PortMaster => None,
-            filter => filter.api_slug(),
-        },
+    let trimmed = platform.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("native") {
+        return Some("native");
     }
+    if let Some(slug) = crate::app::PlatformFilter::from_platform(Some(trimmed))
+        .and_then(crate::app::PlatformFilter::api_slug)
+    {
+        if HOME_PLATFORMS.iter().any(|p| p.key == slug) {
+            return Some(slug);
+        }
+    }
+    Some("native")
 }
 
 pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
@@ -230,21 +240,22 @@ mod tests {
     fn launchers_are_on_the_launchers_card_only() {
         for tag in ["launcher", " LAUNCHERS ", "home-screen"] {
             let tags = ["utility".into(), tag.into()];
-            assert_eq!(app_card_key(None, &tags), Some(LAUNCHER_CARD));
-            assert_eq!(app_card_key(Some("native"), &tags), Some(LAUNCHER_CARD));
+            assert_eq!(app_card_key(None, &tags, false), Some(LAUNCHER_CARD));
+            assert_eq!(app_card_key(Some("native"), &tags, false), Some(LAUNCHER_CARD));
         }
         for tag in ["installer", " INSTALLERS "] {
             let tags = ["utility".into(), tag.into()];
-            assert_eq!(app_card_key(None, &tags), None, "installers are excluded from Home cards");
-            assert_eq!(app_card_key(Some("native"), &tags), None);
+            assert_eq!(app_card_key(None, &tags, false), None, "installers are excluded from Home cards");
+            assert_eq!(app_card_key(Some("native"), &tags, false), None);
         }
-        assert_eq!(app_card_key(Some("portmaster"), &[]), None, "portmaster lives in My ROMs, not Home");
-        assert_eq!(app_card_key(None, &[]), Some("native"));
-        assert_eq!(app_card_key(Some("native"), &[]), Some("native"));
-        assert_eq!(app_card_key(Some("port"), &[]), None, "ports live in My ROMs, not Home");
-        assert_eq!(app_card_key(Some("nes"), &[]), None, "emulator ROMs live in My ROMs, not Home");
-        assert_eq!(app_card_key(Some("Dreamcast"), &[]), None, "emulator ROMs live in My ROMs, not Home");
-        assert_eq!(app_card_key(Some("launcher"), &[]), None);
+        assert_eq!(app_card_key(None, &[], false), Some("native"));
+        assert_eq!(app_card_key(Some("native"), &[], false), Some("native"));
+        assert_eq!(app_card_key(Some("port"), &[], false), Some("port"), "self-contained ports stay on Home");
+        assert_eq!(app_card_key(Some("nes"), &[], false), Some("nes"), "self-contained NES homebrew stays on Home");
+        assert_eq!(app_card_key(Some("Dreamcast"), &[], false), Some("dc"), "self-contained DC games map to DC Home card");
+        assert_eq!(app_card_key(Some("port"), &[], true), None, "local-asset ports live in My ROMs, not Home");
+        assert_eq!(app_card_key(Some("nes"), &[], true), None, "local-asset ROMs live in My ROMs, not Home");
+        assert_eq!(app_card_key(Some("portmaster"), &[], true), None, "local-asset portmaster lives in My ROMs, not Home");
         assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
         assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(crate::settings::Language::En), "Installers");
         assert_eq!(HOME_PLATFORMS.len(), 14);
@@ -260,7 +271,8 @@ mod tests {
             "HOME_PLATFORMS and ROM_PLATFORMS keys must not overlap"
         );
         for spec in &ROM_PLATFORMS {
-            assert_eq!(app_card_key(Some(spec.key), &[]), None, "{} lives in My ROMs, not Home", spec.key);
+            assert_eq!(app_card_key(Some(spec.key), &[], true), None, "local-asset {} lives in My ROMs, not Home", spec.key);
+            assert_eq!(app_card_key(Some(spec.key), &[], false), Some("native"), "self-contained {} stays visible on Home", spec.key);
             let found = platform(spec.key).expect("rom platform resolves");
             assert_eq!(found.key, spec.key);
             assert_ne!(found.hue, 0);

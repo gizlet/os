@@ -344,6 +344,9 @@ pub struct Summary {
     /// Schema 3 runtime platform (`native`, `portmaster`, `nes`, ...) for `kind = "app"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Whether this gizlet requires user-supplied local assets (`download = false`, `required = true`).
+    #[serde(default)]
+    pub requires_local_assets: bool,
     /// What an app may ask of the root side once a profile grants it, each one of
     /// [`crate::permissions::Permission`]'s IDs; its page lists them before it is installed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -986,6 +989,8 @@ pub struct UpdateStatus {
     pub tags: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(default)]
+    pub requires_local_assets: bool,
     pub name: Option<String>,
     #[serde(default)]
     pub names: BTreeMap<String, String>,
@@ -1076,6 +1081,9 @@ pub struct Origin {
     /// `Manifest.platform` so older packages without a manifest platform still classify accurately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Whether this package requires user-supplied local assets (routes it to `我的 ROM` rather than Home).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_local_assets: bool,
     /// Canonical tags from the Store (`origins.json`), used for offline Library/Services tag filtering.
     /// `None` means Store tag metadata is absent (pre-tags install or older mirror); `Some(vec![])`
     /// means the Store authoritatively reports no tags.
@@ -1605,9 +1613,49 @@ impl Store {
         }
     }
 
+    /// Synchronizes the DB-backed platform catalog (`GET /api/v1/platforms`) using `If-None-Match`
+    /// and updates `<prefix>/device/store/platforms.json` + the active in-process registry.
+    pub fn sync_platforms(&self) -> Result<crate::platforms::PlatformRegistry, Error> {
+        #[derive(Deserialize)]
+        struct WirePlatforms {
+            platforms: Vec<crate::platforms::PlatformEntry>,
+        }
+        let cached = crate::platforms::PlatformRegistry::load(&self.prefix);
+        let url = format!("{}/v1/platforms", self.api());
+        let mut headers = self.anonymous_device_headers(&url);
+        if let Some(tag) = cached.etag() {
+            headers.push(("if-none-match".into(), tag.to_owned()));
+        }
+        let (status, body, etag) = http_exchange_full(
+            reqwest::Method::GET,
+            &url,
+            Some("application/json"),
+            headers,
+            None,
+            JSON_LIMIT,
+            Duration::from_secs(15),
+            true,
+        )?;
+        if status == 304 || matches!(status, 404 | 405) {
+            crate::platforms::update_current(cached.clone());
+            return Ok(cached);
+        }
+        let bytes = json_status(status, body)?;
+        let parsed: WirePlatforms = serde_json::from_slice(&bytes).map_err(other)?;
+        if parsed.platforms.is_empty() {
+            crate::platforms::update_current(cached.clone());
+            return Ok(cached);
+        }
+        let reg = crate::platforms::PlatformRegistry::from_entries(parsed.platforms, etag);
+        let _ = reg.save(&self.prefix);
+        crate::platforms::update_current(reg.clone());
+        Ok(reg)
+    }
+
     /// One request for the first unfiltered Featured screen. Only an unsupported
     /// endpoint triggers legacy discovery. Offline and server failures keep the cache.
     pub fn store_home(&self) -> Result<Option<StoreHome>, Error> {
+        let _ = self.sync_platforms();
         #[derive(Deserialize)]
         struct Home {
             featured: WirePage,
@@ -2336,10 +2384,17 @@ impl Store {
                 })
                 .collect()
         });
+        let requires_local_assets = package
+            .assets
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|a| !a.download && a.required);
         let origin = Origin {
             repo: repo.into(),
             category: source.category.map(str::to_owned),
             platform,
+            requires_local_assets,
             tags,
             repository_id: source.repository_id,
             version: source.version.into(),
@@ -2704,6 +2759,7 @@ impl Store {
                 repo: rt.repo.clone(),
                 category: None,
                 platform: None,
+                requires_local_assets: false,
                 tags: None,
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
@@ -2880,6 +2936,7 @@ impl Store {
                     repo: source.repo.into(),
                     category: previous.as_ref().and_then(|o| o.category.clone()),
                     platform: previous.as_ref().and_then(|o| o.platform.clone()),
+                    requires_local_assets: manifest.requires_local_assets(),
                     tags: previous.as_ref().and_then(|o| o.tags.clone()),
                     repository_id: Some(source.repository_id),
                     version: source.version.into(),
@@ -3520,6 +3577,7 @@ impl Store {
             repo: origin.repo.clone(),
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
             platform: origin.platform.clone().or_else(|| previous.as_ref().and_then(|o| o.platform.clone())),
+            requires_local_assets: manifest.requires_local_assets(),
             tags: origin
                 .tags
                 .clone()
@@ -5233,6 +5291,7 @@ mod tests {
             repo: "github.com/a/b".into(),
             category: Some("game".into()),
             platform: Some("native".into()),
+            requires_local_assets: false,
             tags: Some(vec!["action".into()]),
             repository_id: Some(42),
             version: "0.2.3-dev.41".into(),

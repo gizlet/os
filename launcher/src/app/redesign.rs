@@ -1197,11 +1197,9 @@ impl App {
                     None => !self.is_non_app_job_id(&job.id),
                 };
                 let hidden_by_summary = self.store.summary_for_job(job).is_some_and(|s| {
-                    super::installer_tagged(&s.tags) || super::is_emulator_platform(s.platform.as_deref())
+                    super::installer_tagged(&s.tags) || s.requires_local_assets
                 });
-                let hidden_by_rom_rule = self.roms.rules.entries.iter().any(|r| {
-                    r.id == job.id && super::is_emulator_platform(r.platform.as_deref())
-                });
+                let hidden_by_rom_rule = self.roms.rules.entries.iter().any(|r| r.id == job.id);
                 is_app && !hidden_by_summary && !hidden_by_rom_rule && !self.apps.iter().any(|pkg| pkg.id() == job.id)
             })
             .collect()
@@ -1296,7 +1294,7 @@ impl App {
             .filter(|item| {
                 item.kind == Kind::App
                     && !super::installer_tagged(&item.tags)
-                    && !super::is_emulator_platform(item.platform.as_deref())
+                    && !item.requires_local_assets
                     && !self.apps.iter().any(|pkg| pkg.id() == item.id)
             })
             .map(|item| (item, Self::inbox_item_status(live, &item.id)))
@@ -1463,7 +1461,7 @@ impl App {
                     }
                 }
                 if let Some(key) = scoped_key {
-                    if app_card_key(summary.platform.as_deref(), &summary.tags) != Some(key) {
+                    if app_card_key(summary.platform.as_deref(), &summary.tags, summary.requires_local_assets) != Some(key) {
                         return false;
                     }
                 }
@@ -1491,7 +1489,7 @@ impl App {
                     continue;
                 }
                 if let Some(key) = scoped_key {
-                    if app_card_key(item.platform.as_deref(), &item.tags) != Some(key) {
+                    if app_card_key(item.platform.as_deref(), &item.tags, item.requires_local_assets) != Some(key) {
                         continue;
                     }
                 }

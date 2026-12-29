@@ -3,7 +3,6 @@
 //! with auto-launch, and offline direct-launch fallback.
 
 use super::{App, Page};
-use crate::assets::PLATFORMS;
 use crate::i18n::T;
 use crate::input::Action;
 use gizlet_launcher::apps::{Kind, Library};
@@ -463,19 +462,7 @@ impl RomsState {
 }
 
 pub(super) fn canonical_platform_order(plat: &str) -> usize {
-    let canonical = crate::app::PlatformFilter::from_platform(Some(plat))
-        .and_then(crate::app::PlatformFilter::api_slug)
-        .unwrap_or(plat);
-    if let Some(i) = PLATFORMS.iter().position(|p| p.key.eq_ignore_ascii_case(canonical)) {
-        return i;
-    }
-    if let Some(i) = crate::assets::ROM_PLATFORMS
-        .iter()
-        .position(|p| p.key.eq_ignore_ascii_case(canonical))
-    {
-        return PLATFORMS.len() + i;
-    }
-    100
+    gizlet_launcher::platforms::current().sort_order(plat)
 }
 
 impl App {
@@ -948,7 +935,7 @@ impl App {
             .apps
             .iter()
             .filter(|pkg| {
-                self.is_emulator_package(pkg)
+                self.is_local_asset_package(pkg)
                     && !self.is_installer_package(pkg)
                     && !emitted_ids.contains(pkg.id())
             })
@@ -1716,6 +1703,7 @@ impl App {
             channels: None,
             capabilities: None,
             platform: platform.map(ToOwned::to_owned),
+            requires_local_assets: true,
             permissions: Vec::new(),
         };
         self.store.open(repo, Some(summary));
@@ -2174,6 +2162,16 @@ mod tests {
     use std::path::PathBuf;
 
     fn fake_pkg(id: &str, name: &str, platform: &str, kind: &str) -> InstalledApp {
+        fake_pkg_assets(id, name, platform, kind, false)
+    }
+
+    fn fake_pkg_assets(
+        id: &str,
+        name: &str,
+        platform: &str,
+        kind: &str,
+        requires_local_assets: bool,
+    ) -> InstalledApp {
         let json = if kind == "runtime" {
             serde_json::json!({
                 "schema": 3,
@@ -2185,6 +2183,25 @@ mod tests {
                 "tier": "lite",
                 "entry": "bin/run",
                 "rootfs": "rootfs.sqfs",
+            })
+        } else if requires_local_assets {
+            serde_json::json!({
+                "schema": 5,
+                "id": id,
+                "name": name,
+                "version": "1.0.0",
+                "kind": kind,
+                "platform": platform,
+                "target": gizlet_launcher::apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/app",
+                "assets": [{
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.bin",
+                    "download": false,
+                    "required": true,
+                }],
             })
         } else {
             serde_json::json!({
@@ -2219,17 +2236,28 @@ mod tests {
         std::fs::create_dir_all(&prefix).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
 
-        let port = fake_pkg("io.gizlet.port.celeste", "Celeste Port", "port", "app");
-        let nes = fake_pkg("io.gizlet.nes.sideload", "Homebrew NES", "nes", "app");
+        let port = fake_pkg_assets("io.gizlet.port.celeste", "Celeste Port", "port", "app", true);
+        let nes = fake_pkg_assets("io.gizlet.nes.sideload", "Homebrew NES", "nes", "app", true);
+        let self_contained_port =
+            fake_pkg_assets("io.gizlet.port.freeware", "Freeware Port", "port", "app", false);
+        let self_contained_nes =
+            fake_pkg_assets("io.gizlet.nes.homebrew", "Self-Contained NES", "nes", "app", false);
         app.apps.push(port);
         app.apps.push(nes);
+        app.apps.push(self_contained_port);
+        app.apps.push(self_contained_nes);
 
-        // Hidden from Home (My Pocket), but guaranteed visible in My ROMs even with 0 rules/cards.
+        // Local-asset packages are hidden from Home (My Pocket) and guaranteed visible in My ROMs
+        // even with 0 rules/cards; self-contained port/retro apps stay on Home instead.
         assert!(app.is_hidden_from_home(&app.apps[0]));
         assert!(app.is_hidden_from_home(&app.apps[1]));
+        assert!(!app.is_hidden_from_home(&app.apps[2]));
+        assert!(!app.is_hidden_from_home(&app.apps[3]));
         app.rebuild_roms_games(None);
         assert!(app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.port.celeste"));
         assert!(app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.nes.sideload"));
+        assert!(!app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.port.freeware"));
+        assert!(!app.roms.all_playable_games.iter().any(|g| g.id == "io.gizlet.nes.homebrew"));
         assert_eq!(app.roms.games.len(), 2);
         assert!(!app.roms_in_welcome_cover());
 

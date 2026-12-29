@@ -228,21 +228,38 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     }
 }
 
-fn platform_label(app: &App, key: Option<&str>) -> (&'static str, Color) {
+fn platform_label(app: &App, key: Option<&str>) -> (std::borrow::Cow<'static, str>, Color) {
     let l = app.lang();
+    let lc = app.lang_code();
     match key {
-        None => (T::StoreKindAll.get(l), rgb(TEAL)),
-        Some(k) => match platform(k) {
-            Some(pl) => (pl.display_name(l), rgb(pl.hue)),
-            None => (
-                match k {
+        None => (std::borrow::Cow::Borrowed(T::StoreKindAll.get(l)), rgb(TEAL)),
+        Some(k) => {
+            let reg = gizlet_launcher::platforms::current();
+            if let Some(entry) = reg.resolve(k) {
+                let hue = entry
+                    .color_hex()
+                    .or_else(|| platform(k).map(|pl| pl.hue))
+                    .unwrap_or(0x4f7bd9);
+                return (std::borrow::Cow::Owned(entry.display_name(lc).to_owned()), rgb(hue));
+            }
+            if let Some(pl) = platform(k) {
+                return (std::borrow::Cow::Borrowed(pl.display_name(l)), rgb(pl.hue));
+            }
+            (
+                std::borrow::Cow::Borrowed(match k {
                     "portmaster" => "PortMaster",
-                    "other" => if l == crate::settings::Language::En { "Other" } else { "其他" },
+                    "other" => {
+                        if l == crate::settings::Language::En {
+                            "Other"
+                        } else {
+                            "其他"
+                        }
+                    }
                     _ => "ROM",
-                },
+                }),
                 rgb(0x4f7bd9),
-            ),
-        },
+            )
+        }
     }
 }
 
@@ -250,8 +267,13 @@ fn game_accent(game: &RomGameRow) -> Color {
     if let Some([r, g, b]) = game.rgb() {
         return Color { r, g, b, a: 255 };
     }
-    if let Some(pl) = game.platform.as_deref().and_then(platform) {
-        return rgb(pl.hue);
+    if let Some(plat) = game.platform.as_deref() {
+        if let Some(hex) = gizlet_launcher::platforms::current().color_hex(plat) {
+            return rgb(hex);
+        }
+        if let Some(pl) = platform(plat) {
+            return rgb(pl.hue);
+        }
     }
     rgb(TEAL)
 }
@@ -582,7 +604,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         let key = app.roms.platforms[pi].as_deref();
         let (lbl, hue) = platform_label(app, key);
         let active = pi == app.roms.platform_idx;
-        let pill_w = p.measure(lbl, SMALL, Weight::Bold) + 16.0;
+        let pill_w = p.measure(&lbl, SMALL, Weight::Bold) + 16.0;
         let pill_h = 24.0;
         if cx + pill_w > chip_avail_right + 1.0 && pi > app.roms.platform_idx {
             break;
@@ -597,7 +619,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         if active && sub_focused {
             sub_focus_rect = Some((cx, py, pill_w, pill_h));
         }
-        p.text_center(lbl, cx + pill_w * 0.5, sub_cy, SMALL, Weight::Bold, fg);
+        p.text_center(&lbl, cx + pill_w * 0.5, sub_cy, SMALL, Weight::Bold, fg);
         cx += pill_w + 6.0;
     }
     p.pop_clip();
@@ -963,7 +985,7 @@ fn draw_welcome_cover(p: &mut Painter, app: &App, cover_alpha: f32, y_shift: f32
     // 3. Context pills: discovered platforms during Beat 3 celebration, else mounted TF card badges.
     let pills_y = TOP_H + 258.0;
     if let Some(cel) = celebrate {
-        let plats: Vec<(&str, Color)> = app
+        let plats: Vec<(std::borrow::Cow<'static, str>, Color)> = app
             .roms
             .platforms
             .iter()
@@ -1471,5 +1493,57 @@ fn draw_tools_pane(
             tight_ring(p, card_x, ry, card_w, rh, 12.0, pop);
         }
         ry += rh + TOOL_CARD_GAP;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gizlet_launcher::platforms::{PlatformEntry, PlatformRegistry};
+    use std::collections::BTreeMap;
+
+    struct ResetPlatforms;
+    impl Drop for ResetPlatforms {
+        fn drop(&mut self) {
+            gizlet_launcher::platforms::update_current(PlatformRegistry::default_builtin());
+        }
+    }
+
+    #[test]
+    fn platform_label_and_accent_read_synced_platform_registry() {
+        let _reset = ResetPlatforms;
+        let prefix = std::env::temp_dir().join(format!("gizlet-ui-roms-plat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.settings.language = Language::ZhCn;
+
+        let mut custom_names = BTreeMap::new();
+        custom_names.insert("zh-CN".into(), "科莱科".into());
+        let reg = PlatformRegistry::from_entries(
+            vec![PlatformEntry {
+                id: "coleco".into(),
+                name: "ColecoVision".into(),
+                names: custom_names,
+                aliases: vec!["colecovision".into()],
+                folder_hints: vec!["coleco".into()],
+                color: "#12ab34".into(),
+                sort_order: 410,
+                enabled: true,
+                system: false,
+            }],
+            Some("W/\"test\"".into()),
+        );
+        gizlet_launcher::platforms::update_current(reg);
+
+        let (label_zh, color) = platform_label(&app, Some("colecovision"));
+        assert_eq!(label_zh.as_ref(), "科莱科");
+        assert_eq!((color.r, color.g, color.b), (0x12, 0xab, 0x34));
+
+        app.settings.language = Language::En;
+        let (label_en, _) = platform_label(&app, Some("coleco"));
+        assert_eq!(label_en.as_ref(), "ColecoVision");
+
+        let _ = std::fs::remove_dir_all(prefix);
     }
 }

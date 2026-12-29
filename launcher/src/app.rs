@@ -263,60 +263,6 @@ pub fn installer_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
 }
 
-/// Whether `platform` belongs to a retro emulator ROM system managed exclusively in
-/// `我的 ROM` (`Page::Roms`) and hidden from Store browsing/search/updates.
-///
-/// `platform = "port"` is intentionally NOT hidden from the Store because self-contained
-/// ports without local asset detection rules are only discoverable and installable there.
-pub fn is_store_hidden_emulator_platform(platform: Option<&str>) -> bool {
-    match PlatformFilter::from_platform(platform) {
-        Some(
-            PlatformFilter::PortMaster
-            | PlatformFilter::Nes
-            | PlatformFilter::Snes
-            | PlatformFilter::Gb
-            | PlatformFilter::Gba
-            | PlatformFilter::Pce
-            | PlatformFilter::WSwan
-            | PlatformFilter::Psp
-            | PlatformFilter::Dc
-            | PlatformFilter::Naomi
-            | PlatformFilter::Atomiswave
-            | PlatformFilter::Fbneo
-            | PlatformFilter::Neogeo
-            | PlatformFilter::Mame
-            | PlatformFilter::Md
-            | PlatformFilter::Sms
-            | PlatformFilter::Gg
-            | PlatformFilter::Sega32x
-            | PlatformFilter::Segacd
-            | PlatformFilter::Saturn
-            | PlatformFilter::Psx
-            | PlatformFilter::N64
-            | PlatformFilter::Nds
-            | PlatformFilter::Atari2600
-            | PlatformFilter::Lynx
-            | PlatformFilter::Ngp
-            | PlatformFilter::Msx
-            | PlatformFilter::Vb
-            | PlatformFilter::Gw
-            | PlatformFilter::Pico8
-            | PlatformFilter::Dos
-            | PlatformFilter::J2me
-            | PlatformFilter::Openbor
-            | PlatformFilter::Easyrpg,
-        ) => true,
-        Some(PlatformFilter::All | PlatformFilter::Native | PlatformFilter::Port) | None => false,
-    }
-}
-
-/// Whether `platform` belongs to a retro emulator or PC-port game whose installed packages
-/// live in `我的 ROM` (`Page::Roms`) instead of Home (My Pocket).
-pub fn is_emulator_platform(platform: Option<&str>) -> bool {
-    is_store_hidden_emulator_platform(platform)
-        || matches!(PlatformFilter::from_platform(platform), Some(PlatformFilter::Port))
-}
-
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
 /// Store's Games / Apps secondary platform bar (`L2` / `R2` or D-pad).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -7363,15 +7309,22 @@ impl App {
         package.manifest.kind() == apps::Kind::App && installer_tagged(self.package_tags(package))
     }
 
-    /// Whether an installed package is an emulator ROM app (managed exclusively in `我的 ROM`).
-    pub fn is_emulator_package(&self, package: &apps::App) -> bool {
-        package.manifest.kind() == apps::Kind::App && is_emulator_platform(self.package_platform(package))
+    /// Whether an installed package requires user-supplied local assets and therefore belongs
+    /// in `我的 ROM` (`Page::Roms`) rather than Home (My Pocket).
+    pub fn is_local_asset_package(&self, package: &apps::App) -> bool {
+        package.manifest.kind() == apps::Kind::App
+            && (package.manifest.requires_local_assets()
+                || self
+                    .store
+                    .origins
+                    .get(package.id())
+                    .is_some_and(|o| o.requires_local_assets))
     }
 
     /// Whether an installed app is hidden from Home (My Pocket), Library, and Kids mode
-    /// (legacy Store installers and emulator ROM apps, which belong in `我的 ROM`).
+    /// (legacy Store installers and apps requiring user-supplied local assets, which belong in `我的 ROM`).
     pub fn is_hidden_from_home(&self, package: &apps::App) -> bool {
-        self.is_installer_package(package) || self.is_emulator_package(package)
+        self.is_installer_package(package) || self.is_local_asset_package(package)
     }
 
     /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
@@ -7403,7 +7356,11 @@ impl App {
         if package.manifest.kind() != apps::Kind::App {
             return None;
         }
-        crate::assets::app_card_key(self.package_platform(package), self.package_tags(package))
+        crate::assets::app_card_key(
+            self.package_platform(package),
+            self.package_tags(package),
+            self.is_local_asset_package(package),
+        )
     }
 
     /// Canonical tags with `>= 1` matching package on `page` (scoped by active platform on `Library`).
@@ -17473,30 +17430,35 @@ mod tests {
             "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("g_nes", serde_json::json!({
-            "schema": 3, "kind": "app", "id": "dev.example.nes-game", "name": "NES",
+            "schema": 5, "kind": "app", "id": "dev.example.nes-game", "name": "NES",
             "category": "game", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
-            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
+            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run",
+            "assets": [{"name": "rom", "kind": "file", "mount": "rom.nes", "download": false, "required": true}]
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("g_port", serde_json::json!({
-            "schema": 3, "kind": "app", "id": "dev.example.port-game", "name": "Port Game",
-            "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+            "schema": 5, "kind": "app", "id": "dev.example.port-game", "name": "Port Game",
+            "category": "game", "platform": "port", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run",
+            "assets": [{"name": "data", "kind": "dir", "mount": "data", "download": false, "required": true}]
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("g_psp", serde_json::json!({
-            "schema": 3, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
-            "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+            "schema": 5, "kind": "app", "id": "dev.example.psp-game", "name": "PSP",
+            "category": "game", "platform": "psp", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run",
+            "assets": [{"name": "iso", "kind": "file", "mount": "game.iso", "download": false, "required": true}]
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("a_native", serde_json::json!({
             "schema": 2, "kind": "app", "id": "dev.example.native-app", "name": "Native App",
             "category": "app", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("a_nes", serde_json::json!({
-            "schema": 3, "kind": "app", "id": "dev.example.nes-app", "name": "NES Tracker",
+            "schema": 5, "kind": "app", "id": "dev.example.nes-app", "name": "NES Tracker",
             "category": "app", "platform": "nes", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
-            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run"
+            "runtimes": ["io.gizlet.runtime-retro"], "entry": "bin/run",
+            "assets": [{"name": "rom", "kind": "file", "mount": "tracker.nes", "download": false, "required": true}]
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
         install_pkg("a_gb", serde_json::json!({
-            "schema": 3, "kind": "app", "id": "dev.example.gb-app", "name": "LSDJ Synth",
-            "category": "app", "platform": "gb", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run"
+            "schema": 5, "kind": "app", "id": "dev.example.gb-app", "name": "LSDJ Synth",
+            "category": "app", "platform": "gb", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite", "entry": "bin/run",
+            "assets": [{"name": "rom", "kind": "file", "mount": "lsdj.gb", "download": false, "required": true}]
         }), &[("bin/run", b"#!/bin/sh\n", 0o100755)]);
 
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -19525,14 +19487,13 @@ mod tests {
             assert!(PlatformFilter::ALL.contains(&variant));
             assert!(variant.matches(Some(slug)));
             assert!(!variant.matches(Some("native")));
-            assert!(is_store_hidden_emulator_platform(Some(slug)));
-            assert!(is_emulator_platform(Some(slug)));
+            let reg = gizlet_launcher::platforms::current();
+            assert_eq!(reg.canonical_id(slug), Some(slug));
             assert_eq!(variant.label().get(crate::settings::Language::En), display);
             assert_eq!(variant.label().get(crate::settings::Language::ZhCn), display);
             for &alias in aliases {
                 assert_eq!(PlatformFilter::from_platform(Some(alias)), Some(variant), "alias {alias}");
-                assert!(is_store_hidden_emulator_platform(Some(alias)), "hidden alias {alias}");
-                assert!(is_emulator_platform(Some(alias)), "emulator alias {alias}");
+                assert_eq!(reg.canonical_id(alias), Some(slug), "registry alias {alias}");
             }
         }
 
@@ -20650,10 +20611,12 @@ mod tests {
         let prefix = test_prefix("assets-scan-ui-and-badges");
         let tf2 = prefix.join("mock-tf2");
         std::fs::create_dir_all(&tf2).unwrap();
-        let rom_file = tf2.join("ready.gb");
-        std::fs::write(&rom_file, b"READY-ROM").unwrap();
+        let rom_dir = tf2.join("ready-data");
+        std::fs::create_dir_all(&rom_dir).unwrap();
+        std::fs::write(rom_dir.join("game.bin"), b"READY-ROM").unwrap();
 
-        // Install 3 apps: missing (installed first), offline (installed second), ready (installed third).
+        // Install 3 Home-visible apps with a required hosted asset pack (`download: true`):
+        // missing (installed first), offline (installed second), ready (installed third).
         for (id, name, has_asset) in [
             ("dev.example.a-missing", "A Missing", true),
             ("dev.example.b-offline", "B Offline", true),
@@ -20664,11 +20627,13 @@ mod tests {
             let manifest = serde_json::json!({
                 "schema": 5, "kind": "app", "id": id, "name": name,
                 "version": "1.0.0", "runtime": 1, "target": apps::device_target(), "tier": "lite",
-                "entry": "rom/game.gb",
+                "entry": "bin/run",
                 "assets": if has_asset {
                     serde_json::json!([{
-                        "name": "rom", "title": "ROM", "kind": "file",
-                        "mount": "rom/game.gb", "download": false, "required": true
+                        "name": "rom", "title": "ROM", "kind": "dir",
+                        "mount": "data", "download": true, "required": true,
+                        "size": 1024,
+                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
                     }])
                 } else {
                     serde_json::json!([])
@@ -20683,7 +20648,7 @@ mod tests {
         online_matches.entry("dev.example.c-ready".into()).or_default().insert(
             "rom".into(),
             vec![IndexMatch {
-                path: rom_file.to_string_lossy().into_owned(),
+                path: rom_dir.to_string_lossy().into_owned(),
                 root: String::new(),
                 zip_entry: None,
                 zip_entry_b64: None,
@@ -20737,10 +20702,10 @@ mod tests {
             "rom".into(),
             SlotBinding {
                 mode: BindingMode::Auto,
-                kind: apps::AssetKind::File,
+                kind: apps::AssetKind::Dir,
                 volume: Some("uuid:ONLINE".into()),
                 volume_root: Some(tf2.to_string_lossy().into_owned()),
-                path: rom_file.to_string_lossy().into_owned(),
+                path: rom_dir.to_string_lossy().into_owned(),
                 zip_entry: None,
                 zip_entry_b64: None,
             },
@@ -20749,10 +20714,10 @@ mod tests {
             "rom".into(),
             SlotBinding {
                 mode: BindingMode::Auto,
-                kind: apps::AssetKind::File,
+                kind: apps::AssetKind::Dir,
                 volume: Some("uuid:OFFLINE".into()),
                 volume_root: Some("/media/tf2".into()),
-                path: "/media/tf2/game.gb".into(),
+                path: "/media/tf2/data".into(),
                 zip_entry: None,
                 zip_entry_b64: None,
             },
@@ -20839,10 +20804,10 @@ mod tests {
             "rom".into(),
             SlotBinding {
                 mode: BindingMode::Auto,
-                kind: apps::AssetKind::File,
+                kind: apps::AssetKind::Dir,
                 volume: Some("uuid:ONLINE".into()),
                 volume_root: Some(tf2.to_string_lossy().into_owned()),
-                path: rom_file.to_string_lossy().into_owned(),
+                path: rom_dir.to_string_lossy().into_owned(),
                 zip_entry: None,
                 zip_entry_b64: None,
             },
@@ -21428,6 +21393,7 @@ mod tests {
                     platform: Some("native".into()),
                     category: Some("game".into()),
                     tags: vec![],
+                    requires_local_assets: false,
                     icon_path: None,
                 },
                 PendingItem {
@@ -21440,6 +21406,7 @@ mod tests {
                     platform: None,
                     category: None,
                     tags: vec![],
+                    requires_local_assets: false,
                     icon_path: None,
                 },
             ],
@@ -21706,6 +21673,7 @@ mod tests {
                             platform: None,
                             category: None,
                             tags: Vec::new(),
+                            requires_local_assets: false,
                             icon_path: None,
                         },
                         PendingItem {
@@ -21718,6 +21686,7 @@ mod tests {
                             platform: None,
                             category: None,
                             tags: Vec::new(),
+                            requires_local_assets: false,
                             icon_path: None,
                         },
                     ],

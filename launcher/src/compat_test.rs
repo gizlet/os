@@ -3942,10 +3942,12 @@ mod runner_tests {
             "entry": "bin/run",
             "assets": [{
                 "name": "rom",
-                "kind": "file",
-                "mount": "rom.sfc",
-                "download": false,
-                "required": true
+                "kind": "dir",
+                "mount": "data",
+                "download": true,
+                "required": true,
+                "size": 1024,
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
             }]
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();

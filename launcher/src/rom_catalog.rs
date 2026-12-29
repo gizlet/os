@@ -300,6 +300,7 @@ pub fn sync_rom_rules_incremental(
     prefix: &Path,
     store: &Store,
 ) -> Result<(RomRulesCache, bool), String> {
+    let _ = store.sync_platforms();
     let mut cache = load_rom_rules(prefix);
     let mut since = if cache.entries.is_empty() { 0 } else { cache.rev };
     let mut changed = false;
@@ -1020,61 +1021,7 @@ fn collect_offline_game_tokens(entry: &RomRuleEntry) -> Vec<String> {
 }
 
 fn platform_folder_plausible(platform: Option<&str>, rel_path: &str) -> bool {
-    let Some(plat) = platform.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let pl = format!("/{}", rel_path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase());
-    let hints: &[&str] = match plat.to_ascii_lowercase().as_str() {
-        "nes" => &["nes", "fc", "famicom"],
-        "snes" => &["snes", "sfc", "super"],
-        "gb" => &["/gb/", "gbc", "gameboy"],
-        "gba" => &["gba"],
-        "pce" | "pcengine" | "pc-engine" => &["pce", "pcengine", "tg16"],
-        "wswan" | "wonderswan" => &["wswan", "wonderswan", "/ws/"],
-        "psp" => &["psp"],
-        "dc" | "dreamcast" => &["dc", "dreamcast"],
-        "naomi" | "naomi2" => &["naomi"],
-        "atomiswave" => &["atomiswave"],
-        "fbneo" | "fba" | "fbalpha" | "finalburn" | "finalburnneo" => {
-            &["fbneo", "fba", "fbalpha", "finalburn", "/cps/", "cps1", "cps2", "cps3", "arcade"]
-        }
-        "neogeo" | "neo-geo" | "neogeoaes" | "neogeomvs" => {
-            &["neogeo", "neo-geo", "neogeomvs", "neogeoaes", "arcade", "fbneo", "fba"]
-        }
-        "mame" | "mame2003" | "mame2003plus" | "mame2003-plus" => &["mame", "arcade"],
-        "md" | "megadrive" | "mega-drive" | "genesis" | "gen" => {
-            &["/md/", "megadrive", "mega-drive", "genesis", "/gen/", "/smd/"]
-        }
-        "sms" | "mastersystem" | "master-system" => &["sms", "mastersystem", "master-system"],
-        "gg" | "gamegear" | "game-gear" => &["/gg/", "gamegear", "game-gear"],
-        "sega32x" | "32x" | "sega-32x" => &["sega32x", "32x", "sega-32x"],
-        "segacd" | "sega-cd" | "megacd" | "mega-cd" => {
-            &["segacd", "sega-cd", "megacd", "mega-cd", "/scd/"]
-        }
-        "saturn" | "segasaturn" | "sega-saturn" => &["saturn"],
-        "psx" | "ps1" | "psone" | "playstation" => &["psx", "ps1", "psone", "playstation"],
-        "n64" | "nintendo64" | "nintendo-64" => &["n64", "nintendo64", "nintendo-64"],
-        "nds" | "ds" | "nintendods" | "nintendo-ds" => &["nds", "/ds/", "nintendods", "nintendo-ds"],
-        "atari2600" | "atari-2600" | "a2600" | "2600" => &["atari2600", "atari-2600", "a2600", "2600"],
-        "lynx" | "atarilynx" | "atari-lynx" => &["lynx", "atarilynx", "atari-lynx"],
-        "ngp" | "ngpc" | "neogeopocket" | "neogeo-pocket" => {
-            &["ngp", "ngpc", "neogeopocket", "neogeo-pocket"]
-        }
-        "msx" | "msx2" => &["msx"],
-        "vb" | "virtualboy" | "virtual-boy" => &["/vb/", "virtualboy", "virtual-boy"],
-        "gw" | "gameandwatch" | "game-and-watch" | "gamewatch" => {
-            &["/gw/", "gameandwatch", "game-and-watch", "gamewatch"]
-        }
-        "pico8" | "pico-8" => &["pico8", "pico-8", "/pico/"],
-        "dos" | "dosbox" | "msdos" | "ms-dos" => &["/dos/", "dosbox", "msdos", "ms-dos", "/pc/"],
-        "j2me" | "java2me" | "freej2me" => &["j2me", "java2me", "freej2me", "/java/"],
-        "openbor" | "open-bor" => &["openbor", "open-bor", "/bor/"],
-        "easyrpg" | "easy-rpg" | "rpgmaker" | "rpg2000" | "rpg2003" => {
-            &["easyrpg", "easy-rpg", "rpgmaker", "rpg2000", "rpg2003"]
-        }
-        _ => return true,
-    };
-    hints.iter().any(|h| pl.contains(h))
+    crate::platforms::current().folder_plausible(platform, rel_path)
 }
 
 /// One storage card / removable drive shown in `我的 ROM`'s left sidebar (online OR offline).
@@ -1713,6 +1660,7 @@ pub fn provision_direct_launch_shell(
         repo: game.repo.clone(),
         category: Some("game".into()),
         platform: game.platform.clone(),
+        requires_local_assets: true,
         tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
         repository_id: None,
         version: DIRECT_LAUNCH_VERSION.into(),

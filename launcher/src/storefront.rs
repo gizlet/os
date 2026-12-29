@@ -1242,7 +1242,9 @@ impl Storefront {
         };
         let featured_query = Self::query_for(featured_key);
         let hero_query = Self::hero_query();
+        let prefix = self.prefix.clone();
         self.spawn(move |store| {
+            gizlet_launcher::platforms::load_into_current(&prefix);
             let browse_featured = store.load_browse_cache(&featured_query);
             let hero_items = store
                 .load_browse_cache(&hero_query)
@@ -4386,25 +4388,24 @@ impl Storefront {
     }
 
     /// Whether a Store catalog item is excluded from Store browsing/search/lists
-    /// (legacy Store installers and retro emulator ROM apps managed in `我的 ROM`).
-    /// Self-contained `platform = "port"` games stay discoverable in the Store.
+    /// (legacy Store installers and apps requiring user-supplied local assets, which live in `我的 ROM`).
     fn is_store_hidden_summary(g: &Summary) -> bool {
-        crate::app::installer_tagged(&g.tags)
-            || crate::app::is_store_hidden_emulator_platform(g.platform.as_deref())
+        crate::app::installer_tagged(&g.tags) || g.requires_local_assets
     }
 
     /// Whether an installed-app update entry is excluded from Store / Home Updates.
     fn is_store_hidden_update(&self, u: &UpdateStatus) -> bool {
-        let plat = u
-            .platform
-            .as_deref()
-            .or_else(|| self.origins.get(&u.id).and_then(|o| o.platform.as_deref()));
         let tags = u
             .tags
             .as_deref()
             .or_else(|| self.origins.get(&u.id).and_then(|o| o.tags.as_deref()))
             .unwrap_or(&[]);
-        crate::app::installer_tagged(tags) || crate::app::is_store_hidden_emulator_platform(plat)
+        let requires_local = u.requires_local_assets
+            || self
+                .origins
+                .get(&u.id)
+                .is_some_and(|o| o.requires_local_assets);
+        crate::app::installer_tagged(tags) || requires_local
     }
 
     /// Enforces per-section membership cleanly, keeping emulator ROM apps and legacy
@@ -4454,12 +4455,11 @@ impl Storefront {
     }
 
     fn is_gizlet_summary(summary: &Summary) -> bool {
-        let platform = summary.platform.as_deref();
         summary.kind == "app"
             && summary.category.as_deref().is_none_or(|category| category == "game")
-            && (PlatformFilter::Native.matches(platform)
-                || matches!(PlatformFilter::from_platform(platform), Some(PlatformFilter::Port | PlatformFilter::PortMaster)))
-            && !summary.tags.iter().any(|tag| crate::app::canonical_tag(tag, Kind::App) == Some("emulator"))
+            && !summary.requires_local_assets
+            && !crate::app::launcher_tagged(&summary.tags)
+            && !crate::app::installer_tagged(&summary.tags)
     }
 
     pub fn ensure_hero(&mut self, force: bool) {
@@ -4757,6 +4757,7 @@ fn update_card(update: &UpdateStatus) -> Summary {
         channels: None,
         capabilities: None,
         platform: update.platform.clone(),
+        requires_local_assets: update.requires_local_assets,
         permissions: Vec::new(),
     }
 }
@@ -6605,21 +6606,40 @@ mod tests {
         Storefront::filter_gizlets(key(StoreSection::Installers), &mut installers_page);
         assert_eq!(installers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["nes-installer"]);
 
+        let mk_local = |repo: &str, kind: &str, category: Option<&str>, platform: Option<&str>, tags: &[&str], awesome: bool, curated: bool, requires_local_assets: bool| -> Summary {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("dev.test.{repo}"),
+                "repo": repo,
+                "name": repo,
+                "kind": kind,
+                "category": category,
+                "platform": platform,
+                "tags": tags,
+                "awesome": awesome,
+                "curated": curated,
+                "requires_local_assets": requires_local_assets,
+            }))
+            .unwrap()
+        };
+
         // 3. Select (`StoreSection::All`) queries `awesome = None` and hides runtimes,
-        //    legacy installers, and emulator ROM apps (managed exclusively in My ROMs).
+        //    legacy installers, and local-asset packages (managed in My ROMs), while keeping
+        //    self-contained port and retro homebrew games discoverable in Store.
         let all_key = BrowseKey { section: StoreSection::All, platform: None, kind: StoreKind::All, tags_mask: 0 };
         let q_all = Storefront::query_for(all_key);
         assert_eq!((q_all.awesome, q_all.kind.as_deref(), q_all.category.as_deref()), (None, None, None));
         let mut all_page = store::CatalogPage {
             gizlets: vec![
-                mk("native-game", "app", Some("game"), Some("native"), &[], true, true),
-                mk("native-app", "app", Some("app"), Some("native"), &[], true, true),
-                mk("svc", "service", None, None, &[], true, true),
-                mk("rom-shell", "app", Some("game"), Some("gba"), &[], false, false),
-                mk("port-game", "app", Some("game"), Some("port"), &[], false, false),
-                mk("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true),
-                mk("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false),
-                mk("runtime-rag", "runtime", None, None, &[], false, false),
+                mk_local("native-game", "app", Some("game"), Some("native"), &[], true, true, false),
+                mk_local("native-app", "app", Some("app"), Some("native"), &[], true, true, false),
+                mk_local("svc", "service", None, None, &[], true, true, false),
+                mk_local("rom-shell", "app", Some("game"), Some("gba"), &[], false, false, true),
+                mk_local("port-game", "app", Some("game"), Some("port"), &[], false, false, false),
+                mk_local("port-local", "app", Some("game"), Some("port"), &[], false, false, true),
+                mk_local("nes-homebrew", "app", Some("game"), Some("nes"), &[], true, false, false),
+                mk_local("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true, false),
+                mk_local("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false, true),
+                mk_local("runtime-rag", "runtime", None, None, &[], false, false, false),
             ],
             next_cursors: Vec::new(),
         };
@@ -6627,22 +6647,24 @@ mod tests {
         let repos: Vec<&str> = all_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
         assert_eq!(
             repos,
-            ["native-game", "native-app", "svc", "port-game"],
-            "Select All must keep self-contained port games discoverable while excluding retro emulator ROM apps, legacy installers, and runtimes"
+            ["native-game", "native-app", "svc", "port-game", "nes-homebrew"],
+            "Select All must keep self-contained port & retro games discoverable while excluding local-asset apps, legacy installers, and runtimes"
         );
 
         let games_key = BrowseKey { section: StoreSection::Games, platform: None, kind: StoreKind::All, tags_mask: 0 };
         let mut games_page = store::CatalogPage {
             gizlets: vec![
-                mk("native-game", "app", Some("game"), Some("native"), &[], true, true),
-                mk("port-game", "app", Some("game"), Some("port"), &[], true, false),
-                mk("nes-rom", "app", Some("game"), Some("nes"), &[], true, false),
+                mk_local("native-game", "app", Some("game"), Some("native"), &[], true, true, false),
+                mk_local("port-game", "app", Some("game"), Some("port"), &[], true, false, false),
+                mk_local("nes-homebrew", "app", Some("game"), Some("nes"), &[], true, false, false),
+                mk_local("nes-rom", "app", Some("game"), Some("nes"), &[], true, false, true),
+                mk_local("port-local", "app", Some("game"), Some("port"), &[], true, false, true),
             ],
             next_cursors: Vec::new(),
         };
         Storefront::filter_gizlets(games_key, &mut games_page);
         let game_repos: Vec<&str> = games_page.gizlets.iter().map(|g| g.repo.as_str()).collect();
-        assert_eq!(game_repos, ["native-game", "port-game"]);
+        assert_eq!(game_repos, ["native-game", "port-game", "nes-homebrew"]);
     }
 
     #[test]

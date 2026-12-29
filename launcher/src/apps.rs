@@ -685,6 +685,11 @@ impl Manifest {
     }
 
     /// The package's kind; valid once the manifest is parsed.
+    /// Whether this manifest requires at least one user-supplied local asset (`download == false && required`).
+    pub fn requires_local_assets(&self) -> bool {
+        self.assets.iter().any(|a| !a.download && a.required)
+    }
+
     pub fn kind(&self) -> Kind {
         match self.declared_kind.as_deref() {
             Some("service") => Kind::Service,

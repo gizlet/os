@@ -187,8 +187,9 @@ mod tests {
         let manifest = serde_json::json!({
             "schema": 5, "kind": "app", "id": id, "name": "Test", "version": "1.0.0",
             "runtime": 1, "target": apps::device_target(), "tier": "lite", "entry": "rom/game.iso",
-            "assets": [{"name": "rom", "title": slot, "kind": "file", "mount": "rom/game.iso",
-                        "download": false, "required": true}]
+            "assets": [{"name": "rom", "title": slot, "kind": "dir", "mount": "data",
+                        "download": true, "required": true, "size": 1024,
+                        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
         });
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);

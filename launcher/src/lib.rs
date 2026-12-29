@@ -45,6 +45,7 @@ pub mod ota;
 pub mod parental;
 pub mod permissions;
 pub mod pipewire;
+pub mod platforms;
 pub mod print;
 pub mod process;
 pub mod profiles;

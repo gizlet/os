@@ -1159,6 +1159,7 @@ fn pending_item_rgb_handles_non_ascii_colors_without_panicking() {
         platform: None,
         category: None,
         tags: vec![],
+        requires_local_assets: false,
         icon_path: None,
     };
     assert_eq!(make(Some("#1fb8a6")).rgb(), Some([0x1f, 0xb8, 0xa6]));

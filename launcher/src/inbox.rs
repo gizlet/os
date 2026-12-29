@@ -116,8 +116,14 @@ pub struct PendingItem {
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_local_assets: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_path: Option<PathBuf>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl PendingItem {
@@ -1216,6 +1222,7 @@ impl Applier<'_> {
                             dst
                         })
                     });
+                    let requires_local_assets = manifest.requires_local_assets();
                     PendingItem {
                         id: install.id.clone(),
                         kind: install.kind,
@@ -1226,6 +1233,7 @@ impl Applier<'_> {
                         platform: manifest.platform,
                         category: manifest.category,
                         tags: manifest.tags,
+                        requires_local_assets,
                         icon_path,
                     }
                 }
@@ -1239,6 +1247,7 @@ impl Applier<'_> {
                     platform: None,
                     category: None,
                     tags: Vec::new(),
+                    requires_local_assets: false,
                     icon_path: None,
                 },
             };
