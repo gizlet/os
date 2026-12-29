@@ -54,6 +54,7 @@ gizlet_soc_image(
         "linux/COPYING",
         "linux/LICENSES/exceptions/Linux-syscall-note",
         "linux/LICENSES/preferred/GPL-2.0",
+        "rk915/LICENSE",
         "rockchip-rkbin",
         "u-boot/README",
         "u-boot/gpl-2.0.txt",

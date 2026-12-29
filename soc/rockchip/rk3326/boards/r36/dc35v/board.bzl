@@ -14,7 +14,7 @@ BOARD = struct(
     root = "PARTUUID=36335030-02",
     dtb = "dc35v.dtb",
     dts = "gizlet-dc35v.dts",
-    panels = [],
+    panels = ["dc35v-panel.dtsi"],
     bases = ["rk3326-xifan-dc35v.dts", "rk3326-power-leds.dtsi"],
     patches = [],
     executables = {"route-audio": "usr/lib/gizlet/audio-jack.d/DC35V"},

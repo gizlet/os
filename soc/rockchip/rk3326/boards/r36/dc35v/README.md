@@ -24,11 +24,17 @@ increment `/sys/power/suspend_stats/success` without increasing `fail`.
 ## Board wiring
 
 The [AURKNIX DC35V tree](https://github.com/AveyondFly/distribution_rocknix/blob/c371e7c542ba29cfedb5ce4a8fabf618cb284c8e/projects/ROCKNIX/devices/RK3326/linux/dts/rockchip/rk3326-xifan-dc35v.dts)
-and its LED include supply the board wiring and 640×480 DSI init sequence.
-The Gizlet overlay uses the shared RK3326 clock and battery tables, the
-standard SDL controller identity and the existing RK817 headphone route
-with a separate speaker amplifier. Battery capacity is the upstream design
-estimate. Do not infer fitted capacity from it.
+and its LED include supply the base board wiring and 640×480 ST7703
+Panel 8 DCS initialization stream. The Gizlet overlay replaces the
+synthetic upstream modes and decimal waits with clean PX30-divisible
+30 MHz timings and hexadecimal waits in [`dc35v-panel.dtsi`](dc35v-panel.dtsi)
+(with `gizlet,r36s-display-probe` and `gizlet,full-panel-init`), renames
+the SARADC2 volume ladder to `gpio-keys-vol` for `80-gizlet-volume-keys.rules`,
+wires `GPIO0_PB7` active-high to `gpio-vibrator`, declares `/gizlet-audio`
+for the external amplifier, and uses the shared RK3326 clock and battery
+tables, standard SDL controller identity, and RK817 headphone/speaker
+routing. Battery capacity is the upstream design estimate. Do not infer
+fitted capacity from it.
 
 | Controller | Expected role | Check |
 | --- | --- | --- |
@@ -44,8 +50,9 @@ The device tree alone cannot establish which chips were populated.
 ## Evidence from one DC35V
 
 On the original AURKNIX card (20261125, Linux 6.12.79), the active
-640×480 mode ran at approximately 60 Hz. The entire panel description
-matched the new DTB byte for byte. The board test checks its SHA-256.
+640×480 mode ran at approximately 60 Hz. Its 24-command DCS
+initialization stream matches `dc35v-panel.dtsi` byte for byte and is
+checked by SHA-256 in `verify.py`.
 The system booted from a 59,638 MiB SD card. The Q72SMB eMMC reported
 7,456 MiB and five partitions, all unmounted. Both SDIO functions
 reported 0296:5348. The wireless interface used `rk915_sdio` and stayed

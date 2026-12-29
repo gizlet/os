@@ -1,9 +1,10 @@
 # RK915 SDIO Wi-Fi
 
 The RK3326 build fetches the [AveyondFly RK915 archive](https://github.com/AveyondFly/rk915/tree/e2fd61651c272aab7bd7e76ba05e5682d7c1d211)
-by digest. Its driver source includes a GPLv2 license. The two firmware
-blobs match the DC35V AURKNIX installation. Confirm their redistribution
-terms separately before publishing an image.
+by digest. Its driver source is licensed under GPLv2 (installed at
+`/usr/share/licenses/rk915/LICENSE`) and ships with the matching
+`rk915_fw.bin` and `rk915_patch.bin` firmware blobs for SDIO `0296:5348`
+radios (installed under `/usr/lib/firmware/`).
 
 The module is built against the same kernel as the card. The patch
 updates Kbuild, mac80211 callbacks, timer, wakeup and syscore APIs for
@@ -15,5 +16,6 @@ limits the short CIS and clock workarounds to the host marked
 SDIO reset and wake lines and keep power in suspend. Test reconnect
 after resume on the actual board.
 
-The root filesystem test checks the firmware digests and resolves the
-device modalias with modprobe. This does not exercise radio hardware.
+The root filesystem test checks the firmware digests, license notice,
+and resolves the device modalias with `modprobe`. This does not exercise
+radio hardware.
