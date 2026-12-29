@@ -1,9 +1,10 @@
 //! Discovers IPP printers and AirPlay receivers on the local network with
-//! multicast DNS (RFC 6762, 6763). Outbound queries go out of per-interface
-//! ephemeral sockets (so LAN routing holds even behind a VPN/Tailscale tunnel
-//! and RFC 6762 §6.7 unicast replies return directly), while an optional
-//! shared `224.0.0.251:5353` listener receives multicast replies and
-//! unsolicited announcements from responders that ignore the QU bit.
+//! multicast DNS (RFC 6762, 6763). For each physical LAN interface we send
+//! standard mDNS queries from UDP port 5353 (matching macOS `dns-sd` / iOS
+//! AirPlay so responders reply via standard multicast and strict `5353 -> 5353`
+//! router/AP filters forward them) alongside per-interface ephemeral sockets
+//! (for RFC 6762 §6.7 legacy unicast replies), while a shared `224.0.0.251:5353`
+//! listener receives multicast replies and unsolicited announcements.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -176,18 +177,14 @@ fn multicast_from(_socket: &UdpSocket, _address: &Ipv4Addr) -> std::io::Result<(
     Ok(())
 }
 
-/// Opens a shared, non-blocking UDP socket bound to port 5353 and joined to
-/// `224.0.0.251` on each physical LAN interface so multicast replies and
-/// unsolicited mDNS announcements are received alongside `systemd-resolved` or
-/// `mDNSResponder`.
+/// Creates a close-on-exec IPv4 UDP socket with `SO_REUSEADDR` (and
+/// `SO_REUSEPORT` on BSD/macOS) so it can share UDP port 5353 with
+/// `systemd-resolved` or `mDNSResponder`.
 ///
-/// On Linux we set `SO_REUSEADDR` (without `SO_REUSEPORT`, which enforces
-/// same-UID matching and would conflict with `systemd-resolved`) and bind
-/// `224.0.0.251:5353` so we receive multicast copies without stealing unicast
-/// `:5353` traffic from `systemd-resolved`. On BSD/macOS we set both
-/// `SO_REUSEADDR` and `SO_REUSEPORT` and bind `0.0.0.0:5353`.
+/// On Linux we intentionally omit `SO_REUSEPORT`, which enforces same-UID
+/// matching and would conflict with `systemd-resolved`.
 #[cfg(unix)]
-fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
+fn shared_udp_socket() -> Option<UdpSocket> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
 
     #[cfg(target_os = "linux")]
@@ -241,34 +238,53 @@ fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
         );
     }
 
-    let bind_addr = |addr: Ipv4Addr| -> bool {
-        // SAFETY: sockaddr_in is plain old data; zeroing initializes padding.
-        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "ios"
-        ))]
-        {
-            sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-        }
-        sa.sin_family = libc::AF_INET as libc::sa_family_t;
-        sa.sin_port = PORT.to_be();
-        sa.sin_addr = libc::in_addr { s_addr: u32::from(addr).to_be() };
-        // SAFETY: sa is a valid sockaddr_in of size_of::<sockaddr_in>().
-        unsafe {
-            libc::bind(
-                socket.as_raw_fd(),
-                &sa as *const libc::sockaddr_in as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ) == 0
-        }
-    };
+    Some(socket)
+}
+
+#[cfg(unix)]
+fn bind_ipv4_port(socket: &UdpSocket, addr: Ipv4Addr, port: u16) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: sockaddr_in is plain old data; zeroing initializes padding.
+    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "ios"
+    ))]
+    {
+        sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    sa.sin_family = libc::AF_INET as libc::sa_family_t;
+    sa.sin_port = port.to_be();
+    sa.sin_addr = libc::in_addr { s_addr: u32::from(addr).to_be() };
+    // SAFETY: sa is a valid sockaddr_in of size_of::<sockaddr_in>().
+    unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+/// Opens a shared, non-blocking UDP socket bound to port 5353 and joined to
+/// `224.0.0.251` on each physical LAN interface so multicast replies and
+/// unsolicited mDNS announcements are received alongside `systemd-resolved` or
+/// `mDNSResponder`.
+///
+/// On Linux we bind `224.0.0.251:5353` with `IP_MULTICAST_ALL = 0` so we
+/// receive multicast copies only on our joined physical LAN interfaces without
+/// stealing unicast `:5353` traffic from `systemd-resolved`. On BSD/macOS we
+/// bind `0.0.0.0:5353`.
+#[cfg(unix)]
+fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
+    let socket = shared_udp_socket()?;
 
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::io::AsRawFd;
         let zero: libc::c_int = 0;
         // Receive only multicast groups explicitly joined on physical LAN
         // interfaces, not groups joined elsewhere (e.g. VPN/tunnel sockets).
@@ -284,9 +300,9 @@ fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
     }
 
     #[cfg(target_os = "linux")]
-    let bound = bind_addr(GROUP) || bind_addr(Ipv4Addr::UNSPECIFIED);
+    let bound = bind_ipv4_port(&socket, GROUP, PORT) || bind_ipv4_port(&socket, Ipv4Addr::UNSPECIFIED, PORT);
     #[cfg(not(target_os = "linux"))]
-    let bound = bind_addr(Ipv4Addr::UNSPECIFIED);
+    let bound = bind_ipv4_port(&socket, Ipv4Addr::UNSPECIFIED, PORT);
     if !bound {
         return None;
     }
@@ -312,6 +328,64 @@ fn multicast_listener(interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
 #[cfg(not(unix))]
 fn multicast_listener(_interfaces: &[Ipv4Addr]) -> Option<UdpSocket> {
     None
+}
+
+/// Opens a non-blocking UDP socket bound to `(ip, 5353)` so outbound mDNS
+/// queries carry source port 5353 (matching macOS `dns-sd` / iOS AirPlay,
+/// RFC 6762 §5.1) instead of triggering legacy unicast handling or being
+/// dropped by strict `5353 -> 5353` AP/router multicast filters.
+///
+/// Any unicast reply addressed to `(ip, 5353)` (e.g. from a `QU` query) is
+/// also received directly on this socket.
+#[cfg(unix)]
+fn standard_mdns_socket(ip: Ipv4Addr) -> Option<UdpSocket> {
+    let socket = shared_udp_socket()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let zero: libc::c_int = 0;
+        let _ = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_ALL,
+                &zero as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    if !bind_ipv4_port(&socket, ip, PORT) {
+        return None;
+    }
+    socket.set_nonblocking(true).ok()?;
+    let _ = socket.set_multicast_ttl_v4(255);
+    if !ip.is_unspecified() {
+        let _ = multicast_from(&socket, &ip);
+    }
+    Some(socket)
+}
+
+#[cfg(not(unix))]
+fn standard_mdns_socket(_ip: Ipv4Addr) -> Option<UdpSocket> {
+    None
+}
+
+struct BoundSocket {
+    socket: UdpSocket,
+    pending: PendingQueries,
+    /// True for sockets bound to UDP port 5353 (standard RFC 6762 mDNS);
+    /// false for ephemeral-port sockets (RFC 6762 §6.7 legacy unicast).
+    standard_port: bool,
+}
+
+impl BoundSocket {
+    fn new(socket: UdpSocket, standard_port: bool) -> Self {
+        BoundSocket {
+            socket,
+            pending: PendingQueries::default(),
+            standard_port,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -375,29 +449,45 @@ pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<Ser
     let destination = SocketAddrV4::new(GROUP, PORT);
     let interfaces = physical_interfaces();
 
-    // Open one ephemeral socket bound to each physical interface IP so both
-    // the outbound multicast source IP and unicast replies stay on the LAN
-    // interface even when a VPN / Tailscale tunnel holds the default route.
-    let mut bound: Vec<(UdpSocket, PendingQueries)> = Vec::new();
+    // For each physical interface, open:
+    // 1. A best-effort standard mDNS socket bound to `(ip, 5353)` so queries
+    //    originate from port 5353 (matching macOS `dns-sd` / iOS AirPlay) and
+    //    trigger standard multicast responses on `224.0.0.251:5353`.
+    // 2. An ephemeral socket bound to `(ip, 0)` so RFC 6762 §6.7 legacy
+    //    unicast replies also return directly on the LAN interface even behind
+    //    a VPN / Tailscale tunnel or if port 5353 cannot be bound.
+    let mut bound: Vec<BoundSocket> = Vec::new();
     for ip in &interfaces {
+        if let Some(sock) = standard_mdns_socket(*ip) {
+            bound.push(BoundSocket::new(sock, true));
+        }
         if let Ok(sock) = UdpSocket::bind((*ip, 0)) {
             if sock.set_nonblocking(true).is_err() {
                 continue;
             }
             let _ = sock.set_multicast_ttl_v4(255);
             let _ = multicast_from(&sock, ip);
-            bound.push((sock, PendingQueries::default()));
+            bound.push(BoundSocket::new(sock, false));
         }
     }
     if bound.is_empty() {
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("cannot search the network: {e}"))?;
-        sock.set_nonblocking(true).map_err(|e| format!("cannot search the network: {e}"))?;
-        let _ = sock.set_multicast_ttl_v4(255);
-        bound.push((sock, PendingQueries::default()));
+        if let Some(sock) = standard_mdns_socket(Ipv4Addr::UNSPECIFIED) {
+            bound.push(BoundSocket::new(sock, true));
+        }
+        let ephemeral = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|sock| {
+            sock.set_nonblocking(true)?;
+            let _ = sock.set_multicast_ttl_v4(255);
+            Ok(sock)
+        });
+        match ephemeral {
+            Ok(sock) => bound.push(BoundSocket::new(sock, false)),
+            Err(e) if bound.is_empty() => return Err(format!("cannot search the network: {e}")),
+            Err(_) => {}
+        }
     }
 
-    // Also listen on shared 224.0.0.251:5353 so responders that ignore the QU
-    // bit and answer via multicast (e.g. Android NSD / TVs) are still heard.
+    // Also listen on shared 224.0.0.251:5353 so standard multicast replies and
+    // unsolicited mDNS announcements (e.g. Android NSD / TVs) are received.
     let multicast_rx = multicast_listener(&interfaces);
 
     browse_on(bound, multicast_rx, service_types, wait, |socket, packet| {
@@ -406,7 +496,7 @@ pub fn browse_services(service_types: &[&str], wait: Duration) -> Result<Vec<Ser
 }
 
 fn browse_on(
-    mut bound: Vec<(UdpSocket, PendingQueries)>,
+    mut bound: Vec<BoundSocket>,
     multicast_rx: Option<UdpSocket>,
     service_types: &[&str],
     wait: Duration,
@@ -416,9 +506,10 @@ fn browse_on(
         return Ok(Vec::new());
     }
     // Emit one question per datagram so strict RFC 6762 §6.7 legacy responders
-    // (which only accept QDCOUNT == 1) answer reliably. Alternate QU (0x8001)
-    // and standard Class IN / QM (0x0001) waves so both QU-unicast devices and
-    // strict-CLASS_IN / multicast-only responders reply.
+    // (which only accept QDCOUNT == 1) answer reliably. Standard port-5353
+    // sockets lead with QM (0x0001) to elicit standard multicast responses
+    // (matching macOS `dns-sd` / iOS AirPlay) and alternate with QU (0x8001);
+    // ephemeral sockets lead with QU (0x8001) and alternate with QM (0x0001).
     let browse_qu: Vec<Vec<u8>> = service_types
         .iter()
         .map(|s| query_with_class(&[((*s).to_string(), TYPE_PTR)], CLASS_IN_QU))
@@ -443,8 +534,8 @@ fn browse_on(
 
     loop {
         // Drain replies before retrying sends, including replies from the last tick.
-        for (socket, _) in &bound {
-            drain(socket, &mut records, &mut buf);
+        for b in &bound {
+            drain(&b.socket, &mut records, &mut buf);
         }
         if let Some(rx) = &multicast_rx {
             drain(rx, &mut records, &mut buf);
@@ -453,38 +544,47 @@ fn browse_on(
         if elapsed >= wait {
             break;
         }
-        let mut queue_all = |packets: &[Vec<u8>]| {
-            for (_, pending) in &mut bound {
-                for packet in packets {
-                    pending.queue(packet);
-                }
-            }
-        };
         let next_ask = Duration::from_millis(400 * asked as u64 + 400 * (asked as u64 * asked as u64) / 2);
         if asked < 3 && elapsed >= next_ask {
-            let wave = if asked == 1 { &browse_qm } else { &browse_qu };
-            queue_all(wave);
+            for b in &mut bound {
+                let use_qm = if b.standard_port { asked != 1 } else { asked == 1 };
+                let wave = if use_qm { &browse_qm } else { &browse_qu };
+                for packet in wave {
+                    b.pending.queue(packet);
+                }
+            }
             asked += 1;
         } else if asked >= 3 && !followed && elapsed >= wait / 2 {
             followed = true;
             let missing = records.missing();
-            let mut followups = Vec::with_capacity(missing.len() * 2);
-            for question in &missing {
-                followups.push(query_with_class(std::slice::from_ref(question), CLASS_IN_QU));
+            let qu_followups: Vec<Vec<u8>> = missing
+                .iter()
+                .map(|q| query_with_class(std::slice::from_ref(q), CLASS_IN_QU))
+                .collect();
+            let qm_followups: Vec<Vec<u8>> = missing
+                .iter()
+                .map(|q| query_with_class(std::slice::from_ref(q), CLASS_IN))
+                .collect();
+            for b in &mut bound {
+                let (first, second) = if b.standard_port {
+                    (&qm_followups, &qu_followups)
+                } else {
+                    (&qu_followups, &qm_followups)
+                };
+                for packet in first.iter().chain(second.iter()) {
+                    b.pending.queue(packet);
+                }
             }
-            for question in &missing {
-                followups.push(query_with_class(std::slice::from_ref(question), CLASS_IN));
-            }
-            queue_all(&followups);
         }
-        for (socket, pending) in &mut bound {
-            pending.send_batch(&mut status, |packet| send(socket, packet));
+        for b in &mut bound {
+            let socket = &b.socket;
+            b.pending.send_batch(&mut status, |packet| send(socket, packet));
         }
         if !status.sent_any
             && !status.had_transient
             && status.last_error.is_some()
             && records.instances.is_empty()
-            && bound.iter().all(|(_, p)| p.is_empty())
+            && bound.iter().all(|b| b.pending.is_empty())
         {
             if let Some(e) = status.last_error {
                 return Err(format!("cannot search the network: {e}"));
@@ -939,7 +1039,7 @@ mod tests {
 
         let mut sent = 0usize;
         let found = browse_on(
-            vec![(ephemeral, PendingQueries::default())],
+            vec![BoundSocket::new(ephemeral, false)],
             Some(multicast_rx),
             &["_airplay._tcp.local"],
             Duration::from_millis(200),
@@ -967,7 +1067,7 @@ mod tests {
 
         let mut seen = Vec::new();
         let _ = browse_on(
-            vec![(socket, PendingQueries::default())],
+            vec![BoundSocket::new(socket, false)],
             None,
             &["_airplay._tcp.local", "_raop._tcp.local"],
             Duration::from_millis(750),
@@ -991,6 +1091,50 @@ mod tests {
     }
 
     #[test]
+    fn standard_port_socket_leads_with_qm_then_qu_and_receives_unicast_replies() {
+        let std_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let std_addr = std_sock.local_addr().unwrap();
+        let eph_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        eph_sock.set_nonblocking(true).unwrap();
+        let responder = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
+        let mut std_qclasses = Vec::new();
+        let mut eph_qclasses = Vec::new();
+        let found = browse_on(
+            vec![BoundSocket::new(std_sock, true), BoundSocket::new(eph_sock, false)],
+            None,
+            &["_airplay._tcp.local"],
+            Duration::from_millis(750),
+            |sock, packet| {
+                assert_eq!(&packet[4..6], &[0, 1], "every query must carry QDCOUNT == 1");
+                let qclass = u16::from_be_bytes([packet[packet.len() - 2], packet[packet.len() - 1]]);
+                if sock.local_addr()? == std_addr {
+                    std_qclasses.push(qclass);
+                    if std_qclasses.len() == 2 {
+                        // Simulate a unicast reply back to the port-5353 sender socket on QU wave.
+                        responder.send_to(&answer("_airplay", 7000), std_addr)?;
+                    }
+                } else {
+                    eph_qclasses.push(qclass);
+                }
+                Ok(packet.len())
+            },
+        )
+        .unwrap();
+
+        assert!(std_qclasses.len() >= 2, "expected QM + QU waves on standard socket, got {std_qclasses:?}");
+        assert_eq!(std_qclasses[0], CLASS_IN);
+        assert_eq!(std_qclasses[1], CLASS_IN_QU);
+        assert!(eph_qclasses.len() >= 2, "expected QU + QM waves on ephemeral socket, got {eph_qclasses:?}");
+        assert_eq!(eph_qclasses[0], CLASS_IN_QU);
+        assert_eq!(eph_qclasses[1], CLASS_IN);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].service, "_airplay._tcp.local");
+        assert_eq!(found[0].port, 7000);
+    }
+
+    #[test]
     fn blocked_send_does_not_hide_replies_and_retries() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -998,7 +1142,7 @@ mod tests {
 
         let mut attempts = 0usize;
         let found = browse_on(
-            vec![(socket, PendingQueries::default())],
+            vec![BoundSocket::new(socket, false)],
             None,
             &[IPP, IPPS],
             Duration::from_millis(500),
@@ -1061,7 +1205,7 @@ mod tests {
         socket.set_nonblocking(true).unwrap();
         let start = Instant::now();
         let err = browse_on(
-            vec![(socket, PendingQueries::default())],
+            vec![BoundSocket::new(socket, false)],
             None,
             &[IPP],
             Duration::from_secs(3),
