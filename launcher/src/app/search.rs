@@ -1670,6 +1670,7 @@ mod tests {
     use super::*;
     use crate::app::HomeView;
     use gizlet_launcher::store::Summary;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::SystemTime;
 
@@ -2384,6 +2385,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("runtime-retroarch".to_string()),
+                runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
                 can_direct_launch: true,
@@ -2398,6 +2400,7 @@ mod tests {
                 primary_card_name: card.to_string(),
                 primary_path: format!("roms/{plat}/{en}.zip"),
                 online,
+                generic_source: None,
             }
         };
 
@@ -2731,6 +2734,7 @@ mod tests {
                 mk_rule("io.g.beta", "Beta"),
                 mk_rule("io.g.gamma", "Gamma"),
             ],
+            shard_revs: BTreeMap::new(),
         };
         app.roms.cards = vec![RomCard {
             volume_key: "tf2".into(),

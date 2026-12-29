@@ -765,6 +765,7 @@ impl App {
             color: pkg.manifest.color.clone(),
             device_icon_url: None,
             runner: pkg.manifest.runner.clone(),
+            runtimes: pkg.manifest.runtimes.clone(),
             args: pkg.manifest.args.clone(),
             entry: (!pkg.manifest.entry.is_empty()).then(|| pkg.manifest.entry.clone()),
             can_direct_launch: false,
@@ -779,6 +780,7 @@ impl App {
             primary_card_name,
             primary_path: String::new(),
             online,
+            generic_source: None,
         }
     }
 
@@ -933,10 +935,8 @@ impl App {
         self.roms.total_matched_games = {
             let mut ids = HashSet::new();
             for mc in self.roms.match_caches.values() {
-                for r in &mc.results {
-                    if !r.matches.is_empty() {
-                        ids.insert(r.id.as_str());
-                    }
+                for id in mc.matched_game_ids() {
+                    ids.insert(id);
                 }
             }
             ids.len()
@@ -968,6 +968,7 @@ impl App {
             .filter(|pkg| {
                 self.is_local_asset_package(pkg)
                     && !self.is_installer_package(pkg)
+                    && !pkg.manifest.is_generic_rom_descriptor()
                     && !emitted_ids.contains(pkg.id())
             })
             .map(|pkg| self.fallback_installed_rom_row(pkg))
@@ -1136,8 +1137,22 @@ impl App {
         std::thread::spawn(move || {
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
+            let cached_indices: Vec<gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+                gizlet_launcher::local_assets::file_index::list_volume_file_index_summaries(&prefix)
+                    .into_iter()
+                    .filter_map(|s| {
+                        gizlet_launcher::local_assets::file_index::load_volume_file_index(
+                            &prefix,
+                            &s.volume_key,
+                        )
+                    })
+                    .collect();
+            let idx_refs: Vec<&gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+                cached_indices.iter().collect();
+            let candidates =
+                rom_catalog::detect_candidate_platforms(&prefix, &idx_refs, &installed_apps);
             let tx_prog = tx.clone();
-            match rom_catalog::sync_rom_rules_incremental(&prefix, &store) {
+            match rom_catalog::sync_rom_rules_for_platforms(&prefix, &store, candidates.as_ref()) {
                 Ok((rules, changed)) => {
                     let _ = rom_catalog::rematch_volumes_with_progress(
                         &prefix,
@@ -1238,35 +1253,93 @@ impl App {
             let mounted = MountedVolumes::detect();
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
-            let target_offline = target_volume.as_deref().is_some_and(|vk| {
-                !mounted.scannable_volumes(&prefix).iter().any(|v| v.key == vk)
-            });
-            let (rules, rules_changed, sync_err) = if target_offline {
+            let _ = rom_catalog::prune_non_uuid_volume_caches(&library, &mounted);
+            let vols = mounted.scannable_volumes(&prefix);
+            let target_offline = target_volume
+                .as_deref()
+                .is_some_and(|vk| !vols.iter().any(|v| v.key == vk));
+
+            // 1. Index mounted storage volumes FIRST so sharded rule sync knows exactly which
+            //    platforms are present on the card(s) and avoids fetching unrelated platforms.
+            let tx_prog = tx.clone();
+            let mut rebind = false;
+            let mut built_indices = Vec::new();
+            let mut index_err: Option<String> = None;
+            if !target_offline && !cancel_bg.load(Ordering::Acquire) && !vols.is_empty() {
+                match local_assets::refresh_volume_file_index_with_indices(
+                    &prefix,
+                    &vols,
+                    &mounted,
+                    target_volume.as_deref(),
+                    ScanMode::Fast,
+                    &cancel_bg,
+                    &mut |p| {
+                        let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                    },
+                ) {
+                    Ok((_, built)) => built_indices = built,
+                    Err(err) => index_err = Some(err.to_string()),
+                }
+            }
+
+            // 2. Sync only candidate platform shards (with transparent offline fallback).
+            let (rules, rules_changed, sync_err) = if target_offline
+                || index_err.is_some()
+                || cancel_bg.load(Ordering::Acquire)
+            {
                 (fallback_rules, false, None)
             } else {
-                match rom_catalog::sync_rom_rules_incremental(&prefix, &store) {
+                let built_keys: HashSet<&str> =
+                    built_indices.iter().map(|(v, _)| v.key.as_str()).collect();
+                let mut all_indices: Vec<gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+                    gizlet_launcher::local_assets::file_index::list_volume_file_index_summaries(
+                        &prefix,
+                    )
+                    .into_iter()
+                    .filter(|s| !built_keys.contains(s.volume_key.as_str()))
+                    .filter_map(|s| {
+                        gizlet_launcher::local_assets::file_index::load_volume_file_index(
+                            &prefix,
+                            &s.volume_key,
+                        )
+                    })
+                    .collect();
+                let mut idx_refs: Vec<&gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+                    built_indices.iter().map(|(_, fi)| fi).collect();
+                idx_refs.extend(all_indices.iter());
+                let candidates =
+                    rom_catalog::detect_candidate_platforms(&prefix, &idx_refs, &installed_apps);
+                // Drop temporary borrow before moving on.
+                let _ = &mut all_indices;
+                match rom_catalog::sync_rom_rules_for_platforms(
+                    &prefix,
+                    &store,
+                    candidates.as_ref(),
+                ) {
                     Ok((rules, changed)) => (rules, changed, None),
                     Err(err) => (fallback_rules, false, Some(err)),
                 }
             };
-            let mut rebind = false;
+
+            // 3. Match the already-built in-memory volume indices against synced rules.
             let error = if target_offline {
                 Some(offline_msg)
+            } else if let Some(err) = index_err {
+                Some(err)
             } else if cancel_bg.load(Ordering::Acquire) {
                 None
-            } else if mounted.scannable_volumes(&prefix).is_empty() {
-                // No scannable card mounted: surface network error only if rules remain empty.
+            } else if vols.is_empty() {
                 if rules.entries.is_empty() {
                     sync_err
                 } else {
                     None
                 }
             } else {
-                let tx_prog = tx.clone();
-                match rom_catalog::refresh_and_match_volumes(
+                match rom_catalog::match_built_volumes_and_save(
                     &prefix,
                     &rules,
-                    &mounted,
+                    &vols,
+                    &built_indices,
                     target_volume.as_deref(),
                     ScanMode::Fast,
                     &cancel_bg,
@@ -1725,7 +1798,11 @@ impl App {
                 && !self.apps_refresh_queued
         }) {
             let pending = self.roms.pending_launch.take().unwrap();
-            if self.apps.iter().any(|a| a.id() == pending.id) {
+            if pending.game.generic_source.is_some() && pending.id != pending.game.id {
+                // The generic platform descriptor + its shared runner runtime just finished
+                // installing; now provision this ROM's isolated per-ROM shell and launch it.
+                self.direct_launch_rom_game(&pending.game);
+            } else if self.apps.iter().any(|a| a.id() == pending.id) {
                 self.ensure_rom_app_bound_and_launch(&pending.id);
             }
         }
@@ -1850,9 +1927,15 @@ impl App {
     }
 
     pub(super) fn open_rom_game_detail(&mut self, game: &RomGameRow) {
+        let (detail_id, detail_repo) = match &game.generic_source {
+            Some(src) if !self.apps.iter().any(|a| a.id() == game.id) => {
+                (src.descriptor_id.as_str(), src.descriptor_repo.as_str())
+            }
+            _ => (game.id.as_str(), game.repo.as_str()),
+        };
         self.open_rom_detail_by_meta(
-            &game.id,
-            &game.repo,
+            detail_id,
+            detail_repo,
             &game.name,
             &game.names,
             &game.tags,
@@ -1948,7 +2031,7 @@ impl App {
             }
             RomGameState::ReadyInstalled => {
                 let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
-                if online {
+                if online && game.generic_source.is_none() && !game.repo.trim().is_empty() {
                     if let Some(update) = self.store.update_for(&game.id).cloned() {
                         if matches!(self.store.upgrade(&update, &name), Ok(n) if n > 0) {
                             self.roms.pending_launch = Some(PendingRomLaunch {
@@ -1990,6 +2073,45 @@ impl App {
                 self.ensure_rom_app_bound_and_launch(&game.id);
             }
             RomGameState::ReadyDirectLaunch | RomGameState::NeedPrepare => {
+                if let Some(src) = &game.generic_source {
+                    if game.state == RomGameState::ReadyDirectLaunch {
+                        self.ui_sound(Sfx::Confirm);
+                        self.direct_launch_rom_game(&game);
+                    } else if self.snapshot.as_ref().is_some_and(|s| s.has_network()) {
+                        match self.store.install(
+                            &src.descriptor_repo,
+                            &src.descriptor_id,
+                            &name,
+                            Kind::App,
+                            Channel::Stable,
+                        ) {
+                            Ok(n) if n > 0 => {
+                                self.roms.pending_launch = Some(PendingRomLaunch {
+                                    id: src.descriptor_id.clone(),
+                                    game: game.clone(),
+                                    upgrading: false,
+                                    phase: PendingRomLaunchPhase::Installing,
+                                });
+                                self.rebuild_roms_games(Some(&game.id));
+                                self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
+                                self.ui_sound(Sfx::Confirm);
+                                self.revision += 1;
+                            }
+                            Ok(_) => {
+                                self.toast(self.t(T::StoreWait));
+                                self.ui_sound(Sfx::Edge);
+                            }
+                            Err(err) => {
+                                self.toast(T::Failed.fmt(l, &[&err.to_string()]));
+                                self.ui_sound(Sfx::Edge);
+                            }
+                        }
+                    } else {
+                        self.toast(self.t(T::RomsOfflineNeedNetToast));
+                        self.ui_sound(Sfx::Edge);
+                    }
+                    return;
+                }
                 let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
                 if online {
                     match self
@@ -2520,6 +2642,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: false,
@@ -2528,6 +2651,9 @@ mod tests {
             mount: "rom.nes".into(),
             download: false,
             required: true,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: Vec::new(),
         });
         app.roms.cards.push(RomCard {
@@ -2642,6 +2768,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: false,
@@ -2650,6 +2777,9 @@ mod tests {
             mount: "rom.nes".into(),
             download: false,
             required: true,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: vec![DetectRule {
                 extensions: vec![".nes".into()],
                 checks: vec![gizlet_launcher::apps::DetectCheck {
@@ -2860,6 +2990,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.nes".into()),
             can_direct_launch: true,
@@ -2868,6 +2999,9 @@ mod tests {
             mount: "rom.nes".into(),
             download: false,
             required: true,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: vec![gizlet_launcher::apps::DetectRule {
                 extensions: vec![".nes".into()],
                 ..Default::default()
@@ -2883,6 +3017,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.nes".into()),
             can_direct_launch: true,
@@ -2897,6 +3032,7 @@ mod tests {
             primary_card_name: "TF2".into(),
             primary_path: "roms/nes/mario.nes".into(),
             online: true,
+            generic_source: None,
         };
 
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -3057,6 +3193,7 @@ mod tests {
             color: None,
             device_icon_url: Some("https://example.invalid/contra.png".into()),
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: true,
@@ -3065,6 +3202,9 @@ mod tests {
             mount: "rom.nes".into(),
             required: true,
             download: false,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: Vec::new(),
         });
         app.roms.cards.push(RomCard {
@@ -3156,6 +3296,7 @@ mod tests {
                 color: None,
                 device_icon_url: Some(format!("https://example.invalid/{plat}-{i:02}.png")),
                 runner: None,
+                runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
                 can_direct_launch: true,
@@ -3164,6 +3305,9 @@ mod tests {
                 mount: "rom.bin".into(),
                 required: true,
                 download: false,
+                generic: false,
+                downloads: 0,
+                fame: 0,
                 detect: Vec::new(),
             });
             results.push(gizlet_launcher::local_assets::StatelessRuleResult {
@@ -3289,6 +3433,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("retroarch".into()),
+                runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
                 can_direct_launch: true,
@@ -3297,6 +3442,9 @@ mod tests {
                 mount: "rom.nes".into(),
                 required: true,
                 download: false,
+                generic: false,
+                downloads: 0,
+                fame: 0,
                 detect: Vec::new(),
             }],
             ..Default::default()
@@ -3412,6 +3560,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: true,
@@ -3420,6 +3569,9 @@ mod tests {
             mount: "rom.nes".into(),
             required: true,
             download: false,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: Vec::new(),
         });
         app.roms.cards = vec![

@@ -1353,14 +1353,47 @@ impl Store {
         self.asset_url(url).into_owned()
     }
 
-    /// Fetches one page of incremental asset-rule changes since `since` (`0` = full sync).
-    pub fn asset_rules_diff(
+    /// Fetches the lightweight per-platform asset-rule summary (`GET /api/v1/asset-rules/summary`).
+    /// Returns `Ok(None)` when the active server/mirror does not expose this endpoint yet (`404`/`405`).
+    pub fn asset_rules_summary(&self) -> Result<Option<crate::rom_catalog::AssetRulesSummary>, Error> {
+        let url = format!("{}/v1/asset-rules/summary", self.api());
+        let (status, out) = http_exchange_with(
+            reqwest::Method::GET,
+            &url,
+            Some("application/json"),
+            self.anonymous_device_headers(&url),
+            None,
+            1024 * 1024,
+            Duration::from_secs(30),
+            true,
+        )?;
+        if status == 404 || status == 405 {
+            return Ok(None);
+        }
+        let bytes = json_status(status, out)?;
+        let summary: crate::rom_catalog::AssetRulesSummary = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Other(format!("asset rules summary: {e}")))?;
+        Ok(Some(summary))
+    }
+
+    /// Fetches one page of incremental asset-rule changes since `since` (`0` = full sync),
+    /// optionally scoped to a single `platform` and/or including generic platform descriptors.
+    pub fn asset_rules_diff_scoped(
         &self,
         since: u64,
         limit: usize,
+        platform: Option<&str>,
+        include_generic: bool,
     ) -> Result<crate::rom_catalog::AssetRuleDiffPage, Error> {
         let limit = limit.clamp(1, 500);
-        let url = format!("{}/v1/asset-rules?since={since}&limit={limit}", self.api());
+        let mut url = format!("{}/v1/asset-rules?since={since}&limit={limit}", self.api());
+        if let Some(plat) = platform.map(str::trim).filter(|p| !p.is_empty()) {
+            url.push_str("&platform=");
+            url.push_str(&encode(plat));
+        }
+        if include_generic {
+            url.push_str("&generic=1");
+        }
         let bytes = self.get_json(&url, 8 * 1024 * 1024)?;
         let mut page: crate::rom_catalog::AssetRuleDiffPage =
             serde_json::from_slice(&bytes).map_err(|e| Error::Other(format!("asset rules: {e}")))?;
@@ -1372,6 +1405,15 @@ impl Store {
             }
         }
         Ok(page)
+    }
+
+    /// Fetches one page of incremental asset-rule changes since `since` (`0` = full sync).
+    pub fn asset_rules_diff(
+        &self,
+        since: u64,
+        limit: usize,
+    ) -> Result<crate::rom_catalog::AssetRuleDiffPage, Error> {
+        self.asset_rules_diff_scoped(since, limit, None, false)
     }
 
     fn api(&self) -> Cow<'_, str> {
