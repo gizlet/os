@@ -26,7 +26,14 @@ pub const ROM_MATCH_CACHE_SCHEMA: u32 = 1;
 pub const DIRECT_LAUNCH_VERSION: &str = "0.0.0-direct";
 
 const ROM_RULES_FILE: &str = "rom-rules.json";
+const ROM_RULES_DIR: &str = "rom-rules";
+const ROM_RULES_INDEX_FILE: &str = "index.json";
 const ROM_MATCHES_DIR: &str = "rom-matches";
+const MAX_RULE_DIFF_PAGES: usize = 256;
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 fn default_true() -> bool {
     true
@@ -80,6 +87,8 @@ pub struct RomRuleEntry {
     pub device_icon_url: Option<String>,
     #[serde(default)]
     pub runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -95,6 +104,12 @@ pub struct RomRuleEntry {
     pub required: bool,
     #[serde(default)]
     pub download: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub downloads: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub fame: u64,
     #[serde(default)]
     pub detect: Vec<DetectRule>,
 }
@@ -173,7 +188,102 @@ pub struct AssetRuleDiffPage {
     pub deleted: Vec<RomRuleDelete>,
 }
 
-/// Local incrementally synchronized rule cache (`<prefix>/device/store/rom-rules.json`).
+/// Per-platform rule counts and latest revision returned by `GET /api/v1/asset-rules/summary`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRulePlatformSummary {
+    pub platform: String,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub generic_count: usize,
+    #[serde(default)]
+    pub latest_rev: u64,
+}
+
+/// Top-level payload returned by `GET /api/v1/asset-rules/summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetRulesSummary {
+    #[serde(default = "default_one_u32")]
+    pub schema: u32,
+    #[serde(default = "default_one_u64")]
+    pub epoch: u64,
+    #[serde(default)]
+    pub latest_rev: u64,
+    #[serde(default)]
+    pub platforms: Vec<AssetRulePlatformSummary>,
+}
+
+impl Default for AssetRulesSummary {
+    fn default() -> Self {
+        Self {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            latest_rev: 0,
+            platforms: Vec::new(),
+        }
+    }
+}
+
+/// Metadata for one local platform shard inside `<prefix>/device/store/rom-rules/index.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RomRuleShardMeta {
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub entry_count: usize,
+    /// True once this shard has been synced with `generic=1` (false when migrated from
+    /// legacy monolithic `rom-rules.json`).
+    #[serde(default)]
+    pub includes_generic: bool,
+}
+
+/// Index file for sharded per-platform rule caches (`<prefix>/device/store/rom-rules/index.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RomRulesIndex {
+    #[serde(default = "default_one_u32")]
+    pub schema: u32,
+    #[serde(default = "default_one_u64")]
+    pub epoch: u64,
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub shards: BTreeMap<String, RomRuleShardMeta>,
+}
+
+impl Default for RomRulesIndex {
+    fn default() -> Self {
+        Self {
+            schema: ROM_RULES_SCHEMA,
+            epoch: 1,
+            rev: 0,
+            updated_at: String::new(),
+            shards: BTreeMap::new(),
+        }
+    }
+}
+
+/// One per-platform shard file (`<prefix>/device/store/rom-rules/<platform>.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RomRuleShardFile {
+    #[serde(default = "default_one_u32")]
+    pub schema: u32,
+    #[serde(default = "default_one_u64")]
+    pub epoch: u64,
+    pub platform: String,
+    #[serde(default)]
+    pub rev: u64,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub entries: Vec<RomRuleEntry>,
+}
+
+/// Local incrementally synchronized rule cache (sharded under `<prefix>/device/store/rom-rules/`
+/// with transparent fallback read of legacy `rom-rules.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RomRulesCache {
     #[serde(default = "default_one_u32")]
@@ -186,6 +296,8 @@ pub struct RomRulesCache {
     pub updated_at: String,
     #[serde(default)]
     pub entries: Vec<RomRuleEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shard_revs: BTreeMap<String, u64>,
 }
 
 impl Default for RomRulesCache {
@@ -196,6 +308,7 @@ impl Default for RomRulesCache {
             rev: 0,
             updated_at: String::new(),
             entries: Vec::new(),
+            shard_revs: BTreeMap::new(),
         }
     }
 }
@@ -260,59 +373,366 @@ impl RomRulesCache {
     pub fn unique_game_count(&self) -> usize {
         self.entries
             .iter()
+            .filter(|e| !e.generic)
             .map(|e| e.id.as_str())
             .collect::<HashSet<_>>()
             .len()
     }
+
+    /// Deterministic non-zero fingerprint over `(epoch, rev, shard_revs)` so adding an older
+    /// platform shard (whose `rev` is below `self.rev`) still invalidates cached volume matches.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Sha256::new();
+        h.update(self.epoch.to_le_bytes());
+        h.update(self.rev.to_le_bytes());
+        for (plat, rev) in &self.shard_revs {
+            h.update(plat.as_bytes());
+            h.update([0u8]);
+            h.update(rev.to_le_bytes());
+        }
+        let digest = h.finalize();
+        let val = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        val.max(1)
+    }
+}
+
+fn normalized_rule_platform(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        "native".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn is_safe_platform_shard_key(plat: &str) -> bool {
+    !plat.is_empty()
+        && plat.len() <= 64
+        && plat
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 pub fn rom_rules_path(prefix: &Path) -> PathBuf {
     prefix.join("device/store").join(ROM_RULES_FILE)
 }
 
-/// Lightweight `(mtime, byte_len)` metadata stamp for `rom-rules.json` so background
+pub fn rom_rules_dir(prefix: &Path) -> PathBuf {
+    prefix.join("device/store").join(ROM_RULES_DIR)
+}
+
+pub fn rom_rules_index_path(prefix: &Path) -> PathBuf {
+    rom_rules_dir(prefix).join(ROM_RULES_INDEX_FILE)
+}
+
+pub fn rom_rules_shard_path(prefix: &Path, platform: &str) -> PathBuf {
+    let plat = normalized_rule_platform(Some(platform));
+    let safe = if is_safe_platform_shard_key(&plat) {
+        plat
+    } else {
+        "other".to_string()
+    };
+    rom_rules_dir(prefix).join(format!("{safe}.json"))
+}
+
+/// Lightweight `(mtime, byte_len)` metadata stamp for the active rule cache index
+/// (`rom-rules/index.json`, falling back to legacy `rom-rules.json`) so background
 /// reloads can skip re-reading and parsing multi-MB rule caches when unchanged.
 pub fn rom_rules_stamp(prefix: &Path) -> Option<(SystemTime, u64)> {
-    let meta = fs::metadata(rom_rules_path(prefix)).ok()?;
+    let idx_path = rom_rules_index_path(prefix);
+    let meta = fs::metadata(&idx_path)
+        .or_else(|_| fs::metadata(rom_rules_path(prefix)))
+        .ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 
-pub fn load_rom_rules(prefix: &Path) -> RomRulesCache {
-    let path = rom_rules_path(prefix);
-    let Ok(bytes) = fs::read(&path) else {
-        return RomRulesCache::default();
-    };
-    serde_json::from_slice::<RomRulesCache>(&bytes)
+fn load_rom_rules_index(prefix: &Path) -> Option<RomRulesIndex> {
+    let bytes = fs::read(rom_rules_index_path(prefix)).ok()?;
+    serde_json::from_slice::<RomRulesIndex>(&bytes)
         .ok()
-        .filter(|c| c.schema == ROM_RULES_SCHEMA)
-        .unwrap_or_default()
+        .filter(|idx| idx.schema == ROM_RULES_SCHEMA)
 }
 
-pub fn save_rom_rules(prefix: &Path, cache: &RomRulesCache) -> Result<(), String> {
-    let path = rom_rules_path(prefix);
-    let bytes = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
+fn load_rom_rule_shard(prefix: &Path, platform: &str) -> Option<RomRuleShardFile> {
+    let bytes = fs::read(rom_rules_shard_path(prefix, platform)).ok()?;
+    serde_json::from_slice::<RomRuleShardFile>(&bytes)
+        .ok()
+        .filter(|s| s.schema == ROM_RULES_SCHEMA)
+}
+
+fn save_rom_rule_shard(prefix: &Path, shard: &RomRuleShardFile) -> Result<(), String> {
+    let path = rom_rules_shard_path(prefix, &shard.platform);
+    let bytes = serde_json::to_vec(shard).map_err(|e| e.to_string())?;
     crate::write_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
-/// Incrementally pulls all pending diff pages from `GET /api/v1/asset-rules`
-/// and saves `rom-rules.json` atomically.
-pub fn sync_rom_rules_incremental(
+fn save_rom_rules_index(prefix: &Path, index: &RomRulesIndex) -> Result<(), String> {
+    let path = rom_rules_index_path(prefix);
+    let bytes = serde_json::to_vec(index).map_err(|e| e.to_string())?;
+    crate::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+}
+
+fn load_legacy_rom_rules(prefix: &Path) -> Option<RomRulesCache> {
+    let bytes = fs::read(rom_rules_path(prefix)).ok()?;
+    let mut cache = serde_json::from_slice::<RomRulesCache>(&bytes)
+        .ok()
+        .filter(|c| c.schema == ROM_RULES_SCHEMA)?;
+    if cache.shard_revs.is_empty() && cache.rev > 0 {
+        for e in &cache.entries {
+            cache
+                .shard_revs
+                .entry(normalized_rule_platform(e.platform.as_deref()))
+                .or_insert(cache.rev);
+        }
+    }
+    Some(cache)
+}
+
+pub fn load_rom_rules(prefix: &Path) -> RomRulesCache {
+    if let Some(index) = load_rom_rules_index(prefix) {
+        let mut entries = Vec::new();
+        let mut shard_revs = BTreeMap::new();
+        for (plat, meta) in &index.shards {
+            if let Some(shard) = load_rom_rule_shard(prefix, plat) {
+                entries.extend(shard.entries);
+                shard_revs.insert(plat.clone(), meta.rev.max(shard.rev));
+            }
+        }
+        return RomRulesCache {
+            schema: ROM_RULES_SCHEMA,
+            epoch: index.epoch.max(1),
+            rev: index.rev,
+            updated_at: index.updated_at,
+            entries,
+            shard_revs,
+        };
+    }
+    load_legacy_rom_rules(prefix).unwrap_or_default()
+}
+
+pub fn save_rom_rules(prefix: &Path, cache: &RomRulesCache) -> Result<(), String> {
+    let mut by_plat: BTreeMap<String, Vec<RomRuleEntry>> = BTreeMap::new();
+    for entry in &cache.entries {
+        let plat = normalized_rule_platform(entry.platform.as_deref());
+        by_plat.entry(plat).or_default().push(entry.clone());
+    }
+    let updated_at = if cache.updated_at.is_empty() {
+        now_iso8601()
+    } else {
+        cache.updated_at.clone()
+    };
+    let mut all_plats: BTreeSet<String> = by_plat.keys().cloned().collect();
+    for plat in cache.shard_revs.keys() {
+        all_plats.insert(plat.clone());
+    }
+    let mut shards_meta = BTreeMap::new();
+    for plat in &all_plats {
+        let entries = by_plat.remove(plat).unwrap_or_default();
+        let rev = cache.shard_revs.get(plat).copied().unwrap_or(cache.rev);
+        let includes_generic = entries.iter().any(|e| e.generic)
+            || load_rom_rules_index(prefix)
+                .and_then(|idx| idx.shards.get(plat).map(|m| m.includes_generic))
+                .unwrap_or(false);
+        let shard = RomRuleShardFile {
+            schema: ROM_RULES_SCHEMA,
+            epoch: cache.epoch.max(1),
+            platform: plat.clone(),
+            rev,
+            updated_at: updated_at.clone(),
+            entries,
+        };
+        save_rom_rule_shard(prefix, &shard)?;
+        shards_meta.insert(
+            plat.clone(),
+            RomRuleShardMeta {
+                rev,
+                updated_at: updated_at.clone(),
+                entry_count: shard.entries.len(),
+                includes_generic,
+            },
+        );
+    }
+    // Prune stale shard files no longer in the active index.
+    if let Ok(rd) = fs::read_dir(rom_rules_dir(prefix)) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname == ROM_RULES_INDEX_FILE || !fname.ends_with(".json") {
+                continue;
+            }
+            let stem = fname.trim_end_matches(".json");
+            if !shards_meta.contains_key(stem) {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
+    }
+    let index = RomRulesIndex {
+        schema: ROM_RULES_SCHEMA,
+        epoch: cache.epoch.max(1),
+        rev: cache.rev,
+        updated_at,
+        shards: shards_meta,
+    };
+    save_rom_rules_index(prefix, &index)?;
+    let legacy = rom_rules_path(prefix);
+    if legacy.exists() {
+        let _ = fs::remove_file(legacy);
+    }
+    Ok(())
+}
+
+fn platform_for_distinctive_extension(ext_lower: &str) -> Option<&'static str> {
+    match ext_lower {
+        ".nes" | ".unf" | ".fds" => Some("nes"),
+        ".sfc" | ".smc" => Some("snes"),
+        ".gb" | ".gbc" => Some("gb"),
+        ".gba" => Some("gba"),
+        ".pce" => Some("pce"),
+        ".ws" | ".wsc" => Some("wswan"),
+        ".cso" | ".pbp" => Some("psp"),
+        ".cdi" | ".gdi" => Some("dc"),
+        ".md" | ".gen" | ".smd" => Some("md"),
+        ".sms" => Some("sms"),
+        ".gg" => Some("gg"),
+        ".32x" => Some("sega32x"),
+        ".n64" | ".z64" | ".v64" => Some("n64"),
+        ".nds" => Some("nds"),
+        ".a26" => Some("atari2600"),
+        ".lnx" => Some("lynx"),
+        ".ngp" | ".ngc" => Some("ngp"),
+        ".vb" => Some("vb"),
+        ".p8" => Some("pico8"),
+        ".jar" | ".jad" => Some("j2me"),
+        ".pak" => Some("openbor"),
+        _ => None,
+    }
+}
+
+fn is_ambiguous_rom_extension(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        ".bin" | ".iso" | ".cue" | ".chd" | ".zip" | ".img" | ".rom" | ".dat" | ".7z"
+    )
+}
+
+/// Infers candidate ROM platforms present across cached/mounted L1 file indices, installed
+/// local-asset apps, and already-synced rule shards so sharded sync fetches ONLY relevant
+/// platforms. Returns `None` (sync all active platforms) when no volumes are indexed yet or
+/// when ambiguous archives/images live outside any recognized platform folder.
+pub fn detect_candidate_platforms(
     prefix: &Path,
-    store: &Store,
-) -> Result<(RomRulesCache, bool), String> {
-    let _ = store.sync_platforms();
+    indices: &[&VolumeFileIndex],
+    installed_apps: &[App],
+) -> Option<BTreeSet<String>> {
+    if indices.is_empty() {
+        return None;
+    }
+    let reg = crate::platforms::current();
+    let mut candidates = BTreeSet::new();
+
+    // Always keep already-synced local shards & installed local-asset apps' platforms up to date.
+    if let Some(idx) = load_rom_rules_index(prefix) {
+        for plat in idx.shards.keys() {
+            candidates.insert(plat.clone());
+        }
+    }
+    for app in installed_apps {
+        if let Some(plat) = app.manifest.platform.as_deref() {
+            if let Some(canon) = reg.canonical_id(plat) {
+                if canon != "native" {
+                    candidates.insert(canon.to_string());
+                }
+            }
+        }
+    }
+
+    let hint_entries: Vec<(&str, Vec<String>)> = reg
+        .enabled_entries()
+        .filter(|e| e.id != "native" && !e.folder_hints.is_empty())
+        .map(|e| {
+            (
+                e.id.as_str(),
+                e.folder_hints
+                    .iter()
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect(),
+            )
+        })
+        .collect();
+
+    let mut saw_any_files = false;
+    for file_idx in indices {
+        if !file_idx.files.is_empty() || !file_idx.dirs.is_empty() {
+            saw_any_files = true;
+        }
+        // 1. Folder hints from indexed directories.
+        for dir in &file_idx.dirs {
+            let dl = format!("/{}/", dir.trim_matches('/').replace('\\', "/").to_ascii_lowercase());
+            if dl.contains("/ports/") || dl.contains("/portmaster/") || dl.contains("/gamedata/") {
+                candidates.insert("port".to_string());
+                candidates.insert("portmaster".to_string());
+            }
+            for (plat_id, hints) in &hint_entries {
+                if hints.iter().any(|h| dl.contains(h.as_str())) {
+                    candidates.insert((*plat_id).to_string());
+                }
+            }
+        }
+        // 2. File extensions and parent directory hints.
+        for f in &file_idx.files {
+            let pl = format!("/{}", f.p.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase());
+            let mut matched_hint = false;
+            for (plat_id, hints) in &hint_entries {
+                if hints.iter().any(|h| pl.contains(h.as_str())) {
+                    candidates.insert((*plat_id).to_string());
+                    matched_hint = true;
+                }
+            }
+            if pl.ends_with(".p8.png") {
+                candidates.insert("pico8".to_string());
+                continue;
+            }
+            let fname = pl.rsplit('/').next().unwrap_or(&pl);
+            if let Some(dot) = fname.rfind('.') {
+                let ext = &fname[dot..];
+                if let Some(plat) = platform_for_distinctive_extension(ext) {
+                    candidates.insert(plat.to_string());
+                } else if matches!(ext, ".exe" | ".bat" | ".com") {
+                    candidates.insert("dos".to_string());
+                    candidates.insert("port".to_string());
+                } else if matches!(ext, ".so" | ".esm" | ".wad" | ".pk3" | ".sh") {
+                    candidates.insert("port".to_string());
+                    candidates.insert("portmaster".to_string());
+                } else if is_ambiguous_rom_extension(ext) && !matched_hint {
+                    // Ambiguous ROM/image outside any known platform folder: fall back to syncing
+                    // all active summary platforms (still skipping up-to-date shards).
+                    return None;
+                }
+            }
+        }
+    }
+
+    if !saw_any_files && candidates.is_empty() {
+        return None;
+    }
+    Some(candidates)
+}
+
+fn sync_rom_rules_legacy(prefix: &Path, store: &Store) -> Result<(RomRulesCache, bool), String> {
     let mut cache = load_rom_rules(prefix);
     let mut since = if cache.entries.is_empty() { 0 } else { cache.rev };
     let mut changed = false;
     let mut did_reset_retry = false;
 
-    for _ in 0..32 {
+    for _ in 0..MAX_RULE_DIFF_PAGES {
         let page = store
-            .asset_rules_diff(since, 500)
+            .asset_rules_diff_scoped(since, 500, None, true)
             .map_err(|e| e.to_string())?;
         if since > 0 && page.epoch != cache.epoch && !did_reset_retry {
             did_reset_retry = true;
             cache.entries.clear();
+            cache.shard_revs.clear();
             cache.epoch = page.epoch;
             cache.rev = 0;
             since = 0;
@@ -338,10 +758,293 @@ pub fn sync_rom_rules_incremental(
         since = next_since;
     }
 
-    if changed || !rom_rules_path(prefix).exists() {
+    if changed || (!rom_rules_index_path(prefix).exists() && !rom_rules_path(prefix).exists()) {
         save_rom_rules(prefix, &cache)?;
     }
     Ok((cache, changed))
+}
+
+/// Syncs asset rules per platform using `GET /api/v1/asset-rules/summary` and scoped
+/// `GET /api/v1/asset-rules?platform=<p>&since=<rev>&generic=1`, persisting sharded
+/// `<prefix>/device/store/rom-rules/<platform>.json` + `index.json` files.
+/// Falls back cleanly to legacy unscoped sync when the server returns `404`/`405` on `/summary`.
+pub fn sync_rom_rules_for_platforms(
+    prefix: &Path,
+    store: &Store,
+    candidate_platforms: Option<&BTreeSet<String>>,
+) -> Result<(RomRulesCache, bool), String> {
+    let _ = store.sync_platforms();
+    let Some(summary) = store.asset_rules_summary().map_err(|e| e.to_string())? else {
+        return sync_rom_rules_legacy(prefix, store);
+    };
+
+    let mut migrated_from_legacy = false;
+    let mut index = match load_rom_rules_index(prefix) {
+        Some(idx) => idx,
+        None => {
+            if let Some(legacy) = load_legacy_rom_rules(prefix) {
+                migrated_from_legacy = true;
+                // Persist legacy entries into per-platform shards with `includes_generic = false`
+                // so platforms with generic descriptors refresh once cleanly.
+                let mut by_plat: BTreeMap<String, Vec<RomRuleEntry>> = BTreeMap::new();
+                for entry in legacy.entries {
+                    let plat = normalized_rule_platform(entry.platform.as_deref());
+                    by_plat.entry(plat).or_default().push(entry);
+                }
+                let mut shards = BTreeMap::new();
+                let updated_at = if legacy.updated_at.is_empty() {
+                    now_iso8601()
+                } else {
+                    legacy.updated_at.clone()
+                };
+                for (plat, entries) in by_plat {
+                    let shard = RomRuleShardFile {
+                        schema: ROM_RULES_SCHEMA,
+                        epoch: legacy.epoch.max(1),
+                        platform: plat.clone(),
+                        rev: legacy.rev,
+                        updated_at: updated_at.clone(),
+                        entries,
+                    };
+                    save_rom_rule_shard(prefix, &shard)?;
+                    shards.insert(
+                        plat,
+                        RomRuleShardMeta {
+                            rev: legacy.rev,
+                            updated_at: updated_at.clone(),
+                            entry_count: shard.entries.len(),
+                            includes_generic: false,
+                        },
+                    );
+                }
+                RomRulesIndex {
+                    schema: ROM_RULES_SCHEMA,
+                    epoch: legacy.epoch.max(1),
+                    rev: legacy.rev,
+                    updated_at,
+                    shards,
+                }
+            } else {
+                RomRulesIndex {
+                    schema: ROM_RULES_SCHEMA,
+                    epoch: summary.epoch.max(1),
+                    rev: 0,
+                    updated_at: String::new(),
+                    shards: BTreeMap::new(),
+                }
+            }
+        }
+    };
+
+    let mut changed = false;
+    let server_epoch = summary.epoch.max(1);
+    if index.epoch != 0 && server_epoch != index.epoch {
+        index.shards.clear();
+        index.epoch = server_epoch;
+        index.rev = 0;
+        changed = true;
+    } else if index.epoch == 0 {
+        index.epoch = server_epoch;
+    }
+
+    let server_by_plat: BTreeMap<String, &AssetRulePlatformSummary> = summary
+        .platforms
+        .iter()
+        .map(|p| (normalized_rule_platform(Some(&p.platform)), p))
+        .collect();
+
+    let mut target_plats: BTreeSet<String> = match candidate_platforms {
+        Some(cands) => {
+            let mut set: BTreeSet<String> = cands
+                .iter()
+                .map(|p| normalized_rule_platform(Some(p)))
+                .collect();
+            for existing in index.shards.keys() {
+                set.insert(existing.clone());
+            }
+            set
+        }
+        None => server_by_plat.keys().cloned().collect(),
+    };
+    target_plats.retain(|p| server_by_plat.contains_key(p));
+
+    for plat in target_plats {
+        let Some(&srv) = server_by_plat.get(&plat) else {
+            continue;
+        };
+        let local_meta = index.shards.get(&plat).cloned();
+        let shard_exists = rom_rules_shard_path(prefix, &plat).is_file();
+
+        // Skip empty server platforms we have never synced.
+        if local_meta.is_none() && srv.rule_count == 0 && srv.generic_count == 0 {
+            continue;
+        }
+
+        let need_full_refetch = match &local_meta {
+            None => true,
+            Some(m) => !shard_exists || (!m.includes_generic && srv.generic_count > 0),
+        };
+        let need_incremental = local_meta
+            .as_ref()
+            .is_some_and(|m| srv.latest_rev > m.rev);
+
+        if !need_full_refetch && !need_incremental {
+            // If legacy shard simply lacked the `includes_generic` flag while server has 0 generic
+            // rules, mark it up-to-date in index without refetching.
+            if let Some(m) = index.shards.get_mut(&plat) {
+                if !m.includes_generic && srv.generic_count == 0 {
+                    m.includes_generic = true;
+                }
+            }
+            continue;
+        }
+
+        let mut plat_map: BTreeMap<(String, String), RomRuleEntry> = if need_full_refetch {
+            BTreeMap::new()
+        } else {
+            load_rom_rule_shard(prefix, &plat)
+                .map(|s| {
+                    s.entries
+                        .into_iter()
+                        .map(|e| ((e.repo.to_ascii_lowercase(), e.asset.clone()), e))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let mut since = if need_full_refetch {
+            0
+        } else {
+            local_meta.as_ref().map_or(0, |m| m.rev)
+        };
+        let mut final_rev = since;
+        let mut shard_changed = need_full_refetch;
+
+        for _ in 0..MAX_RULE_DIFF_PAGES {
+            let page = store
+                .asset_rules_diff_scoped(since, 500, Some(&plat), true)
+                .map_err(|e| e.to_string())?;
+            if page.reset || (since > 0 && page.epoch != index.epoch) {
+                plat_map.clear();
+                since = 0;
+                final_rev = 0;
+                shard_changed = true;
+                index.epoch = page.epoch.max(1);
+                if page.entries.is_empty() && page.deleted.is_empty() && !page.has_more {
+                    final_rev = page.rev;
+                    break;
+                }
+            }
+            for del in page.deleted {
+                if plat_map
+                    .remove(&(del.repo.to_ascii_lowercase(), del.asset))
+                    .is_some()
+                {
+                    shard_changed = true;
+                }
+            }
+            for mut entry in page.entries {
+                let key = (entry.repo.to_ascii_lowercase(), entry.asset.clone());
+                if entry.tags.is_empty() {
+                    if let Some(prev) = plat_map.get(&key) {
+                        if !prev.tags.is_empty() {
+                            entry.tags = prev.tags.clone();
+                        }
+                    }
+                }
+                if plat_map.get(&key) != Some(&entry) {
+                    shard_changed = true;
+                }
+                plat_map.insert(key, entry);
+            }
+            if page.rev != final_rev {
+                final_rev = page.rev;
+                shard_changed = true;
+            }
+            if !page.has_more {
+                break;
+            }
+            let Some(next_since) = page.next_since.filter(|&n| n > since) else {
+                if page.rev > since {
+                    since = page.rev;
+                    continue;
+                }
+                break;
+            };
+            since = next_since;
+        }
+
+        let updated_at = now_iso8601();
+        let shard = RomRuleShardFile {
+            schema: ROM_RULES_SCHEMA,
+            epoch: index.epoch.max(1),
+            platform: plat.clone(),
+            rev: final_rev,
+            updated_at: updated_at.clone(),
+            entries: plat_map.into_values().collect(),
+        };
+        if shard_changed || !shard_exists {
+            save_rom_rule_shard(prefix, &shard)?;
+            changed = true;
+        }
+        index.shards.insert(
+            plat,
+            RomRuleShardMeta {
+                rev: final_rev,
+                updated_at,
+                entry_count: shard.entries.len(),
+                includes_generic: true,
+            },
+        );
+    }
+
+    let next_rev = index.shards.values().map(|s| s.rev).max().unwrap_or(0);
+    if next_rev != index.rev {
+        index.rev = next_rev;
+        changed = true;
+    }
+    if changed || migrated_from_legacy || !rom_rules_index_path(prefix).exists() {
+        index.updated_at = now_iso8601();
+        save_rom_rules_index(prefix, &index)?;
+        let legacy = rom_rules_path(prefix);
+        if legacy.exists() {
+            let _ = fs::remove_file(legacy);
+        }
+    }
+
+    Ok((load_rom_rules(prefix), changed))
+}
+
+/// Incrementally pulls all pending rule updates (sharded per platform when supported by the
+/// server, with transparent fallback to legacy unscoped `GET /api/v1/asset-rules`).
+pub fn sync_rom_rules_incremental(
+    prefix: &Path,
+    store: &Store,
+) -> Result<(RomRulesCache, bool), String> {
+    sync_rom_rules_for_platforms(prefix, store, None)
+}
+
+/// One local ROM discovered via a generic platform descriptor GZL (`generic = true`),
+/// persisted inside `VolumeMatchCache.generic_matches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericRomMatch {
+    /// Deterministic reverse-DNS synthetic app ID (`io.gizlet.rom.<plat>.<hash12>`).
+    pub synthetic_id: String,
+    /// Canonical platform ID (e.g. `"nes"`, `"gba"`).
+    pub platform: String,
+    /// Clean human-friendly title derived from the ROM filename stem.
+    pub title: String,
+    /// Winning generic descriptor repository (e.g. `"gizlet.io/idy/platform-nes"`).
+    pub descriptor_repo: String,
+    /// Winning generic descriptor app ID (e.g. `"io.gizlet.platform.nes"`).
+    pub descriptor_id: String,
+    /// Generic asset slot name (e.g. `"rom"`).
+    pub asset: String,
+    /// Relative path on the volume (e.g. `"roms/nes/Homebrew.nes"`).
+    pub display_path: String,
+    /// Inner entry path when matched inside a transparent single-ROM `.zip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry: Option<String>,
 }
 
 /// Per-volume persisted ROM match results (`<prefix>/device/store/rom-matches/<hash>.json`),
@@ -361,20 +1064,42 @@ pub struct VolumeMatchCache {
     pub rules_epoch: u64,
     #[serde(default)]
     pub rules_rev: u64,
+    /// Deterministic fingerprint over `(rules.epoch, rules.rev, rules.shard_revs)` so adding an
+    /// older platform shard invalidates cached matches cleanly.
+    #[serde(default)]
+    pub rules_hash: u64,
     /// True when generated offline via filename-only preview without touching the card.
     #[serde(default)]
     pub offline_preview: bool,
     #[serde(default)]
     pub results: Vec<StatelessRuleResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_matches: Vec<GenericRomMatch>,
 }
 
 impl VolumeMatchCache {
     pub fn matched_game_ids(&self) -> HashSet<&str> {
-        self.results
+        let mut ids: HashSet<&str> = self
+            .results
             .iter()
             .filter(|r| !r.matches.is_empty())
             .map(|r| r.id.as_str())
-            .collect()
+            .collect();
+        for gm in &self.generic_matches {
+            ids.insert(gm.synthetic_id.as_str());
+        }
+        ids
+    }
+
+    fn rules_match(&self, rules: &RomRulesCache) -> bool {
+        if self.rules_epoch != rules.epoch {
+            return false;
+        }
+        if self.rules_hash != 0 {
+            self.rules_hash == rules.fingerprint()
+        } else {
+            self.rules_rev == rules.rev
+        }
     }
 }
 
@@ -454,10 +1179,305 @@ pub fn prune_non_uuid_volume_caches(library: &Library, mounted: &MountedVolumes)
     removed
 }
 
+fn load_installed_generic_context(prefix: &Path) -> (HashSet<String>, HashSet<String>) {
+    let library = Library::new(prefix.to_path_buf());
+    let installed_ids: HashSet<String> = library
+        .scan()
+        .into_iter()
+        .map(|a| a.id().to_string())
+        .collect();
+    let mut installed_runtimes = HashSet::new();
+    for rt in library.runtimes() {
+        installed_runtimes.insert(rt.id().to_ascii_lowercase());
+        if let Some(repo) = library.runtime_origin_repo(rt.id()) {
+            installed_runtimes.insert(repo.to_ascii_lowercase());
+        }
+    }
+    (installed_ids, installed_runtimes)
+}
+
+fn descriptor_runtimes_installed(
+    entry: &RomRuleEntry,
+    installed_runtimes: &HashSet<String>,
+) -> bool {
+    let Some(runner) = entry.runner.as_deref().filter(|r| !r.trim().is_empty()) else {
+        return false;
+    };
+    if !installed_runtimes.contains(&runner.to_ascii_lowercase()) {
+        return false;
+    }
+    entry
+        .runtimes
+        .iter()
+        .all(|rt| installed_runtimes.contains(&rt.to_ascii_lowercase()))
+}
+
+/// Picks at most one winning generic platform descriptor per platform using deterministic
+/// precedence: (1) installed descriptor -> (2) installed runner+runtimes -> (3) highest fame ->
+/// (4) highest downloads -> (5) lexicographically smallest repo.
+fn select_winning_generic_descriptors<'a>(
+    rules: &'a RomRulesCache,
+    installed_ids: &HashSet<String>,
+    installed_runtimes: &HashSet<String>,
+) -> Vec<(String, &'a RomRuleEntry)> {
+    let mut by_plat: BTreeMap<String, Vec<&'a RomRuleEntry>> = BTreeMap::new();
+    for entry in &rules.entries {
+        if !entry.generic || entry.detect.is_empty() {
+            continue;
+        }
+        let plat = normalized_rule_platform(entry.platform.as_deref());
+        if plat == "native" {
+            continue;
+        }
+        by_plat.entry(plat).or_default().push(entry);
+    }
+
+    let reg = crate::platforms::current();
+    let mut winners: Vec<(String, &'a RomRuleEntry)> = Vec::with_capacity(by_plat.len());
+    for (plat, mut candidates) in by_plat {
+        candidates.sort_by(|a, b| {
+            let a_inst = installed_ids.contains(&a.id);
+            let b_inst = installed_ids.contains(&b.id);
+            let a_rt = descriptor_runtimes_installed(a, installed_runtimes);
+            let b_rt = descriptor_runtimes_installed(b, installed_runtimes);
+            b_inst
+                .cmp(&a_inst)
+                .then_with(|| b_rt.cmp(&a_rt))
+                .then_with(|| b.fame.cmp(&a.fame))
+                .then_with(|| b.downloads.cmp(&a.downloads))
+                .then_with(|| cmp_ignore_ascii_case(&a.repo, &b.repo))
+        });
+        if let Some(win) = candidates.into_iter().next() {
+            winners.push((plat, win));
+        }
+    }
+    winners.sort_by(|(pa, _), (pb, _)| reg.sort_order(pa).cmp(&reg.sort_order(pb)).then_with(|| pa.cmp(pb)));
+    winners
+}
+
+fn generic_rule_excludes(rel_path_lower: &str, fname_lower: &str, exclude: &[String]) -> bool {
+    for ex in exclude {
+        let ex_l = ex.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase();
+        if ex_l.is_empty() {
+            continue;
+        }
+        if ex_l.contains('/') {
+            if rel_path_lower == ex_l || rel_path_lower.ends_with(&format!("/{ex_l}")) {
+                return true;
+            }
+        } else if fname_lower == ex_l {
+            return true;
+        }
+    }
+    false
+}
+
+fn generic_rule_dirs_match(rel_path_lower: &str, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return true;
+    }
+    let Some(slash) = rel_path_lower.rfind('/') else {
+        return false;
+    };
+    let parent = &rel_path_lower[..slash];
+    parent
+        .split('/')
+        .any(|seg| dirs.iter().any(|d| d.eq_ignore_ascii_case(seg)))
+}
+
+fn generic_rom_title(display_path: &str, zip_entry: Option<&str>) -> String {
+    let raw = zip_entry.unwrap_or(display_path);
+    let fname = raw.rsplit('/').next().unwrap_or(raw);
+    let lower = fname.to_ascii_lowercase();
+    let stem = if lower.ends_with(".p8.png") && fname.len() > 7 {
+        &fname[..fname.len() - 7]
+    } else if let Some(dot) = fname.rfind('.') {
+        if dot > 0 { &fname[..dot] } else { fname }
+    } else {
+        fname
+    };
+    let cleaned: String = stem
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        fname.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn generic_rom_synthetic_id(
+    platform: &str,
+    display_path: &str,
+    zip_entry: Option<&str>,
+    used_ids: &mut HashSet<String>,
+) -> String {
+    let mut plat_seg: String = platform
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_') {
+                b as char
+            } else if b.is_ascii_uppercase() {
+                b.to_ascii_lowercase() as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if plat_seg.is_empty() {
+        plat_seg = "rom".into();
+    }
+    let hash_hex = |key: &str| -> String {
+        let digest = Sha256::digest(key.as_bytes());
+        let mut out = String::with_capacity(12);
+        for b in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    };
+    let fname = display_path.rsplit('/').next().unwrap_or(display_path).to_ascii_lowercase();
+    let primary_key = match zip_entry {
+        Some(ze) => format!("{plat_seg}\0{fname}\0{}", ze.to_ascii_lowercase()),
+        None => format!("{plat_seg}\0{fname}"),
+    };
+    let primary_id = format!("io.gizlet.rom.{plat_seg}.{}", hash_hex(&primary_key));
+    if used_ids.insert(primary_id.clone()) {
+        return primary_id;
+    }
+    let full_key = match zip_entry {
+        Some(ze) => format!(
+            "{plat_seg}\0{}\0{}",
+            display_path.to_ascii_lowercase(),
+            ze.to_ascii_lowercase()
+        ),
+        None => format!("{plat_seg}\0{}", display_path.to_ascii_lowercase()),
+    };
+    let fallback_id = format!("io.gizlet.rom.{plat_seg}.{}", hash_hex(&full_key));
+    if used_ids.insert(fallback_id.clone()) {
+        return fallback_id;
+    }
+    for n in 2usize..=999 {
+        let cand = format!("{fallback_id}_{n}");
+        if used_ids.insert(cand.clone()) {
+            return cand;
+        }
+    }
+    fallback_id
+}
+
+fn match_generic_volume_entries(
+    rules: &RomRulesCache,
+    file_idx: &VolumeFileIndex,
+    resolve_root: Option<&Path>,
+    exact_results: &[StatelessRuleResult],
+    installed_ids: &HashSet<String>,
+    installed_runtimes: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> Result<Vec<GenericRomMatch>, ScanRunError> {
+    let winners = select_winning_generic_descriptors(rules, installed_ids, installed_runtimes);
+    if winners.is_empty() || file_idx.files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut claimed_paths: HashSet<String> = HashSet::new();
+    for res in exact_results {
+        for m in &res.matches {
+            claimed_paths.insert(m.display_path.replace('\\', "/").to_ascii_lowercase());
+        }
+    }
+
+    let mut matches: Vec<GenericRomMatch> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    for (platform, desc) in winners {
+        for (idx, f) in file_idx.files.iter().enumerate() {
+            if idx % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(ScanRunError::Cancelled);
+            }
+            if !file_index::is_safe_relative_path(&f.p) {
+                continue;
+            }
+            let rel_lower = f.p.replace('\\', "/").to_ascii_lowercase();
+            if claimed_paths.contains(&rel_lower) {
+                continue;
+            }
+            let fname_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
+            let ext_lower = fname_lower.rfind('.').map(|d| &fname_lower[d..]).unwrap_or("");
+
+            let mut matched_zip_entry: Option<Option<String>> = None;
+            for rule in &desc.detect {
+                if rule.extensions.is_empty() {
+                    continue;
+                }
+                if generic_rule_excludes(&rel_lower, fname_lower, &rule.exclude) {
+                    continue;
+                }
+                let direct_ext = rule.extensions.iter().any(|e| {
+                    let el = e.to_ascii_lowercase();
+                    rel_lower.ends_with(&el)
+                });
+                let transparent_zip = !direct_ext
+                    && ext_lower == ".zip"
+                    && resolve_root.is_some();
+                if !direct_ext && !transparent_zip {
+                    continue;
+                }
+                if !rule.dirs.is_empty() {
+                    if !generic_rule_dirs_match(&rel_lower, &rule.dirs) {
+                        continue;
+                    }
+                } else if (transparent_zip || is_ambiguous_rom_extension(ext_lower))
+                    && !platform_folder_plausible(Some(&platform), &f.p)
+                {
+                    continue;
+                }
+
+                if let Some(root) = resolve_root {
+                    let full_path = root.join(&f.p);
+                    if let Some(ze) = local_assets::rule_tree::verify_generic_file_candidate(
+                        &full_path, &f.p, f.s, rule,
+                    ) {
+                        matched_zip_entry = Some(ze);
+                        break;
+                    }
+                } else if direct_ext {
+                    matched_zip_entry = Some(None);
+                    break;
+                }
+            }
+
+            if let Some(zip_entry) = matched_zip_entry {
+                claimed_paths.insert(rel_lower);
+                let title = generic_rom_title(&f.p, zip_entry.as_deref());
+                let synthetic_id =
+                    generic_rom_synthetic_id(&platform, &f.p, zip_entry.as_deref(), &mut used_ids);
+                matches.push(GenericRomMatch {
+                    synthetic_id,
+                    platform: platform.clone(),
+                    title,
+                    descriptor_repo: desc.repo.clone(),
+                    descriptor_id: desc.id.clone(),
+                    asset: desc.asset.clone(),
+                    display_path: f.p.clone(),
+                    zip_entry,
+                });
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn match_loaded_volume_and_save<F>(
     prefix: &Path,
     rules: &RomRulesCache,
     matcher: &CompiledStatelessMatcher,
+    installed_ids: &HashSet<String>,
+    installed_runtimes: &HashSet<String>,
     vol: &VolumeInfo,
     file_idx: &VolumeFileIndex,
     mode: ScanMode,
@@ -491,6 +1511,16 @@ where
         cancel,
         on_progress,
     )?;
+    let resolve_root = local_assets::resolve_file_index_root(vol, file_idx);
+    let generic_matches = match_generic_volume_entries(
+        rules,
+        file_idx,
+        Some(&resolve_root),
+        &results,
+        installed_ids,
+        installed_runtimes,
+        cancel,
+    )?;
     let label = if !vol.label.is_empty() {
         vol.label.clone()
     } else if !file_idx.label.is_empty() {
@@ -509,8 +1539,10 @@ where
         },
         rules_epoch: rules.epoch,
         rules_rev: rules.rev,
+        rules_hash: rules.fingerprint(),
         offline_preview: false,
         results,
+        generic_matches,
     };
     save_volume_match_cache(prefix, &cache).map_err(ScanRunError::Message)?;
     Ok(cache)
@@ -549,13 +1581,17 @@ where
     let asset_entries: Vec<AssetRuleEntry> = rules
         .entries
         .iter()
+        .filter(|e| !e.generic)
         .map(RomRuleEntry::to_asset_rule_entry)
         .collect();
     let matcher = CompiledStatelessMatcher::compile(&asset_entries);
+    let (installed_ids, installed_runtimes) = load_installed_generic_context(prefix);
     match_loaded_volume_and_save(
         prefix,
         rules,
         &matcher,
+        &installed_ids,
+        &installed_runtimes,
         vol,
         &file_idx,
         mode,
@@ -563,6 +1599,31 @@ where
         on_progress,
     )
     .map(Some)
+}
+
+/// Matches a pre-built batch of `(VolumeInfo, VolumeFileIndex)` against `rules` in memory
+/// (used by `AutoInit` after indexing first and syncing candidate-platform rules) and updates
+/// offline preview caches when `volume_key.is_none()`.
+#[allow(clippy::too_many_arguments)]
+pub fn match_built_volumes_and_save<F>(
+    prefix: &Path,
+    rules: &RomRulesCache,
+    vols: &[VolumeInfo],
+    built_indices: &[(VolumeInfo, VolumeFileIndex)],
+    volume_key: Option<&str>,
+    mode: ScanMode,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<usize, ScanRunError>
+where
+    F: FnMut(&ScanProgress),
+{
+    let matched_vols =
+        match_volume_batch_and_save(prefix, rules, built_indices, mode, cancel, on_progress)?;
+    if volume_key.is_none() {
+        generate_offline_preview_caches(prefix, rules, vols, cancel)?;
+    }
+    Ok(matched_vols)
 }
 
 fn match_volume_batch_and_save<F>(
@@ -600,9 +1661,11 @@ where
     let asset_entries: Vec<AssetRuleEntry> = rules
         .entries
         .iter()
+        .filter(|e| !e.generic)
         .map(RomRuleEntry::to_asset_rule_entry)
         .collect();
     let matcher = CompiledStatelessMatcher::compile(&asset_entries);
+    let (installed_ids, installed_runtimes) = load_installed_generic_context(prefix);
     let mut base_dirs = 0usize;
     let mut base_checked = 0usize;
     let mut base_zips = 0usize;
@@ -619,6 +1682,8 @@ where
             prefix,
             rules,
             &matcher,
+            &installed_ids,
+            &installed_runtimes,
             vol,
             file_idx,
             mode,
@@ -657,6 +1722,7 @@ fn generate_offline_preview_caches(
         return Ok(());
     }
     let mounted_keys: HashSet<&str> = mounted_vols.iter().map(|v| v.key.as_str()).collect();
+    let (installed_ids, installed_runtimes) = load_installed_generic_context(prefix);
     for summary in file_index::list_volume_file_index_summaries(prefix) {
         if cancel.load(Ordering::Acquire) {
             return Err(ScanRunError::Cancelled);
@@ -670,15 +1736,18 @@ fn generate_offline_preview_caches(
             None => true,
             Some(existing) => {
                 existing.offline_preview
-                    && (existing.rules_epoch != rules.epoch
-                        || existing.rules_rev != rules.rev
-                        || existing.indexed_at != summary.indexed_at)
+                    && (!existing.rules_match(rules) || existing.indexed_at != summary.indexed_at)
             }
         };
         if needs_preview {
             if let Some(file_idx) = file_index::load_volume_file_index(prefix, &summary.volume_key)
             {
-                let cache = build_offline_preview_match_cache(rules, &file_idx);
+                let cache = build_offline_preview_match_cache_with_context(
+                    rules,
+                    &file_idx,
+                    &installed_ids,
+                    &installed_runtimes,
+                );
                 let _ = save_volume_match_cache(prefix, &cache);
             }
         }
@@ -769,8 +1838,7 @@ where
             ) {
                 let up_to_date = !existing.offline_preview
                     && existing.indexed_at == sum.indexed_at
-                    && existing.rules_epoch == rules.epoch
-                    && existing.rules_rev == rules.rev
+                    && existing.rules_match(rules)
                     && (mode != ScanMode::Deep || existing.scan_mode == ScanMode::Deep);
                 if up_to_date {
                     continue;
@@ -784,8 +1852,7 @@ where
             if let Some(existing) = load_volume_match_cache(prefix, &vol.key) {
                 let up_to_date = !existing.offline_preview
                     && existing.indexed_at == file_idx.indexed_at
-                    && existing.rules_epoch == rules.epoch
-                    && existing.rules_rev == rules.rev
+                    && existing.rules_match(rules)
                     && (mode != ScanMode::Deep || existing.scan_mode == ScanMode::Deep);
                 if up_to_date {
                     continue;
@@ -864,6 +1931,15 @@ pub fn build_offline_preview_match_cache(
     rules: &RomRulesCache,
     file_idx: &VolumeFileIndex,
 ) -> VolumeMatchCache {
+    build_offline_preview_match_cache_with_context(rules, file_idx, &HashSet::new(), &HashSet::new())
+}
+
+fn build_offline_preview_match_cache_with_context(
+    rules: &RomRulesCache,
+    file_idx: &VolumeFileIndex,
+    installed_ids: &HashSet<String>,
+    installed_runtimes: &HashSet<String>,
+) -> VolumeMatchCache {
     let mut results = Vec::new();
     if !rules.entries.is_empty() && (!file_idx.files.is_empty() || !file_idx.dirs.is_empty()) {
         // Index files by lowercase filename and by parent directory.
@@ -895,7 +1971,7 @@ pub fn build_offline_preview_match_cache(
         };
 
         for entry in &rules.entries {
-            if entry.detect.is_empty() {
+            if entry.generic || entry.detect.is_empty() {
                 continue;
             }
             let mut hits: Vec<StatelessMatch> = Vec::new();
@@ -1040,6 +2116,17 @@ pub fn build_offline_preview_match_cache(
             }
         }
     }
+    let cancel = AtomicBool::new(false);
+    let generic_matches = match_generic_volume_entries(
+        rules,
+        file_idx,
+        None,
+        &results,
+        installed_ids,
+        installed_runtimes,
+        &cancel,
+    )
+    .unwrap_or_default();
     VolumeMatchCache {
         schema: ROM_MATCH_CACHE_SCHEMA,
         volume_key: file_idx.volume_key.clone(),
@@ -1048,8 +2135,10 @@ pub fn build_offline_preview_match_cache(
         scan_mode: file_idx.scan_mode,
         rules_epoch: rules.epoch,
         rules_rev: rules.rev,
+        rules_hash: rules.fingerprint(),
         offline_preview: true,
         results,
+        generic_matches,
     }
 }
 
@@ -1321,6 +2410,17 @@ pub enum RomGameState {
     MissingSlots,
 }
 
+/// Provenance for a local ROM discovered via a generic platform descriptor GZL (`generic = true`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericRomSource {
+    pub descriptor_repo: String,
+    pub descriptor_id: String,
+    pub asset: String,
+    pub volume_key: String,
+    pub display_path: String,
+    pub zip_entry: Option<String>,
+}
+
 /// One aggregated game row displayed in `我的 ROM`.
 #[derive(Clone, Debug)]
 pub struct RomGameRow {
@@ -1333,6 +2433,7 @@ pub struct RomGameRow {
     pub color: Option<String>,
     pub device_icon_url: Option<String>,
     pub runner: Option<String>,
+    pub runtimes: Vec<String>,
     pub args: Vec<String>,
     pub entry: Option<String>,
     pub can_direct_launch: bool,
@@ -1351,6 +2452,8 @@ pub struct RomGameRow {
     pub primary_card_name: String,
     pub primary_path: String,
     pub online: bool,
+    /// Present when this row was auto-discovered by a generic platform descriptor (`generic = true`).
+    pub generic_source: Option<GenericRomSource>,
 }
 
 impl RomGameRow {
@@ -1462,10 +2565,14 @@ pub fn build_rom_games_with_runtimes(
     let mut hits_by_slot: HashMap<(&str, &str), Vec<(&str, &RomCard, &StatelessMatch)>> =
         HashMap::new();
     let mut matched_ids: HashSet<&str> = HashSet::new();
+    let mut has_generic_matches = false;
     for card in cards {
         let Some(mc) = match_caches.get(&card.volume_key) else {
             continue;
         };
+        if !mc.generic_matches.is_empty() {
+            has_generic_matches = true;
+        }
         for res in &mc.results {
             if res.matches.is_empty() {
                 continue;
@@ -1479,15 +2586,23 @@ pub fn build_rom_games_with_runtimes(
             }
         }
     }
-    if hits_by_slot.is_empty() {
+    if hits_by_slot.is_empty() && !has_generic_matches {
         return Vec::new();
     }
 
-    // Group ONLY rules whose app ID has at least one hit, skipping unmatched catalog rules
+    // Group ONLY exact rules whose app ID has at least one hit, skipping unmatched catalog rules
     // with zero allocations while keeping repositories strictly separate per app ID.
     let mut grouped: HashMap<&str, Vec<(&str, Vec<&RomRuleEntry>)>> =
         HashMap::with_capacity(matched_ids.len());
+    let mut generic_descriptors: HashMap<(String, &str), &RomRuleEntry> = HashMap::new();
     for entry in &rules.entries {
+        if entry.generic {
+            generic_descriptors.insert(
+                (entry.repo.to_ascii_lowercase(), entry.asset.as_str()),
+                entry,
+            );
+            continue;
+        }
         if !matched_ids.contains(entry.id.as_str()) {
             continue;
         }
@@ -1642,6 +2757,7 @@ pub fn build_rom_games_with_runtimes(
                 color: first.color.clone(),
                 device_icon_url: first.device_icon_url.clone(),
                 runner: first.runner.clone(),
+                runtimes: first.runtimes.clone(),
                 args: first.args.clone(),
                 entry: first.entry.clone(),
                 can_direct_launch,
@@ -1656,6 +2772,7 @@ pub fn build_rom_games_with_runtimes(
                 primary_card_name: primary_card_name.to_owned(),
                 primary_path: primary_path.to_owned(),
                 online: all_required_online && any_online_match,
+                generic_source: None,
             };
 
             let replace = match &best_row {
@@ -1672,6 +2789,106 @@ pub fn build_rom_games_with_runtimes(
         }
         if let Some(row) = best_row {
             rows.push(row);
+        }
+    }
+
+    // Merge generic platform auto-discovered ROMs (skipping any path/ID already covered by exact rules).
+    if has_generic_matches && !generic_descriptors.is_empty() {
+        let mut exact_paths: HashSet<(&str, String)> = HashSet::new();
+        for card in cards {
+            if let Some(mc) = match_caches.get(&card.volume_key) {
+                for res in &mc.results {
+                    for m in &res.matches {
+                        exact_paths.insert((
+                            card.volume_key.as_str(),
+                            m.display_path.replace('\\', "/").to_ascii_lowercase(),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut emitted_ids: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let reg = crate::platforms::current();
+        for card in cards {
+            if let Some(sel_vk) = selected_volume_key {
+                if card.volume_key != sel_vk {
+                    continue;
+                }
+            }
+            let Some(mc) = match_caches.get(&card.volume_key) else {
+                continue;
+            };
+            for gm in &mc.generic_matches {
+                let path_lower = gm.display_path.replace('\\', "/").to_ascii_lowercase();
+                if exact_paths.contains(&(card.volume_key.as_str(), path_lower)) {
+                    continue;
+                }
+                let Some(&desc) = generic_descriptors
+                    .get(&(gm.descriptor_repo.to_ascii_lowercase(), gm.asset.as_str()))
+                else {
+                    continue;
+                };
+                if !emitted_ids.insert(gm.synthetic_id.clone()) {
+                    continue;
+                }
+                let installed_app = installed_by_id.get(gm.synthetic_id.as_str()).copied();
+                let installed = installed_app.is_some();
+                let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs);
+                let can_direct_launch = desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
+                    && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
+                let is_installing = installing_ids.contains(&gm.synthetic_id)
+                    || installing_ids.contains(&desc.id);
+                let state = if is_installing {
+                    RomGameState::Installing
+                } else if !card.online {
+                    RomGameState::CardOffline
+                } else if installed {
+                    RomGameState::ReadyInstalled
+                } else if can_direct_launch && runtime_installed {
+                    RomGameState::ReadyDirectLaunch
+                } else {
+                    RomGameState::NeedPrepare
+                };
+                let color = desc.color.clone().or_else(|| {
+                    reg.resolve(&gm.platform)
+                        .filter(|p| !p.color.trim().is_empty())
+                        .map(|p| p.color.clone())
+                });
+                rows.push(RomGameRow {
+                    repo: String::new(),
+                    id: gm.synthetic_id.clone(),
+                    platform: Some(gm.platform.clone()),
+                    name: gm.title.clone(),
+                    names: BTreeMap::new(),
+                    tags: desc.tags.clone(),
+                    color,
+                    device_icon_url: None,
+                    runner: desc.runner.clone(),
+                    runtimes: desc.runtimes.clone(),
+                    args: desc.args.clone(),
+                    entry: desc.entry.clone(),
+                    can_direct_launch,
+                    slots: Arc::from([desc.clone()]),
+                    state,
+                    installed,
+                    runtime_installed,
+                    matched_slots: 1,
+                    required_slots: 1,
+                    missing_slot_names: Vec::new(),
+                    volume_keys: vec![card.volume_key.clone()],
+                    primary_card_name: card.display_name.clone(),
+                    primary_path: gm.display_path.clone(),
+                    online: card.online,
+                    generic_source: Some(GenericRomSource {
+                        descriptor_repo: gm.descriptor_repo.clone(),
+                        descriptor_id: gm.descriptor_id.clone(),
+                        asset: gm.asset.clone(),
+                        volume_key: card.volume_key.clone(),
+                        display_path: gm.display_path.clone(),
+                        zip_entry: gm.zip_entry.clone(),
+                    }),
+                });
+            }
         }
     }
 
@@ -1710,20 +2927,61 @@ pub fn provision_direct_launch_shell(
         return Err(format!("invalid app id {:?}", game.id));
     }
 
-    let assets_json: Vec<serde_json::Value> = game
-        .slots
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "name": s.asset,
-                "kind": s.kind,
-                "mount": s.mount,
-                "download": false,
-                "required": s.required,
-                "detect": s.detect,
+    let generic_binding = if let Some(src) = &game.generic_source {
+        let Some(vol) = mounted.volumes.iter().find(|v| v.key == src.volume_key) else {
+            return Err("storage card containing this ROM is not mounted".into());
+        };
+        let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
+            .map(|fi| local_assets::resolve_file_index_root(vol, &fi))
+            .unwrap_or_else(|| vol.mount_root.clone());
+        let vol_root = if !local_assets::is_forbidden_path(&vol.mount_root, true) {
+            vol.mount_root.to_string_lossy().into_owned()
+        } else {
+            resolve_root.to_string_lossy().into_owned()
+        };
+        let full_path = resolve_root.join(&src.display_path);
+        if !full_path.is_file() {
+            return Err(format!("ROM file not found: {}", src.display_path));
+        }
+        Some((
+            src.asset.clone(),
+            local_assets::SlotBinding {
+                mode: local_assets::BindingMode::Manual,
+                kind: AssetKind::File,
+                volume: Some(vol.key.clone()),
+                volume_root: Some(vol_root),
+                path: full_path.to_string_lossy().into_owned(),
+                zip_entry: src.zip_entry.clone(),
+                zip_entry_b64: None,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let assets_json: Vec<serde_json::Value> = if let Some(src) = &game.generic_source {
+        vec![serde_json::json!({
+            "name": src.asset,
+            "kind": AssetKind::File,
+            "mount": entry,
+            "download": false,
+            "required": true,
+        })]
+    } else {
+        game.slots
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.asset,
+                    "kind": s.kind,
+                    "mount": s.mount,
+                    "download": false,
+                    "required": s.required,
+                    "detect": s.detect,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
 
     let has_icon = cached_icon_path.is_some_and(Path::is_file);
     let mut manifest_obj = serde_json::json!({
@@ -1743,6 +3001,9 @@ pub fn provision_direct_launch_shell(
         "assets": assets_json,
     });
     if let Some(obj) = manifest_obj.as_object_mut() {
+        if !game.runtimes.is_empty() {
+            obj.insert("runtimes".into(), serde_json::json!(game.runtimes));
+        }
         if let Some(plat) = &game.platform {
             obj.insert("platform".into(), serde_json::json!(plat));
         }
@@ -1762,9 +3023,14 @@ pub fn provision_direct_launch_shell(
 
     // Record Store origin under the Store lock via `install_recorded_app` so concurrent
     // inbox / Wi-Fi / Store installs never overwrite each other's `origins.json` entries
-    // and any origin-write error is propagated.
+    // and any origin-write error is propagated. Generic per-ROM shells keep `repo = ""` so
+    // Store updates never clobber an individual ROM shell with its platform descriptor.
     let origin = Origin {
-        repo: game.repo.clone(),
+        repo: if game.generic_source.is_some() {
+            String::new()
+        } else {
+            game.repo.clone()
+        },
         category: Some("game".into()),
         platform: game.platform.clone(),
         requires_local_assets: true,
@@ -1779,6 +3045,9 @@ pub fn provision_direct_launch_shell(
     };
     let installed = store.install_recorded_app(library, &game.id, origin, || {
         library.resolve_runtime(runner)?;
+        for rt in &game.runtimes {
+            library.resolve_runtime(rt)?;
+        }
         library.check_app_kind_conflict(&game.id)?;
 
         let app_dir = library.apps_rw_dir().join(&game.id);
@@ -1808,9 +3077,21 @@ pub fn provision_direct_launch_shell(
         library.get(&game.id)
     })?;
 
-    let bound = local_assets::bind_single_app_from_file_index(prefix, &installed.manifest, mounted)?;
-    if bound == 0 && installed.manifest.assets.iter().any(|a| a.required) {
-        return Err("could not bind required local ROM from storage card".into());
+    if let Some((slot_name, binding)) = generic_binding {
+        let app_id = installed.id().to_string();
+        local_assets::update_bindings(prefix, |bindings| {
+            bindings
+                .apps
+                .entry(app_id)
+                .or_default()
+                .insert(slot_name, binding);
+            Ok((true, ()))
+        })?;
+    } else {
+        let bound = local_assets::bind_single_app_from_file_index(prefix, &installed.manifest, mounted)?;
+        if bound == 0 && installed.manifest.assets.iter().any(|a| a.required) {
+            return Err("could not bind required local ROM from storage card".into());
+        }
     }
     Ok(game.id.clone())
 }
@@ -1832,6 +3113,7 @@ mod tests {
             color: Some("#d9484d".into()),
             device_icon_url: Some("https://gizlet.io/assets/icons/contra.png".into()),
             runner: Some("github.com/gizlet/runtime-rag".into()),
+            runtimes: Vec::new(),
             args: vec!["--core".into(), "fceumm".into()],
             entry: Some("rom/game.nes".into()),
             can_direct_launch: true,
@@ -1840,6 +3122,9 @@ mod tests {
             mount: "rom/game.nes".into(),
             required: true,
             download: false,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: vec![DetectRule {
                 extensions: vec![".nes".into()],
                 checks: vec![crate::apps::DetectCheck {
@@ -1990,6 +3275,7 @@ mod tests {
             rev: 5,
             updated_at: "2026-12-22T12:00:00Z".into(),
             entries: vec![sample_nes_rule()],
+            shard_revs: BTreeMap::new(),
         };
         let cancel = AtomicBool::new(false);
         let mc = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
@@ -2155,6 +3441,7 @@ mod tests {
             color: Some("#€abc".into()), // 6 UTF-8 bytes after '#', non-ASCII boundary
             device_icon_url: None,
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: false,
@@ -2169,6 +3456,7 @@ mod tests {
             primary_card_name: String::new(),
             primary_path: String::new(),
             online: true,
+            generic_source: None,
         };
         assert_eq!(row.rgb(), None);
         row.color = Some(" #34b6ff ".into());
@@ -2189,6 +3477,7 @@ mod tests {
                     color: None,
                     device_icon_url: None,
                     runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    runtimes: Vec::new(),
                     args: Vec::new(),
                     entry: Some("bin/run".into()),
                     can_direct_launch: false,
@@ -2197,6 +3486,9 @@ mod tests {
                     mount: "bios/dc_boot.bin".into(),
                     download: false,
                     required: true,
+                    generic: false,
+                    downloads: 0,
+                    fame: 0,
                     detect: Vec::new(),
                 },
                 RomRuleEntry {
@@ -2209,6 +3501,7 @@ mod tests {
                     color: None,
                     device_icon_url: None,
                     runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    runtimes: Vec::new(),
                     args: Vec::new(),
                     entry: Some("bin/run".into()),
                     can_direct_launch: true,
@@ -2217,6 +3510,9 @@ mod tests {
                     mount: "rom/game.chd".into(),
                     download: false,
                     required: true,
+                    generic: false,
+                    downloads: 0,
+                    fame: 0,
                     detect: Vec::new(),
                 },
             ],
@@ -2340,6 +3636,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("bin/run".into()),
             can_direct_launch: true,
@@ -2354,6 +3651,7 @@ mod tests {
             primary_card_name: "TF2".into(),
             primary_path: String::new(),
             online: true,
+            generic_source: None,
         };
         let err = provision_direct_launch_shell(
             &base,
@@ -2426,6 +3724,7 @@ mod tests {
             rev: 1,
             updated_at: "2026-12-23T12:00:00Z".into(),
             entries: vec![other_rom, other_bios, primary_rom],
+            shard_revs: BTreeMap::new(),
         };
 
         let vol = VolumeInfo {
@@ -2536,6 +3835,7 @@ mod tests {
             rev: 1,
             updated_at: "2026-12-23T12:00:00Z".into(),
             entries: vec![rule],
+            shard_revs: BTreeMap::new(),
         };
         match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel).unwrap();
         let (cards, caches) = list_rom_cards(&base, &mounted);
@@ -2735,6 +4035,7 @@ mod tests {
             rev: 1,
             updated_at: "2026-12-29T00:00:00Z".into(),
             entries: vec![sample_nes_rule()],
+            shard_revs: BTreeMap::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut events: Vec<ScanProgress> = Vec::new();
@@ -2846,6 +4147,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("io.gizlet.runtime.rag".into()),
+                runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: Some("n64".into()),
                 can_direct_launch: true,
@@ -2854,6 +4156,9 @@ mod tests {
                 mount: "rom/game.z64".into(),
                 required: true,
                 download: false,
+                generic: false,
+                downloads: 0,
+                fame: 0,
                 detect: vec![
                     DetectRule {
                         extensions: vec![".z64".into(), ".v64".into()],
@@ -2871,6 +4176,7 @@ mod tests {
                     },
                 ],
             }],
+            shard_revs: BTreeMap::new(),
         };
         let cancel = AtomicBool::new(false);
 

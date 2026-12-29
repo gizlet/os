@@ -4474,6 +4474,7 @@ mod home_download_visibility_tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
             can_direct_launch: false,
@@ -4482,6 +4483,9 @@ mod home_download_visibility_tests {
             mount: "data".into(),
             download,
             required,
+            generic: false,
+            downloads: 0,
+            fame: 0,
             detect: Vec::new(),
         }
     }

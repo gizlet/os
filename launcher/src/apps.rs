@@ -246,6 +246,8 @@ pub struct ManifestAsset {
     pub download: bool,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -470,6 +472,7 @@ impl Manifest {
             }
             let mut seen_assets = BTreeSet::new();
             let mut local_mounts: Vec<(&str, &str)> = Vec::new();
+            let mut generic_count = 0usize;
             for asset in &self.assets {
                 if !is_valid_asset_name(&asset.name) {
                     return Err(format!("asset name {:?} must match ^[a-z0-9][a-z0-9._-]{{0,31}}$ without '..'", asset.name));
@@ -484,6 +487,7 @@ impl Manifest {
                     && (asset.kind != AssetKind::Dir
                         || !asset.download
                         || !asset.required
+                        || asset.generic
                         || asset.title.is_some()
                         || !asset.titles.is_empty()
                         || !asset.detect.is_empty())
@@ -498,6 +502,56 @@ impl Manifest {
                         "file asset {:?} must set download = false (hosted .gzla packs are directory archives)",
                         asset.name
                     ));
+                }
+                if asset.generic {
+                    generic_count += 1;
+                    if generic_count > 1 {
+                        return Err("at most one asset slot may set generic = true".into());
+                    }
+                    if self.kind() != Kind::App {
+                        return Err(format!("asset {:?}: generic = true is only allowed for apps", asset.name));
+                    }
+                    if self
+                        .platform
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(|p| p.is_empty() || p.eq_ignore_ascii_case("native"))
+                    {
+                        return Err(format!(
+                            "asset {:?}: generic = true requires a non-native platform",
+                            asset.name
+                        ));
+                    }
+                    if asset.kind != AssetKind::File || asset.download || !asset.required {
+                        return Err(format!(
+                            "asset {:?}: generic = true requires kind = \"file\", download = false, required = true",
+                            asset.name
+                        ));
+                    }
+                    if asset.detect.is_empty() {
+                        return Err(format!(
+                            "asset {:?}: generic = true requires at least one detect rule",
+                            asset.name
+                        ));
+                    }
+                    if self.runner.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                        return Err(format!(
+                            "asset {:?}: generic = true requires a runner runtime",
+                            asset.name
+                        ));
+                    }
+                    if self.entry != asset.mount {
+                        return Err(format!(
+                            "asset {:?}: entry {:?} must match generic asset mount {:?}",
+                            asset.name, self.entry, asset.mount
+                        ));
+                    }
+                    if self.rootfs.is_some() || self.payload.is_some() {
+                        return Err(format!(
+                            "asset {:?}: generic = true must not declare rootfs or payload",
+                            asset.name
+                        ));
+                    }
                 }
                 if let Some(title) = &asset.title {
                     if title.chars().count() > 80 {
@@ -526,7 +580,7 @@ impl Manifest {
                     return Err(format!("non-hosted asset {:?} must not declare size or sha256", asset.name));
                 }
                 if !asset.detect.is_empty() {
-                    validate_detect_rules(asset.kind, &asset.detect)
+                    validate_detect_rules_with_generic(asset.kind, &asset.detect, asset.generic)
                         .map_err(|e| format!("asset {:?} detect: {e}", asset.name))?;
                 }
                 if asset.is_local_capable() {
@@ -688,6 +742,11 @@ impl Manifest {
     /// Whether this manifest requires at least one user-supplied local asset (`download == false && required`).
     pub fn requires_local_assets(&self) -> bool {
         self.assets.iter().any(|a| !a.download && a.required)
+    }
+
+    /// Whether this manifest defines a generic platform-wide ROM auto-discovery descriptor.
+    pub fn is_generic_rom_descriptor(&self) -> bool {
+        self.assets.iter().any(|a| a.generic)
     }
 
     pub fn kind(&self) -> Kind {
@@ -889,6 +948,16 @@ pub(crate) fn is_valid_extension(ext: &str) -> bool {
 
 /// Validates Schema 5 declarative `[[assets.detect]]` rules and their constant-cost limits.
 pub fn validate_detect_rules(kind: AssetKind, rules: &[DetectRule]) -> Result<(), String> {
+    validate_detect_rules_with_generic(kind, rules, false)
+}
+
+/// Validates Schema 5 declarative `[[assets.detect]]` rules; when `generic` is true in `file`
+/// mode, optional `dirs` and `exclude` are permitted while `sha256` is forbidden.
+pub fn validate_detect_rules_with_generic(
+    kind: AssetKind,
+    rules: &[DetectRule],
+    generic: bool,
+) -> Result<(), String> {
     const MAX_DETECT_RULES: usize = 4;
     const MAX_DIRS: usize = 8;
     const MAX_FILES: usize = 16;
@@ -955,21 +1024,46 @@ pub fn validate_detect_rules(kind: AssetKind, rules: &[DetectRule]) -> Result<()
                         return Err(format!("rule #{idx} invalid extension {ext:?}"));
                     }
                 }
-                if rule.sha256.len() > MAX_HASHES {
-                    return Err(format!("rule #{idx} allows at most {MAX_HASHES} sha256 entries"));
-                }
-                for h in &rule.sha256 {
-                    if !is_sha256_lower(h) {
-                        return Err(format!("rule #{idx} invalid sha256 {h:?}"));
+                if generic {
+                    if !rule.sha256.is_empty() {
+                        return Err(format!("rule #{idx} generic rules cannot use sha256"));
                     }
-                }
-                if rule.steam_app_id.is_some()
-                    || !rule.dirs.is_empty()
-                    || !rule.files.is_empty()
-                    || !rule.exclude.is_empty()
-                    || !rule.root.is_empty()
-                {
-                    return Err(format!("rule #{idx} file rules cannot use dir fields"));
+                    if rule.steam_app_id.is_some() || !rule.files.is_empty() || !rule.root.is_empty() {
+                        return Err(format!("rule #{idx} generic file rules cannot use steam_app_id, files, or root"));
+                    }
+                    if rule.dirs.len() > MAX_DIRS {
+                        return Err(format!("rule #{idx} allows at most {MAX_DIRS} dirs"));
+                    }
+                    for dir in &rule.dirs {
+                        if let Some(problem) = single_filename_problem(dir) {
+                            return Err(format!("rule #{idx} dir {dir:?} {problem}"));
+                        }
+                    }
+                    if rule.exclude.len() > MAX_EXCLUDE {
+                        return Err(format!("rule #{idx} allows at most {MAX_EXCLUDE} exclude entries"));
+                    }
+                    for ex in &rule.exclude {
+                        if let Some(problem) = name_problem(ex) {
+                            return Err(format!("rule #{idx} exclude {ex:?} {problem}"));
+                        }
+                    }
+                } else {
+                    if rule.sha256.len() > MAX_HASHES {
+                        return Err(format!("rule #{idx} allows at most {MAX_HASHES} sha256 entries"));
+                    }
+                    for h in &rule.sha256 {
+                        if !is_sha256_lower(h) {
+                            return Err(format!("rule #{idx} invalid sha256 {h:?}"));
+                        }
+                    }
+                    if rule.steam_app_id.is_some()
+                        || !rule.dirs.is_empty()
+                        || !rule.files.is_empty()
+                        || !rule.exclude.is_empty()
+                        || !rule.root.is_empty()
+                    {
+                        return Err(format!("rule #{idx} file rules cannot use dir fields"));
+                    }
                 }
             }
         }
@@ -2476,6 +2570,7 @@ impl Library {
             kind: AssetKind::Dir,
             download: true,
             required: true,
+            generic: false,
             title: None,
             titles: BTreeMap::new(),
             size: Some(size),

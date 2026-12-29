@@ -1,0 +1,728 @@
+//! Phase 2 integration tests:
+//! - Part A: per-platform sharded asset-rules sync (`/api/v1/asset-rules/summary` + `?platform=&generic=1`),
+//!   candidate platform inference from L1 indices, zero-request no-op syncs, legacy `rom-rules.json`
+//!   migration, and 404 fallback.
+//! - Part B: generic platform ROM auto-discovery (`generic = true`), manifest validation,
+//!   exact-over-generic precedence, descriptor tie-breaking, deterministic synthetic IDs,
+//!   and isolated per-ROM direct-launch shell provisioning + manual slot binding.
+
+use gizlet_launcher::apps::{self, AssetKind, DetectCheck, DetectRule, Library, Manifest, StringOrVec};
+use gizlet_launcher::local_assets::file_index::{IndexedFileEntry, VolumeFileIndex, FILE_INDEX_VERSION};
+use gizlet_launcher::local_assets::{self, BindingMode, MountedVolumes, ScanMode, VolumeInfo};
+use gizlet_launcher::rom_catalog::{
+    self, build_rom_games, detect_candidate_platforms, list_rom_cards, load_rom_rules,
+    match_mounted_volume_and_save, provision_direct_launch_shell, rom_rules_index_path,
+    rom_rules_path, rom_rules_shard_path, sync_rom_rules_for_platforms, RomGameState, RomRuleEntry,
+    RomRulesCache, DIRECT_LAUNCH_VERSION, ROM_RULES_SCHEMA,
+};
+use gizlet_launcher::store::Store;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gizlet-phase2-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spawn_mock_api(
+    handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+) -> (String, String, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{addr}");
+    std::env::set_var("GIZLET_MIRROR", &origin);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let req_bg = Arc::clone(&requests);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handler = Arc::new(handler);
+
+    thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    req_bg.lock().unwrap().push(path.clone());
+                    let (status, body) = handler(&path);
+                    let reason = match status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (origin, format!("http://{addr}/api"), requests, stop)
+}
+
+fn install_mock_runtime(prefix: &Path, id: &str, repo: &str) {
+    let rt_dir = prefix.join("device/packages/runtimes").join(id);
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(rt_dir.join("rootfs.sqfs"), b"sqfs").unwrap();
+    fs::write(
+        rt_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 3,
+            "kind": "runtime",
+            "runtime": 1,
+            "id": id,
+            "name": "Mock Runtime",
+            "version": "1.0.0",
+            "tier": "lite",
+            "target": apps::device_target(),
+            "rootfs": "rootfs.sqfs",
+            "entry": "bin/run"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        rt_dir.join("origin.json"),
+        serde_json::json!({
+            "repo": repo,
+            "version": "1.0.0",
+            "tag": "v1.0.0",
+            "sha256": ""
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn generic_manifest_validation_accepts_valid_and_rejects_invalid_descriptors() {
+    let valid = serde_json::json!({
+        "schema": 5,
+        "kind": "app",
+        "runtime": 1,
+        "id": "io.gizlet.platform.nes",
+        "name": "NES ROM Runner",
+        "version": "0.1.0",
+        "category": "game",
+        "platform": "nes",
+        "target": apps::device_target(),
+        "tier": "lite",
+        "runner": "github.com/gizlet/runtime-rag",
+        "args": ["--core", "nestopia"],
+        "entry": "rom/game.nes",
+        "assets": [{
+            "name": "rom",
+            "kind": "file",
+            "mount": "rom/game.nes",
+            "download": false,
+            "required": true,
+            "generic": true,
+            "detect": [{
+                "extensions": [".nes", ".unf"],
+                "dirs": ["nes", "fc"],
+                "exclude": ["bios.nes", "bios/disksys.rom"],
+                "checks": [{ "offset": 0, "equals": "NES\x1a" }]
+            }]
+        }]
+    });
+    let parsed = Manifest::parse(&valid.to_string()).expect("valid generic descriptor");
+    assert!(parsed.is_generic_rom_descriptor());
+    assert!(parsed.requires_local_assets());
+
+    // Reject sha256 in generic rule.
+    let mut bad_sha = valid.clone();
+    bad_sha["assets"][0]["detect"][0]["sha256"] = serde_json::json!(["a".repeat(64)]);
+    assert!(Manifest::parse(&bad_sha.to_string()).is_err());
+
+    // Reject native platform.
+    let mut bad_native = valid.clone();
+    bad_native["platform"] = serde_json::json!("native");
+    assert!(Manifest::parse(&bad_native.to_string()).is_err());
+
+    // Reject missing runner.
+    let mut bad_runner = valid.clone();
+    bad_runner.as_object_mut().unwrap().remove("runner");
+    assert!(Manifest::parse(&bad_runner.to_string()).is_err());
+
+    // Reject dirs/exclude on non-generic file slot.
+    let mut bad_non_generic = valid.clone();
+    bad_non_generic["assets"][0]["generic"] = serde_json::json!(false);
+    assert!(Manifest::parse(&bad_non_generic.to_string()).is_err());
+}
+
+#[test]
+fn sharded_sync_fetches_only_candidate_platforms_skips_unchanged_and_handles_updates() {
+    let base = temp_dir("sharded-sync");
+    let nes_rev = Arc::new(Mutex::new(10u64));
+    let nes_rev_srv = Arc::clone(&nes_rev);
+
+    let (_origin, api_url, requests, stop) = spawn_mock_api(move |path| {
+        if path == "/api/v1/platforms" {
+            return (404, r#"{"error":{"code":"not_found"}}"#.into());
+        }
+        if path == "/api/v1/asset-rules/summary" {
+            let nr = *nes_rev_srv.lock().unwrap();
+            let body = serde_json::json!({
+                "schema": 1,
+                "epoch": 1,
+                "latest_rev": nr.max(20),
+                "platforms": [
+                    { "platform": "gba", "rule_count": 1, "generic_count": 0, "latest_rev": 20 },
+                    { "platform": "nes", "rule_count": 1, "generic_count": 1, "latest_rev": nr },
+                    { "platform": "snes", "rule_count": 50, "generic_count": 1, "latest_rev": 15 }
+                ]
+            })
+            .to_string();
+            return (200, body);
+        }
+        if path.starts_with("/api/v1/asset-rules?") {
+            assert!(
+                path.contains("generic=1"),
+                "sharded sync must request generic=1: {path}"
+            );
+            if path.contains("platform=nes") {
+                let nr = *nes_rev_srv.lock().unwrap();
+                if path.contains("since=10") && nr > 10 {
+                    return (
+                        200,
+                        serde_json::json!({
+                            "epoch": 1,
+                            "rev": nr,
+                            "latest_rev": nr,
+                            "has_more": false,
+                            "upserts": [{
+                                "repo": "gizlet.io/idy/nes-zelda",
+                                "id": "io.gizlet.nes.zelda",
+                                "platform": "nes",
+                                "name": "Zelda",
+                                "names": {},
+                                "runner": "github.com/gizlet/runtime-rag",
+                                "args": ["--core", "nestopia"],
+                                "entry": "rom/game.nes",
+                                "can_direct_launch": true,
+                                "asset": "rom",
+                                "kind": "file",
+                                "mount": "rom/game.nes",
+                                "required": true,
+                                "download": false,
+                                "detect": [{ "extensions": [".nes"] }]
+                            }],
+                            "deletes": []
+                        })
+                        .to_string(),
+                    );
+                }
+                return (
+                    200,
+                    serde_json::json!({
+                        "epoch": 1,
+                        "rev": nr,
+                        "latest_rev": nr,
+                        "has_more": false,
+                        "upserts": [
+                            {
+                                "repo": "gizlet.io/idy/nes-contra",
+                                "id": "io.gizlet.nes.contra",
+                                "platform": "nes",
+                                "name": "Contra",
+                                "names": {},
+                                "runner": "github.com/gizlet/runtime-rag",
+                                "args": ["--core", "nestopia"],
+                                "entry": "rom/game.nes",
+                                "can_direct_launch": true,
+                                "asset": "rom",
+                                "kind": "file",
+                                "mount": "rom/game.nes",
+                                "required": true,
+                                "download": false,
+                                "detect": [{ "extensions": [".nes"] }]
+                            },
+                            {
+                                "repo": "gizlet.io/idy/platform-nes",
+                                "id": "io.gizlet.platform.nes",
+                                "platform": "nes",
+                                "name": "NES Runner",
+                                "names": {},
+                                "runner": "github.com/gizlet/runtime-rag",
+                                "args": ["--core", "nestopia"],
+                                "entry": "rom/game.nes",
+                                "can_direct_launch": true,
+                                "asset": "rom",
+                                "kind": "file",
+                                "mount": "rom/game.nes",
+                                "required": true,
+                                "download": false,
+                                "generic": true,
+                                "downloads": 50,
+                                "fame": 20,
+                                "detect": [{ "extensions": [".nes"], "dirs": ["nes"] }]
+                            }
+                        ],
+                        "deletes": []
+                    })
+                    .to_string(),
+                );
+            }
+            if path.contains("platform=gba") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "epoch": 1,
+                        "rev": 20,
+                        "latest_rev": 20,
+                        "has_more": false,
+                        "upserts": [{
+                            "repo": "gizlet.io/idy/gba-aria",
+                            "id": "io.gizlet.gba.aria",
+                            "platform": "gba",
+                            "name": "Aria of Sorrow",
+                            "names": {},
+                            "runner": "github.com/gizlet/runtime-rag",
+                            "args": ["--core", "mgba"],
+                            "entry": "rom/game.gba",
+                            "can_direct_launch": true,
+                            "asset": "rom",
+                            "kind": "file",
+                            "mount": "rom/game.gba",
+                            "required": true,
+                            "download": false,
+                            "detect": [{ "extensions": [".gba"] }]
+                        }],
+                        "deletes": []
+                    })
+                    .to_string(),
+                );
+            }
+            panic!("unexpected platform sync request: {path}");
+        }
+        (404, "{}".into())
+    });
+
+    // Build an L1 index containing ONLY NES and GBA files (no SNES).
+    let idx = VolumeFileIndex {
+        version: FILE_INDEX_VERSION,
+        volume_key: "uuid:CARD-1".into(),
+        label: "TF2".into(),
+        root: "/media/tf2".into(),
+        scanned_roots: vec!["/media/tf2".into()],
+        indexed_at: "2026-12-30T00:00:00Z".into(),
+        scan_mode: ScanMode::Fast,
+        dirs_count: 2,
+        zips_count: 0,
+        dirs: vec!["roms/nes".into(), "roms/gba".into()],
+        files: vec![
+            IndexedFileEntry { p: "roms/nes/homebrew.nes".into(), s: 1024, m: 0 },
+            IndexedFileEntry { p: "roms/gba/aria.gba".into(), s: 2048, m: 0 },
+        ],
+    };
+    let cands = detect_candidate_platforms(&base, &[&idx], &[]).expect("candidate set");
+    assert!(cands.contains("nes"));
+    assert!(cands.contains("gba"));
+    assert!(!cands.contains("snes"));
+
+    let library = Library::new(base.clone());
+    let store = Store::with_api(&library, &api_url);
+
+    // 1. Initial sharded sync fetches ONLY `gba` and `nes`, never `snes`.
+    let (cache1, changed1) = sync_rom_rules_for_platforms(&base, &store, Some(&cands)).unwrap();
+    assert!(changed1);
+    assert!(rom_rules_index_path(&base).is_file());
+    assert!(rom_rules_shard_path(&base, "nes").is_file());
+    assert!(rom_rules_shard_path(&base, "gba").is_file());
+    assert!(!rom_rules_shard_path(&base, "snes").is_file());
+    assert_eq!(cache1.entries.len(), 3);
+    assert_eq!(cache1.unique_game_count(), 2, "generic descriptor must not inflate unique_game_count");
+
+    // 2. Re-sync when nothing changed makes ZERO diff requests.
+    requests.lock().unwrap().clear();
+    let (_, changed2) = sync_rom_rules_for_platforms(&base, &store, Some(&cands)).unwrap();
+    assert!(!changed2);
+    let reqs2 = requests.lock().unwrap().clone();
+    assert!(reqs2.iter().any(|p| p == "/api/v1/asset-rules/summary"));
+    assert!(!reqs2.iter().any(|p| p.starts_with("/api/v1/asset-rules?")), "unchanged shards must skip diff requests: {reqs2:?}");
+
+    // 3. Bump ONLY `nes` rev to 25 -> fetches ONLY `platform=nes&since=10&generic=1`, never `gba`.
+    *nes_rev.lock().unwrap() = 25;
+    requests.lock().unwrap().clear();
+    let (cache3, changed3) = sync_rom_rules_for_platforms(&base, &store, Some(&cands)).unwrap();
+    assert!(changed3);
+    let reqs3 = requests.lock().unwrap().clone();
+    assert!(reqs3.iter().any(|p| p.contains("platform=nes") && p.contains("since=10") && p.contains("generic=1")));
+    assert!(!reqs3.iter().any(|p| p.contains("platform=gba")), "unchanged gba shard must not be re-fetched: {reqs3:?}");
+    assert_eq!(cache3.entries.len(), 4);
+    assert!(load_rom_rules(&base).entries.iter().any(|e| e.id == "io.gizlet.nes.zelda"));
+
+    stop.store(true, Ordering::Release);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn legacy_rom_rules_migrates_and_404_summary_falls_back_cleanly() {
+    // 1. Legacy `rom-rules.json` at rev 10 (no generic) migrates and refreshes `nes` because server has generic_count=1.
+    let base = temp_dir("legacy-migrate");
+    let legacy_cache = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 10,
+        updated_at: "2026-12-28T00:00:00Z".into(),
+        entries: vec![RomRuleEntry {
+            repo: "gizlet.io/idy/nes-contra".into(),
+            id: "io.gizlet.nes.contra".into(),
+            platform: Some("nes".into()),
+            name: "Contra".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: None,
+            runtimes: Vec::new(),
+            args: Vec::new(),
+            entry: None,
+            can_direct_launch: false,
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/game.nes".into(),
+            required: true,
+            download: false,
+            generic: false,
+            downloads: 0,
+            fame: 0,
+            detect: vec![DetectRule { extensions: vec![".nes".into()], ..Default::default() }],
+        }],
+        shard_revs: BTreeMap::new(),
+    };
+    fs::create_dir_all(rom_rules_path(&base).parent().unwrap()).unwrap();
+    fs::write(rom_rules_path(&base), serde_json::to_vec(&legacy_cache).unwrap()).unwrap();
+    assert_eq!(load_rom_rules(&base).entries.len(), 1);
+
+    let (_origin, api_url, requests, stop) = spawn_mock_api(|path| {
+        if path == "/api/v1/asset-rules/summary" {
+            return (
+                200,
+                serde_json::json!({
+                    "schema": 1,
+                    "epoch": 1,
+                    "latest_rev": 10,
+                    "platforms": [{ "platform": "nes", "rule_count": 1, "generic_count": 1, "latest_rev": 10 }]
+                })
+                .to_string(),
+            );
+        }
+        if path.starts_with("/api/v1/asset-rules?") && path.contains("platform=nes") {
+            assert!(path.contains("since=0"), "legacy migration with generic_count>0 must refresh since=0: {path}");
+            return (
+                200,
+                serde_json::json!({
+                    "epoch": 1,
+                    "rev": 10,
+                    "latest_rev": 10,
+                    "has_more": false,
+                    "upserts": [{
+                        "repo": "gizlet.io/idy/platform-nes",
+                        "id": "io.gizlet.platform.nes",
+                        "platform": "nes",
+                        "name": "NES Runner",
+                        "names": {},
+                        "runner": "github.com/gizlet/runtime-rag",
+                        "args": ["--core", "nestopia"],
+                        "entry": "rom/game.nes",
+                        "can_direct_launch": true,
+                        "asset": "rom",
+                        "kind": "file",
+                        "mount": "rom/game.nes",
+                        "required": true,
+                        "download": false,
+                        "generic": true,
+                        "detect": [{ "extensions": [".nes"] }]
+                    }],
+                    "deletes": []
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+
+    let library = Library::new(base.clone());
+    let store = Store::with_api(&library, &api_url);
+    let (migrated, changed) = sync_rom_rules_for_platforms(&base, &store, None).unwrap();
+    assert!(changed);
+    assert!(rom_rules_index_path(&base).is_file());
+    assert!(!rom_rules_path(&base).exists(), "legacy rom-rules.json should be replaced by sharded rom-rules/");
+    assert!(migrated.entries.iter().any(|e| e.generic));
+    assert!(requests.lock().unwrap().iter().any(|p| p.contains("platform=nes") && p.contains("since=0")));
+    stop.store(true, Ordering::Release);
+    let _ = fs::remove_dir_all(&base);
+
+    // 2. 404 on `/summary` falls back cleanly to legacy unscoped `/api/v1/asset-rules`.
+    let base2 = temp_dir("fallback-404");
+    let (_origin2, api_url2, requests2, stop2) = spawn_mock_api(|path| {
+        if path == "/api/v1/asset-rules/summary" {
+            return (404, r#"{"error":{"code":"not_found"}}"#.into());
+        }
+        if path.starts_with("/api/v1/asset-rules?") {
+            return (
+                200,
+                serde_json::json!({
+                    "epoch": 1,
+                    "rev": 5,
+                    "latest_rev": 5,
+                    "has_more": false,
+                    "upserts": [{
+                        "repo": "gizlet.io/idy/nes-contra",
+                        "id": "io.gizlet.nes.contra",
+                        "platform": "nes",
+                        "name": "Contra",
+                        "names": {},
+                        "asset": "rom",
+                        "kind": "file",
+                        "mount": "rom/game.nes",
+                        "required": true,
+                        "download": false,
+                        "detect": [{ "extensions": [".nes"] }]
+                    }],
+                    "deletes": []
+                })
+                .to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+    let lib2 = Library::new(base2.clone());
+    let store2 = Store::with_api(&lib2, &api_url2);
+    let (fb, fb_changed) = rom_catalog::sync_rom_rules_incremental(&base2, &store2).unwrap();
+    assert!(fb_changed);
+    assert_eq!(fb.entries.len(), 1);
+    assert!(requests2.lock().unwrap().iter().any(|p| p.starts_with("/api/v1/asset-rules?since=0")));
+    stop2.store(true, Ordering::Release);
+    let _ = fs::remove_dir_all(&base2);
+}
+
+#[test]
+fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() {
+    let base = temp_dir("generic-discover");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/nes")).unwrap();
+    fs::create_dir_all(card.join("roms/other")).unwrap();
+
+    // 1. Exact catalog game (`contra.nes`) -> must match exact rule ONLY (not duplicated as generic).
+    let contra_bytes = b"NES\x1aCONTRA_EXACT_BYTES";
+    fs::write(card.join("roms/nes/contra.nes"), contra_bytes).unwrap();
+    // 2. Unmatched homebrew ROM with valid iNES header -> must be discovered by winning generic descriptor.
+    fs::write(card.join("roms/nes/My_Homebrew_Game.nes"), b"NES\x1aHOMEBREW_DATA").unwrap();
+    // 3. Excluded filename -> must be skipped by generic rule's `exclude`.
+    fs::write(card.join("roms/nes/bios.nes"), b"NES\x1aBIOS_DATA").unwrap();
+    // 4. Corrupt/non-iNES file -> must fail O(1) header check.
+    fs::write(card.join("roms/nes/not_a_rom.nes"), b"BAD!NOT_INES_DATA").unwrap();
+    // 5. File outside `dirs = ["nes", "fc"]` -> must be skipped by `dirs` constraint.
+    fs::write(card.join("roms/other/stray.nes"), b"NES\x1aSTRAY_DATA").unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:GEN-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon.clone(),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    install_mock_runtime(&base, "io.gizlet.runtime.rag", "github.com/gizlet/runtime-rag");
+
+    let exact_contra = RomRuleEntry {
+        repo: "gizlet.io/idy/nes-contra".into(),
+        id: "io.gizlet.nes.contra".into(),
+        platform: Some("nes".into()),
+        name: "Contra".into(),
+        names: BTreeMap::from([("zh-CN".into(), "魂斗罗".into())]),
+        tags: vec!["action".into()],
+        color: Some("#d9484d".into()),
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runtimes: Vec::new(),
+        args: vec!["--core".into(), "fceumm".into()],
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: false,
+        downloads: 0,
+        fame: 0,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            checks: vec![DetectCheck {
+                contains: Some(StringOrVec(vec!["CONTRA_EXACT_BYTES".into()])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    // Competing generic descriptors: `winner` has installed runner + higher fame than `loser`.
+    let generic_loser = RomRuleEntry {
+        repo: "gizlet.io/other/platform-nes-alt".into(),
+        id: "io.gizlet.platform.nes.alt".into(),
+        platform: Some("nes".into()),
+        name: "Alt NES Runner".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: None,
+        device_icon_url: None,
+        runner: Some("github.com/other/missing-emu".into()),
+        runtimes: Vec::new(),
+        args: Vec::new(),
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 500,
+        fame: 999,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            ..Default::default()
+        }],
+    };
+    let generic_winner = RomRuleEntry {
+        repo: "gizlet.io/idy/platform-nes".into(),
+        id: "io.gizlet.platform.nes".into(),
+        platform: Some("nes".into()),
+        name: "NES ROM Runner".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: Some("#d9484d".into()),
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runtimes: Vec::new(),
+        args: vec!["--core".into(), "nestopia".into()],
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 100,
+        fame: 50,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            dirs: vec!["nes".into(), "fc".into()],
+            exclude: vec!["bios.nes".into()],
+            checks: vec![DetectCheck {
+                offset: Some(0),
+                equals: Some(StringOrVec(vec!["NES\x1a".into()])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+
+    let rules = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 12,
+        updated_at: "2026-12-30T00:00:00Z".into(),
+        entries: vec![exact_contra, generic_loser, generic_winner],
+        shard_revs: BTreeMap::from([("nes".into(), 12)]),
+    };
+
+    let mc = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("match cache");
+    assert_eq!(mc.results.len(), 1, "only exact Contra should be in exact results");
+    assert_eq!(mc.generic_matches.len(), 1, "only My_Homebrew_Game.nes should match generic rule");
+    let gm = &mc.generic_matches[0];
+    assert_eq!(gm.title, "My Homebrew Game");
+    assert_eq!(gm.descriptor_repo, "gizlet.io/idy/platform-nes", "installed runner descriptor must win");
+    assert!(gm.synthetic_id.starts_with("io.gizlet.rom.nes."));
+    assert!(apps::is_valid_id(&gm.synthetic_id));
+
+    let library = Library::new(base.clone());
+    let store = Store::new(&library);
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let rows = build_rom_games(&rules, &cards, &caches, None, &[], &library, &HashSet::new(), "zh-CN");
+    assert_eq!(rows.len(), 2, "Contra + My Homebrew Game");
+
+    let hb = rows
+        .iter()
+        .find(|r| r.id == gm.synthetic_id)
+        .expect("generic homebrew row");
+    assert_eq!(hb.state, RomGameState::ReadyDirectLaunch);
+    assert!(hb.generic_source.is_some());
+    assert!(hb.repo.is_empty(), "generic ROM row must keep empty repo");
+
+    // Provision isolated per-ROM direct-launch shell and verify manifest + origin + exact Manual binding.
+    let provisioned_id =
+        provision_direct_launch_shell(&base, &library, &store, hb, None, &mounted)
+            .expect("provision generic ROM shell");
+    assert_eq!(provisioned_id, gm.synthetic_id);
+
+    let scanned = library.scan();
+    let pkg = scanned
+        .iter()
+        .find(|a| a.id() == gm.synthetic_id)
+        .expect("provisioned generic ROM loaded by library");
+    assert_eq!(pkg.manifest.version, DIRECT_LAUNCH_VERSION);
+    assert!(!pkg.manifest.is_generic_rom_descriptor(), "per-ROM shell must not be generic");
+    assert_eq!(store.origin(&gm.synthetic_id).map(|o| o.repo), Some(String::new()));
+
+    let bindings = local_assets::load_bindings(&base);
+    let slot = bindings
+        .apps
+        .get(&gm.synthetic_id)
+        .and_then(|m| m.get("rom"))
+        .expect("generic ROM slot binding saved");
+    assert_eq!(slot.mode, BindingMode::Manual);
+    assert!(slot.path.ends_with("roms/nes/My_Homebrew_Game.nes"));
+    assert!(local_assets::check_launch_readiness(&library, pkg, &mounted).is_ok());
+
+    let _ = fs::remove_dir_all(&base);
+}

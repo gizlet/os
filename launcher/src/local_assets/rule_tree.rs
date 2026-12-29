@@ -2178,6 +2178,77 @@ impl ByteSource for LazyZipEntryReader<'_> {
     }
 }
 
+/// Verifies one generic platform descriptor's `DetectRule` against a concrete file on a mounted
+/// volume (`full_path`, byte length `size`). Supports both bare ROM files (matching `rule.extensions`
+/// directly) and transparent single-ROM `.zip` archives (when `.zip` is not in `rule.extensions`).
+/// Returns `Some(None)` for a matched bare file, `Some(Some(inner_name))` for a matched single-ROM
+/// `.zip` entry, or `None` when the file does not satisfy the rule's extensions/checks.
+pub fn verify_generic_file_candidate(
+    full_path: &Path,
+    rel_path: &str,
+    size: u64,
+    rule: &DetectRule,
+) -> Option<Option<String>> {
+    if rule.extensions.is_empty() {
+        return None;
+    }
+    let lower = rel_path.to_ascii_lowercase();
+    let direct_ext = rule.extensions.iter().any(|ext| {
+        let e = ext.to_ascii_lowercase();
+        lower.ends_with(&e)
+    });
+    if direct_ext {
+        if rule.checks.is_empty() {
+            let ok = fs::symlink_metadata(full_path).is_ok_and(|m| m.file_type().is_file());
+            return ok.then_some(None);
+        }
+        let mut file = apps::open_nofollow(full_path).ok()?;
+        let actual_size = if size > 0 {
+            size
+        } else {
+            file.metadata().ok()?.len()
+        };
+        let mut probe = FileProbe::new(&mut file, actual_size);
+        let ok = rule.checks.iter().all(|chk| verify_check(chk, &mut probe));
+        return ok.then_some(None);
+    }
+
+    // Transparent single-ROM `.zip` inspection when `.zip` is not explicitly listed as a ROM ext.
+    if lower.ends_with(".zip") {
+        let mut file = apps::open_nofollow(full_path).ok()?;
+        let entries = zip_inspect::read_central_directory(&mut file).ok()?;
+        let mut rom_entry: Option<&ZipEntryInfo> = None;
+        for entry in &entries {
+            if entry.is_dir || entry.is_symlink || entry.encrypted {
+                continue;
+            }
+            if entry.uncompressed == 0 || entry.uncompressed > MAX_ZIP_ROM_BYTES {
+                continue;
+            }
+            let norm = entry.normalized_lower();
+            let matches_ext = rule.extensions.iter().any(|ext| {
+                let e = ext.to_ascii_lowercase();
+                norm.ends_with(&e)
+            });
+            if matches_ext {
+                if rom_entry.is_some() {
+                    // Multi-ROM archive: not a transparent single-ROM `.zip`.
+                    return None;
+                }
+                rom_entry = Some(entry);
+            }
+        }
+        let entry = rom_entry?;
+        if rule.checks.is_empty() {
+            return Some(Some(entry.display_name.clone()));
+        }
+        let mut reader = LazyZipEntryReader::new(&mut file, entry);
+        let ok = rule.checks.iter().all(|chk| verify_check(chk, &mut reader));
+        return ok.then(|| Some(entry.display_name.clone()));
+    }
+    None
+}
+
 fn verify_file_rule<R: ByteSource>(
     rule: &DetectRule,
     source: &mut R,

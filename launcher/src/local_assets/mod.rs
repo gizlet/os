@@ -3097,7 +3097,7 @@ pub fn bind_single_app_from_file_index(
 ///   mountpoint shifts across replugs relocate seamlessly.
 /// - For subtree scans (e.g. `--root /home/user/roms` on a filesystem mounted at `/`),
 ///   keeps the validated `file_idx.root` instead of escalating to `/`.
-fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> PathBuf {
+pub(crate) fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> PathBuf {
     let idx_root = Path::new(&file_idx.root);
     let idx_is_subtree_of_mount = !is_forbidden_path(idx_root, true)
         && (is_forbidden_path(&vol.mount_root, true)
@@ -6828,6 +6828,7 @@ mod rules_v2_tests {
                 color: None,
                 device_icon_url: None,
                 runner: None,
+                runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
                 can_direct_launch: false,
@@ -6836,6 +6837,9 @@ mod rules_v2_tests {
                 mount: "game.nes".into(),
                 required: true,
                 download: false,
+                generic: false,
+                downloads: 0,
+                fame: 0,
                 detect: contra_assets[0].detect.clone(),
             }],
             ..Default::default()
