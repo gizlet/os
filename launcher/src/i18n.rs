@@ -854,13 +854,11 @@ strings! {
     UnifiedRebootConfirm => "重启主机以应用以下更改？", "Restart to apply these changes?";
     UnifiedRebootHint => "请在左侧底部选择“重启并应用”，或按 Y 重启生效。", "Select Restart & Apply at bottom-left, or press Y to restart.";
     RebootShortOta => "系统更新", "Update";
-    RebootShortChannel => "稳定版", "Stable";
     RebootShortFreq => "频率", "Clocks";
     RebootShortOverclock => "超频", "Overclock";
     RebootShortZram => "ZRAM", "ZRAM";
     RebootShortGpuDriver => "显卡驱动", "GPU";
     RebootDetailOta => "系统更新 {} 已就绪", "System update {} ready";
-    RebootDetailChannel => "重启后使用已安装的稳定版", "Use installed stable release on reboot";
     RebootDetailFreq => "CPU / GPU / 内存频率更改", "CPU / GPU / RAM clock changes";
     RebootDetailFreqOverclock => "频率超频更改（超出安全频率）", "Overclocked frequency changes";
     RebootDetailZramOn => "内存压缩（ZRAM）→ 开启", "Memory Compression (ZRAM) → On";
@@ -1078,7 +1076,6 @@ strings! {
     StoreBackToStable => "切回稳定版", "Back to Stable";
     StoreBackToStableTo => "切回稳定版 {}", "Back to Stable {}";
     SystemChannel => "系统更新通道", "System update channel";
-    SystemChannelRestart => "重启后使用已安装的稳定版", "Restart to use the installed stable release";
 
     InboxBannerApplying => "正在完成电脑上的更改 {} / {}", "Finishing changes from your computer {} / {}";
     InboxBannerDone => "电脑上的更改都已完成 · 记录在 设置 → 商店", "Changes from your computer are done · see Settings → Store";

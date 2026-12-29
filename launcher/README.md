@@ -795,19 +795,19 @@ Use `gizlet system ota status`, `gizlet system ota check`, and `gizlet system ot
 
 ### System update channel
 
-**Settings → System → System updates → System update channel** chooses which releases of the Launcher and Runtime the device installs, for the whole device: **Stable**, `vX.Y.Z` releases, or **Dev**, also the `vX.Y.Z-dev.N` development releases that gizlet/os publishes on every merge to main. It does not change any gizlet's [update channel](#update-channels). The setting lives in `/data/device/settings/system-channel` (`stable` or `dev`; stable when missing). On dev, the update check asks gizlet.io for `/api/v1/os/releases/latest?channel=dev`, the higher of the newest stable and development releases. A development release carries no card image; it is signed with the same key and installed the same way. The Launcher row shows full versions such as `v0.4.59-dev.7`, while the Runtime row shows its content ID (`r1-<8hex>`), which stays unchanged across stable and dev releases whenever Runtime 1 has not changed.
+**Settings → System → System updates → System update channel** chooses which release stream system update checks fetch for the whole device: **Stable** (`vX.Y.Z` releases) or **Dev** (also the `vX.Y.Z-dev.N` development releases that gizlet/os publishes on every merge to main). It does not change any gizlet's [update channel](#update-channels). The setting lives in `/data/device/settings/system-channel` (`stable` or `dev`; stable when missing). On dev, the update check asks gizlet.io for `/api/v1/os/releases/latest?channel=dev`, the higher of the newest stable and development releases. A development release carries no card image; it is signed with the same key and installed the same way (including whole-system A/B OS updates). The Launcher row shows full versions such as `v0.4.59-dev.7`, while the Runtime row shows its content ID (`r1-<8hex>`), which stays unchanged across stable and dev releases whenever Runtime 1 has not changed.
 
-The base system chooses the Launcher at boot (`/usr/lib/gizlet/launcher-release` and `/usr/lib/gizlet/gizlet-ota-boot`), so only a card whose scripts follow the setting offers it: such a card has `/usr/lib/gizlet/features/system-channel`, and Settings shows no channel without it. An older card gets it once the card is updated from the desktop Launcher. Versions order as SemVer does: `0.4.59-dev.2` comes after `0.4.58` and before `0.4.59`.
+Only cards with `/usr/lib/gizlet/features/system-channel` expose the channel setting in Settings. Versions order as SemVer does: `0.4.59-dev.2` comes after `0.4.58` and before `0.4.59`.
 
-- On dev, the boot starts the newest of the installed stable and development releases.
-- Back on stable, the running development release stays until the next boot. That boot drops a staged development release and starts the newest stable release installed whose Launcher has started before (never one that was rolled back), else the base system's Launcher, and the update check then offers the newest stable release: that is how the system goes back. Settings says so until the restart.
-- OTA keeps the current and previous releases, and the newest stable one that started, so going back needs no download. A release that starts its Launcher is marked `confirmed` in its directory under `/data/device/ota`; a rolled-back one is not. Under `/data/device/launcher-releases` the boot keeps the three newest releases on the channel, the newest stable one, and the running one.
+- The active system rolls purely between two generations (`current` and `previous`, and A/B OS slots `a` and `b`) regardless of channel: changing the channel never downgrades or rewrites the installed system locally on reboot.
+- Switching back to **Stable** while running a development release immediately rechecks the stable stream and offers the latest compatible stable release so you can roll onto it via the standard OTA / A/B slot update (skipping the OS-base download automatically when `os-base-id` is unchanged).
+- OTA keeps the `current` and `previous` generations. A release that starts its Launcher is marked `confirmed` in its directory under `/data/device/ota`; a rolled-back one is not.
 
 `gizlet system ota channel` shows the channel and `gizlet system ota channel stable|dev` sets it. Setting it here or in Settings also writes [`device/info.json`](#changes-from-a-computer) again, so a card taken to a computer before the next boot shows the desktop the new channel.
 
 ### Manual Launcher bundles
 
-A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gizlet OS picks the highest complete, compatible release under `/data/device/launcher-releases` on the [system update channel](#system-update-channel), `MAJOR.MINOR.PATCH`, or on dev also `MAJOR.MINOR.PATCH-dev.N`, or the factory release from the read-only rootfs when that is newer. The selection lasts for that boot. A custom `boot.ini` still controls the boot entry. `gizlet` uses the selected CLI in either case.
+A Launcher release contains the UI, its start script, and `bin/cli`. On boot, Gizlet OS picks the highest complete, compatible release under `/data/device/launcher-releases` (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-dev.N`), or the factory release from the read-only rootfs when that is newer. The selection lasts for that boot. A custom `boot.ini` still controls the boot entry. `gizlet` uses the selected CLI in either case.
 
 Build both card binaries and use an OpenSSH release signing key to pack them:
 
@@ -824,7 +824,7 @@ Copy the signed `.gizlet` file to the device with `scp` and pass its path to `gi
 gizlet update /home/gizlet-launcher-0.2.0.gizlet
 ```
 
-The installer verifies the signature and architecture and runtime requirements, then publishes the complete release with a rename. Restart to use the newest release. The system keeps the three most recent complete releases on the system update channel, the newest stable release, and the running release until the next boot if needed; on stable, a development bundle is removed at once. Apps, profiles and settings live outside these releases.
+The installer verifies the signature and architecture and runtime requirements, then publishes the complete release with a rename. Restart to use the newest release. The system keeps the three most recent complete releases and the running release until the next boot if needed. Apps, profiles and settings live outside these releases.
 
 ## Running on a computer
 

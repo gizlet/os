@@ -1644,7 +1644,7 @@ def check_release_rules(root):
     as the Launcher's tests have it answer them."""
     rules = root / "usr/lib/gizlet/release-rules"
     assert "/var/lib/gizlet/device/settings/system-channel" in rules.read_text(), "release-rules reads the system channel"
-    for script in ("launcher-release", "gizlet-ota-boot", "gizlet-mount-data"):
+    for script in ("launcher-release", "gizlet-ota-boot"):
         text = (root / "usr/lib/gizlet" / script).read_text()
         assert re.search(r"^\. /usr/lib/gizlet/release-rules$", text, re.M), f"{script} sources release-rules"
         for name in ("system_channel", "dev_channel", "valid_version", "dev_version", "version_key", "newer"):
@@ -1881,6 +1881,80 @@ esac
         assert not (os_store / "slot_b").exists()
         assert not (boot_mnt / "ota_tryb.flg").exists()
         assert (boot_mnt / "ota_att.flg").read_text() == "0"
+
+        # 8) Switching system-channel back to stable while running a committed dev A/B slot
+        #    must NEVER downgrade ota/current locally or drop /run/gizlet-ota-launcher into a
+        #    mixed dev-launcher + old-stable-runtime state (Topic #198).
+        settings_dir = var_gizlet / "device/settings"
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        (settings_dir / "system-channel").write_text("stable\n")
+        (ota_store / "v0.37.0.old000/launcher").mkdir(parents=True)
+        (ota_store / "v0.37.0.old000/image.sqfs").write_bytes(b"hsqs-stable")
+        (ota_store / "v0.37.0.old000/confirmed").write_text("")
+        (ota_store / "v0.37.0.old000/legacy-runtime").write_text("")
+        (ota_store / "v0.37.1-dev.265.dev265/launcher").mkdir(parents=True)
+        (ota_store / "v0.37.1-dev.265.dev265/image.sqfs").write_bytes(b"hsqs-dev")
+        (ota_store / "v0.37.1-dev.265.dev265/confirmed").write_text("")
+        (ota_store / "v0.37.1-dev.265.dev265/legacy-runtime").write_text("")
+        (ota_store / "current").unlink()
+        (ota_store / "current").symlink_to("v0.37.1-dev.265.dev265")
+        if (ota_store / "previous").exists() or (ota_store / "previous").is_symlink():
+            (ota_store / "previous").unlink()
+        (ota_store / "previous").symlink_to("v0.37.0.old000")
+        (run_dir / "gizlet-os-slot").write_text("b\n")
+        if (boot_mnt / "ota_cura.flg").exists():
+            (boot_mnt / "ota_cura.flg").unlink()
+        (boot_mnt / "ota_curb.flg").write_text("slot=b\n")
+        r8 = subprocess.run(["sh", str(script), "restore", "0.37.1-dev.265"], env=env, capture_output=True, text=True)
+        assert r8.returncode == 0, f"expected dev-on-stable restore success: {r8.stdout}{r8.stderr}"
+        assert os.readlink(ota_store / "current") == "v0.37.1-dev.265.dev265"
+        assert os.readlink(ota_store / "previous") == "v0.37.0.old000"
+        assert os.readlink(run_dir / "gizlet-ota-launcher") == str(ota_store / "v0.37.1-dev.265.dev265/launcher")
+        assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.1-dev.265.dev265/root")
+
+        # 9) Rolling back to an older-numbered stable tag on the same A/B slot (unchanged os-base-id):
+        #    committed ota/current (v0.37.0) must remain authoritative over the slot's dev legacy_version,
+        #    while factory (p2) still lets a newer PC flash.sh --update override an older ota/current.
+        (ota_store / "current").unlink()
+        (ota_store / "current").symlink_to("v0.37.0.old000")
+        r9_ab = subprocess.run(["sh", str(script), "restore", "0.37.1-dev.266"], env=env, capture_output=True, text=True)
+        assert r9_ab.returncode == 0, f"expected same-slot stable restore success: {r9_ab.stdout}{r9_ab.stderr}"
+        assert os.readlink(run_dir / "gizlet-ota-launcher") == str(ota_store / "v0.37.0.old000/launcher")
+        assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.0.old000/root")
+
+        (run_dir / "gizlet-os-slot").write_text("factory\n")
+        (boot_mnt / "ota_curb.flg").unlink()
+        r9_factory = subprocess.run(["sh", str(script), "restore", "0.38.0"], env=env, capture_output=True, text=True)
+        assert r9_factory.returncode == 0, f"expected factory override restore success: {r9_factory.stdout}{r9_factory.stderr}"
+        assert not (run_dir / "gizlet-ota-launcher").exists()
+        assert os.readlink(run_dir / "gizlet-ota-runtime") == str(ota_store / "v0.37.0.old000/root")
+
+        # 10) Same-slot stable channel switch trial via `run`: pending v0.37.0 on slot b with
+        #     legacy_version=0.37.1-dev.266 must NOT be dropped as older than legacy; it runs,
+        #     confirms, and commits current=v0.37.0 with previous=v0.37.1-dev.266.
+        (ota_store / "v0.37.1-dev.266.dev266/launcher").mkdir(parents=True)
+        (ota_store / "v0.37.1-dev.266.dev266/image.sqfs").write_bytes(b"hsqs-dev266")
+        (ota_store / "v0.37.1-dev.266.dev266/confirmed").write_text("")
+        (ota_store / "v0.37.1-dev.266.dev266/legacy-runtime").write_text("")
+        write_exec(
+            ota_store / "v0.37.0.old000/launcher/start",
+            f'#!/bin/sh\nsh "{script}" confirm || exit 1\necho ran-stable-trial\n',
+        )
+        (ota_store / "current").unlink()
+        (ota_store / "current").symlink_to("v0.37.1-dev.266.dev266")
+        (ota_store / "pending").symlink_to("v0.37.0.old000")
+        (run_dir / "gizlet-os-slot").write_text("b\n")
+        (boot_mnt / "ota_curb.flg").write_text("slot=b\n")
+        r10 = subprocess.run(
+            ["sh", str(script), "run", str(work / "legacy"), "0.37.1-dev.266"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert r10.returncode == 0 and "ran-stable-trial" in r10.stdout, f"expected same-slot stable trial: {r10.stdout}{r10.stderr}"
+        assert os.readlink(ota_store / "current") == "v0.37.0.old000"
+        assert os.readlink(ota_store / "previous") == "v0.37.1-dev.266.dev266"
+        assert not (ota_store / "pending").exists()
     print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
 
 

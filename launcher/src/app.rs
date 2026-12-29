@@ -2977,20 +2977,6 @@ impl App {
             .and_then(|i| i.pending.as_deref())
     }
 
-    pub fn system_channel_pending_reboot(&self) -> bool {
-        let Some(updates) = self.updates.as_ref() else {
-            return false;
-        };
-        let Some(installed) = updates.installed.as_ref() else {
-            return false;
-        };
-        let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
-        updates.channel == Some(ota::Channel::Stable)
-            && running_dev
-            && installed.pending.is_none()
-            && !updates.action_in_flight()
-    }
-
     pub fn perf_freq_pending_reboot(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -3016,9 +3002,7 @@ impl App {
                 let gpu = self.gpu_driver.needs_reboot();
                 (freq || zram || gpu).then(|| self.perf_freq_overclock_pending())
             }
-            Category::System => {
-                (self.ota_pending_reboot_tag().is_some() || self.system_channel_pending_reboot()).then_some(false)
-            }
+            Category::System => self.ota_pending_reboot_tag().is_some().then_some(false),
             _ => None,
         }
     }
@@ -3033,13 +3017,6 @@ impl App {
                 category: Category::System,
                 short_label: t(T::RebootShortOta),
                 detail: T::RebootDetailOta.fmt(l, &[tag]),
-                danger: false,
-            });
-        } else if self.system_channel_pending_reboot() {
-            out.push(PendingRebootItem {
-                category: Category::System,
-                short_label: t(T::RebootShortChannel),
-                detail: t(T::RebootDetailChannel),
                 danger: false,
             });
         }
@@ -3127,8 +3104,6 @@ impl App {
         } else if items.len() == 1 {
             if self.ota_pending_reboot_tag().is_some() {
                 T::OtaRestart
-            } else if self.system_channel_pending_reboot() {
-                T::UnifiedRebootConfirm
             } else if self.perf_freq_pending_reboot() {
                 if self.perf_freq_overclock_pending() {
                     T::FreqRestartOverclockConfirm
@@ -13237,12 +13212,6 @@ impl App {
                 ItemId::SystemChannel
             };
             items.push(Item::new(id, t(T::SystemChannel), ItemValue::Choice(t(name).into())));
-            // Back on stable, a development Launcher runs until the next boot starts the newest stable one.
-            let running_dev = ota::version(&installed.launcher).is_some_and(|v| v.channel() == ota::Channel::Dev);
-            if channel == ota::Channel::Stable && running_dev && installed.pending.is_none() && !updates.action_in_flight() {
-                items.push(Item::notice(t(T::SystemChannelRestart), t(T::UnifiedRebootHint)));
-                return;
-            }
         }
         if let Some(action) = updates.action_busy {
             let busy_label = match action {
@@ -13299,9 +13268,14 @@ impl App {
             }
             UpdateState::Current => items.push(Item::notice(t(T::OtaCurrent), "")),
             UpdateState::Available(offer) => {
+                let title_for_release = if offer.is_channel_switch {
+                    T::StoreBackToStableTo
+                } else {
+                    T::OtaAvailable
+                };
                 let (title, component) = if offer.os_base_changed {
                     (
-                        T::OtaAvailable,
+                        title_for_release,
                         if offer.runtime_changed || offer.launcher_changed {
                             T::OtaFullSystem
                         } else {
@@ -13310,9 +13284,9 @@ impl App {
                     )
                 } else {
                     match (offer.runtime_changed, offer.launcher_changed) {
-                        (true, true) => (T::OtaAvailable, T::OtaBoth),
+                        (true, true) => (title_for_release, T::OtaBoth),
                         (true, false) => (T::OtaRuntimeAvailable, T::OtaRuntime),
-                        _ => (T::OtaAvailable, T::OtaLauncher),
+                        _ => (title_for_release, T::OtaLauncher),
                     }
                 };
                 let size = human_size(offer.bytes());
@@ -15253,15 +15227,25 @@ mod tests {
         assert_eq!(row(&app), None);
         app.updates.as_mut().unwrap().channel = Some(ota::Channel::Dev);
         assert_eq!(row(&app), Some(Item::new(ItemId::SystemChannel, app.t(T::SystemChannel), ItemValue::Choice(app.t(T::ChannelDev).into()))));
-        // Back on stable while a development Launcher runs: the next boot goes back via unified reboot dock.
+        // Back on stable while a development Launcher runs: never prompt a false reboot loop
+        // or hide update checks; switching to stable offers the latest stable release via normal OTA.
         let updates = app.updates.as_mut().unwrap();
         updates.channel = Some(ota::Channel::Stable);
         updates.installed.as_mut().unwrap().launcher = "1.2.4-dev.7".into();
         let items = app.settings_items(Category::System);
-        assert!(items.contains(&Item::notice(app.t(T::SystemChannelRestart), app.t(T::UnifiedRebootHint))));
-        assert_eq!(app.category_pending_reboot(Category::System), Some(false));
-        assert!(!items.iter().any(|item| item.id == ItemId::CheckUpdate));
+        assert_eq!(app.category_pending_reboot(Category::System), None);
+        assert!(items.iter().any(|item| item.id == ItemId::CheckUpdate));
         assert!(items.contains(&Item::info(app.t(T::OtaLauncher), "v1.2.4-dev.7")), "the full development version");
+
+        // When the stable channel offers an older-numbered stable release to roll back onto,
+        // the offer uses the Back to Stable title and exposes the normal download button.
+        let mut switch_offer = ota::Offer::for_test("v1.2.3", false, true, 108_654_592, 10_000_000);
+        switch_offer.os_base_changed = true;
+        switch_offer.is_channel_switch = true;
+        app.updates.as_mut().unwrap().state = UpdateState::Available(switch_offer);
+        let items = app.settings_items(Category::System);
+        assert!(items.iter().any(|item| item.label == T::StoreBackToStableTo.fmt(app.lang(), &["v1.2.3"])));
+        assert!(items.iter().any(|item| item.id == ItemId::InstallUpdate));
         let _ = std::fs::remove_dir_all(prefix);
     }
 

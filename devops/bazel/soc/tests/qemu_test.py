@@ -2756,18 +2756,12 @@ def install_launcher_updates_steps(console, pack_release):
     console.expect(b"signature verification failed")
     console.expect(b"\r\nstatus-1\r\n")
     console.expect(PROMPT)
-    # A development bundle stays only while the system update channel is dev: on stable it is pruned
-    # at once. On dev the three newest releases stay, and the newest stable one.
+    # Manual bundles roll by SemVer regardless of system-channel: the three newest complete
+    # releases stay installed without pruning dev releases on stable.
     console.enter("pack 1.11.0-dev.2 && gizlet update 1.11.0-dev.2.gizlet && LC_ALL=C ls -1 /data/device/launcher-releases")
-    console.expect(b"Installed Launcher release 1.11.0-dev.2")
-    console.expect(b"\r\n1.1.0\r\n1.10.0\r\n1.2.0\r\n")
-    console.expect(PROMPT)
-    console.enter("printf 'dev\\n' > /data/device/settings/system-channel && gizlet update 1.11.0-dev.2.gizlet && "
-                  "LC_ALL=C ls -1 /data/device/launcher-releases")
     console.expect(b"Installed Launcher release 1.11.0-dev.2")
     console.expect(b"\r\n1.10.0\r\n1.11.0-dev.2\r\n1.2.0\r\n")
     console.expect(PROMPT)
-    # Back on stable, the next boot starts 1.10.0, not the newer development release.
     console.command("printf 'stable\\n' > /data/device/settings/system-channel")
     console.command("mkdir -p /data/device/launcher-releases/9.0.0 /data/device/launcher-releases/.install.interrupted")
     console.enter("gizlet target && LC_ALL=C ls -1 /data/device/launcher-releases")
@@ -3609,8 +3603,9 @@ def os_base_ota_scenarios(image, kernel_name, flash, flash_card, pack_release, w
 
 
 def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
-    """The system update channel: dev installs vMAJOR.MINOR.PATCH-dev.N releases, and back on
-    stable the next boot starts the newest stable release installed, dropping a staged dev one."""
+    """The system update channel: dev installs vMAJOR.MINOR.PATCH-dev.N releases; switching
+    back to stable never downgrades locally at boot and instead offers the latest stable
+    release to roll onto via standard OTA."""
     with boot(private, kernel, root) as console:
         console.expect(b"\r\nota-confirmed\r\n")
         console.expect(PROMPT)
@@ -3638,28 +3633,45 @@ def ota_channel_scenarios(private, kernel, root, pack_release, ota_fixture):
                      b"Launcher: v2.0.2-dev.5", b"Channel: dev", b"current v2.0.2-dev.5", b"previous v2.0.0")
         channel_in_info = "grep -o '\"system_channel\": *\"[a-z]*\"' /data/device/info.json"
         expect_lines(console, channel_in_info, b'"system_channel": "dev"')
-        start_ota_fixture(console, pack_release, ota_fixture, "v2.0.0", "v2.0.2-dev.6")
-        console.enter("gizlet system ota install v2.0.2-dev.6 && gizlet system ota channel stable || cat /tmp/ota-server.log")
-        output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
-        assert b"\r\nRestart to finish installing v2.0.2-dev.6\r\n" in output, output.decode(errors="replace")
-        assert b"System updates follow the stable channel" in output, output.decode(errors="replace")
+        expect_lines(console, "gizlet system ota channel stable",
+                     b"System updates follow the stable channel")
         # A card taken to a computer before the next boot tells the desktop the channel set.
         expect_lines(console, channel_in_info, b'"system_channel": "stable"')
         console.stop()
     with boot(private, kernel, root) as console:
-        # Back on stable: v2.0.0 starts from its own generation, and the staged dev release is dropped.
+        # Switching back to stable never downgrades locally at boot: v2.0.2-dev.5 keeps running
+        # cleanly, and checking stable offers v2.0.0 to roll onto via standard OTA.
         console.expect(b"\r\nota-confirmed\r\n")
         console.expect(PROMPT)
         expect_lines(console, "gizlet system ota status | grep -e '^Launcher:' -e '^Channel:'; "
-                              "current=$(readlink /data/device/ota/current); echo \"current ${current%.*}\"; "
-                              "test ! -L /data/device/ota/pending && test ! -L /data/device/ota/previous && echo no-dev-pointers; "
+                              "for p in current previous; do t=$(readlink /data/device/ota/$p); echo \"$p ${t%.*}\"; done",
+                     b"Launcher: v2.0.2-dev.5", b"Channel: stable", b"current v2.0.2-dev.5", b"previous v2.0.0")
+        start_ota_fixture(console, pack_release, ota_fixture, "v2.0.0", "v2.0.2-dev.6")
+        console.enter("check=$(gizlet system ota check) && printf '%s\\n' \"$check\" && "
+                      "printf '%s\\n' \"$check\" | grep -q 'Available: v2.0.0 (Runtime: false, Launcher: true,' && "
+                      "cur_ino=$(stat -c %i \"/data/device/ota/$(readlink /data/device/ota/current)/image.sqfs\") && "
+                      "gizlet system ota install v2.0.0 && "
+                      "pend_ino=$(stat -c %i \"/data/device/ota/$(readlink /data/device/ota/pending)/image.sqfs\") && "
+                      "test \"$cur_ino\" = \"$pend_ino\" && "
+                      "! grep -q '^Served Runtime ' /tmp/ota-server.log && echo runtime-reused || cat /tmp/ota-server.log")
+        output = console.expect(PROMPT, timeout=OTA_INSTALL_SECONDS)
+        assert b"\r\nRestart to finish installing v2.0.0\r\n" in output, output.decode(errors="replace")
+        assert b"\r\nruntime-reused\r\n" in output, output.decode(errors="replace")
+        console.stop()
+    with boot(private, kernel, root) as console:
+        # After installing the stable release, the device cleanly rolls onto v2.0.0 with v2.0.2-dev.5 as previous.
+        console.expect(b"\r\nota-confirmed\r\n")
+        console.expect(PROMPT)
+        expect_lines(console, "gizlet system ota status | grep -e '^Launcher:' -e '^Channel:'; "
+                              "for p in current previous; do t=$(readlink /data/device/ota/$p); echo \"$p ${t%.*}\"; done; "
+                              "current=$(readlink /data/device/ota/current); "
                               "test \"$(gizlet run dev.gizlet.ota-test ALSA_CONFIG_DIR)\" = "
                               "\"/var/lib/gizlet/device/ota/$current/root/share/alsa\" && echo stable-runtime-in-use; "
                               "cat /home/check",
-                     b"Launcher: v2.0.0", b"Channel: stable", b"current v2.0.0", b"no-dev-pointers",
+                     b"Launcher: v2.0.0", b"Channel: stable", b"current v2.0.0", b"previous v2.0.2-dev.5",
                      b"stable-runtime-in-use", b"persistent-user-file")
         console.stop()
-    print("the dev system update channel installs development releases, and back on stable the newest stable one starts again")
+    print("the dev system update channel installs development releases, and back on stable OTA rolls cleanly onto the latest stable release")
 
 
 INBOX_APP = "dev.gizlet.inbox-app"
@@ -4613,9 +4625,9 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(PROMPT)
         console.enter("gizlet target; cat /home/check; /usr/lib/gizlet/gizlet-switch timezone; /usr/lib/gizlet/gizlet-switch wifi; "
                       "test ! -e /data/device/launcher-releases/.install.interrupted && echo staging-cleaned; "
-                      "test ! -e /data/device/launcher-releases/1.11.0-dev.2 && echo dev-release-pruned")
-        console.expect(b"\r\ncli-1.10.0\r\npersistent-user-file\r\nAmerica/New_York\r\noff\r\nstaging-cleaned\r\n"
-                       b"dev-release-pruned\r\n")
+                      "test -d /data/device/launcher-releases/1.11.0-dev.2 && echo dev-release-kept")
+        console.expect(b"\r\ncli-1.11.0-dev.2\r\npersistent-user-file\r\nAmerica/New_York\r\noff\r\nstaging-cleaned\r\n"
+                       b"dev-release-kept\r\n")
         console.expect(PROMPT)
         # A boot.ini written with CRLF line ends, as on Windows, still names its entry.
         console.command("printf '%s\\r\\n' '[boot]' 'entry=bin/hello' > /data/device/boot.ini")
@@ -4626,8 +4638,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         # Without boot.ini the selected Launcher starts: the newest release.
         console.command("rm /data/device/boot.ini")
         console.enter("exit")
-        console.expect(b"using Launcher from /var/lib/gizlet/device/launcher-releases/1.10.0")
-        console.expect(b"\r\nGizlet launcher v1.10.0\r\n")
+        console.expect(b"using Launcher from /var/lib/gizlet/device/launcher-releases/1.11.0-dev.2")
+        console.expect(b"\r\nGizlet launcher v1.11.0-dev.2\r\n")
         console.expect(b"Gizlet launcher: no display")
         console.expect(PROMPT)
         # A boot.ini that is a FIFO is refused without blocking the session.

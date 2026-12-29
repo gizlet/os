@@ -1,8 +1,10 @@
-//! Gizlet OS system updates: the Launcher with its CLI, and runtime 1, from
-//! gizlet.io's signed releases. A device follows the system update channel in
-//! `<prefix>/device/settings/system-channel`: `stable` (`vX.Y.Z` releases, the
-//! default) or `dev` (`vX.Y.Z-dev.N` too). Only a card whose boot scripts
-//! choose a Launcher by that channel has `/usr/lib/gizlet/features/system-channel`;
+//! Gizlet OS system updates: the Launcher with its CLI, runtime 1, and A/B base
+//! system, from gizlet.io's signed releases. A device follows the system update
+//! channel in `<prefix>/device/settings/system-channel`: `stable` (`vX.Y.Z`
+//! releases, the default) or `dev` (`vX.Y.Z-dev.N` too). Switching channels
+//! changes which release stream update checks fetch; the new release rolls into
+//! the other A/B slot / OTA generation like any update. Only a card with
+//! `/usr/lib/gizlet/features/system-channel` exposes the channel setting;
 //! elsewhere the device follows stable.
 
 use crate::sites;
@@ -115,6 +117,9 @@ pub struct Offer {
     pub os_base_changed: bool,
     pub runtime_changed: bool,
     pub launcher_changed: bool,
+    /// True when switching back from a running dev release to an older-numbered
+    /// stable release on the stable channel.
+    pub is_channel_switch: bool,
     #[cfg(target_os = "linux")]
     origin: String,
     #[cfg(target_os = "linux")]
@@ -142,6 +147,7 @@ impl Offer {
             os_base_changed: false,
             runtime_changed,
             launcher_changed,
+            is_channel_switch: false,
             #[cfg(target_os = "linux")]
             origin: sites::CANONICAL.into(),
             #[cfg(target_os = "linux")]
@@ -287,9 +293,9 @@ fn read_channel(prefix: &Path) -> Channel {
     fs::read_to_string(channel_path(prefix)).ok().and_then(|text| Channel::parse(text.trim())).unwrap_or_default()
 }
 
-/// Makes the device follow `channel` for system updates. The next boot runs the newest
-/// installed Launcher on it: back on stable, the newest stable one installed. Settings and
-/// `gizlet system ota channel` both come here.
+/// Makes the device follow `channel` for system updates. Update checks fetch the newest
+/// release on `channel` and roll it into the other slot/generation when installed. Settings
+/// and `gizlet system ota channel` both come here.
 pub fn set_channel(channel: Channel) -> Result<(), String> {
     if !channel_supported() {
         return Err("This card does not support system update channels; update the card first".into());
@@ -951,14 +957,21 @@ fn future_required_protocol(ota: Option<&serde_json::Value>) -> u32 {
         .unwrap_or(OTA_PROTOCOL + 1)
 }
 
-fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutcome, String> {
+fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -> Result<CheckOutcome, String> {
     if manifest.schema_version == 0 || manifest.tag != tag || !valid_tag(tag) {
         return Err("Unexpected release manifest".into());
     }
     let installed_version = version(&current.launcher);
     let candidate_version = version(&tag[1..]);
+    let dev = tag.contains('-');
+    // Switching back from a dev release to the stable channel rolls directly to
+    // the latest stable release via normal OTA / A/B slot update instead of
+    // downgrading locally at boot.
+    let switching_to_stable = channel == Channel::Stable
+        && !dev
+        && installed_version.is_some_and(|v| v.channel() == Channel::Dev);
     if manifest.schema_version > 1 {
-        if candidate_version < installed_version {
+        if !switching_to_stable && candidate_version < installed_version {
             return Ok(CheckOutcome::Current);
         }
         return Ok(CheckOutcome::NeedsReflash {
@@ -967,9 +980,11 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
         });
     }
     // A development release says so, and only one does.
-    let dev = tag.contains('-');
     if dev != (manifest.channel.as_deref() == Some("dev")) || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable") {
         return Err("Unexpected release manifest".into());
+    }
+    if dev && channel == Channel::Stable {
+        return Err("Release does not match the active system update channel".into());
     }
     let Some(ota_value) = manifest.ota else { return Ok(CheckOutcome::Current) };
     let launcher_version = &tag[1..];
@@ -982,10 +997,16 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
         .and_then(|v| u32::try_from(v).ok());
     let arch = ota_value.get("arch").and_then(serde_json::Value::as_str);
     if let (Some(protocol), Some(runtime_abi)) = (protocol, runtime_abi) {
-        if arch.is_some_and(|a| a != "aarch64") || protocol < OTA_PROTOCOL || runtime_abi < RUNTIME_ABI {
+        if arch.is_some_and(|a| a != "aarch64") {
             return Err("Release does not support this device or OTA protocol".into());
         }
-        if candidate_version < installed_version {
+        if protocol < OTA_PROTOCOL || runtime_abi < RUNTIME_ABI {
+            if switching_to_stable && candidate_version < installed_version {
+                return Ok(CheckOutcome::Current);
+            }
+            return Err("Release does not support this device or OTA protocol".into());
+        }
+        if !switching_to_stable && candidate_version < installed_version {
             return Ok(CheckOutcome::Current);
         }
         if protocol > OTA_PROTOCOL || runtime_abi > RUNTIME_ABI {
@@ -996,10 +1017,16 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
         }
     }
     let ota: Metadata = serde_json::from_value(ota_value).map_err(error)?;
-    if ota.arch != "aarch64" || ota.protocol < OTA_PROTOCOL || ota.runtime_abi < RUNTIME_ABI {
+    if ota.arch != "aarch64" {
         return Err("Release does not support this device or OTA protocol".into());
     }
-    if candidate_version < installed_version {
+    if ota.protocol < OTA_PROTOCOL || ota.runtime_abi < RUNTIME_ABI {
+        if switching_to_stable && candidate_version < installed_version {
+            return Ok(CheckOutcome::Current);
+        }
+        return Err("Release does not support this device or OTA protocol".into());
+    }
+    if !switching_to_stable && candidate_version < installed_version {
         return Ok(CheckOutcome::Current);
     }
     let (Some(runtime), Some(launcher)) = (ota.runtime, ota.launcher) else {
@@ -1012,6 +1039,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
     }
     let mut os_base_changed = false;
     let mut selected_os_base = None;
+    let mut has_matching_os_base = false;
     if let Some(os_base) = ota.os_base.filter(|ob| ob.format == 1) {
         if let Some(soc) = current.soc.as_deref() {
             if let Some(entry) = os_base.socs.get(soc) {
@@ -1041,21 +1069,32 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed) -> Result<CheckOutc
                 }
                 let model_ok = entry.models.is_empty()
                     || current.model.as_deref().is_some_and(|m| entry.models.iter().any(|allowed| allowed == m));
-                if model_ok && current.os_base_id.as_deref() != Some(entry.os_base_id.as_str()) {
-                    os_base_changed = true;
-                    selected_os_base = Some(entry.clone());
+                if model_ok {
+                    has_matching_os_base = true;
+                    if current.os_base_id.as_deref() != Some(entry.os_base_id.as_str()) {
+                        os_base_changed = true;
+                        selected_os_base = Some(entry.clone());
+                    }
                 }
             }
         }
     }
+    let is_channel_switch = switching_to_stable && candidate_version < installed_version;
+    // On an A/B OS slot, never roll back only the Launcher to a pre-A/B stable
+    // release that lacks a matching OS base (it could not replace a dev base).
+    let on_ab_slot = matches!(current.os_slot.as_deref(), Some("a" | "b"));
+    if is_channel_switch && on_ab_slot && !has_matching_os_base {
+        return Ok(CheckOutcome::Current);
+    }
     let runtime_changed = current.runtime.as_ref() != Some(&runtime.sha256);
-    let launcher_changed = candidate_version > installed_version;
+    let launcher_changed = candidate_version > installed_version || is_channel_switch;
     if os_base_changed || runtime_changed || launcher_changed {
         Ok(CheckOutcome::Available(Offer {
             tag: tag.into(),
             os_base_changed,
             runtime_changed,
             launcher_changed,
+            is_channel_switch,
             #[cfg(target_os = "linux")]
             origin: sites::CANONICAL.into(),
             #[cfg(target_os = "linux")]
@@ -1142,7 +1181,7 @@ fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Check
     }
     let signature_path = format!("{manifest_path}.sig");
     let has_signature = release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path));
-    read_offer_with_http(current, origin, tag, &work, has_signature, sites::allow_plain_http(origin))
+    read_offer_with_http(current, origin, tag, &work, has_signature, sites::allow_plain_http(origin), channel)
 }
 
 fn read_offer_with_http(
@@ -1152,7 +1191,12 @@ fn read_offer_with_http(
     work: &Temp,
     has_signature: bool,
     allow_http: bool,
+    channel: Channel,
 ) -> Result<CheckOutcome, String> {
+    let on_channel = tag.strip_prefix('v').and_then(version).is_some_and(|v| channel == Channel::Dev || v.channel() == Channel::Stable);
+    if !on_channel {
+        return Err("Release does not match the active system update channel".into());
+    }
     let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
     download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http, None)?;
@@ -1165,7 +1209,7 @@ fn read_offer_with_http(
         download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http, None)?;
         verify_manifest(&manifest_file, &signature)?;
     }
-    let outcome = offer(manifest, tag, current)?;
+    let outcome = offer(manifest, tag, current, channel)?;
     #[cfg(target_os = "linux")]
     let outcome = match outcome {
         CheckOutcome::Available(mut offer) => {
@@ -1398,14 +1442,12 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     crate::accounts::set_mode(store, 0o711).map_err(error)?;
     let current = pointer("current");
     let previous = pointer("previous");
-    // The newest stable release stays too, so a device back on stable starts it without a download.
-    let stable = newest_stable_generation(store);
     for entry in fs::read_dir(store).map_err(error)? {
         let entry = entry.map_err(error)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if (valid_generation(name) || name.starts_with(".stage.")) && entry.file_type().map_err(error)?.is_dir()
-            && Some(name) != current.as_deref() && Some(name) != previous.as_deref() && Some(name) != stable.as_deref()
+            && Some(name) != current.as_deref() && Some(name) != previous.as_deref()
             && !crate::process::isolate_child(Command::new("mountpoint").arg("-q").arg(entry.path().join("root")))
                 .status().map_err(error)?.success()
         {
@@ -1673,7 +1715,8 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     let manifest: Manifest = File::open(&manifest_file).map_err(error).and_then(|file| serde_json::from_reader(file).map_err(error))
         .map_err(|err| (LocalFailure::Invalid, format!("the update's manifest is invalid: {err}")))?;
     let dev = version(tag.strip_prefix('v').unwrap_or("")).is_some_and(|release| release.channel() == Channel::Dev);
-    if dev && channel() == Channel::Stable {
+    let active_channel = channel();
+    if dev && active_channel == Channel::Stable {
         return Err((LocalFailure::Invalid, format!("{tag} is a development release; this device follows stable system updates")));
     }
     let current = installed();
@@ -1681,7 +1724,7 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     if current.pending.as_deref() == Some(tag) {
         return Ok(LocalStaged::Staged);
     }
-    let mut offer = match offer(manifest, tag, &current).map_err(|err| (LocalFailure::Invalid, err))? {
+    let mut offer = match offer(manifest, tag, &current, active_channel).map_err(|err| (LocalFailure::Invalid, err))? {
         CheckOutcome::Available(offer) => offer,
         CheckOutcome::Current => {
             let running = current.launcher_tag().unwrap_or(current.launcher);
@@ -1697,6 +1740,12 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     // Offline desktop inbox packages may omit OS-base files when desktop already reflashed p1/p2.
     if let Some(ref os_base) = offer.os_base {
         if !dir.join(&os_base.kernel.path).is_file() {
+            if offer.is_channel_switch && matches!(current.os_slot.as_deref(), Some("a" | "b")) {
+                return Err((
+                    LocalFailure::Invalid,
+                    format!("{tag} is missing base-system files needed to switch back to stable"),
+                ));
+            }
             offer.os_base = None;
             offer.os_base_changed = false;
             if !offer.runtime_changed && !offer.launcher_changed {
@@ -1723,23 +1772,6 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
 #[cfg(not(target_os = "linux"))]
 pub fn stage_local(_: &Path, _: &str) -> Result<LocalStaged, (LocalFailure, String)> {
     Err((LocalFailure::Failed, "system updates need Gizlet OS".into()))
-}
-
-/// The installed generation of the newest stable release in `store` whose Launcher started
-/// (gizlet-ota-boot marks it `confirmed`; a rolled-back one has no mark), by its directory name.
-#[cfg(any(target_os = "linux", test))]
-fn newest_stable_generation(store: &Path) -> Option<String> {
-    fs::read_dir(store).ok()?.flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| entry.path().join("confirmed").is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| valid_generation(name))
-        .filter_map(|name| {
-            let release = version(name.rsplit_once('.')?.0.strip_prefix('v')?)?;
-            (release.channel() == Channel::Stable).then_some((release, name))
-        })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, name)| name)
 }
 
 fn runtime_image_path(root: &Path) -> PathBuf {
@@ -1774,7 +1806,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
         [action, name] if action == "channel" => {
             let to = Channel::parse(name).ok_or("The system update channel is stable or dev")?;
             set_channel(to)?;
-            println!("System updates follow the {to} channel; the next boot starts the newest Launcher installed on it");
+            println!("System updates follow the {to} channel");
         }
         [action] if action == "check" => {
             match check(&current)? {
@@ -1879,44 +1911,48 @@ mod tests {
     #[test]
     fn compares_launcher_versions_and_runtime_builds_independently() {
         let mut installed = current();
-        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(update.launcher_changed);
         assert!(!update.runtime_changed);
+        assert!(!update.is_channel_switch);
         installed.launcher = "1.0.10".into();
-        assert!(matches!(offer(manifest(), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
         installed.runtime = Some("c".repeat(64));
-        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(update) = offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(!update.launcher_changed);
         assert!(update.runtime_changed);
+        assert!(!update.is_channel_switch);
         installed.launcher = "1.0.11".into();
-        assert!(matches!(offer(manifest(), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
     }
 
     #[test]
     fn refuses_unexpected_release_path_architecture_protocol_and_abi() {
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL - 1);
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap()["runtime"]["path"] = serde_json::json!("../gizlet-runtime-1.sqfs");
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap()["arch"] = serde_json::json!("x86_64");
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap()["runtime_abi"] = serde_json::json!(0);
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
         let mut wrong = manifest();
         wrong.ota.as_mut().unwrap().as_object_mut().unwrap().remove("arch");
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
         let mut wrong = manifest();
         wrong.schema_version = 0;
-        assert!(offer(wrong, "v1.0.10", &current()).is_err());
-        assert!(offer(manifest(), "v1.0.11", &current()).is_err());
+        assert!(offer(wrong, "v1.0.10", &current(), Channel::Stable).is_err());
+        assert!(offer(manifest(), "v1.0.11", &current(), Channel::Stable).is_err());
+        // Stable channel rejects dev manifests even if offered directly.
+        assert!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &current(), Channel::Stable).is_err());
     }
 
     #[test]
@@ -1928,7 +1964,7 @@ mod tests {
         ota.remove("runtime");
         ota.remove("launcher");
         assert!(matches!(
-            offer(future_proto, "v1.0.10", &current()).unwrap(),
+            offer(future_proto, "v1.0.10", &current(), Channel::Stable).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 1
         ));
@@ -1945,7 +1981,7 @@ mod tests {
             }
         })).unwrap();
         assert!(matches!(
-            offer(future_shape, "v1.0.10", &current()).unwrap(),
+            offer(future_shape, "v1.0.10", &current(), Channel::Stable).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 2
         ));
@@ -1954,13 +1990,13 @@ mod tests {
         let mut wrong_arch = manifest();
         wrong_arch.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL + 1);
         wrong_arch.ota.as_mut().unwrap()["arch"] = serde_json::json!("x86_64");
-        assert!(offer(wrong_arch, "v1.0.10", &current()).is_err());
+        assert!(offer(wrong_arch, "v1.0.10", &current(), Channel::Stable).is_err());
 
         let mut future_abi = manifest();
         future_abi.ota.as_mut().unwrap()["runtime_abi"] = serde_json::json!(RUNTIME_ABI + 1);
         future_abi.ota.as_mut().unwrap()["launcher"] = serde_json::json!({"v2": true});
         assert!(matches!(
-            offer(future_abi, "v1.0.10", &current()).unwrap(),
+            offer(future_abi, "v1.0.10", &current(), Channel::Stable).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL
         ));
@@ -1973,7 +2009,7 @@ mod tests {
             "ota": {"protocol": OTA_PROTOCOL + 3, "artifacts": []}
         })).unwrap();
         assert!(matches!(
-            offer(future_schema, "v1.0.10", &current()).unwrap(),
+            offer(future_schema, "v1.0.10", &current(), Channel::Stable).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 3
         ));
@@ -1983,7 +2019,7 @@ mod tests {
             "tag": "v1.0.10"
         })).unwrap();
         assert!(matches!(
-            offer(future_schema_no_ota, "v1.0.10", &current()).unwrap(),
+            offer(future_schema_no_ota, "v1.0.10", &current(), Channel::Stable).unwrap(),
             CheckOutcome::NeedsReflash { ref tag, required_protocol }
                 if tag == "v1.0.10" && required_protocol == OTA_PROTOCOL + 1
         ));
@@ -1994,12 +2030,12 @@ mod tests {
             "schema_version": 2,
             "tag": "v1.0.10"
         })).unwrap();
-        assert!(matches!(offer(older_schema, "v1.0.10", &newer_installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(older_schema, "v1.0.10", &newer_installed, Channel::Stable).unwrap(), CheckOutcome::Current));
 
         // An older version than installed never asks to reflash even if protocol is higher.
         let mut older = manifest();
         older.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL + 1);
-        assert!(matches!(offer(older, "v1.0.10", &newer_installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(older, "v1.0.10", &newer_installed, Channel::Stable).unwrap(), CheckOutcome::Current));
     }
 
     /// A development release's manifest: `channel: "dev"`, no card image.
@@ -2065,19 +2101,84 @@ mod tests {
     fn offers_development_releases_by_semver() {
         let mut installed = current();
         installed.launcher = "1.0.9".into();
-        let CheckOutcome::Available(update) = offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap() else {
+        let CheckOutcome::Available(update) = offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed, Channel::Dev).unwrap() else {
             panic!("expected Available");
         };
         assert!(update.launcher_changed);
+        assert!(!update.is_channel_switch);
         installed.launcher = "1.0.10-dev.4".into();
-        assert!(matches!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(dev_manifest("v1.0.10-dev.4"), "v1.0.10-dev.4", &installed, Channel::Dev).unwrap(), CheckOutcome::Current));
         // The stable release a dev build led to is newer; an older dev build is not.
         assert!(matches!(
-            offer(manifest(), "v1.0.10", &installed).unwrap(),
-            CheckOutcome::Available(u) if u.launcher_changed
+            offer(manifest(), "v1.0.10", &installed, Channel::Dev).unwrap(),
+            CheckOutcome::Available(u) if u.launcher_changed && !u.is_channel_switch
         ));
         installed.launcher = "1.0.10".into();
-        assert!(matches!(offer(dev_manifest("v1.0.10-dev.9"), "v1.0.10-dev.9", &installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(dev_manifest("v1.0.10-dev.9"), "v1.0.10-dev.9", &installed, Channel::Dev).unwrap(), CheckOutcome::Current));
+    }
+
+    #[test]
+    fn switching_from_dev_to_stable_rolls_to_latest_stable_release() {
+        // Running dev on A/B slot b with a changed os-base-id: switching to stable
+        // offers the latest stable release as a full A/B system update into the other slot.
+        let mut installed = current();
+        installed.launcher = "1.0.11-dev.265".into();
+        installed.os_slot = Some("b".into());
+        installed.os_base_id = Some("b1-22222222".into());
+        let CheckOutcome::Available(full_switch) =
+            offer(manifest_with_os_base("b1-11111111"), "v1.0.10", &installed, Channel::Stable).unwrap()
+        else {
+            panic!("expected Available full A/B switch back to stable");
+        };
+        assert!(full_switch.is_channel_switch);
+        assert!(full_switch.os_base_changed);
+        assert!(full_switch.launcher_changed);
+        assert!(!full_switch.runtime_changed);
+
+        // When os-base-id matches, switching back skips the ~120 MiB OS-base download
+        // and rolls only the Launcher (+ changed Runtime).
+        installed.os_base_id = Some("b1-11111111".into());
+        let CheckOutcome::Available(launcher_switch) =
+            offer(manifest_with_os_base("b1-11111111"), "v1.0.10", &installed, Channel::Stable).unwrap()
+        else {
+            panic!("expected Available launcher-only switch back to stable");
+        };
+        assert!(launcher_switch.is_channel_switch);
+        assert!(!launcher_switch.os_base_changed);
+        assert!(launcher_switch.launcher_changed);
+
+        // Once a higher stable release ships (v1.0.11 > v1.0.11-dev.265), it is a normal forward update.
+        let mut next_stable = manifest_with_os_base("b1-33333333");
+        next_stable.tag = "v1.0.11".into();
+        next_stable.ota.as_mut().unwrap()["launcher"]["path"] = serde_json::json!("launcher/gizlet-launcher-1.0.11.gizlet");
+        let CheckOutcome::Available(forward) = offer(next_stable, "v1.0.11", &installed, Channel::Stable).unwrap() else {
+            panic!("expected Available forward stable update");
+        };
+        assert!(!forward.is_channel_switch);
+        assert!(forward.os_base_changed);
+        assert!(forward.launcher_changed);
+
+        // On an A/B slot, a legacy pre-A/B stable manifest (without os_base) or older protocol
+        // returns Current rather than offering an incompatible partial downgrade.
+        assert!(matches!(offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
+        let mut old_proto = manifest_with_os_base("b1-11111111");
+        old_proto.ota.as_mut().unwrap()["protocol"] = serde_json::json!(OTA_PROTOCOL - 1);
+        assert!(matches!(offer(old_proto, "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
+
+        // On factory (pre-A/B), switching from a Launcher-only dev release to stable works without os_base.
+        installed.os_slot = Some("factory".into());
+        let CheckOutcome::Available(factory_switch) =
+            offer(manifest(), "v1.0.10", &installed, Channel::Stable).unwrap()
+        else {
+            panic!("expected Available switch on factory slot");
+        };
+        assert!(factory_switch.is_channel_switch);
+        assert!(!factory_switch.os_base_changed);
+        assert!(factory_switch.launcher_changed);
+
+        // Never downgrade a stable release to an older stable release.
+        installed.launcher = "1.0.11".into();
+        assert!(matches!(offer(manifest_with_os_base("b1-11111111"), "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
     }
 
     #[test]
@@ -2085,13 +2186,13 @@ mod tests {
         // A dev tag needs the dev manifest, and a stable one must not claim to be dev.
         let mut unlabelled = dev_manifest("v1.0.10-dev.4");
         unlabelled.channel = None;
-        assert!(offer(unlabelled, "v1.0.10-dev.4", &current()).is_err());
+        assert!(offer(unlabelled, "v1.0.10-dev.4", &current(), Channel::Dev).is_err());
         let mut relabelled = manifest();
         relabelled.channel = Some("dev".into());
-        assert!(offer(relabelled, "v1.0.10", &current()).is_err());
+        assert!(offer(relabelled, "v1.0.10", &current(), Channel::Dev).is_err());
         let mut stable = manifest();
         stable.channel = Some("stable".into());
-        assert!(offer(stable, "v1.0.10", &current()).is_ok());
+        assert!(offer(stable, "v1.0.10", &current(), Channel::Stable).is_ok());
         // The dev manifest as dev-release.yml writes it: a channel and no boards.
         let written: Manifest = serde_json::from_str(r#"{"schema_version":1,"tag":"v0.4.59-dev.2","channel":"dev","commit":"0123456789abcdef0123456789abcdef01234567",
             "runtime":{"arm64":"runtime/gizlet-runtime-1.sqfs"},"launcher":{"arm64":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet"},
@@ -2100,7 +2201,7 @@ mod tests {
               "launcher":{"path":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","bytes":1}}}"#).unwrap();
         let mut installed = current();
         installed.launcher = "0.4.58".into();
-        let CheckOutcome::Available(update) = offer(written, "v0.4.59-dev.2", &installed).unwrap() else {
+        let CheckOutcome::Available(update) = offer(written, "v0.4.59-dev.2", &installed, Channel::Dev).unwrap() else {
             panic!("expected Available");
         };
         assert_eq!(update.tag, "v0.4.59-dev.2");
@@ -2172,20 +2273,6 @@ mod tests {
             redact_url_queries("curl: error fetching https://dl.gizway.com/assets/releases/v1.2.3/manifest.json?token=secret-123 failed"),
             "curl: error fetching https://dl.gizway.com/assets/releases/v1.2.3/manifest.json?<redacted> failed",
         );
-    }
-
-    #[test]
-    fn keeps_the_newest_stable_generation() {
-        let work = Temp::new(&std::env::temp_dir().join("gizlet-generations.XXXXXX")).unwrap();
-        assert_eq!(newest_stable_generation(&work.0), None);
-        for name in ["v0.4.57.aaaaaa", "v0.4.58.bbbbbb", "v0.4.59-dev.3.cccccc", "v0.4.59-dev.4.dddddd", ".stage.eeeeee", "v0.4.99.bad"] {
-            fs::create_dir(work.0.join(name)).unwrap();
-            fs::write(work.0.join(name).join("confirmed"), "").unwrap();
-        }
-        fs::write(work.0.join("v0.5.0.ffffff"), "a file, not a generation").unwrap();
-        // A newer stable release that was rolled back has no mark: never the one to go back to.
-        fs::create_dir(work.0.join("v0.4.60.gggggg")).unwrap();
-        assert_eq!(newest_stable_generation(&work.0).as_deref(), Some("v0.4.58.bbbbbb"));
     }
 
     #[test]
@@ -2299,7 +2386,7 @@ mod tests {
         let mut installed = current();
         installed.launcher = "1.0.10".into();
         // Legacy factory card (os_base_id == None) gets OS-base even when launcher/runtime match.
-        let CheckOutcome::Available(update) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(update) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(update.os_base_changed);
@@ -2309,9 +2396,9 @@ mod tests {
 
         // Matching os_base_id skips OS-base download completely (Launcher-only release stays tiny).
         installed.os_base_id = Some("b1-0123abcd".into());
-        assert!(matches!(offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap(), CheckOutcome::Current));
+        assert!(matches!(offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed, Channel::Stable).unwrap(), CheckOutcome::Current));
         installed.launcher = "1.0.9".into();
-        let CheckOutcome::Available(launcher_only) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(launcher_only) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(!launcher_only.os_base_changed);
@@ -2321,7 +2408,7 @@ mod tests {
         // Model not in allowlist skips OS-base instead of risking a wrong board.
         installed.os_base_id = Some("b1-deadbeef".into());
         installed.model = Some("Unknown Board".into());
-        let CheckOutcome::Available(model_skip) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(model_skip) = offer(manifest_with_os_base("b1-0123abcd"), "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(!model_skip.os_base_changed);
@@ -2330,7 +2417,7 @@ mod tests {
         installed.model = Some("Game Console R36S V30".into());
         let mut future_fmt = manifest_with_os_base("b1-0123abcd");
         future_fmt.ota.as_mut().unwrap()["os_base"]["format"] = serde_json::json!(2);
-        let CheckOutcome::Available(fmt_skip) = offer(future_fmt, "v1.0.10", &installed).unwrap() else {
+        let CheckOutcome::Available(fmt_skip) = offer(future_fmt, "v1.0.10", &installed, Channel::Stable).unwrap() else {
             panic!("expected Available");
         };
         assert!(!fmt_skip.os_base_changed);
@@ -2338,7 +2425,7 @@ mod tests {
         // Invalid path inside matching SoC os_base is rejected.
         let mut bad_path = manifest_with_os_base("b1-0123abcd");
         bad_path.ota.as_mut().unwrap()["os_base"]["socs"]["rockchip/rk3326"]["kernel"]["path"] = serde_json::json!("../Image");
-        assert!(offer(bad_path, "v1.0.10", &installed).is_err());
+        assert!(offer(bad_path, "v1.0.10", &installed, Channel::Stable).is_err());
     }
 
     #[test]

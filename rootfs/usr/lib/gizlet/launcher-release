@@ -12,7 +12,7 @@ for sysdir in /usr/sbin /usr/bin /sbin /bin; do
     esac
 done
 export PATH
-# The release rules: system_channel, valid_version, dev_version, version_key and newer.
+# The release rules: valid_version, version_key and newer.
 . /usr/lib/gizlet/release-rules
 # Apps and services run as their own users and call /usr/bin/gizlet too:
 # they reach the selected CLI, which hands what they may do to root, under
@@ -22,8 +22,7 @@ root=
 [ -z "$root" ] || umask 077
 # Each installed release is a version folder here: MAJOR.MINOR.PATCH, or
 # MAJOR.MINOR.PATCH-dev.N from the dev channel. The device setting
-# allowed_signers trusts another signing key, and system-channel (stable or
-# dev, stable when missing) chooses which releases the boot may select.
+# allowed_signers trusts another signing key.
 releases=/var/lib/gizlet/device/launcher-releases
 factory=/usr/lib/gizlet/launcher
 active=/run/gizlet-launcher-release
@@ -34,11 +33,6 @@ namespace=gizlet-launcher
 max_bytes=67108864
 
 fail() { printf 'gizlet: %s\n' "$*" >&2; exit 1; }
-# Whether the valid version $1 is on the channel $2: the dev channel has
-# every release, the stable one no development releases.
-on_channel() {
-    [ "$2" = dev ] || ! dev_version "$1"
-}
 # Prints the valid versions read from standard input, newest first.
 sort_versions() {
     while IFS= read -r line; do
@@ -56,13 +50,11 @@ EOF
         regular "$1/$file" && [ -x "$1/$file" ] || return 1
     done
 }
-# The complete releases installed, newest first: on the channel $1 (stable
-# or dev), or every one without it.
+# The complete releases installed, newest first.
 installed_versions() {
     for dir in "$releases"/*; do
         version=${dir##*/}
-        if valid_version "$version" && { [ "$#" -eq 0 ] || on_channel "$version" "$1"; } &&
-            release_ready "$dir" "$version"; then
+        if valid_version "$version" && release_ready "$dir" "$version"; then
             printf '%s\n' "$version"
         fi
     done | sort_versions
@@ -72,19 +64,13 @@ lock_releases() {
     exec 9>/run/gizlet-launcher.lock
     flock -x 9
 }
-# Keeps the three newest releases on the system update channel, the newest
-# stable one, so a device back on stable starts it without a download, and
-# the active release $1.
+# Keeps the three newest installed releases and the active release $1.
 prune() {
-    channel=$(system_channel)
-    newest_stable=$(installed_versions stable | head -n 1)
     count=0
     for old_version in $(installed_versions); do
-        if on_channel "$old_version" "$channel"; then
-            count=$((count + 1))
-            [ "$count" -le 3 ] && continue
-        fi
-        if [ "$old_version" != "$1" ] && [ "$old_version" != "$newest_stable" ]; then
+        count=$((count + 1))
+        [ "$count" -le 3 ] && continue
+        if [ "$old_version" != "$1" ]; then
             rm -rf -- "${releases:?}/${old_version:?}"
         fi
     done
@@ -123,7 +109,7 @@ select_release() {
         [ -x "$runtime/1/bin/gizlet-run" ] ||
         [ -L /var/lib/gizlet/device/ota/current ]
     }; then
-        newest=$(installed_versions "$(system_channel)" | head -n 1)
+        newest=$(installed_versions | head -n 1)
         if [ -n "$newest" ]; then
             fv=$(factory_version)
             if ! newer "$fv" "$newest"; then

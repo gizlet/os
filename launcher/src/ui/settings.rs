@@ -1795,7 +1795,6 @@ mod tests {
                 (T::PerfUnsavedOverclockTitle, T::PerfUnsavedOverclockBody, NoticeTone::Danger),
                 (T::AudioTuningWarnTitle, T::AudioTuningWarnBody, NoticeTone::Danger),
                 (T::ZramToggle, T::ZramNeedsReflash, NoticeTone::Info),
-                (T::SystemChannelRestart, T::UnifiedRebootHint, NoticeTone::Info),
             ] {
                 let extra = if tone == NoticeTone::Danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
                 let wrap_w = (card_w - 2.0 * NOTICE_PAD_X - extra).max(0.0);

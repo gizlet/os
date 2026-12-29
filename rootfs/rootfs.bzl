@@ -47,8 +47,8 @@ ROOTFS_FILES = {
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
     "//rootfs:usr/lib/gizlet/features/os-ota-ab": "usr/lib/gizlet/features/os-ota-ab",
-    # The release versions and system update channel, as launcher-release,
-    # gizlet-ota-boot and gizlet-mount-data read them: they source this file.
+    # The release versions and system update channel, as launcher-release
+    # and gizlet-ota-boot read them: they source this file.
     "//rootfs:usr/lib/gizlet/release-rules": "usr/lib/gizlet/release-rules",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/network/19-gizlet-usb-gadget.network": "usr/lib/systemd/network/19-gizlet-usb-gadget.network",

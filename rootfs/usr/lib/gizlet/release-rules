@@ -1,12 +1,11 @@
 # Release rules for the boot scripts that choose the Launcher release and the
-# OTA generation and that mount the data partition: launcher-release,
-# gizlet-ota-boot and gizlet-mount-data source this file. The Launcher keeps
-# the same rules in launcher/src/ota.rs, and both answer the versions and
-# settings in launcher/src/ota/release_vectors.json: the Launcher's tests and
-# the rootfs test, which runs this file under sh, read that one file.
+# OTA generation: launcher-release and gizlet-ota-boot source this file. The
+# Launcher keeps the same rules in launcher/src/ota.rs, and both answer the
+# versions and settings in launcher/src/ota/release_vectors.json: the
+# Launcher's tests and the rootfs test, which runs this file under sh, read
+# that one file.
 #
-# It only defines functions. They start no programs, since gizlet-mount-data
-# runs before the base system's programs are read in, and the variables they
+# It only defines functions. They start no programs, and the variables they
 # set start with rules_.
 
 # Whether the device follows the dev system update channel: the setting, the

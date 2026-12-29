@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 umask 077
-# The release rules: system_channel, dev_version, version_key and newer.
+# The release rules: newer.
 . /usr/lib/gizlet/release-rules
 store=/var/lib/gizlet/device/ota
 os_store=/var/lib/gizlet/device/os
@@ -55,19 +55,6 @@ mark_confirmed() {
     if [ ! -f "$store/$1/confirmed" ]; then
         touch "$store/$1/confirmed" && sync -f "$store/$1" || :
     fi
-}
-
-# The newest stable generation that started, which a device back on stable
-# starts: never one that was rolled back.
-newest_stable() {
-    for dir in "$store"/v*; do
-        name=${dir##*/}
-        generation "$name" && ! dev_version "$name" || continue
-        [ -d "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir/launcher" ] && [ -f "$dir/image.sqfs" ] &&
-            [ -f "$dir/confirmed" ] || continue
-        tag=${name%.*}
-        printf '%s %s\n' "$(version_key "${tag#v}")" "$name"
-    done | sort -r | head -n 1 | cut -d ' ' -f 2
 }
 
 set_pointer() {
@@ -311,30 +298,6 @@ mount_candidate() {
     ln -sfnT -- "$store/$1/launcher" "$launcher"
 }
 
-# Back on the stable channel, a development release is no longer started: the
-# newest stable generation becomes the current one, else the base system's
-# Launcher runs, and OTA brings the newest stable release from there.
-leave_dev() {
-    [ "$(system_channel)" = stable ] || return 0
-    committed=$(pointer current || :)
-    if [ -n "$committed" ] && dev_version "$committed"; then
-        stable=$(newest_stable)
-        if [ -n "$stable" ]; then
-            set_pointer current "$stable"
-        else
-            rm -f "$store/current"
-            sync -f "$store"
-        fi
-        printf 'Gizlet OS: stable channel, leaving %s\n' "${committed%.*}"
-    fi
-    # A previous generation to fall back to is a stable one other than the current one.
-    previous=$(pointer previous || :)
-    if [ -n "$previous" ] && { dev_version "$previous" || [ "$previous" = "$(pointer current || :)" ]; }; then
-        rm -f "$store/previous"
-        sync -f "$store"
-    fi
-}
-
 restore() {
     legacy_version=$1
     rm -f "$launcher" "$runtime" "$restored_stamp"
@@ -342,7 +305,6 @@ restore() {
         return 0
     fi
     reconcile_os_boot || :
-    leave_dev
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
     if ! mount_candidate "$committed" confirmed; then
@@ -364,11 +326,16 @@ restore() {
     if [ "$(cat "$store/$committed/legacy-runtime")" != "$manual_runtime" ]; then
         rm -f "$runtime"
     fi
+    slot=$(os_slot)
     ota_version=${committed%.*}
-    if newer "$legacy_version" "${ota_version#v}"; then
+    # On factory (p2), a PC `flash.sh --update` replaces p2 without touching p3: let the
+    # newer factory Launcher take over. On A/B OTA slots (a/b), the committed OTA generation
+    # is always authoritative even after switching channels back to an older stable tag with
+    # an unchanged os-base-id.
+    if [ "$slot" = factory ] && newer "$legacy_version" "${ota_version#v}"; then
         rm -f "$launcher"
     fi
-    printf '%s|%s|%s|%s\n' "$committed" "$(system_channel)" "$legacy_version" "$manual_runtime" > "$restored_stamp"
+    printf '%s|%s|%s|%s\n' "$committed" "$slot" "$legacy_version" "$manual_runtime" > "$restored_stamp"
 }
 
 confirm() {
@@ -466,8 +433,7 @@ run() {
     if [ -n "$pending" ]; then
         attempt=$(pointer attempt || :)
         pending_version=${pending%.*}
-        if [ "$pending" = "$current" ] || newer "$legacy_version" "${pending_version#v}" ||
-            { [ "$(system_channel)" = stable ] && dev_version "$pending"; }; then
+        if [ "$pending" = "$current" ] || { [ "$(os_slot)" = factory ] && newer "$legacy_version" "${pending_version#v}"; }; then
             rm -f "$store/pending" "$store/attempt"
             sync -f "$store"
         elif [ "$pending" = "$attempt" ]; then
@@ -488,11 +454,11 @@ run() {
         fi
     fi
     # Skip redundant second restore when gizlet-data.service already restored
-    # this exact generation, channel, legacy version and manual runtime state.
+    # this exact generation, OS slot, legacy version and manual runtime state.
     skip_restore=
     if [ -z "$pending" ] && [ -n "$current" ] && [ -f "$restored_stamp" ]; then
         manual_runtime=$(readlink /var/lib/gizlet/device/runtime/1-current || :)
-        expected=$(printf '%s|%s|%s|%s' "$current" "$(system_channel)" "$legacy_version" "$manual_runtime")
+        expected=$(printf '%s|%s|%s|%s' "$current" "$(os_slot)" "$legacy_version" "$manual_runtime")
         IFS= read -r recorded < "$restored_stamp" || recorded=
         if [ "$recorded" = "$expected" ] && mountpoint -q "$store/$current/root"; then
             skip_restore=yes
