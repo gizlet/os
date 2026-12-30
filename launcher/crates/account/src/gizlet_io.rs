@@ -189,6 +189,53 @@ fn is_canonical_retry_safe(method: &reqwest::Method, err: &reqwest::Error) -> bo
     is_idempotent_method(method) || err.is_connect()
 }
 
+/// Reserves half of the request budget (capped at 10 s, floored at 2 s when the budget
+/// allows) so a stalled first attempt still leaves time to clear sticky fallback state
+/// and retry the alternate origin inside `job.timeout`.
+fn fallback_attempt_timeout(job_timeout: Duration) -> Duration {
+    let half = job_timeout / 2;
+    if half >= Duration::from_secs(2) {
+        half.min(Duration::from_secs(10))
+    } else {
+        half.max(Duration::from_millis(100)).min(job_timeout)
+    }
+}
+
+async fn try_sticky_canonical(
+    req: reqwest::RequestBuilder,
+    method: &reqwest::Method,
+    mirror_host: &str,
+    attempt_timeout: Duration,
+) -> Result<Option<reqwest::Response>, Error> {
+    match tokio::time::timeout(attempt_timeout, req.send()).await {
+        Ok(Ok(resp))
+            if !(is_idempotent_method(method) && matches!(resp.status().as_u16(), 502..=504)) =>
+        {
+            Ok(Some(resp))
+        }
+        Ok(Ok(_)) => {
+            clear_canonical_fallback(mirror_host);
+            Ok(None)
+        }
+        Ok(Err(err)) => {
+            clear_canonical_fallback(mirror_host);
+            if is_canonical_retry_safe(method, &err) {
+                Ok(None)
+            } else {
+                Err(map_reqwest_error(err))
+            }
+        }
+        Err(_elapsed) => {
+            clear_canonical_fallback(mirror_host);
+            if is_idempotent_method(method) {
+                Ok(None)
+            } else {
+                Err(Error::Offline)
+            }
+        }
+    }
+}
+
 fn rewrite_header_for_canonical<'a>(
     name: &str,
     value: &'a str,
@@ -426,23 +473,16 @@ async fn run_http_job(
                         body.as_ref(),
                         Some(mirror_host.as_str()),
                     );
-                    match req.send().await {
-                        Ok(resp)
-                            if !(is_idempotent_method(&method)
-                                && matches!(resp.status().as_u16(), 502..=504)) =>
-                        {
-                            current = canonical_url.clone();
-                            sticky_response = Some(resp);
-                        }
-                        Ok(_) => {
-                            clear_canonical_fallback(mirror_host);
-                        }
-                        Err(err) => {
-                            clear_canonical_fallback(mirror_host);
-                            if !is_canonical_retry_safe(&method, &err) {
-                                return Err(map_reqwest_error(err));
-                            }
-                        }
+                    if let Some(resp) = try_sticky_canonical(
+                        req,
+                        &method,
+                        mirror_host,
+                        fallback_attempt_timeout(job.timeout),
+                    )
+                    .await?
+                    {
+                        current = canonical_url.clone();
+                        sticky_response = Some(resp);
                     }
                 }
             }
@@ -891,5 +931,63 @@ mod tests {
         });
         assert!(err.is_connect(), "expected connect error for DNS loopback rejection: {err:?}");
         assert!(is_canonical_retry_safe(&reqwest::Method::POST, &err));
+    }
+
+    #[test]
+    fn stalled_sticky_canonical_clears_cache_and_recovers_only_idempotent_requests() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stall_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    });
+                }
+            });
+
+            let client = reqwest::Client::builder().build().unwrap();
+            let url = format!("http://{addr}/api/v1/store");
+            let host = "stalled-sticky-test.gizlet.cc";
+            let now = BootInstant::now();
+
+            // 1. Stalled idempotent GET clears sticky cache and returns Ok(None) to retry mirror.
+            record_canonical_fallback_at(host, 1, now);
+            assert!(is_canonical_fallen_back_at(host, 1, now));
+            let res = try_sticky_canonical(
+                client.get(&url),
+                &reqwest::Method::GET,
+                host,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap();
+            assert!(res.is_none(), "stalled GET should fall back to mirror");
+            assert!(!is_canonical_fallen_back_at(host, 1, now), "sticky cache must be cleared on stall");
+
+            // 2. Stalled non-idempotent POST clears sticky cache and returns Err(Offline) without replaying.
+            record_canonical_fallback_at(host, 1, now);
+            let err = try_sticky_canonical(
+                client.post(&url),
+                &reqwest::Method::POST,
+                host,
+                Duration::from_millis(120),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Error::Offline);
+            assert!(!is_canonical_fallen_back_at(host, 1, now), "sticky cache must be cleared on POST stall");
+
+            stall_task.abort();
+        });
     }
 }
