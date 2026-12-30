@@ -597,8 +597,7 @@ def check_store(console, runners):
         "console.log(\"confirm\", c.schema, c.requester_id, c.items.length, c.items.map(i => i.repo).join(\",\")); "
         "console.log(\"handoff\", h.next.kind, h.next.target, h.return_to.kind, h.return_to.id)'; "
         f"rm -rf /run/gizlet/confirm /run/gizlet-handoff.json /tmp/store/host-asker.gzl && gizlet uninstall {HOST_ASKER} >/dev/null && echo host-asked",
-        b'"deferred":true',
-        b'"handoff":"exit_to_system"',
+        b'{"accepted":false,"already_installed":[],"deferred":true,"handoff":"exit_to_system","queued":[],"rejected":[]}',
         b"host-0",
         f"confirm 1 {HOST_ASKER} 2 github.com/fixture/static,github.com/fixture/runner-a".encode(),
         f"handoff system confirm app {HOST_ASKER}".encode(),

@@ -246,7 +246,7 @@ impl App {
         }
         if let Some(opened) = self.opened_for.clone() {
             let left = if opened.confirm {
-                if self.dialog.is_some() || self.confirm_in_flight() {
+                if self.dialog.is_some() || self.show_next_confirm_notice() || self.confirm_in_flight() {
                     false
                 } else {
                     !self.show_next_confirm()

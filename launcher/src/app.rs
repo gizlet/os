@@ -1146,6 +1146,8 @@ pub struct ConfirmUi {
     asked: std::collections::HashSet<PathBuf>,
     /// The request the dialog shows, with the sequence it asks for (see [`confirm::Sequence`]).
     challenge: Option<Challenge>,
+    /// Deferred error/lockout notices queued while another confirmation dialog is active.
+    notices: std::collections::VecDeque<String>,
 }
 
 /// The sequence the open request dialog asks for.
@@ -2693,7 +2695,13 @@ impl App {
             profile_editor: None,
             kids_adjust: None,
             now_playing: now_playing::NowPlayingUi::start(),
-            confirm: ConfirmUi { dir: confirm::queue_dir(&prefix), read: f64::NEG_INFINITY, asked: Default::default(), challenge: None },
+            confirm: ConfirmUi {
+                dir: confirm::queue_dir(&prefix),
+                read: f64::NEG_INFINITY,
+                asked: Default::default(),
+                challenge: None,
+                notices: std::collections::VecDeque::new(),
+            },
             needs_update: NeedsUpdateUi::new(&prefix),
             settings_cat_settled_at: None,
             focused_item_cache: None,
@@ -3922,9 +3930,46 @@ impl App {
         }
     }
 
-    /// True while an accepted confirmation is still being offered or submitted to `gizlet-store-jobs`.
+    /// True while an accepted confirmation is still being offered or submitted to `gizlet-store-jobs`,
+    /// or a confirmation notice is still waiting to be shown before handing back.
     pub(super) fn confirm_in_flight(&self) -> bool {
-        !self.confirm.asked.is_empty() || self.store.has_pending_submissions()
+        !self.confirm.asked.is_empty() || !self.confirm.notices.is_empty() || self.store.has_pending_submissions()
+    }
+
+    /// Shows a confirmation lockout/error notice, queuing it if another dialog is currently open
+    /// so an active confirmation challenge and its `confirm.asked` state are never clobbered.
+    fn show_confirm_notice(&mut self, msg: String) {
+        if self.opened_for.is_some() {
+            if self.dialog.is_none() {
+                self.dialog = Some(Dialog::new(
+                    msg,
+                    vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                    0,
+                    self.time,
+                ));
+            } else {
+                self.confirm.notices.push_back(msg);
+            }
+        } else {
+            self.toast(msg);
+        }
+    }
+
+    /// Displays the next queued confirmation notice if no dialog is open.
+    pub(super) fn show_next_confirm_notice(&mut self) -> bool {
+        if self.dialog.is_some() || self.keyboard.is_some() || self.launching.is_some() {
+            return false;
+        }
+        let Some(msg) = self.confirm.notices.pop_front() else {
+            return false;
+        };
+        self.dialog = Some(Dialog::new(
+            msg,
+            vec![(self.t(T::Ok).into(), DialogAction::Close)],
+            0,
+            self.time,
+        ));
+        true
     }
 
     /// Asks about the installs apps left for the Launcher where there was no overlay to ask on,
@@ -3937,9 +3982,12 @@ impl App {
     }
 
     /// Shows the oldest pending confirmation request immediately if no dialog is open.
-    /// Returns true if a confirmation dialog was opened.
+    /// Returns true if a confirmation dialog (or deferred confirmation notice) was opened.
     pub(super) fn show_next_confirm(&mut self) -> bool {
         self.confirm.read = self.time;
+        if self.show_next_confirm_notice() {
+            return true;
+        }
         let pending = confirm::pending(&self.confirm.dir);
         self.confirm.asked.retain(|path| pending.iter().any(|p| &p.path == path));
         if self.kids {
@@ -4062,16 +4110,7 @@ impl App {
                 }
                 self.forget_request(&challenge.path);
                 let msg = T::ConfirmInstallWrong.fmt(self.lang(), &[&challenge.requester_name]);
-                if self.opened_for.is_some() {
-                    self.dialog = Some(Dialog::new(
-                        msg,
-                        vec![(self.t(T::Ok).into(), DialogAction::Close)],
-                        0,
-                        self.time,
-                    ));
-                } else {
-                    self.toast(msg);
-                }
+                self.show_confirm_notice(msg);
             }
             _ => self.dialog_action(DialogAction::ConfirmDecline(challenge.path)),
         }
@@ -7902,16 +7941,7 @@ impl App {
                 Note::RequestFailed { file, error } => {
                     self.forget_request(&file);
                     let msg = self.store_error_text(&error);
-                    if self.opened_for.is_some() {
-                        self.dialog = Some(Dialog::new(
-                            msg,
-                            vec![(self.t(T::Ok).into(), DialogAction::Close)],
-                            0,
-                            self.time,
-                        ));
-                    } else {
-                        self.toast(msg);
-                    }
+                    self.show_confirm_notice(msg);
                 }
                 // A link opens its page from where it was entered: the Store or its search.
                 Note::Open(repo) if matches!(self.page(), Page::Store | Page::StoreSearch) => {
@@ -10812,16 +10842,7 @@ impl App {
                                         Err(error) => {
                                             self.forget_request(&path);
                                             let msg = self.store_error_text(&error);
-                                            if self.opened_for.is_some() {
-                                                self.dialog = Some(Dialog::new(
-                                                    msg,
-                                                    vec![(self.t(T::Ok).into(), DialogAction::Close)],
-                                                    0,
-                                                    self.time,
-                                                ));
-                                            } else {
-                                                self.toast(msg);
-                                            }
+                                            self.show_confirm_notice(msg);
                                         }
                                     }
                                 }
@@ -17355,6 +17376,51 @@ mod tests {
         // 4. Empty queue on --open confirm hands back immediately without stranding the user.
         let mut app = App::with_prefix(prefix.clone(), None);
         app.open_for_launcher("confirm", Some(caller.clone()));
+        assert_eq!(app.take_handoff(), Some(caller));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn delayed_submission_failure_preserves_active_second_confirmation() {
+        let prefix = test_prefix("confirm-delayed-error");
+        let queue = confirm::queue_dir(&prefix);
+        let caller = gizlet_session::handoff::Target::App {
+            id: "io.gizlet.installer-port".into(),
+            args: Vec::new(),
+        };
+        let first = confirm::defer(&queue, &install_request("RetroArch")).unwrap();
+        let second = confirm::defer(&queue, &install_request("PPSSPP")).unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_for_launcher("confirm", Some(caller.clone()));
+        assert_eq!(app.confirm.challenge.as_ref().unwrap().path, first);
+
+        // Simulate first request accepted and awaiting async submission while second dialog opens.
+        app.confirm.challenge = None;
+        app.dialog = None;
+        assert!(app.show_next_confirm(), "second request opens while first is still in flight");
+        assert_eq!(app.confirm.challenge.as_ref().unwrap().path, second);
+        let second_title = app.dialog.as_ref().unwrap().title.clone();
+
+        // A delayed failure from the first request must NOT overwrite the active second dialog.
+        app.forget_request(&first);
+        app.show_confirm_notice("Store service failed".into());
+        assert_eq!(app.dialog.as_ref().unwrap().title, second_title);
+        assert_eq!(app.confirm.challenge.as_ref().unwrap().path, second);
+        assert_eq!(app.confirm.notices.len(), 1);
+
+        // Declining the second dialog reveals the queued error notice instead of returning early.
+        app.update(&press(Action::B), 0.02);
+        assert!(!second.exists());
+        assert_eq!(app.take_handoff(), None, "queued error notice shows before returning");
+        let notice = app.dialog.as_ref().expect("queued error notice dialog");
+        assert_eq!(notice.title, "Store service failed");
+        assert!(matches!(&notice.buttons[..], [(_, DialogAction::Close)]));
+
+        // Dismissing the notice returns cleanly to the caller with nothing stranded in flight.
+        app.update(&press(Action::A), 0.02);
+        assert!(!app.confirm_in_flight());
         assert_eq!(app.take_handoff(), Some(caller));
 
         let _ = std::fs::remove_dir_all(prefix);

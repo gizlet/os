@@ -239,6 +239,7 @@ impl Paths {
 
     /// Asks for `next`, keeping what comes back after it unless `return_to` names something.
     pub fn request(&self, next: Target, return_to: Option<Target>) -> std::io::Result<()> {
+        let _lock = lock_state(&self.state)?;
         let mut state = self.read_state();
         state.next = Some(next);
         if return_to.is_some() {
@@ -250,10 +251,15 @@ impl Paths {
 
     /// Asks for `next` and pushes any existing `return_to` onto `return_stack` before replacing
     /// it with `return_to`, so temporary detours return to the caller and then unwind outward.
+    /// Repeated calls for the same caller before it exits are idempotent and never duplicate the
+    /// caller onto `return_stack`.
     pub fn push_handoff(&self, next: Target, return_to: Target) -> std::io::Result<()> {
+        let _lock = lock_state(&self.state)?;
         let mut state = self.read_state();
-        if let Some(prev) = state.return_to.replace(return_to) {
-            state.return_stack.push(prev);
+        if state.return_to.as_ref() != Some(&return_to) {
+            if let Some(prev) = state.return_to.replace(return_to) {
+                state.return_stack.push(prev);
+            }
         }
         state.next = Some(next);
         state.return_context = None;
@@ -283,6 +289,21 @@ fn remove(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Serializes read-modify-write updates to `state` across concurrent host-broker client threads.
+fn lock_state(state: &Path) -> std::io::Result<fs::File> {
+    let path = state.with_file_name("gizlet-handoff.lock");
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// The categories of the built-in Settings, by the keys `settings/<cat>` takes.
@@ -1667,6 +1688,54 @@ mod tests {
                 assert_eq!(ctx.duration_secs, 20);
                 p.stay_home(true);
             })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn repeated_push_handoff_for_same_caller_is_idempotent_and_does_not_relaunch_self() {
+        const INSTALLER: &str = "io.gizlet.installer-port";
+        let p = paths("confirm-repeat-push");
+        let installer_target = app(INSTALLER);
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, {
+                let target = installer_target.clone();
+                move |p| p.request(target.clone(), Some(launcher())).unwrap()
+            })
+            // Two store.install calls (including concurrent broker threads) before the app exits.
+            .step(&format!("run {INSTALLER}"), 8, 0, {
+                let back = installer_target.clone();
+                move |p| {
+                    let handles: Vec<_> = (0..4)
+                        .map(|_| {
+                            let p = p.clone();
+                            let back = back.clone();
+                            std::thread::spawn(move || {
+                                p.push_handoff(Target::System { target: "confirm".into() }, back).unwrap();
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                    let state = p.read_state();
+                    assert_eq!(state.next, Some(Target::System { target: "confirm".into() }));
+                    assert_eq!(state.return_to, Some(back.clone()));
+                    assert_eq!(state.return_stack, vec![launcher()], "caller must never be pushed onto return_stack");
+                }
+            })
+            .step("--open confirm", 3, 0, {
+                let back = installer_target.clone();
+                move |p| p.request(back.clone(), None).unwrap()
+            })
+            // Quitting the resumed app returns straight to the outer launcher, never relaunching itself.
+            .step(&format!("run {INSTALLER}"), 6, 0, |p| {
+                assert_eq!(p.read_state().return_to, Some(launcher()));
+                assert!(p.read_state().return_stack.is_empty());
+            })
+            .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.stay_home(true))
             .step("--stay-home", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
         let _ = fs::remove_dir_all(p.state.parent().unwrap());
