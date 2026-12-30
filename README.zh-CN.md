@@ -22,18 +22,18 @@
 
 <p align="center">
   <img src="docs/screenshots/rustcraft.png" width="48%" alt="Rustcraft 3D 方块生存游戏">&nbsp;
-  <img src="docs/screenshots/overeaten.png" width="48%" alt="自助大胃王 3D 自助餐游戏">
-  <br><sub>Rust + raylib 原生 3D 游戏：<a href="https://github.com/gizlet/rustcraft">Rustcraft</a> 与 <a href="https://github.com/gizlet/overeaten">自助大胃王（Overeaten）</a></sub>
+  <img src="docs/screenshots/elements.png" width="48%" alt="社区开源 3D 流体灵体冒险游戏《元素》">
+  <br><sub>Rust + raylib 原生 3D 游戏：<a href="https://github.com/gizlet/rustcraft">Rustcraft</a> 与 <a href="https://github.com/sid9017/element">元素（Elements）</a>（社区开源）</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/bud-office.png" width="48%" alt="牛马办公室监控 Codex 与 Claude Code 会话">&nbsp;
-  <img src="docs/screenshots/gizlet-live.png" width="48%" alt="Flutter 编写的 Gizlet Live 电视与电台应用">
-  <br><sub>原生应用：<a href="https://github.com/gizlet/bud-office">牛马办公室</a>（Rust + raylib）与 <a href="https://github.com/gizlet/live">Gizlet Live</a>（Flutter + GStreamer）</sub>
+  <img src="docs/screenshots/fishon.png" width="48%" alt="社区开源像素双摇杆钓鱼游戏 Fishon">&nbsp;
+  <img src="docs/screenshots/libretv.png" width="48%" alt="社区开源掌机视频中心《影盒》，支持本地、网盘与 AirPlay 投屏">
+  <br><sub>社区开源游戏与应用：<a href="https://github.com/sid9017/fishon">Fishon 钓鱼</a> 与 <a href="https://github.com/kidd365/gizlet-libretv">影盒（LibreTV）</a></sub>
 </p>
 
 <details>
-<summary>更多截图：深色主题、首次开机语言向导、离线多语言搜索、正在播放、性能与超频调校、声音与隔空播放音频、统一手柄控制、运行时管理、后台服务、显示投屏、USB / 远程连接、Wi-Fi、硬件诊断及其他应用</summary>
+<summary>更多截图：深色主题、首次开机语言向导、离线多语言搜索、正在播放、性能与超频调校、声音与隔空播放音频、统一手柄控制、运行时管理、后台服务、显示投屏、USB / 远程连接、Wi-Fi、硬件诊断及社区开源应用</summary>
 
 <p align="center">
   <img src="docs/screenshots/launcher-home-dark.png" width="48%" alt="深色主题我的口袋 3D 轮播">&nbsp;
@@ -75,6 +75,24 @@
   <img src="docs/screenshots/launcher-diagnostics.png" width="48%" alt="统一硬件与休眠诊断总览、自动与手动兼容性测试">&nbsp;
   <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="手柄按键、摇杆、震动与 RGB 灯效测试">
   <br><sub>统一硬件与休眠诊断、按键 / 震动 / RGB 灯效测试</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/cloudmusic.png" width="48%" alt="社区开源音乐应用《云音》，支持离线播放、歌词同步与后台播放">&nbsp;
+  <img src="docs/screenshots/catcalendar.png" width="48%" alt="社区开源手绘水彩风公农历黄历应用《喵历》">
+  <br><sub>社区开源应用：<a href="https://github.com/kidd365/gizlet-cloudmusic">云音（CloudWave）</a> 与 <a href="https://github.com/sid9017/catcalendar">喵历（Cat Calendar）</a></sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/forge-night-shift.png" width="48%" alt="社区开源像素生存射击游戏《熔炉夜班》">&nbsp;
+  <img src="docs/screenshots/pomodoro-pocket.png" width="48%" alt="社区开源掌机番茄钟专注计时器《口袋番茄》">
+  <br><sub>社区开源作品：<a href="https://github.com/1056767249-sys/forge-night-shift">熔炉夜班（Forge Night Shift）</a> 与 <a href="https://github.com/fboo/pomodoro-pocket">口袋番茄（Pocket Tomato）</a></sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/bud-office.png" width="48%" alt="牛马办公室监控 Codex 与 Claude Code 会话">&nbsp;
+  <img src="docs/screenshots/gizlet-live.png" width="48%" alt="Flutter 编写的 Gizlet Live 电视与电台应用">
+  <br><sub>原生应用：<a href="https://github.com/gizlet/bud-office">牛马办公室</a>（Rust + raylib）与 <a href="https://github.com/gizlet/live">Gizlet Live</a>（Flutter + GStreamer）</sub>
 </p>
 
 <p align="center">
@@ -153,7 +171,7 @@ tier = "lite"
 entry = "bin/rocket-snail"
 ```
 
-参考案例：[自助大胃王（Overeaten）](https://github.com/gizlet/overeaten) · [Rustcraft](https://github.com/gizlet/rustcraft) · [小王子](https://github.com/li3g/little-prince) · [弹跳信使（Hop Relay）](https://github.com/gizlet/hop-relay) · [SuperTux](https://github.com/gizlet/supertux)
+参考案例：[Rustcraft](https://github.com/gizlet/rustcraft) · [元素（Elements）](https://github.com/sid9017/element) · [Fishon 钓鱼](https://github.com/sid9017/fishon) · [小王子](https://github.com/li3g/little-prince) · [熔炉夜班](https://github.com/1056767249-sys/forge-night-shift) · [霓虹裂隙 V2](https://github.com/1056767249-sys/neon-rift-v2) · [弹跳信使（Hop Relay）](https://github.com/gizlet/hop-relay) · [SuperTux](https://github.com/gizlet/supertux)
 
 ### 2. 开发一个应用或自定义启动器（`kind = "app"`，`category = "app"`）
 
@@ -165,7 +183,7 @@ entry = "bin/rocket-snail"
   - **内置 AI 网关：** 直接把任意 OpenAI SDK 指向 `http://127.0.0.1:8766/v1` 即可调用对话、语音合成和转写，应用内无需管理 API Key。[AI 网关文档](launcher/README.md#ai-for-apps)
   - **后台下载、免驱打印与电源租约：** 通过 `gizlet download submit` 提交退出后仍继续的校验下载；用 `gizlet print submit` 直接打印 PDF 到局域网 IPP/AirPrint 打印机；通过 `/run/gizlet/power.sock` 申请常亮或息屏不断电。
 
-参考案例：[牛马办公室](https://github.com/gizlet/bud-office) · [Audiofilus](https://github.com/gizlet/audiofilus) · [Gizlet Live](https://github.com/gizlet/live) · [模型展馆](https://github.com/gizlet/models-viewer) · [浏览器](https://github.com/gizlet/browser) · [口袋博物馆（Pocket Museum）](https://github.com/gizlet/pocket-museum-launcher) · [Shelf 启动器](https://github.com/gizlet/shelf-launcher) · [Banana Linux 风格启动器](https://github.com/gizlet/banana-linux-style-launcher) · [rayui 组件库](https://github.com/gizlet/rayui-gallery)
+参考案例：[影盒（LibreTV）](https://github.com/kidd365/gizlet-libretv) · [云音（CloudWave）](https://github.com/kidd365/gizlet-cloudmusic) · [喵历（Cat Calendar）](https://github.com/sid9017/catcalendar) · [口袋番茄](https://github.com/fboo/pomodoro-pocket) · [牛马办公室](https://github.com/gizlet/bud-office) · [Audiofilus](https://github.com/gizlet/audiofilus) · [Gizlet Live](https://github.com/gizlet/live) · [模型展馆](https://github.com/gizlet/models-viewer) · [浏览器](https://github.com/gizlet/browser) · [口袋博物馆（Pocket Museum）](https://github.com/gizlet/pocket-museum-launcher) · [Shelf 启动器](https://github.com/gizlet/shelf-launcher) · [Banana Linux 风格启动器](https://github.com/gizlet/banana-linux-style-launcher) · [rayui 组件库](https://github.com/gizlet/rayui-gallery)
 
 ### 3. 开发一个后台服务（`kind = "service"`）
 
@@ -192,7 +210,7 @@ settings = "bin/my-daemon-settings"
 capabilities = ["CAP_NET_ADMIN"]
 ```
 
-参考案例：[Tailscale](https://github.com/gizlet/tailscale) · [服务开发规范](launcher/README.md#services)
+参考案例：[Tailscale](https://github.com/gizlet/tailscale) · [Gizlet MQTT](https://github.com/reasno/gizlet-mqtt) · [服务开发规范](launcher/README.md#services)
 
 ### 4. 开发一个共享运行时（`kind = "runtime"`，Schema 3）
 

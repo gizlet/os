@@ -22,18 +22,18 @@
 
 <p align="center">
   <img src="docs/screenshots/rustcraft.png" width="48%" alt="Rustcraft 3D voxel survival sandbox running on Gizlet OS">&nbsp;
-  <img src="docs/screenshots/overeaten.png" width="48%" alt="Overeaten 3D sushi buffet game">
-  <br><sub>Native 3D games in Rust + raylib: <a href="https://github.com/gizlet/rustcraft">Rustcraft</a> and <a href="https://github.com/gizlet/overeaten">Overeaten</a></sub>
+  <img src="docs/screenshots/elements.png" width="48%" alt="Elements 3D fluid spirit adventure built by the Gizlet community">
+  <br><sub>Native 3D games in Rust + raylib: <a href="https://github.com/gizlet/rustcraft">Rustcraft</a> and <a href="https://github.com/sid9017/element">Elements</a> (community open-source)</sub>
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/bud-office.png" width="48%" alt="Bud Office monitoring Codex and Claude Code sessions">&nbsp;
-  <img src="docs/screenshots/gizlet-live.png" width="48%" alt="Gizlet Live TV and radio built with Flutter">
-  <br><sub>Native apps: <a href="https://github.com/gizlet/bud-office">Bud Office</a> (Rust + raylib) and <a href="https://github.com/gizlet/live">Gizlet Live</a> (Flutter + GStreamer)</sub>
+  <img src="docs/screenshots/fishon.png" width="48%" alt="Fishon pixel-art dual-stick fishing game from the community">&nbsp;
+  <img src="docs/screenshots/libretv.png" width="48%" alt="LibreTV community pocket video hub with local, cloud, and AirPlay playback">
+  <br><sub>Community open-source game &amp; app: <a href="https://github.com/sid9017/fishon">Fishon</a> and <a href="https://github.com/kidd365/gizlet-libretv">LibreTV (影盒)</a></sub>
 </p>
 
 <details>
-<summary>More screenshots: Dark theme, First-Boot Welcome, Multilingual Search, Now Playing, Performance &amp; Clocks, Sound &amp; AirPlay Audio, Unified Controllers, Runtimes, Services, Display/Cast, USB/Remote, Wi-Fi, Hardware Diagnostics &amp; Apps</summary>
+<summary>More screenshots: Dark theme, First-Boot Welcome, Multilingual Search, Now Playing, Performance &amp; Clocks, Sound &amp; AirPlay Audio, Unified Controllers, Runtimes, Services, Display/Cast, USB/Remote, Wi-Fi, Hardware Diagnostics &amp; Community Apps</summary>
 
 <p align="center">
   <img src="docs/screenshots/launcher-home-dark.png" width="48%" alt="My Pocket 3D shelf in Dark theme">&nbsp;
@@ -75,6 +75,24 @@
   <img src="docs/screenshots/launcher-diagnostics.png" width="48%" alt="Unified Hardware and Sleep Diagnostics with Automatic and Manual compatibility tests">&nbsp;
   <img src="docs/screenshots/launcher-button-test.png" width="48%" alt="Controller button, stick, rumble, and RGB LED test">
   <br><sub>Unified Hardware &amp; Sleep Diagnostics and Button / Rumble / RGB Test</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/cloudmusic.png" width="48%" alt="CloudWave community offline and cloud music player with synced lyrics">&nbsp;
+  <img src="docs/screenshots/catcalendar.png" width="48%" alt="Cat Calendar community watercolor desk and Chinese Lunar almanac">
+  <br><sub>Community open-source apps: <a href="https://github.com/kidd365/gizlet-cloudmusic">CloudWave (云音)</a> and <a href="https://github.com/sid9017/catcalendar">Cat Calendar (喵历)</a></sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/forge-night-shift.png" width="48%" alt="Forge Night Shift community wave-survival foundry action game">&nbsp;
+  <img src="docs/screenshots/pomodoro-pocket.png" width="48%" alt="Pocket Tomato community handheld Pomodoro focus timer">
+  <br><sub>Community open-source: <a href="https://github.com/1056767249-sys/forge-night-shift">Forge Night Shift</a> and <a href="https://github.com/fboo/pomodoro-pocket">Pocket Tomato</a></sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/bud-office.png" width="48%" alt="Bud Office monitoring Codex and Claude Code sessions">&nbsp;
+  <img src="docs/screenshots/gizlet-live.png" width="48%" alt="Gizlet Live TV and radio built with Flutter">
+  <br><sub>Native apps: <a href="https://github.com/gizlet/bud-office">Bud Office</a> (Rust + raylib) and <a href="https://github.com/gizlet/live">Gizlet Live</a> (Flutter + GStreamer)</sub>
 </p>
 
 <p align="center">
@@ -150,7 +168,7 @@ tier = "lite"
 entry = "bin/rocket-snail"
 ```
 
-Examples: [Overeaten](https://github.com/gizlet/overeaten) · [Rustcraft](https://github.com/gizlet/rustcraft) · [The Little Prince](https://github.com/li3g/little-prince) · [Hop Relay](https://github.com/gizlet/hop-relay) · [SuperTux](https://github.com/gizlet/supertux)
+Examples: [Rustcraft](https://github.com/gizlet/rustcraft) · [Elements](https://github.com/sid9017/element) · [Fishon](https://github.com/sid9017/fishon) · [The Little Prince](https://github.com/li3g/little-prince) · [Forge Night Shift](https://github.com/1056767249-sys/forge-night-shift) · [Neon Rift V2](https://github.com/1056767249-sys/neon-rift-v2) · [Hop Relay](https://github.com/gizlet/hop-relay) · [SuperTux](https://github.com/gizlet/supertux)
 
 ### 2. Build an App or Custom Launcher (`kind = "app"`, `category = "app"`)
 
@@ -162,7 +180,7 @@ Examples: [Overeaten](https://github.com/gizlet/overeaten) · [Rustcraft](https:
   - **Built-in AI gateway:** call `http://127.0.0.1:8766/v1` with any OpenAI SDK (chat, speech, voices, transcription) — no API keys inside your app. [AI gateway](launcher/README.md#ai-for-apps)
   - **Background downloads, driverless printing & power control:** queue verified downloads with `gizlet download submit`, print PDFs via `gizlet print submit`, and request screen-off/awake leases on `/run/gizlet/power.sock`.
 
-Examples: [Bud Office](https://github.com/gizlet/bud-office) · [Audiofilus](https://github.com/gizlet/audiofilus) · [Gizlet Live](https://github.com/gizlet/live) · [Models Viewer](https://github.com/gizlet/models-viewer) · [Browser](https://github.com/gizlet/browser) · [Pocket Museum](https://github.com/gizlet/pocket-museum-launcher) · [Shelf Launcher](https://github.com/gizlet/shelf-launcher) · [Banana Linux Style Launcher](https://github.com/gizlet/banana-linux-style-launcher) · [rayui Gallery](https://github.com/gizlet/rayui-gallery)
+Examples: [LibreTV (影盒)](https://github.com/kidd365/gizlet-libretv) · [CloudWave (云音)](https://github.com/kidd365/gizlet-cloudmusic) · [Cat Calendar (喵历)](https://github.com/sid9017/catcalendar) · [Pocket Tomato](https://github.com/fboo/pomodoro-pocket) · [Bud Office](https://github.com/gizlet/bud-office) · [Audiofilus](https://github.com/gizlet/audiofilus) · [Gizlet Live](https://github.com/gizlet/live) · [Models Viewer](https://github.com/gizlet/models-viewer) · [Browser](https://github.com/gizlet/browser) · [Pocket Museum](https://github.com/gizlet/pocket-museum-launcher) · [Shelf Launcher](https://github.com/gizlet/shelf-launcher) · [Banana Linux Style Launcher](https://github.com/gizlet/banana-linux-style-launcher) · [rayui Gallery](https://github.com/gizlet/rayui-gallery)
 
 ### 3. Build a Service (`kind = "service"`)
 
@@ -189,7 +207,7 @@ settings = "bin/my-daemon-settings"
 capabilities = ["CAP_NET_ADMIN"]
 ```
 
-Example: [Tailscale](https://github.com/gizlet/tailscale) · [Service contract](launcher/README.md#services)
+Examples: [Tailscale](https://github.com/gizlet/tailscale) · [Gizlet MQTT](https://github.com/reasno/gizlet-mqtt) · [Service contract](launcher/README.md#services)
 
 ### 4. Build a Shared Runtime (`kind = "runtime"`, Schema 3)
 
