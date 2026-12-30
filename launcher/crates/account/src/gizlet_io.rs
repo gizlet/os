@@ -93,15 +93,29 @@ enum HttpMsg {
     },
 }
 
+/// Whether loopback DNS answers should be allowed for the Store/account HTTP client.
+///
+/// Only enabled when the operator or test harness explicitly overrides the site (`GIZLET_MIRROR`)
+/// or installs a custom root CA (`SSL_CERT_FILE`, e.g., offline QEMU integration tests binding
+/// `gizlet.io` / `mirror.test` to `127.0.0.1` in `/etc/hosts`). Production handhelds never set
+/// either variable, so [`gizlet_base::http::PublicDnsResolver`] stays active and blocks rogue
+/// hotspot DNS answers pointing at `127.0.0.1`.
+fn allow_loopback_dns_with(has_mirror_override: bool, ssl_cert_file: Option<&std::ffi::OsStr>) -> bool {
+    has_mirror_override || ssl_cert_file.is_some_and(|v| !v.is_empty())
+}
+
 fn build_store_default_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(gizlet_base::mirror_ip::POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(6)
-        .dns_resolver(Arc::new(gizlet_base::http::PublicDnsResolver))
-        .user_agent(gizlet_base::http::user_agent())
-        .build()
+        .user_agent(gizlet_base::http::user_agent());
+    let ssl_cert_file = std::env::var_os("SSL_CERT_FILE");
+    if !allow_loopback_dns_with(sites::env_override().is_some(), ssl_cert_file.as_deref()) {
+        builder = builder.dns_resolver(Arc::new(gizlet_base::http::PublicDnsResolver));
+    }
+    builder.build()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -989,5 +1003,15 @@ mod tests {
 
             stall_task.abort();
         });
+    }
+
+    #[test]
+    fn loopback_dns_is_blocked_by_default_and_allowed_only_for_explicit_local_overrides() {
+        use std::ffi::OsStr;
+
+        assert!(!allow_loopback_dns_with(false, None));
+        assert!(!allow_loopback_dns_with(false, Some(OsStr::new(""))));
+        assert!(allow_loopback_dns_with(true, None));
+        assert!(allow_loopback_dns_with(false, Some(OsStr::new("/tmp/store/ca.crt"))));
     }
 }
