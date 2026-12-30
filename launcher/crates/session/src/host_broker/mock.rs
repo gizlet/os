@@ -191,6 +191,12 @@ impl Mock {
         self
     }
 
+    /// Simulates a device without `/dev/gizlet-osd`: `store.install` defers to `--open confirm`.
+    pub fn deferring(mut self) -> Mock {
+        self.answer = crate::confirm::HostAnswer::Deferred;
+        self
+    }
+
     /// These apps run, as in the background.
     pub fn running(mut self, ids: &[&str]) -> Mock {
         self.running = ids.iter().map(|id| id.to_string()).collect();
@@ -350,10 +356,50 @@ impl Backend for Mock {
     }
 
     fn confirm(&self, _ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer {
-        let answer = self.answer;
+        let answer = match self.answer {
+            crate::confirm::HostAnswer::Deferred => crate::confirm::HostAnswer::Unavailable,
+            other => other,
+        };
         eprintln!("mock: confirm {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
         self.state.lock().unwrap().confirmations.push(request);
         answer
+    }
+
+    fn confirm_store_install(
+        &self,
+        _ctx: &Ctx,
+        request: crate::confirm::InstallRequest,
+        _items: &[crate::confirm::InstallItem],
+    ) -> crate::confirm::HostAnswer {
+        let answer = self.answer;
+        eprintln!("mock: confirm_store_install {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
+        self.state.lock().unwrap().confirmations.push(request);
+        answer
+    }
+
+    fn handoff_confirm(&self, ctx: &Ctx) -> Result<(), Error> {
+        let next = Target::System { target: crate::handoff::SystemTarget::Confirm.as_string() };
+        let return_to = match ctx.mode {
+            Mode::Launcher => Target::Launcher {
+                id: ctx.app_id.clone(),
+                mode: crate::handoff::LauncherMode::Launcher,
+            },
+            Mode::Preview => Target::Launcher {
+                id: ctx.app_id.clone(),
+                mode: crate::handoff::LauncherMode::Preview,
+            },
+            Mode::App => Target::App { id: ctx.app_id.clone(), args: Vec::new() },
+        };
+        eprintln!(
+            "mock: hand the screen to {} (then {})",
+            serde_json::to_string(&next).unwrap_or_default(),
+            serde_json::to_string(&return_to).unwrap_or_default()
+        );
+        if let Some(paths) = &self.paths {
+            paths.push_handoff(next.clone(), return_to.clone()).map_err(|e| Error::io(e.to_string()))?;
+        }
+        self.state.lock().unwrap().handoffs.push((next, Some(return_to)));
+        Ok(())
     }
 
     fn storage(&self) -> Value {
@@ -516,6 +562,10 @@ pub fn command(args: &[String]) -> i32 {
             }
             "--lock-out" => {
                 answer = crate::confirm::HostAnswer::LockedOut;
+                Ok(())
+            }
+            "--defer" => {
+                answer = crate::confirm::HostAnswer::Deferred;
                 Ok(())
             }
             "--mode" => value("launcher, preview or app").and_then(|v| Mode::parse(&v).map(|m| mode = m).ok_or_else(|| format!("unknown mode {v}"))),

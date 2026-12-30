@@ -955,6 +955,9 @@ pub struct Storefront {
     /// The single IPC worker replies in order. A snapshot received before the
     /// corresponding Submitted reply predates this batch, even on a slow device.
     pending_submissions: VecDeque<Vec<Job>>,
+    /// Confirm queue files paired 1:1 with `pending_submissions` for host-proxy batch requests.
+    #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+    confirm_submissions: VecDeque<Option<(PathBuf, String)>>,
     pub art: HashMap<String, Art>,
     art_queue: VecDeque<String>,
     art_running: usize,
@@ -1222,6 +1225,8 @@ impl Storefront {
             queue: Vec::new(),
             job_summaries: HashMap::new(),
             pending_submissions: VecDeque::new(),
+            #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
+            confirm_submissions: VecDeque::new(),
             art: HashMap::new(),
             art_queue: VecDeque::new(),
             art_running: 0,
@@ -2847,14 +2852,30 @@ impl Storefront {
                 },
                 RemoteReply::Submitted(result) => {
                     let submitted = self.pending_submissions.pop_front();
-                    if let Err(error) = result {
-                        notes.push(match submitted.and_then(|mut jobs| jobs.pop()) {
-                            Some(job) => Note::JobFailed { id: job.id, error },
-                            None => Note::Failed(error),
-                        });
-                        changes.any = true;
-                        changes.state = true;
-                        changes.roms_affected = true;
+                    let confirm = self.confirm_submissions.pop_front().flatten();
+                    match (confirm, result) {
+                        (Some((file, name)), Ok(_)) => {
+                            notes.push(Note::RequestQueued { file, name });
+                            changes.any = true;
+                            changes.state = true;
+                            changes.roms_affected = true;
+                        }
+                        (Some((file, _)), Err(error)) => {
+                            notes.push(Note::RequestFailed { file, error });
+                            changes.any = true;
+                            changes.state = true;
+                            changes.roms_affected = true;
+                        }
+                        (None, Ok(_)) => {}
+                        (None, Err(error)) => {
+                            notes.push(match submitted.and_then(|mut jobs| jobs.pop()) {
+                                Some(job) => Note::JobFailed { id: job.id, error },
+                                None => Note::Failed(error),
+                            });
+                            changes.any = true;
+                            changes.state = true;
+                            changes.roms_affected = true;
+                        }
                     }
                     schedule_snapshot = true;
                 }
@@ -4741,19 +4762,39 @@ impl Storefront {
         });
     }
 
+    /// True while at least one `store_jobs::Remote::submit` call has not yet been acknowledged.
+    pub fn has_pending_submissions(&self) -> bool {
+        !self.pending_submissions.is_empty()
+    }
+
     fn submit(&mut self, requests: Vec<Request>) -> Result<usize, Error> {
+        self.submit_with_confirm(requests, None).map(|(count, _)| count)
+    }
+
+    fn submit_with_confirm(
+        &mut self,
+        requests: Vec<Request>,
+        confirm: Option<(PathBuf, String)>,
+    ) -> Result<(usize, bool), Error> {
         if requests.is_empty() {
-            return Ok(0);
+            let _ = confirm;
+            return Ok((0, false));
         }
         let result = self.jobs.submit(requests, self.job.as_ref(), &self.queue);
         self.next_job_poll = Some(Instant::now());
         let accepted = result?;
         let count = accepted.len();
         let mut icon_urls = Vec::new();
+        #[allow(unused_mut)]
+        let mut async_pending = false;
         #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
         if count != 0 && matches!(&self.jobs, Jobs::Remote(_)) {
             self.pending_submissions.push_back(accepted.clone());
+            self.confirm_submissions.push_back(confirm);
+            async_pending = true;
         }
+        #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
+        let _ = confirm;
         for job in &accepted {
             if Self::is_download_job(job) {
                 if let Some(summary) = self.summary_for_job(job).cloned() {
@@ -4768,7 +4809,7 @@ impl Storefront {
         for url in icon_urls {
             self.want(&url);
         }
-        Ok(count)
+        Ok((count, async_pending))
     }
 
     /// The update offered for the installed gizlet `id`, if any.
@@ -4797,6 +4838,29 @@ impl Storefront {
     pub fn install_requested(&mut self, file: PathBuf, request: &InstallRequest, channel: Option<Channel>) {
         let (link, version, name) = (request.target_key.clone(), request.version.clone(), request.target_name.clone());
         self.spawn(move |store| Done::Requested { file, name, result: store.offer_requested(&link, &version, channel) });
+    }
+
+    /// Submits a pre-resolved host-proxy `store.install` app batch after user confirmation.
+    /// Returns `Ok(true)` when queued synchronously (caller may forget `file` now) or `Ok(false)`
+    /// when submitted asynchronously to `gizlet-store-jobs` (cleared on `Note::RequestQueued` / `RequestFailed`).
+    pub fn install_requested_batch(
+        &mut self,
+        file: PathBuf,
+        name: String,
+        items: Vec<gizlet_session::confirm::InstallItem>,
+    ) -> Result<bool, Error> {
+        let requests: Vec<Request> = items
+            .into_iter()
+            .map(|item| Request {
+                repo: item.repo,
+                id: item.id,
+                name: item.name,
+                operation: Operation::Install(Kind::App),
+                channel: item.channel.as_deref().and_then(Channel::parse),
+            })
+            .collect();
+        let (_, async_pending) = self.submit_with_confirm(requests, Some((file, name)))?;
+        Ok(!async_pending)
     }
 }
 

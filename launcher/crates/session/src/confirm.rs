@@ -88,39 +88,67 @@ pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
     ask_install_in(&queue_dir(&gizlet_base::paths::prefix()), req, None)
 }
 
-/// [`ask_install`], leaving a deferred request in `dir`: the broker's CLI passes
-/// [`queue_dir`] of its data root, the one the Launcher reads.
-pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<gizlet_packages::store::Channel>) -> ConfirmResult {
+/// One resolved Store app in a deferred host-proxy `store.install` batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallItem {
+    pub repo: String,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+enum OverlayTurn {
+    Answered(HostAnswer),
+    NoOverlay(fs::File),
+}
+
+/// Acquires the confirmation turn lock, rejects locked-out callers, and tries the hardware overlay
+/// when `/dev/gizlet-osd` is available. Returns the held turn lock when there is no overlay so the
+/// caller can defer atomically under the same lock.
+fn ask_overlay_turn(dir: &Path, req: &InstallRequest) -> OverlayTurn {
     let settings = settings::current();
     let lang = settings.language.resolve();
     // One request at a time, from asking to recording the answer: requests an app sends at once
     // would otherwise each pass the check below before a wrong answer keeps it out, and give it
     // more than one guess.
-    let _turn = match take_turn(dir) {
+    let turn = match take_turn(dir) {
         Ok(turn) => turn,
         Err(error) => {
             eprintln!("gizlet: cannot wait for the confirmation's turn: {error}");
-            return ConfirmResult::Declined;
+            return OverlayTurn::Answered(HostAnswer::Declined);
         }
     };
     // An app that answered wrongly earlier this boot is not asked for again.
     if locked_out(dir, &req.requester_id) {
-        return ConfirmResult::Declined;
+        return OverlayTurn::Answered(HostAnswer::LockedOut);
     }
     #[cfg(target_os = "linux")]
     if let Some(step) = overlay::ask(req, lang, settings.swap_ab) {
-        return match step {
-            Step::Accepted => ConfirmResult::Accepted,
+        return OverlayTurn::Answered(match step {
+            Step::Accepted => HostAnswer::Accepted,
             Step::Wrong => {
                 if let Err(error) = lock_out(dir, &req.requester_id) {
                     eprintln!("gizlet: cannot keep {} from asking again: {error}", req.requester_id);
                 }
-                ConfirmResult::Declined
+                HostAnswer::LockedOut
             }
-            Step::Declined | Step::Next => ConfirmResult::Declined,
-        };
+            Step::Declined | Step::Next => HostAnswer::Declined,
+        });
     }
     let _ = (lang, settings.swap_ab);
+    OverlayTurn::NoOverlay(turn)
+}
+
+/// [`ask_install`], leaving a deferred request in `dir`: the broker's CLI passes
+/// [`queue_dir`] of its data root, the one the Launcher reads.
+pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<gizlet_packages::store::Channel>) -> ConfirmResult {
+    let _turn = match ask_overlay_turn(dir, req) {
+        OverlayTurn::Answered(HostAnswer::Accepted) => return ConfirmResult::Accepted,
+        OverlayTurn::Answered(_) => return ConfirmResult::Declined,
+        OverlayTurn::NoOverlay(turn) => turn,
+    };
     match defer_on(dir, req, channel) {
         Ok(_) => ConfirmResult::Deferred,
         Err(error) => {
@@ -130,7 +158,7 @@ pub fn ask_install_in(dir: &Path, req: &InstallRequest, channel: Option<gizlet_p
     }
 }
 
-/// How the person answered what the host proxy asked on the overlay.
+/// How the person answered what the host proxy asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAnswer {
     Accepted,
@@ -138,6 +166,9 @@ pub enum HostAnswer {
     Declined,
     /// A wrong sequence, now or earlier this boot: the app may not ask again until the next boot.
     LockedOut,
+    /// There is no hardware overlay here: the install request was written to the Launcher queue
+    /// and the caller should exit so the session hands the screen to `--open confirm`.
+    Deferred,
     /// There is no overlay to ask on here; nothing is done.
     Unavailable,
 }
@@ -147,33 +178,28 @@ pub enum HostAnswer {
 /// [`Action::Uninstall`], [`Action::RestoreSaves`], [`Action::ClearSaves`]). It never waits for
 /// the Launcher: without the overlay, nothing happens.
 pub fn ask_host(dir: &Path, req: &InstallRequest) -> HostAnswer {
-    let settings = settings::current();
-    let lang = settings.language.resolve();
-    let _turn = match take_turn(dir) {
-        Ok(turn) => turn,
-        Err(error) => {
-            eprintln!("gizlet: cannot wait for the confirmation's turn: {error}");
-            return HostAnswer::Declined;
-        }
+    match ask_overlay_turn(dir, req) {
+        OverlayTurn::Answered(answer) => answer,
+        OverlayTurn::NoOverlay(_turn) => HostAnswer::Unavailable,
+    }
+}
+
+/// Asks the person whether to install the Store app batch `items` requested through the host
+/// proxy (`store.install`). Uses `/dev/gizlet-osd` when available; otherwise leaves the full
+/// batch in `dir` and returns [`HostAnswer::Deferred`] so the session can hand the screen to
+/// the built-in Launcher's confirmation dialog.
+pub fn ask_host_install(dir: &Path, req: &InstallRequest, items: &[InstallItem]) -> HostAnswer {
+    let _turn = match ask_overlay_turn(dir, req) {
+        OverlayTurn::Answered(answer) => return answer,
+        OverlayTurn::NoOverlay(turn) => turn,
     };
-    if locked_out(dir, &req.requester_id) {
-        return HostAnswer::LockedOut;
+    match defer_batch(dir, req, items) {
+        Ok(_) => HostAnswer::Deferred,
+        Err(error) => {
+            eprintln!("gizlet: cannot leave the install request for the Launcher: {error}");
+            HostAnswer::Unavailable
+        }
     }
-    #[cfg(target_os = "linux")]
-    if let Some(step) = overlay::ask(req, lang, settings.swap_ab) {
-        return match step {
-            Step::Accepted => HostAnswer::Accepted,
-            Step::Wrong => {
-                if let Err(error) = lock_out(dir, &req.requester_id) {
-                    eprintln!("gizlet: cannot keep {} from asking again: {error}", req.requester_id);
-                }
-                HostAnswer::LockedOut
-            }
-            Step::Declined | Step::Next => HostAnswer::Declined,
-        };
-    }
-    let _ = (lang, settings.swap_ab);
-    HostAnswer::Unavailable
 }
 
 // ============================================================================
@@ -393,6 +419,8 @@ pub struct Pending {
     pub request: InstallRequest,
     /// The channel the app asked for (`--dev`) or the Store chose, which the install keeps.
     pub channel: Option<gizlet_packages::store::Channel>,
+    /// Pre-resolved Store app batch items from `store.install`; empty for single CLI requests.
+    pub items: Vec<InstallItem>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -401,6 +429,9 @@ struct Stored {
     /// `stable` or `dev`, when the request names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<String>,
+    /// Pre-resolved Store app batch items from `store.install`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    items: Vec<InstallItem>,
     #[serde(flatten)]
     request: InstallRequest,
 }
@@ -419,14 +450,50 @@ pub fn defer(dir: &Path, req: &InstallRequest) -> io::Result<PathBuf> {
 
 /// [`defer`], keeping the channel the install is to come from.
 pub fn defer_on(dir: &Path, req: &InstallRequest, channel: Option<gizlet_packages::store::Channel>) -> io::Result<PathBuf> {
+    defer_with(dir, req, channel, &[])
+}
+
+/// [`defer`], keeping a pre-resolved Store app batch from the host proxy's `store.install`.
+pub fn defer_batch(dir: &Path, req: &InstallRequest, items: &[InstallItem]) -> io::Result<PathBuf> {
+    defer_with(dir, req, None, items)
+}
+
+fn same_target(existing: &Pending, req: &InstallRequest, items: &[InstallItem]) -> bool {
+    if existing.request.requester_id != req.requester_id {
+        return false;
+    }
+    match (existing.items.is_empty(), items.is_empty()) {
+        (true, true) => existing.request.target_key.eq_ignore_ascii_case(&req.target_key),
+        (false, false) => {
+            if existing.items.len() != items.len() {
+                return false;
+            }
+            let mut a: Vec<String> = existing.items.iter().map(|i| i.repo.to_ascii_lowercase()).collect();
+            let mut b: Vec<String> = items.iter().map(|i| i.repo.to_ascii_lowercase()).collect();
+            a.sort();
+            b.sort();
+            a == b
+        }
+        _ => false,
+    }
+}
+
+fn defer_with(
+    dir: &Path,
+    req: &InstallRequest,
+    channel: Option<gizlet_packages::store::Channel>,
+    items: &[InstallItem],
+) -> io::Result<PathBuf> {
     create_private_dir(dir)?;
-    let stored = Stored { schema: SCHEMA, channel: channel.map(|c| c.as_str().to_string()), request: req.clone() };
+    let stored = Stored {
+        schema: SCHEMA,
+        channel: channel.map(|c| c.as_str().to_string()),
+        items: items.to_vec(),
+        request: req.clone(),
+    };
     let bytes = serde_json::to_vec_pretty(&stored).map_err(io::Error::other)?;
-    if let Some(same) = pending(dir)
-        .into_iter()
-        .find(|p| p.request.requester_id == req.requester_id && p.request.target_key.eq_ignore_ascii_case(&req.target_key))
-    {
-        if same.request != *req || same.channel != channel {
+    if let Some(same) = pending(dir).into_iter().find(|p| same_target(p, req, items)) {
+        if same.request != *req || same.channel != channel || same.items != items {
             let part = dir.join(format!(".{}-replace.part", std::process::id()));
             write_private(&part, &bytes)?;
             fs::rename(&part, &same.path)?;
@@ -463,11 +530,16 @@ pub fn pending(dir: &Path) -> Vec<Pending> {
         match stored {
             Some(value) if value.get("schema").and_then(serde_json::Value::as_u64).is_some_and(|s| s > u64::from(SCHEMA)) => {}
             Some(value) => match serde_json::from_value::<Stored>(value) {
-                Ok(stored) => {
+                Ok(stored)
+                    if stored
+                        .items
+                        .iter()
+                        .all(|item| gizlet_packages::store::is_repo(&item.repo) && gizlet_base::names::is_valid_id(&item.id)) =>
+                {
                     let channel = stored.channel.as_deref().and_then(gizlet_packages::store::Channel::parse);
-                    found.push((n, Pending { path, request: stored.request, channel }))
+                    found.push((n, Pending { path, request: stored.request, channel, items: stored.items }))
                 }
-                Err(_) => {
+                Ok(_) | Err(_) => {
                     let _ = fs::remove_file(&path);
                 }
             },
@@ -2155,7 +2227,7 @@ mod tests {
             assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let waiting = pending(&dir);
-        assert_eq!(waiting, [Pending { path: a.clone(), request: first.clone(), channel: None }, Pending { path: b.clone(), request: second.clone(), channel: None }]);
+        assert_eq!(waiting, [Pending { path: a.clone(), request: first.clone(), channel: None, items: Vec::new() }, Pending { path: b.clone(), request: second.clone(), channel: None, items: Vec::new() }]);
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&a).unwrap()).unwrap();
         assert_eq!(stored["schema"], 1);
         assert_eq!(stored["target_key"], "github.com/gizlet/retroarch");
@@ -2181,6 +2253,85 @@ mod tests {
         assert_eq!(pending(&dir).len(), 2);
         assert!(!dir.join("7.json").exists() && dir.join("8.json").exists() && dir.join(".42-9.part").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_requests_round_trip_dedup_by_item_set_and_respect_lockout() {
+        let dir = temp("batch-queue");
+        let items_ab = vec![
+            InstallItem {
+                repo: "gizlet.io/idy/port-a".into(),
+                id: "io.gizlet.port.a".into(),
+                name: "Port A".into(),
+                version: "1.0.0".into(),
+                channel: Some("stable".into()),
+            },
+            InstallItem {
+                repo: "gizlet.io/idy/port-b".into(),
+                id: "io.gizlet.port.b".into(),
+                name: "Port B".into(),
+                version: "2.0.0".into(),
+                channel: Some("dev".into()),
+            },
+        ];
+        let req_batch = InstallRequest {
+            requester_id: "io.gizlet.installer-port".into(),
+            requester_name: "Port Installer".into(),
+            target_key: "gizlet.io/idy/port-a".into(),
+            target_name: "2 apps".into(),
+            version: String::new(),
+            size_bytes: 12 << 20,
+            detail: Some("Requires: io.gizlet.runtime-portmaster".into()),
+            action: Action::Install,
+        };
+        let req_single = InstallRequest {
+            target_name: "Port A".into(),
+            version: "1.0.0".into(),
+            ..req_batch.clone()
+        };
+
+        let p_batch = defer_batch(&dir, &req_batch, &items_ab).unwrap();
+        // Asking again with the same item set in another order replaces in place.
+        let reversed = vec![items_ab[1].clone(), items_ab[0].clone()];
+        assert_eq!(defer_batch(&dir, &req_batch, &reversed).unwrap(), p_batch);
+        // A different item set sharing the first target_key gets its own queue file.
+        let p_single = defer_batch(&dir, &req_single, &items_ab[..1]).unwrap();
+        assert_ne!(p_batch, p_single);
+        let waiting = pending(&dir);
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[0].items, reversed);
+        assert_eq!(waiting[1].items, &items_ab[..1]);
+
+        // Corrupt item metadata (invalid repo/id) is dropped on read.
+        let mut bad = serde_json::to_value(Stored {
+            schema: SCHEMA,
+            channel: None,
+            items: vec![InstallItem {
+                repo: "not-a-repo".into(),
+                id: "../bad".into(),
+                name: "Bad".into(),
+                version: "1.0.0".into(),
+                channel: None,
+            }],
+            request: req_single.clone(),
+        })
+        .unwrap();
+        bad["schema"] = serde_json::json!(1);
+        fs::write(dir.join("9.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert_eq!(pending(&dir).len(), 2);
+        assert!(!dir.join("9.json").exists());
+
+        // Without /dev/gizlet-osd, ask_host_install defers unless locked out.
+        let dir2 = temp("batch-host-install");
+        let queue2 = dir2.join("confirm");
+        assert_eq!(ask_host_install(&queue2, &req_batch, &items_ab), HostAnswer::Deferred);
+        assert_eq!(pending(&queue2).len(), 1);
+        lock_out(&queue2, &req_batch.requester_id).unwrap();
+        assert_eq!(ask_host_install(&queue2, &req_single, &items_ab[..1]), HostAnswer::LockedOut);
+        assert_eq!(pending(&queue2).len(), 1, "locked-out caller must not defer new requests");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]

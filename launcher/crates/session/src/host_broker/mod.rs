@@ -275,6 +275,21 @@ pub trait Backend: Send + Sync {
     fn saves(&self, ctx: &Ctx, id: &str) -> Result<(PathBuf, u32), Error>;
     /// Asks the person on the overlay.
     fn confirm(&self, ctx: &Ctx, request: crate::confirm::InstallRequest) -> crate::confirm::HostAnswer;
+    /// Asks the person to confirm a `store.install` batch: uses `/dev/gizlet-osd` when available
+    /// or defers `items` to the built-in Launcher queue and returns `HostAnswer::Deferred`.
+    fn confirm_store_install(
+        &self,
+        ctx: &Ctx,
+        request: crate::confirm::InstallRequest,
+        _items: &[crate::confirm::InstallItem],
+    ) -> crate::confirm::HostAnswer {
+        self.confirm(ctx, request)
+    }
+    /// Hands the screen to the built-in Launcher's confirmation dialog (`--open confirm`) and
+    /// preserves any outer `return_to` target on the session's `return_stack`.
+    fn handoff_confirm(&self, ctx: &Ctx) -> Result<(), Error> {
+        self.handoff(Target::System { target: SystemTarget::Confirm.as_string() }, ctx.as_target())
+    }
     /// Storage use: the data partition and each app's and runtime's size.
     fn storage(&self) -> Value;
     /// A folder of its own for files being installed, which only root reaches.
@@ -529,7 +544,9 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
         "system.open" => {
             let p = object(params, &["target"])?;
             let target = string(&p, "target")?;
-            let page = SystemTarget::parse(target).ok_or_else(|| Error::invalid(format!("unknown system page {target:?}")))?;
+            let page = SystemTarget::parse(target)
+                .filter(SystemTarget::app_openable)
+                .ok_or_else(|| Error::invalid(format!("unknown system page {target:?}")))?;
             if ctx.kids && !page.kids_allowed() {
                 return Err(Error::kids(format!("{target} is not open in kids mode")));
             }
@@ -715,8 +732,10 @@ impl Client {
 struct Shared {
     ctx: Ctx,
     backend: Arc<dyn Backend>,
+    paths: crate::handoff::Paths,
     uid: u32,
     clients: Mutex<Vec<Arc<Client>>>,
+    handoff_sent: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -732,6 +751,21 @@ impl Shared {
         for client in &clients {
             client.send(&message);
         }
+    }
+
+    /// Broadcasts `session.handoff` once as soon as `paths` carries a `next` target.
+    /// Returns true whenever a handoff is pending so the watcher still arms `HANDOFF_GRACE`.
+    fn notify_handoff(&self) -> bool {
+        let Some(next) = self.paths.read_state().next else {
+            return false;
+        };
+        if !self.handoff_sent.swap(true, Ordering::SeqCst) {
+            self.broadcast(
+                "session.handoff",
+                json!({ "next": next, "grace_ms": crate::handoff::HANDOFF_GRACE.as_millis() as u64 }),
+            );
+        }
+        true
     }
 
     fn has_clients(&self) -> bool {
@@ -791,7 +825,15 @@ impl HostBroker {
     }
 
     fn launch(dir: &Path, path: Option<PathBuf>, ctx: Ctx, backend: Arc<dyn Backend>, uid: u32, paths: crate::handoff::Paths, ender: Ender) -> io::Result<HostBroker> {
-        let shared = Arc::new(Shared { ctx, backend, uid, clients: Mutex::new(Vec::new()), stop: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            ctx,
+            backend,
+            paths: paths.clone(),
+            uid,
+            clients: Mutex::new(Vec::new()),
+            handoff_sent: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
         let (path, listener, ino) = if let Some(path) = path {
             let listener = bind(dir, &path, uid)?;
             let ino = socket_ino(&path);
@@ -914,7 +956,11 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
                 if text.is_empty() {
                     continue;
                 }
-                client.send(&answer(&shared.ctx, shared.backend.as_ref(), text));
+                let reply = answer(&shared.ctx, shared.backend.as_ref(), text);
+                if reply["ok"] == true && reply["result"]["handoff"].is_string() {
+                    shared.notify_handoff();
+                }
+                client.send(&reply);
             }
         }
     }
@@ -960,12 +1006,9 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
             }
         }
         // Whoever asked for the next program: say so, and end the app if it does not quit in time.
-        if ending_at.is_none() {
-            if let Some(next) = paths.read_state().next {
-                // The deadline before the telling: no client can put it off.
-                ending_at = Some(now + crate::handoff::HANDOFF_GRACE);
-                shared.broadcast("session.handoff", json!({ "next": next, "grace_ms": crate::handoff::HANDOFF_GRACE.as_millis() as u64 }));
-            }
+        if ending_at.is_none() && shared.notify_handoff() {
+            // The deadline before the telling: no client can put it off.
+            ending_at = Some(now + crate::handoff::HANDOFF_GRACE);
         }
         if let (Some(at), false) = (ending_at, ended) {
             if now >= at {
@@ -1179,7 +1222,7 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   assets scan RULES_PATH [--volume KEY] [--mode fast|deep] [--cursor N] [--limit N]
   store install [--channel stable|dev] REPO...
   mock --socket PATH [--apps FILE] [--kids] [--mode launcher|preview|app] [--grant all|LIST]
-       [--decline | --lock-out] [--volume DIR] [--home DIR] [--app-dir DIR]
+       [--decline | --lock-out | --defer] [--volume DIR] [--home DIR] [--app-dir DIR]
        (on a computer: serve the protocol with made-up data)";
 
 /// Prints the answer as JSON and gives the exit status: 0, 77 when refused, 2 for wrong params.

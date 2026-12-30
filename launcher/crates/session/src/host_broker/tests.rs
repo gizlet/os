@@ -1608,6 +1608,103 @@ fn store_install_validates_dedupes_confirms_once_and_enqueues_sequentially() {
 }
 
 #[test]
+fn store_install_defers_pushes_confirm_handoff_and_broadcasts_before_reply() {
+    use std::collections::BTreeMap;
+
+    // Short temp dir name so the Unix socket path stays under macOS's 104-byte limit.
+    let root = temp("sdef");
+    let run = root.join("r");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    // Pretend a custom launcher launched this installer app.
+    let outer = Target::Launcher { id: HALL.into(), mode: LauncherMode::Launcher };
+    paths
+        .write_state(&crate::handoff::State { return_to: Some(outer.clone()), ..Default::default() })
+        .unwrap();
+
+    let mut offers = BTreeMap::new();
+    offers.insert(
+        "gizlet.io/idy/contra".into(),
+        StoreInstallResolution::Ready(ResolvedStoreInstall {
+            repo: "gizlet.io/idy/contra".into(),
+            id: "io.gizlet.s.contra".into(),
+            name: "Contra".into(),
+            kind: gizlet_packages::apps::Kind::App,
+            version: "1.0.0".into(),
+            channel: gizlet_packages::store::Channel::Stable,
+            size_bytes: 2_000_000,
+            runtimes: Vec::new(),
+        }),
+    );
+
+    let installer = ctx(&root, Mode::App, false, &[Permission::StoreInstall, Permission::SystemOpen, Permission::SavesManage]);
+    let backend = Arc::new(mock(&root).with_store_offers(offers).deferring().handing_off_in(paths.clone()));
+
+    // Apps cannot open the internal `confirm` page directly via system.open.
+    assert_eq!(
+        code_of(call(&installer, backend.as_ref(), "system.open", &json!({ "target": "confirm" }))),
+        code::INVALID_PARAMS
+    );
+
+    // Non-install confirmations without a hardware overlay report io_error, not user_cancelled.
+    let save_dir = root.join("profile/apps").join(GAME);
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("slot.sav"), b"data").unwrap();
+    assert_eq!(
+        code_of(call(&installer, backend.as_ref(), "saves.clear", &json!({ "app_id": GAME }))),
+        code::IO_ERROR
+    );
+
+    let uid = unsafe { libc::getuid() };
+    let broker = HostBroker::start_in(&root.join("h"), installer, backend.clone(), uid, paths.clone(), Box::new(|| {})).unwrap();
+    let stream = UnixStream::connect(broker.path().unwrap()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"type\":\"hello\""));
+
+    (&stream)
+        .write_all(format!("{}\n", json!({ "id": 7, "method": "store.install", "params": { "repos": ["gizlet.io/idy/contra"] } })).as_bytes())
+        .unwrap();
+
+    // `session.handoff` is broadcast immediately BEFORE the RPC response line so older apps also exit cleanly.
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let ev: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(ev["type"], "event");
+    assert_eq!(ev["event"], "session.handoff");
+    assert_eq!(ev["data"]["next"], json!({ "kind": "system", "target": "confirm" }));
+
+    let mut second = String::new();
+    reader.read_line(&mut second).unwrap();
+    let reply: Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(
+        reply["result"],
+        json!({
+            "accepted": false,
+            "deferred": true,
+            "handoff": "exit_to_system",
+            "queued": [],
+            "already_installed": [],
+            "rejected": []
+        })
+    );
+    assert!(backend.queued_store_installs().is_empty(), "deferred confirm must not enqueue yet");
+
+    let state = paths.read_state();
+    assert_eq!(state.next, Some(Target::System { target: "confirm".into() }));
+    assert_eq!(state.return_to, Some(Target::App { id: HALL.into(), args: Vec::new() }));
+    assert_eq!(state.return_stack, vec![outer]);
+
+    drop(stream);
+    drop(broker);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
     use gizlet_packages::apps::home;
     let root = temp("home-clear");
