@@ -752,7 +752,7 @@ impl Library {
 
     /// Stops the service and every process it started, then holds its
     /// running lock: nothing of it runs until the lock is dropped.
-    fn stop_verified(&self, id: &str) -> Result<File, String> {
+    fn stop_verified(&self, id: &str) -> Result<gizlet_base::FileLock, String> {
         let unit = unit_name(id);
         if let Err(e) = self.manager().available() {
             // Without a manager nothing was started for it, except perhaps by hand.
@@ -774,7 +774,7 @@ impl Library {
     /// The service's running lock, held exclusively. A process another thread
     /// is starting holds a copy of every open descriptor until it runs its
     /// program, so a lock that seems held is tried again for a moment.
-    fn not_running_settled(&self, id: &str) -> Result<File, String> {
+    fn not_running_settled(&self, id: &str) -> Result<gizlet_base::FileLock, String> {
         let root = self.services_dir();
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
@@ -954,7 +954,7 @@ impl Library {
     /// unit is unregistered, and its package and runtime folder are deleted.
     /// Each profile's state stays. Each failure says what is left and what to do.
     /// `settings` is the service's settings lock if the caller holds it.
-    pub(crate) fn remove_service(&self, id: &str, settings: Option<File>) -> Result<(), String> {
+    pub(crate) fn remove_service(&self, id: &str, settings: Option<gizlet_base::FileLock>) -> Result<(), String> {
         let root = self.services_dir();
         let unit = unit_name(id);
         let again = format!("then run `gizlet uninstall {id}` again");
@@ -988,7 +988,7 @@ impl Library {
     /// Deletes what an uninstall leaves once the service is stopped and
     /// unregistered: its runtime folder and lock, then its package. The
     /// profiles' state stays. `running` is its running lock if the caller holds it.
-    pub(crate) fn finish_uninstall(&self, id: &str, running: Option<File>) -> Result<(), String> {
+    pub(crate) fn finish_uninstall(&self, id: &str, running: Option<gizlet_base::FileLock>) -> Result<(), String> {
         let again = format!("then run `gizlet uninstall {id}` again");
         let root = self.services_dir();
         let running = match running {
@@ -1413,7 +1413,7 @@ impl Library {
 
     /// Holds the service's settings lock exclusively, or says its settings
     /// are open: an update or uninstall must not replace the program in use.
-    pub(crate) fn settings_closed(&self, id: &str) -> Result<File, String> {
+    pub(crate) fn settings_closed(&self, id: &str) -> Result<gizlet_base::FileLock, String> {
         let path = self.settings_lock(id);
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

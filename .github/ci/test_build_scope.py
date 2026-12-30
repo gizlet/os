@@ -44,7 +44,7 @@ class BuildScopeTest(unittest.TestCase):
                 self.assertEqual(scope.select(paths + ["README.md"]), ("soc", [(soc, True)]))
 
         self.assertEqual(
-            scope.select(["soc/allwinner/common/storage/sunxi-mount-disk"]),
+            scope.select(["soc/allwinner/common/config/gizlet-power.conf"]),
             ("soc", [("h700", True), ("a133", True)]),
         )
         self.assertEqual(

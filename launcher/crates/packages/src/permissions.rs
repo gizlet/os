@@ -341,14 +341,8 @@ impl Grants {
 pub const LOCK: &str = "permissions.lock";
 
 /// Holds the lock beside the grants in `path` until dropped, waiting while another writer has it.
-fn lock(path: &Path) -> io::Result<std::fs::File> {
-    let lock = path.with_file_name(LOCK);
-    if let Some(dir) = lock.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let file = std::fs::File::options().create(true).truncate(false).write(true).open(&lock)?;
-    file.lock()?;
-    Ok(file)
+fn lock(path: &Path) -> io::Result<gizlet_base::FileLock> {
+    gizlet_base::FileLock::lock(&path.with_file_name(LOCK))
 }
 
 /// Every profile's folder under the data root `prefix`.

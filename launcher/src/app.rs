@@ -2108,6 +2108,9 @@ pub struct App {
     asset_scan_notified_id: u64,
     /// Per-app playability cache (`Ready` / `Offline` / `Missing`) for zero-I/O Home & Library badges.
     app_playability: HashMap<String, gizlet_packages::local_assets::AppPlayability>,
+    /// Per-app bound asset volume keys cached alongside `app_playability` so `我的 ROM`
+    /// attributes unmatched installed apps to the storage card holding their bound assets.
+    app_asset_volumes: HashMap<String, Vec<String>>,
     /// Monotonic counter incremented on every `refresh_asset_state()` so StoreDetail re-probes
     /// automatically after TF2 plug/unplug, asset scan completion, or manual bind/unbind.
     asset_state_gen: u64,
@@ -2571,6 +2574,7 @@ impl App {
             asset_scan_next_poll: 0.0,
             asset_scan_notified_id: 0,
             app_playability: HashMap::new(),
+            app_asset_volumes: HashMap::new(),
             asset_state_gen: 0,
             store_asset_probe: None,
             asset_op: None,
@@ -10739,20 +10743,20 @@ impl App {
                         }
                         DialogAction::AssetEnterPath { id, slot } => {
                             let title = self.t(T::AssetBindTitle).to_string();
-                            let initial = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) { "/media/tf2/" } else { "/" };
+                            let initial = self.default_asset_path_prefix();
                             self.keyboard = Some(Keyboard::text(
                                 title,
                                 keyboard::Purpose::AssetBindPath { id, slot },
-                                initial,
+                                &initial,
                             ));
                         }
                         DialogAction::AssetImportPrompt { id, slot } => {
                             let title = self.t(T::AssetImportTitle).to_string();
-                            let initial = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) { "/media/tf2/" } else { "/" };
+                            let initial = self.default_asset_path_prefix();
                             self.keyboard = Some(Keyboard::text(
                                 title,
                                 keyboard::Purpose::AssetImportPath { id, slot },
-                                initial,
+                                &initial,
                             ));
                         }
                         DialogAction::AssetUnbind { id, slot, .. } => {
@@ -12634,7 +12638,22 @@ impl App {
                 playability.insert(pkg.id().to_string(), state);
             }
         }
+        let mut asset_volumes: HashMap<String, Vec<String>> = HashMap::new();
+        for (app_id, slots) in &bindings.apps {
+            let mut vols = Vec::new();
+            for binding in slots.values() {
+                if let Some(vk) = binding.volume.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if !vols.iter().any(|v| v == vk) {
+                        vols.push(vk.to_owned());
+                    }
+                }
+            }
+            if !vols.is_empty() {
+                asset_volumes.insert(app_id.clone(), vols);
+            }
+        }
         self.app_playability = playability;
+        self.app_asset_volumes = asset_volumes;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
         if notify_roms {
             self.on_roms_mounts_or_apps_changed();
@@ -12936,6 +12955,15 @@ impl App {
         self.sync_store_asset_probe();
     }
 
+    fn default_asset_path_prefix(&self) -> String {
+        let root = self.mounted_volumes.default_browse_root(&self.prefix);
+        let mut s = root.to_string_lossy().into_owned();
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
+    }
+
     fn open_asset_slot_dialog(&mut self, app_id: &str, slot_name: &str) {
         use gizlet_packages::local_assets::{self, BindingMode, SlotStatus};
         if self.kids {
@@ -12982,13 +13010,7 @@ impl App {
             ));
         }
 
-        let browse_root = if self.mounted_volumes.media_root_present(&self.prefix, Path::new("/media/tf2")) {
-            PathBuf::from("/media/tf2")
-        } else if PathBuf::from("/home").is_dir() {
-            PathBuf::from("/home")
-        } else {
-            std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
-        };
+        let browse_root = self.mounted_volumes.default_browse_root(&self.prefix);
         buttons.push((
             T::AssetActionPickBrowse.get(l).to_string(),
             DialogAction::AssetBrowse {

@@ -1,3 +1,5 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
 package(default_visibility = ["//visibility:public"])
 
 # The desktop guard test and its disposable guest application are used together.
@@ -34,4 +36,11 @@ filegroup(
 filegroup(
     name = "qemu",
     srcs = glob(["qemu/*.py"]),
+)
+
+sh_test(
+    name = "storage_test",
+    srcs = ["mount_test.sh"],
+    args = ["$(rootpath //rootfs:usr/lib/gizlet/gizlet-mount-disk)"],
+    data = ["//rootfs:usr/lib/gizlet/gizlet-mount-disk"],
 )

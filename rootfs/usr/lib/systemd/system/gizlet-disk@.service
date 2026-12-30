@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount Gizlet handheld disk %I
+BindsTo=dev-%i.device
+Requires=media.mount
+Wants=gizlet-data.service
+After=dev-%i.device media.mount gizlet-data.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/gizlet/gizlet-mount-disk %I /var/lib/gizlet/device/settings/disks.conf /var/lib/gizlet/device/settings/r36-disks.conf /var/lib/gizlet/device/settings/r36s-disks.conf /var/lib/gizlet/device/settings/rk3566-disks.conf /var/lib/gizlet/device/settings/sunxi-disks.conf

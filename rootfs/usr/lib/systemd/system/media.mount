@@ -1,5 +1,5 @@
 [Unit]
-Description=R36 family disk mount points
+Description=Gizlet handheld disk mount points
 
 [Mount]
 What=tmpfs

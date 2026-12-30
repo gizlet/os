@@ -337,8 +337,55 @@ impl MountedVolumes {
         }
     }
 
+    /// Default starting directory for local asset browsing and manual path entry:
+    /// 1. Mounted TF2 root (respecting `disks.conf` and legacy `*-disks.conf`),
+    /// 2. Active TF1 public volume (`/media/tf1` or `GIZLET_TF1_PUBLIC_ROOT`),
+    /// 3. First other mounted default scan root (USB drive / eMMC partition),
+    /// 4. `/home` (when present), `$HOME`, or `/`.
+    pub fn default_browse_root(&self, prefix: &Path) -> PathBuf {
+        let tf1_public = crate::storage_v2::detect_tf1(prefix).map(|t| t.public_root);
+        self.default_browse_root_with_tf1(prefix, tf1_public.as_deref())
+    }
+
+    /// Variant of [`Self::default_browse_root`] accepting an explicit TF1 public root.
+    pub fn default_browse_root_with_tf1(
+        &self,
+        prefix: &Path,
+        tf1_public_root: Option<&Path>,
+    ) -> PathBuf {
+        if let Some(tf2) = crate::storage_v2::tf2_mount(prefix) {
+            if self.media_root_present(prefix, &tf2) {
+                return tf2;
+            }
+        }
+        if let Some(tf1) = tf1_public_root {
+            if is_existing_dir(tf1) && !is_forbidden_path(tf1, true) {
+                return tf1.to_path_buf();
+            }
+        }
+        let default_tf1 = Path::new(crate::storage_v2::TF1_PUBLIC_ROOT);
+        if self.media_root_present(prefix, default_tf1) {
+            return default_tf1.to_path_buf();
+        }
+        if let Some(first_scan) = self
+            .default_scan_roots_with_tf1(prefix, tf1_public_root)
+            .into_iter()
+            .next()
+        {
+            return first_scan;
+        }
+        let home = Path::new("/home");
+        if home.is_dir() {
+            return home.to_path_buf();
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
     /// Returns default manual scan roots on Gizlet OS (mounted USB drives, TF1, TF2, eMMC,
-    /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
+    /// or custom `/media/*` directories configured in `disks.conf` or legacy `*-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
         self.default_scan_roots_for_prefix(Path::new(gizlet_base::paths::system_data_root()))
@@ -359,7 +406,7 @@ impl MountedVolumes {
         prefix: &Path,
         tf1_public_root: Option<&Path>,
     ) -> Vec<PathBuf> {
-        let (tf2_root, emmc_root) = configured_media_roots(prefix);
+        let configured = crate::storage_v2::configured_disk_mounts(prefix);
         let mut roots = Vec::new();
         let mut seen_canon: HashSet<PathBuf> = HashSet::new();
         let mut push_root = |p: PathBuf| {
@@ -378,36 +425,40 @@ impl MountedVolumes {
         if let Some(tf1_root) = tf1_public_root {
             push_root(tf1_root.to_path_buf());
         }
-        if self.media_root_present(prefix, &tf2_root) {
-            push_root(tf2_root.clone());
-        }
-        if let Ok(entries) = fs::read_dir(&emmc_root) {
-            let mut parts: Vec<PathBuf> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    let p = e.path();
-                    if name.starts_with('p') && is_existing_dir(&p) { Some(p) } else { None }
-                })
-                .collect();
-            parts.sort();
-            for p in parts {
-                push_root(p);
+        if let Some((tf2_root, emmc_root)) = &configured {
+            if self.media_root_present(prefix, tf2_root) {
+                push_root(tf2_root.clone());
+            }
+            if let Ok(entries) = fs::read_dir(emmc_root) {
+                let mut parts: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        let p = e.path();
+                        if name.starts_with('p') && is_existing_dir(&p) { Some(p) } else { None }
+                    })
+                    .collect();
+                parts.sort();
+                for p in parts {
+                    push_root(p);
+                }
             }
         }
-        let tf2_str = tf2_root.to_string_lossy();
-        let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
+        let tf2_str = configured.as_ref().map(|(t, _)| t.to_string_lossy().into_owned());
+        let emmc_prefix = configured
+            .as_ref()
+            .map(|(_, e)| format!("{}/p", e.to_string_lossy().trim_end_matches('/')));
         for v in &self.volumes {
             let s = v.mount_root.to_string_lossy();
             let is_tf1 = crate::storage_v2::is_tf1_volume_root(&v.mount_root)
                 || tf1_public_root.is_some_and(|r| v.mount_root == r)
                 || s == "/media/tf1";
-            if is_tf1
-                || s == tf2_str
-                || s.starts_with(&emmc_prefix)
-                || s == "/media/tf2"
-                || s.starts_with("/media/emmc/p")
-            {
+            let is_tf2 = tf2_str.as_deref() == Some(s.as_ref()) || s == "/media/tf2";
+            let is_emmc = emmc_prefix
+                .as_deref()
+                .is_some_and(|p| s.starts_with(p))
+                || s.starts_with("/media/emmc/p");
+            if is_tf1 || is_tf2 || is_emmc {
                 push_root(v.mount_root.clone());
             }
         }
@@ -649,48 +700,8 @@ pub fn bindings_lock_path(prefix: &Path) -> PathBuf {
     store_dir(prefix).join("asset-bindings.lock")
 }
 
-/// Exclusive process- and thread-safe `flock(2)` guard that explicitly unlocks before closing
-/// so forked children waiting to `exec()` never keep the lock alive after drop.
-struct StoreFileLock {
-    file: fs::File,
-}
-
-impl StoreFileLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;
-        Ok(Self { file })
-    }
-
-    fn try_acquire(path: &Path) -> Result<Option<Self>, String> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(format!("lock {}: {e}", path.display())),
-        }
-    }
-}
-
-impl Drop for StoreFileLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
+fn lock_store_file(path: &Path) -> Result<gizlet_base::FileLock, String> {
+    gizlet_base::FileLock::lock(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn try_read_v2_rules(prefix: &Path) -> Option<AssetRulesFile> {
@@ -892,7 +903,7 @@ fn sync_local_rules_impl(
     }
 
     let (result, should_prune, keep_ids) = {
-        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        let _lock = lock_store_file(&rules_lock_path(prefix))?;
         let _ = remove_legacy_etag_unlocked(prefix)?;
         let existing_v2 = try_read_v2_rules(prefix);
         let mut combined = installed_entries;
@@ -952,7 +963,7 @@ fn sync_local_rules_impl(
 pub fn try_sync_local_rules(library: &Library) -> bool {
     let dir = store_dir(library.prefix());
     let _store_lock = if dir.is_dir() {
-        match StoreFileLock::try_acquire(&dir.join(".lock")) {
+        match gizlet_base::FileLock::try_lock(&dir.join(".lock")) {
             Ok(Some(lock)) => Some(lock),
             Ok(None) | Err(_) => return false,
         }
@@ -981,7 +992,7 @@ pub fn upsert_installed_rules_for_package(
     }
     let new_entries = installed_entries_for_manifest(manifest, repo);
     {
-        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        let _lock = lock_store_file(&rules_lock_path(prefix))?;
         if let Some(mut rules) = try_read_v2_rules(prefix) {
             let _ = remove_legacy_etag_unlocked(prefix)?;
             let mut next_entries: Vec<AssetRuleEntry> = rules
@@ -1012,7 +1023,7 @@ pub fn remove_installed_rules_for_package(prefix: &Path, app_id: &str) -> Result
         return Ok(());
     }
     let has_external = {
-        let _lock = StoreFileLock::acquire(&rules_lock_path(prefix))?;
+        let _lock = lock_store_file(&rules_lock_path(prefix))?;
         if let Some(mut rules) = try_read_v2_rules(prefix) {
             let before = rules.entries.len();
             rules
@@ -1049,7 +1060,7 @@ fn save_index_unlocked(prefix: &Path, index: &AssetIndex) -> Result<(), String> 
 }
 
 pub fn save_index(prefix: &Path, index: &AssetIndex) -> Result<(), String> {
-    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let _lock = lock_store_file(&index_lock_path(prefix))?;
     save_index_unlocked(prefix, index)
 }
 
@@ -1059,7 +1070,7 @@ pub fn update_index<T>(
     prefix: &Path,
     f: impl FnOnce(&mut AssetIndex) -> Result<(bool, T), String>,
 ) -> Result<T, String> {
-    let _lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
+    let _lock = lock_store_file(&index_lock_path(prefix))?;
     let mut index = load_index(prefix);
     let (changed, result) = f(&mut index)?;
     if changed {
@@ -1081,7 +1092,7 @@ fn save_bindings_unlocked(prefix: &Path, bindings: &AssetBindings) -> Result<(),
 }
 
 pub fn save_bindings(prefix: &Path, bindings: &AssetBindings) -> Result<(), String> {
-    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let _lock = lock_store_file(&bindings_lock_path(prefix))?;
     save_bindings_unlocked(prefix, bindings)
 }
 
@@ -1093,7 +1104,7 @@ pub fn update_bindings<T>(
     prefix: &Path,
     f: impl FnOnce(&mut AssetBindings) -> Result<(bool, T), String>,
 ) -> Result<T, String> {
-    let _lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let _lock = lock_store_file(&bindings_lock_path(prefix))?;
     let mut bindings = load_bindings(prefix);
     let (changed, result) = f(&mut bindings)?;
     if changed {
@@ -1110,8 +1121,8 @@ pub fn update_index_and_bindings<T>(
     prefix: &Path,
     f: impl FnOnce(&mut AssetIndex, &mut AssetBindings) -> Result<(bool, bool, T), String>,
 ) -> Result<T, String> {
-    let _index_lock = StoreFileLock::acquire(&index_lock_path(prefix))?;
-    let _bindings_lock = StoreFileLock::acquire(&bindings_lock_path(prefix))?;
+    let _index_lock = lock_store_file(&index_lock_path(prefix))?;
+    let _bindings_lock = lock_store_file(&bindings_lock_path(prefix))?;
     let mut index = load_index(prefix);
     let mut bindings = load_bindings(prefix);
     let (index_changed, bindings_changed, result) = f(&mut index, &mut bindings)?;
@@ -1880,13 +1891,20 @@ pub fn slot_tag_for_root(prefix: &Path, root: &Path) -> Option<&'static str> {
     if crate::storage_v2::is_tf1_volume_root(root) || s == "/media/tf1" {
         return Some("TF1");
     }
-    let (tf2_root, emmc_root) = configured_media_roots(prefix);
-    let tf2_str = tf2_root.to_string_lossy();
-    let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
-    if root == tf2_root || s == tf2_str || s == "/media/tf2" {
+    if let Some((tf2_root, emmc_root)) = crate::storage_v2::configured_disk_mounts(prefix) {
+        let tf2_str = tf2_root.to_string_lossy();
+        let emmc_prefix = format!("{}/p", emmc_root.to_string_lossy().trim_end_matches('/'));
+        if root == tf2_root || s == tf2_str {
+            return Some("TF2");
+        }
+        if root == emmc_root || s.starts_with(&emmc_prefix) {
+            return Some("eMMC");
+        }
+    }
+    if s == "/media/tf2" {
         return Some("TF2");
     }
-    if root == emmc_root || s.starts_with(&emmc_prefix) || s.starts_with("/media/emmc/p") {
+    if s.starts_with("/media/emmc/p") {
         return Some("eMMC");
     }
     if usb::is_usb_root(root) || s.starts_with("/media/usb") {
@@ -5443,35 +5461,6 @@ fn unescape_mountinfo_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn configured_media_roots(prefix: &Path) -> (PathBuf, PathBuf) {
-    let settings = prefix.join("device/settings");
-    let text = fs::read_to_string(settings.join("r36-disks.conf"))
-        .or_else(|_| fs::read_to_string(settings.join("r36s-disks.conf")))
-        .unwrap_or_default();
-    let (mut tf2, mut emmc) = (String::from("/media/tf2"), String::from("/media/emmc"));
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
-        let value = value.trim();
-        let Some(name) = value.strip_prefix("/media/") else { continue };
-        if name.is_empty()
-            || name.starts_with('.')
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            continue;
-        }
-        match key.trim() {
-            "tf2" => tf2 = value.to_string(),
-            "emmc" => emmc = value.to_string(),
-            _ => {}
-        }
-    }
-    if tf2 == emmc {
-        (PathBuf::from("/media/tf2"), PathBuf::from("/media/emmc"))
-    } else {
-        (PathBuf::from(tf2), PathBuf::from(emmc))
-    }
-}
-
 fn now_iso8601() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5575,6 +5564,62 @@ mod rules_v2_tests {
         assert!(mounted.media_root_present(Path::new("/var/lib/gizlet"), &root));
         mounted.volumes.clear();
         assert!(!mounted.media_root_present(Path::new("/var/lib/gizlet"), &root));
+    }
+
+    #[test]
+    fn default_browse_root_covers_single_card_tf1_and_custom_tf2_before_home() {
+        let dir = TempPrefix::new("browse-root");
+        let tf1 = dir.path().join("tf1");
+        fs::create_dir_all(&tf1).unwrap();
+
+        // Single-card storage-v2 user (no TF2 mounted): must land directly on TF1, never skip to /home.
+        let mounted_tf1_only = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF1-1".into(),
+            label: "GIZLETDATA".into(),
+            mount_root: tf1.clone(),
+        }]);
+        assert_eq!(
+            mounted_tf1_only.default_browse_root_with_tf1(dir.path(), Some(&tf1)),
+            tf1
+        );
+
+        // Handheld system prefix with /media/tf1 mounted and no TF2: lands on /media/tf1.
+        let mounted_sys_tf1 = MountedVolumes::from_volumes(vec![VolumeInfo {
+            key: "uuid:TF1-SYS".into(),
+            label: "GIZLETDATA".into(),
+            mount_root: PathBuf::from("/media/tf1"),
+        }]);
+        assert_eq!(
+            mounted_sys_tf1.default_browse_root_with_tf1(Path::new("/var/lib/gizlet"), None),
+            PathBuf::from("/media/tf1")
+        );
+
+        // Dual-card user with both TF1 and TF2 mounted: prefers TF2 (pressing .. reaches /media).
+        let mounted_dual = MountedVolumes::from_volumes(vec![
+            VolumeInfo {
+                key: "uuid:TF1-SYS".into(),
+                label: "GIZLETDATA".into(),
+                mount_root: PathBuf::from("/media/tf1"),
+            },
+            VolumeInfo {
+                key: "uuid:TF2-SYS".into(),
+                label: "Games".into(),
+                mount_root: PathBuf::from("/media/tf2"),
+            },
+        ]);
+        assert_eq!(
+            mounted_dual.default_browse_root_with_tf1(Path::new("/var/lib/gizlet"), Some(&tf1)),
+            PathBuf::from("/media/tf2")
+        );
+
+        // Custom TF2 mountpoint via sunxi-disks.conf on an Allwinner handheld: prefers the custom path.
+        let settings = dir.path().join("device/settings");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("sunxi-disks.conf"), "tf2=/media/custom_roms\n").unwrap();
+        assert_eq!(
+            slot_tag_for_root(dir.path(), Path::new("/media/custom_roms")),
+            Some("TF2")
+        );
     }
 
     fn write_app_manifest(lib: &Library, id: &str, name: &str, assets: serde_json::Value) -> Manifest {

@@ -339,7 +339,7 @@ impl Credentials {
     ///
     /// By design these give no write access to `/home` (1000:1000 0750/0640, and remounted
     /// read-only and non-executable in each app's private mount namespace) or to the TF2 card
-    /// (`r36-mount-disk` mounts FAT32 and exFAT cards root's, 0755/0644, readable by every app,
+    /// (`gizlet-mount-disk` mounts FAT32 and exFAT cards root's, 0755/0644, readable by every app,
     /// and ext4 cards keep their own owners). Apps keep settings, saves and their own `HOME`
     /// (`$GIZLET_SAVE_DIR/.home`) in their private save folders, and share files with the user
     /// through `GIZLET_SHARED_DIR` (`/media/tf1/shared/<id>`). The `input` group stays writable

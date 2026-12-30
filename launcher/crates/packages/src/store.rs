@@ -1150,18 +1150,10 @@ pub(crate) fn reconcile_deleted_app_origins(
     if !path.is_file() {
         return Some(Vec::new());
     }
-    let Ok(store_lock) = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(store_dir.join(".lock"))
-    else {
+    let Ok(Some(_store_lock)) = gizlet_base::FileLock::try_lock(&store_dir.join(".lock")) else {
+        // A Store operation is active (or lock unreadable); skip reconciliation on this scan so we never race it.
         return None;
     };
-    if store_lock.try_lock().is_err() {
-        // A Store operation is active; skip reconciliation on this scan so we never race it.
-        return None;
-    }
     let _lib_lock = library.try_lock_exclusive()?;
 
     // Re-check disk presence under both locks so an app installed or temporarily swapped
@@ -3042,7 +3034,7 @@ impl Store {
     /// finishes a Store install that was cut short: every change to what is
     /// installed and where it came from happens under it, `gizlet install` and
     /// `gizlet uninstall` included.
-    fn lock(&self, library: &Library) -> Result<File, Error> {
+    fn lock(&self, library: &Library) -> Result<gizlet_base::FileLock, Error> {
         fs::create_dir_all(&self.dir).map_err(other)?;
         let file = File::options().create(true).truncate(false).write(true).open(self.dir.join(".lock")).map_err(other)?;
         if self.control.is_some() {
@@ -3059,9 +3051,10 @@ impl Store {
         } else {
             file.lock().map_err(other)?;
         }
+        let guard = gizlet_base::FileLock::from_locked(file);
         self.recover(library)?;
         self.clean_stale_tx_dirs();
-        Ok(file)
+        Ok(guard)
     }
 
     fn clean_stale_tx_dirs(&self) {

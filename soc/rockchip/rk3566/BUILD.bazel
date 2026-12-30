@@ -34,9 +34,6 @@ exports_files([
     "config/gizlet-rtl8821cs.conf",
     "config/route-audio",
     "rootfs_checks.py",
-    "storage/media.mount",
-    "storage/rk3566-disk@.service",
-    "storage/rk3566-mount-disk",
 ])
 
 rk3566_image_templates(BOARDS, RK3566_CONSOLE)

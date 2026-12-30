@@ -15,8 +15,15 @@ fs_type() {
 
 tf2=/media/tf2
 emmc=/media/emmc
-config=$2
-if [ -f "$config" ]; then
+config=
+shift
+for candidate do
+    if [ -f "$candidate" ]; then
+        config=$candidate
+        break
+    fi
+done
+if [ -n "$config" ]; then
     while IFS='=' read -r key value || [ -n "$key" ]; do
         case "$key" in tf2|emmc) ;; *) continue ;; esac
         case "$value" in
@@ -32,7 +39,7 @@ fi
 type=$(fs_type "$node") || exit 0
 case "$type" in vfat|exfat|ext2|ext3|ext4) ;; *) exit 0 ;; esac
 options=nosuid,nodev,noexec,noatime
-role=$(udevadm info --query=property --property=SUNXI_DISK_ROLE --value "$node") || exit 0
+role=$(udevadm info --query=property --property=GIZLET_DISK_ROLE --value "$node") || exit 0
 case "$role" in
     tf2)
         best=

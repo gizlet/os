@@ -426,7 +426,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                 RomsSidebarItem::AllCards => {
                     let ic = if active_style { pal.primary } else { tone(p, rgb(TEAL)) };
                     draw_glyph(p, Glyph::Gamepad, rx + 18.0, cy, 14.5, ic, pal.surface);
-                    let count_str = app.roms.playable_games_count().to_string();
+                    let count_str = app.roms.all_cards_games_count().to_string();
                     let cw = p.measure(&count_str, SMALL, Weight::Bold);
                     let lbl = fit_line(
                         p,
@@ -464,12 +464,14 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                             p.ring(dot_x, cy, 2.4, 4.2, 0.0, 360.0, alpha(pal.on_surface, 0.36));
                         }
 
-                        let right_text = if card.online && !card.indexed {
+                        let card_count = app.roms.card_games_count(&card.volume_key);
+                        let show_unindexed = card.online && !card.indexed && card_count == 0;
+                        let right_text = if show_unindexed {
                             T::RomsCardUnindexed.get(l).to_string()
                         } else {
-                            card.matched_games.to_string()
+                            card_count.to_string()
                         };
-                        let right_col = if card.online && !card.indexed {
+                        let right_col = if show_unindexed {
                             rgb(ORANGE)
                         } else if active_style {
                             pal.primary

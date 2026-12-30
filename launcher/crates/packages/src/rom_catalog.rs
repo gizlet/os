@@ -2888,7 +2888,11 @@ pub fn build_rom_games_with_runtimes(
                 }
             }
         }
-        let mut emitted_ids: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut emitted_idx: HashMap<String, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.clone(), i))
+            .collect();
         let reg = gizlet_base::platforms::current();
         for card in cards {
             if let Some(sel_vk) = selected_volume_key {
@@ -2909,7 +2913,33 @@ pub fn build_rom_games_with_runtimes(
                 else {
                     continue;
                 };
-                if !emitted_ids.insert(gm.synthetic_id.clone()) {
+                if let Some(&idx) = emitted_idx.get(&gm.synthetic_id) {
+                    let row = &mut rows[idx];
+                    if !row.volume_keys.iter().any(|v| v == &card.volume_key) {
+                        row.volume_keys.push(card.volume_key.clone());
+                    }
+                    if !row.online && card.online && row.generic_source.is_some() {
+                        row.online = true;
+                        row.primary_card_name = card.display_name.clone();
+                        row.primary_path = gm.display_path.clone();
+                        row.generic_source = Some(GenericRomSource {
+                            descriptor_repo: gm.descriptor_repo.clone(),
+                            descriptor_id: gm.descriptor_id.clone(),
+                            asset: gm.asset.clone(),
+                            volume_key: card.volume_key.clone(),
+                            display_path: gm.display_path.clone(),
+                            zip_entry: gm.zip_entry.clone(),
+                        });
+                        if row.state == RomGameState::CardOffline {
+                            row.state = if row.installed {
+                                RomGameState::ReadyInstalled
+                            } else if row.can_direct_launch && row.runtime_installed {
+                                RomGameState::ReadyDirectLaunch
+                            } else {
+                                RomGameState::NeedPrepare
+                            };
+                        }
+                    }
                     continue;
                 }
                 let installed_app = installed_by_id.get(gm.synthetic_id.as_str()).copied();
@@ -2973,6 +3003,7 @@ pub fn build_rom_games_with_runtimes(
                         zip_entry: gm.zip_entry.clone(),
                     }),
                 });
+                emitted_idx.insert(gm.synthetic_id.clone(), rows.len() - 1);
             }
         }
     }
@@ -3943,14 +3974,7 @@ mod tests {
         // Hold the Store lock in the main thread while simulating a concurrent installer
         // writing another app's origin before releasing the lock.
         let store_dir = base.join("device/store");
-        fs::create_dir_all(&store_dir).unwrap();
-        let lock_file = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(store_dir.join(".lock"))
-            .unwrap();
-        lock_file.lock().unwrap();
+        let lock_file = gizlet_base::FileLock::lock(&store_dir.join(".lock")).unwrap();
 
         let base_bg = base.clone();
         let mounted_bg = mounted.clone();

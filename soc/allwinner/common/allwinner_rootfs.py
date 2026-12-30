@@ -7,4 +7,3 @@ def check(rootfs, drop_in):
     # Below these voltages a device shuts down or does not start.
     rootfs.contains(f"{units}/gizlet-power.service.d/{drop_in}", "GIZLET_POWER_CRITICAL_UV=3350000")
     rootfs.contains(f"{units}/gizlet-boot-guard.service.d/{drop_in}", "GIZLET_BOOT_LOW_UV=3450000")
-    rootfs.has_disk_mounter("sunxi")

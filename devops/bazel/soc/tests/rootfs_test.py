@@ -1298,10 +1298,29 @@ def main():
     # Each card creates its own identity at boot.
     assert not list((root / "etc/ssh").glob("ssh_host_*")), "the image carries ssh host keys"
     assert (root / "etc/machine-id").read_text() == "", "the image carries a machine ID"
-    for script in ("boot-session", "gizlet-boot-device", "gizlet-lan", "gizlet-mount-data", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
+    for script in ("boot-session", "gizlet-boot-device", "gizlet-lan", "gizlet-mount-data", "gizlet-mount-disk", "gizlet-runtime", "gizlet-ssh", "gizlet-setup", "gizlet-switch",
                    "gizlet-var", "save-boot-log", "gizlet-booter", "gizlet-splash", "launcher-release", "launcher/start",
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
+    assert (root / "usr/bin/systemd-mount").stat().st_mode & 0o111, "/usr/bin/systemd-mount is executable"
+    assert (root / "usr/bin/grep").is_file(), "/usr/bin/grep"
+    assert (root / "usr/lib/systemd/system/media.mount").is_file(), "/usr/lib/systemd/system/media.mount"
+    disk_unit = (root / "usr/lib/systemd/system/gizlet-disk@.service").read_text()
+    for setting in (
+        "BindsTo=dev-%i.device",
+        "Requires=media.mount",
+        "After=dev-%i.device media.mount gizlet-data.service",
+        "ExecStart=/usr/lib/gizlet/gizlet-mount-disk %I "
+        "/var/lib/gizlet/device/settings/disks.conf "
+        "/var/lib/gizlet/device/settings/r36-disks.conf "
+        "/var/lib/gizlet/device/settings/r36s-disks.conf "
+        "/var/lib/gizlet/device/settings/rk3566-disks.conf "
+        "/var/lib/gizlet/device/settings/sunxi-disks.conf",
+    ):
+        assert setting in disk_unit, f"gizlet-disk@.service lacks {setting}"
+    for legacy_prefix in ("r36", "rk3566", "sunxi"):
+        assert not os.path.lexists(root / f"usr/lib/gizlet/{legacy_prefix}-mount-disk"), f"legacy {legacy_prefix}-mount-disk must be removed"
+        assert not os.path.lexists(root / f"usr/lib/systemd/system/{legacy_prefix}-disk@.service"), f"legacy {legacy_prefix}-disk@.service must be removed"
     assert os.readlink(root / "usr/bin/gizlet") == "/usr/lib/gizlet/launcher-release"
     # The Launcher offers the system update channel only on a card whose boot scripts follow it.
     assert (root / "usr/lib/gizlet/features/system-channel").is_file(), "boot scripts follow the system update channel"

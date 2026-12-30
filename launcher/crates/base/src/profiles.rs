@@ -342,13 +342,9 @@ impl Profiles {
     }
 
     /// Holds `<root>/profiles/.lock` until dropped, so two changes never interleave.
-    fn lock(&self) -> Result<File, String> {
-        let dir = self.dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let path = dir.join(".lock");
-        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(file)
+    fn lock(&self) -> Result<crate::FileLock, String> {
+        let path = self.dir().join(".lock");
+        crate::FileLock::lock(&path).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 

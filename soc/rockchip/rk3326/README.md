@@ -102,7 +102,7 @@ The R36S V30, G80C and Kinhank K36 storage rules match their device trees and se
 
 The R36MAX2, R36S V12 and R36S V20 storage rules match their device trees and handle both the second card slot on `ff380000.mmc` and internal eMMC on `ff390000.mmc`. The second card mounts at `/media/tf2`. Supported eMMC partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested R36MAX2 factory layout, `p3` holds EmuELEC and `p4` holds its data. All models use the same mount helper to exclude the running system disk. [R36MAX2 disk rules](boards/r36/r36-max2/90-r36-max2-disks.rules) · [R36S V12 disk rules](boards/r36/r36s-v12/90-r36-v12-disks.rules) · [R36S V20 disk rules](boards/r36/r36s-v20/90-r36-v20-disks.rules)
 
-To map these disks to other directories, create `/data/device/settings/r36-disks.conf` with the desired entries and reboot. The helper also accepts the earlier `r36s-disks.conf` when the new file is absent. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
+To map these disks to other directories, create `/data/device/settings/disks.conf` with the desired entries and reboot. The helper also accepts the earlier `r36-disks.conf`, `r36s-disks.conf`, `rk3566-disks.conf`, and `sunxi-disks.conf` names when `disks.conf` is absent. Each path is a direct child of `/media`. Use distinct names made of letters, digits, hyphens and underscores.
 
 ```ini
 tf2=/media/games

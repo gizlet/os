@@ -16,7 +16,10 @@ case ${0##*/} in
         [ -f "$FIXTURE/types/$device" ] && cat "$FIXTURE/types/$device"
         exit ;;
     mountpoint) exit 1 ;;
-    udevadm) cat "$FIXTURE/roles/${5##*/}"; exit ;;
+    udevadm)
+        [ "$3" = "--property=GIZLET_DISK_ROLE" ] || exit 2
+        cat "$FIXTURE/roles/${5##*/}"
+        exit ;;
     systemd-mount) printf '%s\n' "$@"; exit ;;
 esac
 
@@ -45,7 +48,14 @@ for pair in system:mmcblk1 tf2:mmcblk2 emmc:mmcblk0; do
         echo "${pair%:*}" > "$FIXTURE/roles/$name"
     done
 done
-mount_disk() { /bin/sh "$script" "$1" "$FIXTURE/map" "$FIXTURE/legacy-map"; }
+mount_disk() {
+    /bin/sh "$script" "$1" \
+        "$FIXTURE/disks.conf" \
+        "$FIXTURE/r36-disks.conf" \
+        "$FIXTURE/r36s-disks.conf" \
+        "$FIXTURE/rk3566-disks.conf" \
+        "$FIXTURE/sunxi-disks.conf"
+}
 [ -z "$(mount_disk mmcblk1p1)" ]
 [ -z "$(mount_disk mmcblk2p1)" ]
 mount_disk mmcblk2p2 > "$FIXTURE/args"
@@ -56,14 +66,21 @@ grep -qx -- '--options=nosuid,nodev,noexec,noatime' "$FIXTURE/args"
 mount_disk mmcblk0p1 > "$FIXTURE/args"
 grep -qx /media/emmc/p1 "$FIXTURE/args"
 grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,noload' "$FIXTURE/args"
-if [ "${script##*/}" = r36-mount-disk ]; then
-    echo 'tf2=/media/previous' > "$FIXTURE/legacy-map"
-    mount_disk mmcblk2p2 | grep -qx /media/previous
-fi
-echo 'tf2=/media/games' > "$FIXTURE/map"
-echo 'emmc=/media/internal' >> "$FIXTURE/map"
+
+# Legacy config names remain supported in priority order until disks.conf is present.
+echo 'tf2=/media/sunxi_roms' > "$FIXTURE/sunxi-disks.conf"
+mount_disk mmcblk2p2 | grep -qx /media/sunxi_roms
+echo 'tf2=/media/rk3566_roms' > "$FIXTURE/rk3566-disks.conf"
+mount_disk mmcblk2p2 | grep -qx /media/rk3566_roms
+echo 'tf2=/media/previous' > "$FIXTURE/r36s-disks.conf"
+mount_disk mmcblk2p2 | grep -qx /media/previous
+echo 'tf2=/media/r36_roms' > "$FIXTURE/r36-disks.conf"
+mount_disk mmcblk2p2 | grep -qx /media/r36_roms
+echo 'tf2=/media/games' > "$FIXTURE/disks.conf"
+echo 'emmc=/media/internal' >> "$FIXTURE/disks.conf"
 mount_disk mmcblk2p2 | grep -qx /media/games
 mount_disk mmcblk0p2 | grep -qx /media/internal/p2
+
 ROOT_PART=mmcblk0p2
 [ -z "$(mount_disk mmcblk0p1)" ]
 rm "$FIXTURE/types/mmcblk2p1" "$FIXTURE/types/mmcblk2p2"
@@ -75,5 +92,7 @@ grep -qx -- '--options=nosuid,nodev,noexec,noatime,gid=19999,fmask=0113,dmask=00
 echo vfat > "$FIXTURE/types/mmcblk0p1"
 ROOT_PART=mmcblk1p2
 mount_disk mmcblk0p1 | grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,fmask=0022,dmask=0022,utf8,errors=remount-ro'
-echo 'tf2=/media/../etc' > "$FIXTURE/map"
+echo 'tf2=/media/../etc' > "$FIXTURE/disks.conf"
+if mount_disk mmcblk2; then exit 1; fi
+echo 'emmc=/media/tf2' > "$FIXTURE/disks.conf"
 if mount_disk mmcblk2; then exit 1; fi
