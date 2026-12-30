@@ -65,7 +65,7 @@ const READ_BLOCK: usize = 256 * 1024;
 /// How often a followed log says it is still there when nothing is logged.
 const LOG_KEEPALIVE: Duration = Duration::from_secs(15);
 /// How long a TLS handshake may take.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+const HANDSHAKE: Duration = Duration::from_secs(30);
 /// How often the handheld asks gizlet.io whether it is still signed in.
 const ACCOUNT_CHECK: Duration = Duration::from_secs(600);
 /// How soon it asks again while it does not know its account's id yet, as
@@ -136,11 +136,15 @@ pub fn serve(prefix: PathBuf) -> Result<(), String> {
         let (listener, port) = bind("GIZLET_REMOTE_PORT", if cfg!(feature = "gizlet-os") { &[80, 8080, 0] } else { &[8080, 8081, 0] }).await?;
         let (tls, tls_port) = bind("GIZLET_REMOTE_TLS_PORT", if cfg!(feature = "gizlet-os") { &[443, 8443, 0] } else { &[8443, 8444, 0] }).await?;
         let server = Arc::new(Server::new(prefix, port, Some(tls_port), lan));
-        server.write_status()?;
         // What a service before this one left on its way to being installed.
         let _ = std::fs::remove_dir_all(super::uploads_dir(&server.prefix));
         eprintln!("gizlet remote: serving on port {port} and https {tls_port}, for {}", server.lan.account.lock().unwrap().label);
-        server.announce();
+        server.publish_dnssd();
+        if let Err(error) = server.write_status() {
+            server.withdraw();
+            return Err(error);
+        }
+        server.announce_online();
         let end = run(server.clone(), listener, tls, stopped()).await;
         server.uploads.cancel_all();
         Ok::<_, String>((server, end))
@@ -248,8 +252,10 @@ async fn run(server: Arc<Server>, http: TcpListener, tls: TcpListener, stop: imp
                 let conn = Conn { tls: true, peer: peer.ip().to_canonical() };
                 let (server, acceptor) = (server.clone(), acceptor.clone());
                 tokio::spawn(async move {
-                    if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
-                        connection(server, TokioIo::new(stream), conn, permit).await;
+                    match tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+                        Ok(Ok(stream)) => connection(server, TokioIo::new(stream), conn, permit).await,
+                        Ok(Err(error)) => eprintln!("gizlet remote: HTTPS handshake from {} failed: {error}", conn.peer),
+                        Err(_) => eprintln!("gizlet remote: HTTPS handshake from {} timed out after {}s", conn.peer, HANDSHAKE.as_secs()),
                     }
                 });
             }
@@ -440,20 +446,26 @@ impl Server {
         }
     }
 
-    /// Tells gizlet.io the service is on and where, reads the keys it signs
-    /// tickets with, and has systemd-resolved announce the service.
-    fn announce(self: &Arc<Self>) {
-        if !self.lan.online {
+    /// Has systemd-resolved announce the service before status advertises
+    /// readiness, so `reload_resolved()` finishes before the accept loop starts.
+    fn publish_dnssd(&self) {
+        if !self.lan.online || !cfg!(feature = "gizlet-os") {
             return;
         }
-        if cfg!(feature = "gizlet-os") {
-            if let Some(port) = self.tls_port {
-                let file = super::dnssd(port, &self.lan.identity.key());
-                let path = Path::new(super::DNSSD);
-                if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && crate::write_atomic(path, file.as_bytes()).is_ok() {
-                    reload_resolved();
-                }
+        if let Some(port) = self.tls_port {
+            let file = super::dnssd(port, &self.lan.identity.key());
+            let path = Path::new(super::DNSSD);
+            if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) && crate::write_atomic(path, file.as_bytes()).is_ok() {
+                reload_resolved();
             }
+        }
+    }
+
+    /// Tells gizlet.io the service is on and where, and reads the keys it signs
+    /// tickets with.
+    fn announce_online(self: &Arc<Self>) {
+        if !self.lan.online {
+            return;
         }
         self.spawn_report(super::lan_addresses(), true);
     }
