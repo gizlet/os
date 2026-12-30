@@ -11,8 +11,8 @@ use super::{approach, ease_out, initial_font_size, Shape, Ui};
 use crate::app::{App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS, STORE_PAGE_SIZE};
 use crate::i18n::{human_size, T};
 use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
-use gizlet_launcher::local_assets::StoreAssetReadiness;
-use gizlet_launcher::store::{Channel, Detail, Developer, Error, Link, Summary};
+use gizlet_packages::local_assets::StoreAssetReadiness;
+use gizlet_packages::store::{Channel, Detail, Developer, Error, Link, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -161,8 +161,8 @@ mod tests {
 
     #[test]
     fn four_store_actions_keep_their_labels_and_focus_rings_on_screen() {
-        use crate::settings::Language;
         use crate::ui::tests::TestMeasure;
+        use gizlet_base::settings::Language;
         use rayui::paint::Measure;
         let offers = [
             Offer::Update("1.0.0-preview.20261220".into(), false),
@@ -190,8 +190,8 @@ mod tests {
 
     #[test]
     fn five_store_actions_keep_their_labels_and_focus_rings_on_screen() {
-        use crate::settings::Language;
         use crate::ui::tests::TestMeasure;
+        use gizlet_base::settings::Language;
         use rayui::paint::Measure;
         let room = 640.0 - 2.0 * MARGIN;
         for downgrade in [false, true] {
@@ -1237,7 +1237,7 @@ const ACTION_GAP: f32 = 18.0;
 /// normal sizes when possible, otherwise share the row proportionally with short labels.
 fn action_layout(
     m: &mut dyn rayui::paint::Measure,
-    lang: crate::settings::Language,
+    lang: gizlet_base::settings::Language,
     offers: &[Offer],
     room: f32,
 ) -> Vec<(String, f32)> {
@@ -2083,13 +2083,13 @@ fn offer_verb(offer: &Offer) -> T {
 }
 
 /// What a button on a gizlet's page says.
-fn offer_label(lang: crate::settings::Language, offer: &Offer) -> String {
+fn offer_label(lang: gizlet_base::settings::Language, offer: &Offer) -> String {
     match offer {
         Offer::Update(version, false) => T::StoreUpdateTo.fmt(lang, &[version]),
         Offer::Update(version, true) => T::StoreBackToStableTo.fmt(lang, &[version]),
         // "Update channel: Dev", or "Dev only" for a gizlet nothing can switch yet.
         Offer::Channel(Some(channel)) => {
-            let colon = if lang == crate::settings::Language::ZhCn { "：" } else { ": " };
+            let colon = if lang == gizlet_base::settings::Language::ZhCn { "：" } else { ": " };
             format!("{}{colon}{}", T::UpdateChannel.get(lang), channel_name(*channel).get(lang))
         }
         Offer::Channel(None) => T::ChannelDevOnly.get(lang).into(),
@@ -2150,7 +2150,7 @@ fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usiz
     chrome::hints(p, app, &[("B", app.t(T::Close))]);
 }
 
-fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_launcher::store::Detail>) {
+fn failed_or_loading(p: &mut Painter, app: &App, data: &Load<gizlet_packages::store::Detail>) {
     let pal = p.colors();
     let usable_cy = (TOP_H + p.h - BOTTOM_H) * 0.5;
     match data {

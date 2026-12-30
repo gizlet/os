@@ -9,9 +9,9 @@ use super::glyphs::{card, draw_scrollbar, hairline, WHITE};
 use super::{approach, Ui};
 use crate::app::{audio_test::pattern_label, App, AudioTestRow, AudioTestState};
 use crate::i18n::T;
-use gizlet_launcher::diagnostics::audio::{rk817_reg_name, AlsaDevice, AudioHardwareReport, Rk817Regmap};
-use gizlet_launcher::diagnostics::DebugGpioPin;
-use gizlet_launcher::mixer::{PlaybackMux, SimpleMixerControl};
+use gizlet_device::mixer::{PlaybackMux, SimpleMixerControl};
+use gizlet_diagnostics::audio::{rk817_reg_name, AlsaDevice, AudioHardwareReport, Rk817Regmap};
+use gizlet_diagnostics::DebugGpioPin;
 use rayui::geom::Rect;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -569,7 +569,7 @@ fn draw_clock_pcm_card(p: &mut Painter, rep: &AudioHardwareReport, bounds: Rect)
     let line1_raw = if rep.mixer.master.is_none()
         && (rep.mixer.dac.is_some() || rep.mixer.line_out.is_some())
     {
-        let fmt = |v: Option<&gizlet_launcher::mixer::MixerVolume>| {
+        let fmt = |v: Option<&gizlet_device::mixer::MixerVolume>| {
             v.map(|m| {
                 let db = m.db.map(|d| format!(" ({d:.1}dB)")).unwrap_or_default();
                 format!("{}/{}{db}", m.value, m.max)

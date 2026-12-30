@@ -110,10 +110,10 @@
 
 **允许触及的硬件相关模块：**
 
-- **TF2 扩展卡识别：** [launcher/src/system/tf2.rs](launcher/src/system/tf2.rs) 与 [launcher/src/host_broker/removable.rs](launcher/src/host_broker/removable.rs)（当未复用现有 `*_DISK_ROLE=tf2` udev 属性时）。
-- **音频通路与扬声器调音：** [launcher/src/audio_volume.rs](launcher/src/audio_volume.rs)、[launcher/src/audio_tuning.rs](launcher/src/audio_tuning.rs)、[launcher/src/mixer.rs](launcher/src/mixer.rs)（仅当 `/gizlet-audio` 设备树节点无法覆盖该声卡拓扑时）。
-- **内置手柄归一化：** [launcher/src/inputd](launcher/src/inputd)、[launcher/src/input_resolve.rs](launcher/src/input_resolve.rs) 或 [launcher/src/input.rs](launcher/src/input.rs)（优先在内核输入驱动里对齐标准 Linux `EV_KEY`/`EV_ABS` 手柄事件码，确有遗留差异时才在用户态处理）。
-- **专用硬件外设与诊断探针：** [launcher/src/rgb_leds.rs](launcher/src/rgb_leds.rs)（摇杆 RGB 协议）、[launcher/src/osd.rs](launcher/src/osd.rs)（`/dev/gizlet-osd`）、[launcher/src/backlight.rs](launcher/src/backlight.rs)、[launcher/src/diagnostics](launcher/src/diagnostics)。
+- **TF2 扩展卡识别：** [launcher/src/system/tf2.rs](launcher/src/system/tf2.rs) 与 [launcher/crates/session/src/host_broker/removable.rs](launcher/crates/session/src/host_broker/removable.rs)（当未复用现有 `*_DISK_ROLE=tf2` udev 属性时）。
+- **音频通路与扬声器调音：** [launcher/crates/device/src/audio_volume.rs](launcher/crates/device/src/audio_volume.rs)、[launcher/crates/device/src/audio_tuning.rs](launcher/crates/device/src/audio_tuning.rs)、[launcher/crates/device/src/mixer.rs](launcher/crates/device/src/mixer.rs)（仅当 `/gizlet-audio` 设备树节点无法覆盖该声卡拓扑时）。
+- **内置手柄归一化：** [launcher/crates/controllers/src/inputd](launcher/crates/controllers/src/inputd)、[launcher/crates/device/src/input_resolve.rs](launcher/crates/device/src/input_resolve.rs) 或 [launcher/src/input.rs](launcher/src/input.rs)（优先在内核输入驱动里对齐标准 Linux `EV_KEY`/`EV_ABS` 手柄事件码，确有遗留差异时才在用户态处理）。
+- **专用硬件外设与诊断探针：** [launcher/crates/device/src/rgb_leds.rs](launcher/crates/device/src/rgb_leds.rs)（摇杆 RGB 协议）、[launcher/crates/device/src/osd.rs](launcher/crates/device/src/osd.rs)（`/dev/gizlet-osd`）、[launcher/crates/device/src/backlight.rs](launcher/crates/device/src/backlight.rs)、[launcher/crates/diagnostics/src](launcher/crates/diagnostics/src)。
 - **非常规分辨率/屏幕比例排版修复：** [launcher/src/ui](launcher/src/ui)（仅当现有响应式布局在目标屏幕上出现裁切或错位时）。
 
 **改动 `launcher/` 必须全部满足以下硬要求：**

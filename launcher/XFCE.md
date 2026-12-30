@@ -47,10 +47,10 @@ The boot session checks the recorded root supervisor PID and cgroup inode after 
 From the repository root use the existing Launcher Cargo tests or run the standalone policy tests on a development host. Put binaries and target directories in a scratch directory.
 
 ```sh
-rustc --edition=2021 --test launcher/src/supervise/xfce_policy.rs -o "$SCRATCH/xfce-policy"
+rustc --edition=2021 --test launcher/crates/session/src/supervise/xfce_policy.rs -o "$SCRATCH/xfce-policy"
 "$SCRATCH/xfce-policy"
-CARGO_TARGET_DIR="$SCRATCH/target" cargo test --locked --manifest-path launcher/Cargo.toml \
-    --lib --bin gizlet-launcher -- xfce pressure_banner supervise::tests:: handoff::tests:: --test-threads=1
+CARGO_TARGET_DIR="$SCRATCH/target" cargo test --locked --manifest-path launcher/Cargo.toml --workspace \
+    -- xfce pressure_banner supervise::tests:: handoff::tests:: --test-threads=1
 ```
 
 The RK3326 `release_tests` suite includes `:xfce_guard_test`. The standalone [QEMU test](../devops/bazel/soc/tests/xfce_guard_test.py) needs the card-test runner's `qemu-system-aarch64`, `mcopy`, `mksquashfs` and Python 3. Use a fresh, uncompressed CI card image with the new Launcher. Give the kernel filename on its boot partition. The test expands a sparse copy to 16 GiB for normal first-boot provisioning. Each guest uses a disposable snapshot, has no network interface, and installs the [test entry](../devops/bazel/soc/tests/xfce_guard_fixture.sh) only in that snapshot.

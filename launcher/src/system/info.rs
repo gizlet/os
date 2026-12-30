@@ -21,7 +21,7 @@ pub struct Storage {
     pub available: u64,
 }
 
-pub use gizlet_launcher::machine::hostname;
+pub use gizlet_base::machine::hostname;
 
 #[cfg(target_os = "macos")]
 fn sysctl(name: &str) -> Option<String> {
@@ -35,8 +35,8 @@ impl Info {
             cpus: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
             ..Info::default()
         };
-        info.kernel = gizlet_launcher::machine::kernel();
-        info.model = gizlet_launcher::machine::model();
+        info.kernel = gizlet_base::machine::kernel();
+        info.model = gizlet_base::machine::model();
         #[cfg(target_os = "linux")]
         {
             info.os = std::fs::read_to_string("/etc/os-release")
@@ -70,8 +70,8 @@ impl Info {
 #[cfg(unix)]
 pub fn storage(root: &Path) -> Option<Storage> {
     #[cfg(target_os = "linux")]
-    if cfg!(feature = "gizlet-os") && gizlet_launcher::paths::is_system_data_root(root) {
-        return mounted_storage(gizlet_launcher::paths::system_data_root()).ok();
+    if cfg!(feature = "gizlet-os") && gizlet_base::paths::is_system_data_root(root) {
+        return mounted_storage(gizlet_base::paths::system_data_root()).ok();
     }
     let mut dir = root;
     // The folder may not exist yet; report the disk it will be on.
@@ -84,12 +84,12 @@ pub fn storage(root: &Path) -> Option<Storage> {
 /// Capacity of the TF1 exFAT user volume (`/media/tf1`) when 4-partition storage-v2 is active.
 #[cfg(unix)]
 pub fn tf1_storage(prefix: &Path) -> Option<Storage> {
-    let tf1 = gizlet_launcher::storage_v2::detect_tf1(prefix)?;
+    let tf1 = gizlet_packages::storage_v2::detect_tf1(prefix)?;
     #[cfg(target_os = "linux")]
     if cfg!(feature = "gizlet-os")
-        && tf1.public_root == Path::new(gizlet_launcher::storage_v2::TF1_PUBLIC_ROOT)
+        && tf1.public_root == Path::new(gizlet_packages::storage_v2::TF1_PUBLIC_ROOT)
     {
-        return mounted_storage(gizlet_launcher::storage_v2::TF1_PUBLIC_ROOT).ok();
+        return mounted_storage(gizlet_packages::storage_v2::TF1_PUBLIC_ROOT).ok();
     }
     storage(&tf1.public_root)
 }

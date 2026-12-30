@@ -37,7 +37,7 @@ def install_launcher_updates_steps(console, pack_release):
     console.command("cp /usr/lib/gizlet/launcher/start start.sh && ssh-keygen -qt ed25519 -N '' -f test-key")
     console.command("(printf 'launcher '; cat test-key.pub) > /data/device/settings/allowed_signers")
     # Each release's CLI says which release `gizlet` runs. A release's start.sh hands the screen to its
-    # CLI's `session` (launcher/src/handoff.rs), which this stand-in leaves to the image's own CLI.
+    # CLI's `session` (launcher/crates/session/src/handoff.rs), which this stand-in leaves to the image's own CLI.
     console.command('pack() { printf "#!/bin/sh\\n[ \\"\\$1\\" != session ] || exec /usr/lib/gizlet/launcher/bin/cli \\"\\$@\\"\\n'
                     'echo cli-%s\\n" "$1" > cli; '
                     'sh pack.sh "$1" test-key /usr/lib/gizlet/launcher/bin/gizlet-launcher cli "$1.gizlet"; }')

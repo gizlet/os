@@ -8,10 +8,10 @@
 //! - On non-Linux (desktop/macOS), sleeps on a `Condvar` and serves explicit check
 //!   requests on the same single thread without spawning new OS threads.
 
-use gizlet_launcher::apps::{self, Library};
-use gizlet_launcher::inbox;
-use gizlet_launcher::local_assets::{self, AssetBindings, AssetIndex, MountedVolumes};
-use gizlet_launcher::store::Origin;
+use gizlet_packages::apps::{self, Library};
+use gizlet_packages::inbox;
+use gizlet_packages::local_assets::{self, AssetBindings, AssetIndex, MountedVolumes};
+use gizlet_packages::store::Origin;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -188,7 +188,7 @@ fn scan_apps_if_changed(
     }
     let apps = library.scan();
     let runtimes = library.scan_runtimes();
-    let origins = gizlet_launcher::store::Store::new(&library).all_origins(&library);
+    let origins = gizlet_packages::store::Store::new(&library).all_origins(&library);
     let (bindings, index) = load_asset_state(prefix);
     Some(AppsRefresh { stamp, runtimes_stamp, apps, runtimes, origins, bindings, index, forced: force })
 }
@@ -760,8 +760,8 @@ mod tests {
         // and verify inotify picks it up and then settles.
         let staging = root.join("staging-watched");
         fs::create_dir_all(&staging).unwrap();
-        let target = gizlet_launcher::apps::device_target();
-        let tier = gizlet_launcher::apps::device_tier();
+        let target = gizlet_packages::apps::device_target();
+        let tier = gizlet_packages::apps::device_tier();
         fs::write(
             staging.join("manifest.json"),
             format!(

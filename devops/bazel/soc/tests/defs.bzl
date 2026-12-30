@@ -19,7 +19,7 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
             Label(":flash_card.sh"),
             Label(":rootfs.py"),
             Label(":usb_storage_test.py"),
-            Label("//launcher:src/ota/release_vectors.json"),
+            Label("//launcher:crates/packages/src/ota/release_vectors.json"),
         ] + soc_checks + disk_rules.keys(),
         guest_args = [
             "$(rootpath %s)" % image,

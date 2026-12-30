@@ -1,0 +1,37 @@
+[package]
+name = "gizlet-cli"
+description = "Gizlet OS's Launcher: the gizlet command"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = [
+    "gizlet-base/gizlet-os",
+    "gizlet-device/gizlet-os",
+    "gizlet-account/gizlet-os",
+    "gizlet-packages/gizlet-os",
+    "gizlet-ai/gizlet-os",
+    "gizlet-cast/gizlet-os",
+    "gizlet-controllers/gizlet-os",
+    "gizlet-diagnostics/gizlet-os",
+    "gizlet-print/gizlet-os",
+    "gizlet-usb-link/gizlet-os",
+    "gizlet-session/gizlet-os",
+    "gizlet-remote/gizlet-os",
+]
+
+[dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-account.workspace = true
+gizlet-packages.workspace = true
+gizlet-ai.workspace = true
+gizlet-cast.workspace = true
+gizlet-controllers.workspace = true
+gizlet-diagnostics.workspace = true
+gizlet-print.workspace = true
+gizlet-usb-link.workspace = true
+gizlet-session.workspace = true
+gizlet-remote.workspace = true
+serde_json.workspace = true

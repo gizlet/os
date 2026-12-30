@@ -417,7 +417,7 @@ fn zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
 fn package(id: &str, name: &str, version: &str) -> Vec<u8> {
     let manifest = serde_json::json!({
         "schema": 1, "id": id, "name": name, "version": version, "runtime": 1,
-        "target": gizlet_launcher::apps::device_target(), "tier": "lite", "entry": "bin/hello",
+        "target": gizlet_packages::apps::device_target(), "tier": "lite", "entry": "bin/hello",
     }).to_string();
     let exe: &[u8] = b"#!/bin/sh\necho hello\n";
     let mut files: Vec<(&str, &[u8], u32)> = vec![("manifest.json", manifest.as_bytes(), 0o100644), ("bin/hello", exe, 0o100755)];
@@ -441,7 +441,7 @@ fn split_package(id: &str, name: &str, version: &str, asset_payload: &[u8]) -> (
 
     let manifest = serde_json::json!({
         "schema": 4, "kind": "app", "id": id, "name": name, "version": version, "runtime": 1,
-        "target": gizlet_launcher::apps::device_target(), "tier": "lite", "entry": "bin/hello",
+        "target": gizlet_packages::apps::device_target(), "tier": "lite", "entry": "bin/hello",
         "assets": [{ "name": "common", "mount": "assets", "size": gzla.len(), "sha256": sha256_hex(&gzla) }],
     })
     .to_string();
@@ -482,11 +482,11 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     site.heard("GET", "/api/v1/auth/get-session");
     let account_id = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(prefix.join("device/store/account.json")).unwrap()).unwrap()["user_id"].clone();
     wait_for("the account's id is kept", || account_id() == "u-mae");
-    let key = gizlet_launcher::wifi_access::Identity::load(&prefix).unwrap().key();
+    let key = gizlet_account::wifi_access::Identity::load(&prefix).unwrap().key();
     let told: serde_json::Value = serde_json::from_slice(&site.heard("PUT", "/api/v1/me/device")).unwrap();
-    if gizlet_launcher::wifi_access::valid_host(&gizlet_launcher::wifi_access::lan_host()) {
+    if gizlet_account::wifi_access::valid_host(&gizlet_account::wifi_access::lan_host()) {
         assert_eq!((told["lan"]["key"].as_str(), told["lan"]["access"].as_bool()), (Some(key.as_str()), Some(true)), "{told}");
-        assert_eq!(told["lan"]["host"].as_str(), Some(gizlet_launcher::wifi_access::lan_host().as_str()));
+        assert_eq!(told["lan"]["host"].as_str(), Some(gizlet_account::wifi_access::lan_host().as_str()));
         assert!(told["lan"]["addresses"].as_array().unwrap().len() <= 8);
     } else {
         assert!(told["lan"].is_null(), "a name gizlet.io would refuse is not reported: {told}");
@@ -901,7 +901,7 @@ fn signed_out_nothing_listens_and_signing_out_stops_the_service() {
         .output()
         .unwrap();
     assert!(logout.status.success(), "{}", String::from_utf8_lossy(&logout.stderr));
-    assert!(gizlet_launcher::wifi_access::Identity::load(&prefix).is_none(), "the key goes with the session");
+    assert!(gizlet_account::wifi_access::Identity::load(&prefix).is_none(), "the key goes with the session");
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = service.child.try_wait().unwrap() {

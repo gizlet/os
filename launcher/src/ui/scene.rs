@@ -25,11 +25,11 @@ use crate::app::{
 use crate::assets::{platform, PLATFORMS};
 use crate::i18n::{human_size, T};
 use crate::storefront::{CatalogStatus, JobStatus, StoreKind, StoreSection};
-use gizlet_launcher::apps;
-use gizlet_launcher::inbox;
-use gizlet_launcher::local_assets::AppPlayability;
-use gizlet_launcher::store::Summary;
-use gizlet_launcher::store_jobs::Job;
+use gizlet_packages::apps;
+use gizlet_packages::inbox;
+use gizlet_packages::local_assets::AppPlayability;
+use gizlet_packages::store::Summary;
+use gizlet_packages::store_jobs::Job;
 use rayui::ffi::{Color, Texture2D};
 use rayui::icons;
 use rayui::paint::Painter;
@@ -1107,7 +1107,7 @@ fn draw_pocket_welcome_cover(p: &mut Painter, app: &App, show_ring: bool) {
 fn draw_store_offline_cover(
     p: &mut Painter,
     app: &App,
-    err: &gizlet_launcher::store::Error,
+    err: &gizlet_packages::store::Error,
     stage_top: f32,
     show_ring: bool,
 ) {
@@ -2992,7 +2992,7 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     Caption { title: g.name_for(lc).to_string(), kind: kind.into(), status, meta, index, count, dots: false }
 }
 
-fn app_card_label(lang: crate::settings::Language, key: Option<&str>, tags: &[String]) -> Option<&'static str> {
+fn app_card_label(lang: gizlet_base::settings::Language, key: Option<&str>, tags: &[String]) -> Option<&'static str> {
     if crate::app::launcher_tagged(tags) {
         Some(T::TagLauncher.get(lang))
     } else {
@@ -3142,7 +3142,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                 let idx = app.redesign.home_grid_sel.min(items.len() - 1);
                 return match items[idx] {
                     HomeServiceItem::Installed(svc) => {
-                        let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                        let running = matches!(svc.state, gizlet_packages::services::State::Running);
                         let st = if let Some(act) = app.package_activity_status(svc.package.id()) {
                             (act.label(l), if act.is_unpacking() { TEAL } else { BLUE })
                         } else if app.store.update_for(svc.package.id()).is_some() {
@@ -3315,7 +3315,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                 return None;
             }
             use crate::app::roms::{RomsSidebarItem, RomsToolAction};
-            use gizlet_launcher::rom_catalog::RomGameState;
+            use gizlet_packages::rom_catalog::RomGameState;
             if !app.roms.in_content {
                 match app.roms.focused_sidebar_item() {
                     RomsSidebarItem::AllCards => {
@@ -3536,7 +3536,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             let idx = app.redesign.services_sel.min(total - 1);
             if idx < installed.len() {
                 let svc = &installed[idx];
-                let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                let running = matches!(svc.state, gizlet_packages::services::State::Running);
                 let st = if let Some(act) = app.package_activity_status(svc.package.id()) {
                     (act.label(l), if act.is_unpacking() { TEAL } else { BLUE })
                 } else if app.store.update_for(svc.package.id()).is_some() {

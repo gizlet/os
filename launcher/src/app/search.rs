@@ -12,11 +12,11 @@ pub use crate::search_index::SearchPrefixMode;
 use crate::search_index::{
     match_entry, parse_store_direct, MatchKind, PinyinTable, SearchEntry, StoreDirectTarget,
 };
-use crate::settings::Language;
 use crate::storefront::{StoreKind, StoreSection};
-use gizlet_launcher::apps;
-use gizlet_launcher::rom_catalog::RomGameRow;
-use gizlet_launcher::store::Summary;
+use gizlet_base::settings::Language;
+use gizlet_packages::apps;
+use gizlet_packages::rom_catalog::RomGameRow;
+use gizlet_packages::store::Summary;
 use std::collections::HashMap;
 
 const MAX_QUERY_LEN: usize = 64;
@@ -700,7 +700,7 @@ impl App {
             return rows;
         }
 
-        let mut scored: Vec<((u8, gizlet_launcher::rom_catalog::RomGameState), RomsListRow<'_>)> = Vec::new();
+        let mut scored: Vec<((u8, gizlet_packages::rom_catalog::RomGameState), RomsListRow<'_>)> = Vec::new();
         for g in self.roms.all_playable_games.iter().filter(|g| matches_plat(g)) {
             let cached = self.redesign.search.roms_index.get(&g.id);
             let owned;
@@ -1669,7 +1669,7 @@ fn nearest_key_col(row: &[SearchKey], target_x: f32) -> usize {
 mod tests {
     use super::*;
     use crate::app::HomeView;
-    use gizlet_launcher::store::Summary;
+    use gizlet_packages::store::Summary;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -2321,7 +2321,7 @@ mod tests {
         assert!(app.launcher_candidates().is_empty());
 
         // AppDetails for an origin-tagged installer exposes Permissions switches but never Set/Try Launcher rows.
-        app.open_details("io.gizlet.installer-origin".into(), crate::apps::Kind::App);
+        app.open_details("io.gizlet.installer-origin".into(), gizlet_packages::apps::Kind::App);
         let detail_items = app.app_items();
         assert!(detail_items.iter().any(|i| i.id == crate::app::ItemId::Permission("io.gizlet.installer-origin".into(), "assets.scan")));
         assert!(!detail_items.iter().any(|i| matches!(i.id, crate::app::ItemId::LauncherSet(_) | crate::app::ItemId::LauncherTry(_))));
@@ -2356,7 +2356,7 @@ mod tests {
 
     #[test]
     fn roms_select_opens_playable_search_list_and_never_opens_nav_drawer() {
-        use gizlet_launcher::rom_catalog::{RomGameRow, RomGameState};
+        use gizlet_packages::rom_catalog::{RomGameRow, RomGameState};
         use std::collections::BTreeMap;
 
         let (mut app, prefix) = test_app("roms-select-search");
@@ -2708,7 +2708,7 @@ mod tests {
 
     #[test]
     fn roms_all_cards_sorts_by_played_and_installed_descending() {
-        use gizlet_launcher::rom_catalog::{RomCard, RomRuleEntry, RomRulesCache, VolumeMatchCache};
+        use gizlet_packages::rom_catalog::{RomCard, RomRuleEntry, RomRulesCache, VolumeMatchCache};
         use std::time::{Duration, SystemTime};
 
         let (mut app, prefix) = test_app("roms-desc-sort");
@@ -2800,7 +2800,7 @@ mod tests {
     #[test]
     fn roms_enter_never_auto_matches_and_empty_state_exposes_auto_init_and_clear_filter() {
         use crate::app::roms::RomsEmptyAction;
-        use gizlet_launcher::rom_catalog::{RomCard, RomRulesCache};
+        use gizlet_packages::rom_catalog::{RomCard, RomRulesCache};
 
         let prefix = std::env::temp_dir().join(format!(
             "gizlet-roms-no-auto-match-{}",
@@ -2895,7 +2895,7 @@ mod tests {
 
     #[test]
     fn welcome_covers_for_uninitialized_roms_and_empty_pocket_work_without_subnav() {
-        use gizlet_launcher::rom_catalog::RomCard;
+        use gizlet_packages::rom_catalog::RomCard;
 
         let (mut app, prefix) = test_app("welcome-covers");
         // Empty My Pocket shows full-stage welcome cover (no subnav, no X filter) and A jumps to Store Featured.

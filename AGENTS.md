@@ -20,10 +20,10 @@ Unrelated things stay apart. When nothing in this table fits, settle the place b
 | A library or tool that apps use | Its component's directory in `runtime/` |
 | A patch to upstream code | `third_party/<project>/patches/` |
 | A test of the booted system | The module for its subject in `devops/bazel/soc/tests/qemu/` |
-| Anything else the device does | `launcher/` |
+| Anything else the device does | `launcher/`, in the crate its README's [table](launcher/README.md#where-new-code-goes) names |
 
 - Write new day-to-day features in Rust, in `launcher/`. Shell is only for starting, mounting and recovering: what has to work while the Launcher does not. Python is for builds, tests and releases; the image does not carry it.
-- `launcher/src/lib.rs` lists the Launcher's modules in layers. A module uses only its own layer and the ones before it: a part that a lower layer needs too moves down, or is passed in.
-- The Launcher does not know model names. Boards describe what is different about them in their device trees (`/gizlet-audio`, `/gizlet-freq`, `/gizlet-usb-ports`), and the Launcher reads those and sysfs. `launcher/src/diagnostics/mod.rs` still lists some models; do not add to it.
+- The Launcher's crates are in layers. A crate uses only the layers below its own, and one feature never uses another: a part that two of them need moves down, or is passed in. `launcher/tests/layers.rs` fails otherwise.
+- The Launcher does not know model names. Boards describe what is different about them in their device trees (`/gizlet-audio`, `/gizlet-freq`, `/gizlet-usb-ports`), and the Launcher reads those and sysfs. `launcher/crates/diagnostics/src/lib.rs` still lists some models; do not add to it.
 - What one SoC needs stays under its `soc/` directory. It does not go in `rootfs/`, `services/` or `runtime/`, nor in the tests all SoCs share (`devops/bazel/soc/tests/`). What only its root filesystem has is checked in its `rootfs_checks.py`, what only one board has in the board's `verify.py`.
 - Keep one copy of a file. When a second place needs it, move it to the shared directory and use it from both.

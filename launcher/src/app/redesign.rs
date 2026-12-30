@@ -13,10 +13,10 @@ use crate::i18n::{human_size, T};
 use crate::input::Action;
 use crate::storefront::{JobStatus, Load, StoreKind, StoreSection, Storefront};
 use crate::system::{PowerAction, Request};
-use gizlet_launcher::apps::{self, Kind, Library};
-use gizlet_launcher::inbox;
-use gizlet_launcher::store::Channel;
-use gizlet_launcher::store_jobs::Job;
+use gizlet_packages::apps::{self, Kind, Library};
+use gizlet_packages::inbox;
+use gizlet_packages::store::Channel;
+use gizlet_packages::store_jobs::Job;
 use rayui::platform::sound::Sfx;
 use std::sync::mpsc::{self, Receiver};
 
@@ -116,14 +116,14 @@ pub const STORE_GENRE_ROWS_EN: [(usize, &[usize]); 9] = [
     (3, &[20, 21, 22]),     // Network & remote, Sync & backup, Servers
 ];
 
-pub fn store_genre_rows_for(kind: StoreKind, lang: crate::settings::Language) -> Vec<&'static [usize]> {
+pub fn store_genre_rows_for(kind: StoreKind, lang: gizlet_base::settings::Language) -> Vec<&'static [usize]> {
     let want = match kind {
         StoreKind::All => 0,
         StoreKind::Game => 1,
         StoreKind::App => 2,
         StoreKind::Service => 3,
     };
-    let rows: &[(usize, &[usize])] = if lang == crate::settings::Language::En {
+    let rows: &[(usize, &[usize])] = if lang == gizlet_base::settings::Language::En {
         &STORE_GENRE_ROWS_EN
     } else {
         &STORE_GENRE_ROWS_ZH
@@ -139,7 +139,7 @@ pub fn store_genre_rows_for(kind: StoreKind, lang: crate::settings::Language) ->
 pub fn store_genre_rows_for_section(
     section: StoreSection,
     kind: StoreKind,
-    lang: crate::settings::Language,
+    lang: gizlet_base::settings::Language,
 ) -> Vec<Vec<usize>> {
     let omit_launcher = section == StoreSection::Apps;
     store_genre_rows_for(kind, lang)
@@ -156,8 +156,8 @@ pub fn store_genre_rows_for_section(
 }
 
 /// Home's `X` filter reuses the 20 game+app canonical tags grouped by kind (`0` all, `1` game, `2` app).
-pub fn home_tag_rows_for(kind: StoreKind, lang: crate::settings::Language) -> Vec<&'static [usize]> {
-    let rows: &[(usize, &[usize])] = if lang == crate::settings::Language::En {
+pub fn home_tag_rows_for(kind: StoreKind, lang: gizlet_base::settings::Language) -> Vec<&'static [usize]> {
+    let rows: &[(usize, &[usize])] = if lang == gizlet_base::settings::Language::En {
         &STORE_GENRE_ROWS_EN
     } else {
         &STORE_GENRE_ROWS_ZH
@@ -358,7 +358,7 @@ impl HomeItemAction {
 pub enum HomeServiceItem<'a> {
     Downloading(&'a Job, JobStatus),
     Unpacking(&'a inbox::PendingItem, JobStatus),
-    Installed(&'a gizlet_launcher::services::Service),
+    Installed(&'a gizlet_packages::services::Service),
 }
 
 impl<'a> HomeServiceItem<'a> {
@@ -967,7 +967,7 @@ impl App {
             QuickToggle::Mute => self.is_muted(),
             QuickToggle::Bgm => self.settings.bgm_on,
             QuickToggle::UiSfx => self.settings.ui_sounds,
-            QuickToggle::Dark => self.settings.theme == crate::settings::Theme::Dark,
+            QuickToggle::Dark => self.settings.theme == gizlet_base::settings::Theme::Dark,
             QuickToggle::Ssh => self.ssh_switching.unwrap_or_else(|| {
                 self.snapshot.as_ref().and_then(|s| s.ssh.as_ref().ok()).is_some_and(|s| s.running)
             }),
@@ -1032,16 +1032,16 @@ impl App {
     /// True when a Store error should be presented as "no network" (prompting
     /// Wi-Fi / offline guidance) rather than "connected, but the Store could not
     /// be reached" (prompting retry).
-    pub fn store_error_is_no_network(&self, err: &gizlet_launcher::store::Error) -> bool {
-        matches!(err, gizlet_launcher::store::Error::Offline) && !self.has_network()
+    pub fn store_error_is_no_network(&self, err: &gizlet_packages::store::Error) -> bool {
+        matches!(err, gizlet_packages::store::Error::Offline) && !self.has_network()
     }
 
     /// Human-readable Store error copy aligned with current connectivity: when a
     /// network link is up, `Error::Offline` (DNS/timeout/5xx) reports that the
     /// Store could not be reached rather than claiming the device has no network.
-    pub fn store_error_text(&self, err: &gizlet_launcher::store::Error) -> String {
+    pub fn store_error_text(&self, err: &gizlet_packages::store::Error) -> String {
         let l = self.lang();
-        if matches!(err, gizlet_launcher::store::Error::Offline) && self.has_network() {
+        if matches!(err, gizlet_packages::store::Error::Offline) && self.has_network() {
             T::StoreUnreachable.get(l).to_string()
         } else {
             super::store_error(l, err)
@@ -1595,7 +1595,7 @@ impl App {
         {
             return false;
         }
-        gizlet_launcher::local_assets::check_launch_readiness(
+        gizlet_packages::local_assets::check_launch_readiness(
             &self.library,
             pkg,
             &self.mounted_volumes,
@@ -3123,7 +3123,7 @@ impl App {
         self.start_package(id, &name, None);
     }
 
-    pub(super) fn launch_store_summary(&mut self, summary: &gizlet_launcher::store::Summary) {
+    pub(super) fn launch_store_summary(&mut self, summary: &gizlet_packages::store::Summary) {
         self.start_package(&summary.id, summary.name_for(self.lang_code()), Some(&summary.repo));
     }
 
@@ -3274,7 +3274,7 @@ impl App {
                     Action::Start if items_len > 0 => {
                         let target = match self.home_service_items().get(cur).copied() {
                             Some(HomeServiceItem::Installed(svc)) => {
-                                let running = matches!(svc.state, gizlet_launcher::services::State::Running);
+                                let running = matches!(svc.state, gizlet_packages::services::State::Running);
                                 Some((svc.package.id().to_owned(), running))
                             }
                             Some(HomeServiceItem::Unpacking(item, _)) => {
@@ -3902,7 +3902,7 @@ impl App {
         } else {
             for svc in installed {
                 let name = svc.package.manifest.name_for(lc);
-                let state = if matches!(svc.state, gizlet_launcher::services::State::Running) {
+                let state = if matches!(svc.state, gizlet_packages::services::State::Running) {
                     t(T::QuickOn)
                 } else {
                     t(T::QuickOff)
@@ -4181,7 +4181,7 @@ impl App {
             let src = rt
                 .repo
                 .as_deref()
-                .map(gizlet_launcher::store::source_name)
+                .map(gizlet_packages::store::source_name)
                 .map(str::to_string)
                 .unwrap_or_else(|| t(T::RuntimesLocal));
             items.push(Item::info(t(T::RuntimesSource), src));
@@ -4202,7 +4202,7 @@ impl App {
             items.push(Item::info(t(T::RuntimesVersion), entry.version.clone()));
             let sz = entry.package.total_size().map(human_size).unwrap_or_else(|| "—".into());
             items.push(Item::info(t(T::RuntimesSizeDownload), sz));
-            items.push(Item::info(t(T::RuntimesSource), gizlet_launcher::store::source_name(&entry.repo)));
+            items.push(Item::info(t(T::RuntimesSource), gizlet_packages::store::source_name(&entry.repo)));
             items.push(Item::info(t(T::RuntimesDependents), t(T::RuntimesNone)));
         }
         items
@@ -4442,10 +4442,10 @@ impl App {
 #[cfg(test)]
 mod home_download_visibility_tests {
     use super::*;
-    use gizlet_launcher::apps::{AssetKind, Kind};
-    use gizlet_launcher::rom_catalog::RomRuleEntry;
-    use gizlet_launcher::store::Progress;
-    use gizlet_launcher::store_jobs::Job;
+    use gizlet_packages::apps::{AssetKind, Kind};
+    use gizlet_packages::rom_catalog::RomRuleEntry;
+    use gizlet_packages::store::Progress;
+    use gizlet_packages::store_jobs::Job;
     use std::collections::BTreeMap;
 
     fn mk_job(id: &str) -> Job {

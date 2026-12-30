@@ -30,7 +30,7 @@ class BuildScopeTest(unittest.TestCase):
         expected = ("pr", [("rk3326", True), ("h700", False), ("a133", False), ("rk3566", False)])
         for paths in [
             ["launcher/README.md", "launcher/src/ui/chrome.rs", "launcher/src/i18n.rs"],
-            ["launcher/src/new_module.rs", "launcher/src/ota.rs", "launcher/Cargo.lock"],
+            ["launcher/src/new_module.rs", "launcher/crates/packages/src/ota.rs", "launcher/Cargo.lock"],
             ["rootfs/usr/lib/gizlet/gizlet-mount-data"],
             ["runtime/defs.bzl", "services/power/main.c", "examples/print-worksheet/worksheet.js"],
         ]:

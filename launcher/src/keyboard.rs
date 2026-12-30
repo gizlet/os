@@ -262,7 +262,7 @@ impl Keyboard {
     pub fn profile_name(title: String, profile: Option<String>, current: &str) -> Keyboard {
         let mut kb = Keyboard::ssh_password(title, current);
         kb.purpose = Purpose::ProfileName(profile);
-        kb.max_len = gizlet_launcher::profiles::MAX_NAME_CHARS;
+        kb.max_len = gizlet_base::profiles::MAX_NAME_CHARS;
         kb
     }
 
@@ -271,7 +271,7 @@ impl Keyboard {
         let mut kb = Keyboard::passphrase(title, String::new());
         kb.purpose = Purpose::ParentPin(pin);
         kb.row = 0;
-        kb.max_len = gizlet_launcher::parental::PIN_DIGITS.1;
+        kb.max_len = gizlet_base::parental::PIN_DIGITS.1;
         kb
     }
 

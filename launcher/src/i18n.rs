@@ -1,6 +1,6 @@
 //! Interface strings in Simplified Chinese and English.
 
-use crate::settings::Language;
+use gizlet_base::settings::Language;
 
 macro_rules! strings {
     ($($key:ident => $zh:literal, $en:literal;)*) => {

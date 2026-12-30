@@ -10,7 +10,7 @@
 //! - `sfx/<cue>.{wav,ogg,mp3}` (or `<cue>.{wav,ogg,mp3}` directly in `shared/launcher/`) —
 //!   optional per-cue UI sound overrides matching [`Sfx::name`] (priority: wav > ogg > mp3).
 
-use crate::storage_v2::{detect_tf1, Tf1Volume};
+use gizlet_packages::storage_v2::{detect_tf1, Tf1Volume};
 use rayui::platform::sound::{MusicTrack, Player, Sfx, MAX_BGM_FILE_BYTES, MAX_SFX_OVERRIDE_BYTES};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -72,6 +72,7 @@ impl CustomAudio {
     }
 
     /// Returns the number of discovered custom SFX overrides.
+    #[cfg(test)]
     pub fn sfx_count(&self) -> usize {
         self.sfx_overrides.len()
     }
@@ -145,7 +146,7 @@ pub fn sync_launcher_readme_in(dir: &Path) -> io::Result<bool> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    let _ = crate::sync_dir(dir);
+    let _ = gizlet_base::sync_dir(dir);
     Ok(true)
 }
 

@@ -1,0 +1,18 @@
+[package]
+name = "gizlet-print"
+description = "Gizlet OS's Launcher: printing"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = ["gizlet-base/gizlet-os"]
+
+[dependencies]
+gizlet-base.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

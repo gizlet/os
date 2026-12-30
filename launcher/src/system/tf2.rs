@@ -144,7 +144,8 @@ fn another_mount(mounts: &str, node: &str, except: Option<u64>) -> bool {
 mod device {
     use super::*;
     use crate::system::util::run_for;
-    use gizlet_launcher::{accounts, local_assets::jobs, profiles};
+    use gizlet_base::{users, profiles};
+    use gizlet_packages::local_assets::jobs;
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io;
@@ -158,7 +159,7 @@ mod device {
 
     fn remember(card: &Card, state: &str) -> Result<(), Error> {
         let text = format!("{state} {} {}", card.node, card.diskseq);
-        gizlet_launcher::write_atomic(Path::new(MARKER), text.as_bytes()).map_err(|_| Error::Failed)
+        gizlet_base::write_atomic(Path::new(MARKER), text.as_bytes()).map_err(|_| Error::Failed)
     }
 
     fn mounts() -> Result<String, Error> {
@@ -225,7 +226,7 @@ mod device {
     }
 
     pub(in crate::system) fn probe(prefix: &Path, cached: Option<&State>) -> Option<State> {
-        if !gizlet_launcher::paths::is_system_data_root(prefix) || !accounts::is_root() {
+        if !gizlet_base::paths::is_system_data_root(prefix) || !users::is_root() {
             return None;
         }
         let target = current(&mounts().ok()?, cached)?;
@@ -286,8 +287,8 @@ mod device {
 
     pub(in crate::system) fn change(prefix: &Path, target: &Target) -> Result<(), Error> {
         let table = mounts()?;
-        if !gizlet_launcher::paths::is_system_data_root(prefix)
-            || !accounts::is_root()
+        if !gizlet_base::paths::is_system_data_root(prefix)
+            || !users::is_root()
             || current(&table, None).as_ref() != Some(target)
         {
             return Err(Error::Changed);

@@ -24,20 +24,20 @@ mod util;
 mod wifi_ip;
 pub use wifi_ip::{IpField, StaticIp, WifiIp};
 
+pub use gizlet_base::network::{Kind as LinkKind, Link};
+pub use gizlet_device::audio_tuning::{AudioTuning, AudioTuningState};
+pub use gizlet_device::bluetooth::{ActiveBtAudio, AdapterInfo, BtDevice, BtState, DeviceKind};
+pub use gizlet_device::freq::{FreqBound, FreqDomain, FreqDomainState, FreqRange, FreqRanges, FreqState};
+pub use gizlet_device::usb::UsbDevice;
+pub use gizlet_device::usb_audio::UsbAudioCard;
+pub use gizlet_diagnostics::audio::LocalAudioOutput;
+pub use gizlet_diagnostics::usb_route::UsbRouteReport;
 pub use info::{Info, Storage};
-pub use gizlet_launcher::audio_tuning::{AudioTuning, AudioTuningState};
-pub use gizlet_launcher::bluetooth::{ActiveBtAudio, AdapterInfo, BtDevice, BtState, DeviceKind};
-pub use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
-pub use gizlet_launcher::diagnostics::usb_route::UsbRouteReport;
-pub use gizlet_launcher::network::{Kind as LinkKind, Link};
-pub use gizlet_launcher::freq::{FreqBound, FreqDomain, FreqDomainState, FreqRange, FreqRanges, FreqState};
-pub use gizlet_launcher::usb::UsbDevice;
-pub use gizlet_launcher::usb_audio::UsbAudioCard;
 pub use load::{Load, LoadMeter};
 
-use gizlet_launcher::device_levels::{LevelPersister, SavedVolume};
-use gizlet_launcher::process::{self, ChildTracker};
-use gizlet_launcher::BgWriter;
+use gizlet_base::process::{self, ChildTracker};
+use gizlet_base::BgWriter;
+use gizlet_device::device_levels::{LevelPersister, SavedVolume};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -58,8 +58,8 @@ pub enum Missing {
     Error(String),
 }
 
-/// How the battery is charging; shared with Wi-Fi Access (`gizlet_launcher::machine`).
-pub use gizlet_launcher::machine::Charge;
+/// How the battery is charging; shared with Wi-Fi Access (`gizlet_base::machine`).
+pub use gizlet_base::machine::Charge;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Battery {
@@ -387,8 +387,8 @@ pub enum Event {
     Tf2Settled { state: Option<tf2::State>, result: Result<(), tf2::Error> },
     UsbPortError { #[allow(dead_code)] port_id: String, error: UsbModeError },
     FreqSettled { result: Result<(), String> },
-    WifiPowerSaveState(gizlet_launcher::wifi_power_save::State),
-    WifiPowerSaveSettled { requested: bool, result: Result<gizlet_launcher::wifi_power_save::State, String> },
+    WifiPowerSaveState(gizlet_device::wifi_power_save::State),
+    WifiPowerSaveSettled { requested: bool, result: Result<gizlet_device::wifi_power_save::State, String> },
     TimeSettled { result: Result<(), String>, auto_sync_turned_off: bool },
     TimeAutoSyncSettled { auto_sync: bool, result: Result<(), String> },
     Failed(String),
@@ -496,14 +496,14 @@ impl Snapshot {
     /// (`169.254.x.x`) address without Gizlet Desktop relay sharing or host DHCP
     /// do not count as internet connectivity.
     pub fn has_network(&self) -> bool {
-        if self.usb_internet() || gizlet_launcher::network::usb_routable(&self.network) {
+        if self.usb_internet() || gizlet_base::network::usb_routable(&self.network) {
             return true;
         }
         let gadget = self
             .active_usb_device_port()
             .and_then(|u| u.iface.as_deref());
         self.network.iter().any(|link| {
-            Some(link.name.as_str()) != gadget && !gizlet_launcher::network::is_usb_gadget(link)
+            Some(link.name.as_str()) != gadget && !gizlet_base::network::is_usb_gadget(link)
         })
     }
 }
@@ -1252,7 +1252,7 @@ fn wifi_ready_key(simulated: bool, snap: &Snapshot) -> Option<(Vec<String>, bool
     if simulated {
         return None;
     }
-    let ifaces = gizlet_launcher::wifi_power_save::wifi_interfaces();
+    let ifaces = gizlet_device::wifi_power_save::wifi_interfaces();
     if ifaces.is_empty() {
         return None;
     }
@@ -1277,16 +1277,16 @@ fn wifi_needs_reconcile(
 }
 
 fn active_usb_audio() -> Option<UsbAudioCard> {
-    let existing = gizlet_launcher::pipewire::query_graph().ok().and_then(|g| {
+    let existing = gizlet_device::pipewire::query_graph().ok().and_then(|g| {
         let sink = g.active_usb_sink()?;
         match &sink.kind {
-            gizlet_launcher::pipewire::SinkKind::Usb { card: Some(c), vid_pid: Some(id) } => {
+            gizlet_device::pipewire::SinkKind::Usb { card: Some(c), vid_pid: Some(id) } => {
                 Some((*c, id.clone()))
             }
             _ => None,
         }
     });
-    gizlet_launcher::usb_audio::active_playback_card_prefer(
+    gizlet_device::usb_audio::active_playback_card_prefer(
         existing.as_ref().map(|(c, id)| (*c, id.as_str())),
     )
 }
@@ -1295,7 +1295,7 @@ fn current_audio_ready(simulated: bool, storage_root: &std::path::Path) -> bool 
     if simulated || !cfg!(all(target_os = "linux", feature = "gizlet-os")) {
         return true;
     }
-    gizlet_launcher::pipewire::current_audio_ready(&storage_root.join("device"))
+    gizlet_device::pipewire::current_audio_ready(&storage_root.join("device"))
 }
 
 fn current_audio_tuning(simulated: bool, storage_root: &std::path::Path) -> Option<AudioTuningState> {
@@ -1304,7 +1304,7 @@ fn current_audio_tuning(simulated: bool, storage_root: &std::path::Path) -> Opti
     }
     #[cfg(target_os = "linux")]
     {
-        gizlet_launcher::audio_tuning::detect_on_device(storage_root)
+        gizlet_device::audio_tuning::detect_on_device(storage_root)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1324,7 +1324,7 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
     };
     let usb_audio = if dev.simulated { None } else { active_usb_audio() };
     let audio_ready = current_audio_ready(dev.simulated, storage_root);
-    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
+    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_base::network::links() };
     let clock = match &mut dev.clock {
         Ok(c) => c.state(&network).map_err(Missing::Error),
         Err(m) => Err(m.clone()),
@@ -1334,10 +1334,10 @@ fn snapshot(dev: &mut Devices, info: &Info, storage_root: &std::path::Path) -> S
         brightness: level(&mut dev.backlight),
         volume: level(&mut dev.volume),
         network,
-        usb: if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() },
-        usb_route: if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) },
+        usb: if dev.simulated { fake::usb_devices() } else { gizlet_device::usb::devices() },
+        usb_route: if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_diagnostics::usb_route::probe()) },
         usb_audio,
-        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
+        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_diagnostics::audio::detect_local_output() },
         audio_ready,
         audio_tuning: current_audio_tuning(dev.simulated, storage_root),
         wifi,
@@ -1383,7 +1383,7 @@ fn slow_snapshot(
         Ok(b) => b.state().map_err(Missing::Error),
         Err(m) => Err(m.clone()),
     };
-    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_launcher::network::links() };
+    let network = if dev.simulated { fake::network(&wifi) } else { gizlet_base::network::links() };
     let usb_active = matches!(&heavy.usb_ports, Ok(ports) if ports.iter().any(UsbPortState::is_device));
     if full_heavy || !heavy.populated || usb_active {
         heavy.usb_ports = match &mut dev.usb_ports {
@@ -1396,8 +1396,8 @@ fn slow_snapshot(
             Ok(c) => c.state(&network).map_err(Missing::Error),
             Err(m) => Err(m.clone()),
         };
-        heavy.usb = if dev.simulated { fake::usb_devices() } else { gizlet_launcher::usb::devices() };
-        heavy.usb_route = if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_launcher::diagnostics::usb_route::probe()) };
+        heavy.usb = if dev.simulated { fake::usb_devices() } else { gizlet_device::usb::devices() };
+        heavy.usb_route = if dev.simulated { Some(fake::usb_route()) } else { Some(gizlet_diagnostics::usb_route::probe()) };
         heavy.ssh = match &mut dev.ssh {
             Ok(s) => s.state().map_err(Missing::Error),
             Err(m) => Err(m.clone()),
@@ -1423,7 +1423,7 @@ fn slow_snapshot(
         usb: heavy.usb.clone(),
         usb_route: heavy.usb_route.clone(),
         usb_audio,
-        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_launcher::diagnostics::audio::detect_local_output() },
+        local_audio: if dev.simulated { Some(fake::LOCAL_AUDIO) } else { gizlet_diagnostics::audio::detect_local_output() },
         audio_ready,
         audio_tuning: heavy.audio_tuning.clone(),
         wifi,
@@ -1593,18 +1593,18 @@ fn persist_active_volume(persister: &LevelPersister, value: f32) {
     let vol = SavedVolume::from_fraction(value, false);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     {
-        if let Ok(graph) = gizlet_launcher::pipewire::query_graph() {
+        if let Ok(graph) = gizlet_device::pipewire::query_graph() {
             if let Some(sink) = graph.default_sink() {
                 match &sink.kind {
-                    gizlet_launcher::pipewire::SinkKind::Bluetooth { .. } => {
+                    gizlet_device::pipewire::SinkKind::Bluetooth { .. } => {
                         // WirePlumber persists per-device Bluetooth sink volumes in /var/lib/wireplumber.
                         return;
                     }
-                    gizlet_launcher::pipewire::SinkKind::Usb { vid_pid: Some(usbid), .. } => {
+                    gizlet_device::pipewire::SinkKind::Usb { vid_pid: Some(usbid), .. } => {
                         persister.save_usb_volume(usbid.as_str(), vol);
                         return;
                     }
-                    gizlet_launcher::pipewire::SinkKind::Usb { card: Some(card), .. } => {
+                    gizlet_device::pipewire::SinkKind::Usb { card: Some(card), .. } => {
                         persister.save_usb_volume(&format!("card{card}"), vol);
                         return;
                     }
@@ -1886,7 +1886,7 @@ fn slow_worker(
     let mut last_usb_audio = initial.usb_audio.clone();
     let mut last_wifi_ready = wifi_ready_key(dev.simulated, &initial);
     if !dev.simulated {
-        let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+        let ps = gizlet_device::wifi_power_save::reconcile(&storage_root);
         let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
     }
     if tx.send(WorkerEvent::plain(Event::Snapshot(Box::new(initial)))).is_err() {
@@ -1896,7 +1896,7 @@ fn slow_worker(
     let mut tick: u32 = 0;
     let mut wait = REFRESH;
     let mut deferred = Duration::ZERO;
-    let mut last_suspend_epoch = gizlet_launcher::network::suspend_epoch();
+    let mut last_suspend_epoch = gizlet_base::network::suspend_epoch();
     loop {
         if shutting_down() {
             return;
@@ -1907,7 +1907,7 @@ fn slow_worker(
                 if shutting_down() {
                     return;
                 }
-                let cur_suspend = gizlet_launcher::network::suspend_epoch();
+                let cur_suspend = gizlet_base::network::suspend_epoch();
                 let resumed = cur_suspend != last_suspend_epoch;
                 if resumed {
                     last_suspend_epoch = cur_suspend;
@@ -1938,7 +1938,7 @@ fn slow_worker(
                 if (!dev.simulated && resumed)
                     || wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref())
                 {
-                    let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+                    let ps = gizlet_device::wifi_power_save::reconcile(&storage_root);
                     let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
                 }
                 last_wifi_ready = next_wifi_ready;
@@ -1949,7 +1949,7 @@ fn slow_worker(
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let cur_suspend = gizlet_launcher::network::suspend_epoch();
+        let cur_suspend = gizlet_base::network::suspend_epoch();
         let resumed = cur_suspend != last_suspend_epoch;
         if resumed {
             last_suspend_epoch = cur_suspend;
@@ -1984,7 +1984,7 @@ fn slow_worker(
                         refresh = true;
                         full_heavy = true;
                         let _ = fast_tx.send(FastCmd::RefreshLevels);
-                        let ps = gizlet_launcher::wifi_power_save::refresh_state(&storage_root);
+                        let ps = gizlet_device::wifi_power_save::refresh_state(&storage_root);
                         let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
                     }
                     None
@@ -2194,12 +2194,12 @@ fn slow_worker(
                     None
                 }
                 Request::SetWifiPowerSave(enabled) => {
-                    let result = gizlet_launcher::wifi_power_save::set_user_preference(&storage_root, enabled)
+                    let result = gizlet_device::wifi_power_save::set_user_preference(&storage_root, enabled)
                         .map_err(|e| e.to_string());
                     Some(WorkerEvent::plain(Event::WifiPowerSaveSettled { requested: enabled, result }))
                 }
                 Request::RefreshWifiPowerSave => {
-                    let ps = gizlet_launcher::wifi_power_save::refresh_state(&storage_root);
+                    let ps = gizlet_device::wifi_power_save::refresh_state(&storage_root);
                     Some(WorkerEvent::plain(Event::WifiPowerSaveState(ps)))
                 }
                 Request::SetAudioTuning(tuning)
@@ -2238,7 +2238,7 @@ fn slow_worker(
             if (!dev.simulated && resumed)
                 || wifi_needs_reconcile(last_wifi_ready.as_ref(), next_wifi_ready.as_ref())
             {
-                let ps = gizlet_launcher::wifi_power_save::reconcile(&storage_root);
+                let ps = gizlet_device::wifi_power_save::reconcile(&storage_root);
                 let _ = tx.send(WorkerEvent::plain(Event::WifiPowerSaveState(ps)));
             }
             last_wifi_ready = next_wifi_ready;
@@ -2383,7 +2383,7 @@ mod tests {
 
     #[test]
     fn fast_worker_steps_coarse_12_level_backlight_without_deadlock_and_persists_actual() {
-        struct TestBacklight(gizlet_launcher::backlight::Backlight);
+        struct TestBacklight(gizlet_device::backlight::Backlight);
         impl Level for TestBacklight {
             fn get(&mut self) -> Option<f32> {
                 self.0.get()
@@ -2403,7 +2403,7 @@ mod tests {
         std::fs::write(bl_dir.join("max_brightness"), "11\n").unwrap();
         std::fs::write(bl_dir.join("brightness"), "8\n").unwrap(); // 73% (old A133 Brick Pro default)
 
-        let bl = gizlet_launcher::backlight::Backlight::detect_in(&dir.join("sys")).unwrap();
+        let bl = gizlet_device::backlight::Backlight::detect_in(&dir.join("sys")).unwrap();
         let mut dev = fake::devices();
         dev.backlight = Ok(Box::new(TestBacklight(bl)));
         let writer = Arc::new(BgWriter::start());
@@ -2463,14 +2463,14 @@ mod tests {
 
         // Verify persisted brightness reflects actual hardware level (100%), not raw snapped target.
         writer.flush();
-        assert_eq!(gizlet_launcher::device_levels::load_brightness(&dir), Some(100));
+        assert_eq!(gizlet_device::device_levels::load_brightness(&dir), Some(100));
 
         // Step down to 10/11 (91%) and verify persisted value is 91 (not 95).
         sys.send(Request::StepBrightness { delta: -0.05, min: 0.05 });
         let v = wait_brightness(&sys, 6);
         assert!((v - 10.0 / 11.0).abs() < 1e-4);
         writer.flush();
-        assert_eq!(gizlet_launcher::device_levels::load_brightness(&dir), Some(91));
+        assert_eq!(gizlet_device::device_levels::load_brightness(&dir), Some(91));
 
         drop(sys);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2765,8 +2765,8 @@ mod tests {
             }
             fn run(&mut self, action: PowerAction) -> Result<(), String> {
                 if action == PowerAction::Reboot {
-                    let b = gizlet_launcher::device_levels::load_brightness(&self.prefix);
-                    let v = gizlet_launcher::device_levels::AudioVolumeStore::load(&self.prefix).onboard;
+                    let b = gizlet_device::device_levels::load_brightness(&self.prefix);
+                    let v = gizlet_device::device_levels::AudioVolumeStore::load(&self.prefix).onboard;
                     let ok = b == Some(35) && v == Some(SavedVolume::new(40, false));
                     self.saw_persisted_on_reboot.store(ok, Ordering::Release);
                     self.done.wait();

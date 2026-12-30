@@ -495,6 +495,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "gizlet-account"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "futures-util",
+ "gizlet-base",
+ "gizlet-device",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gizlet-ai"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "gizlet-account",
+ "gizlet-base",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gizlet-base"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "libc",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "gizlet-cast"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "gizlet-base",
+ "gizlet-device",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gizlet-cli"
+version = "0.0.0"
+dependencies = [
+ "gizlet-account",
+ "gizlet-ai",
+ "gizlet-base",
+ "gizlet-cast",
+ "gizlet-controllers",
+ "gizlet-device",
+ "gizlet-diagnostics",
+ "gizlet-packages",
+ "gizlet-print",
+ "gizlet-remote",
+ "gizlet-session",
+ "gizlet-usb-link",
+ "serde_json",
+]
+
+[[package]]
+name = "gizlet-controllers"
+version = "0.0.0"
+dependencies = [
+ "gizlet-base",
+ "gizlet-device",
+ "gizlet-device-input",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "gizlet-device"
+version = "0.0.0"
+dependencies = [
+ "gizlet-base",
+ "gizlet-device-input",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gizlet-device-input"
 version = "2.3.0"
 source = "git+https://github.com/gizlet/device-input?tag=v2.3.0#21745f43194d21d177cdaecaaefb7c94a329bd6a"
@@ -505,33 +613,154 @@ dependencies = [
 ]
 
 [[package]]
+name = "gizlet-diagnostics"
+version = "0.0.0"
+dependencies = [
+ "gizlet-base",
+ "gizlet-device",
+ "gizlet-packages",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gizlet-launcher"
 version = "0.0.0"
 dependencies = [
  "base64",
  "bytes",
  "flate2",
- "futures-util",
+ "gizlet-account",
+ "gizlet-ai",
+ "gizlet-base",
+ "gizlet-cast",
+ "gizlet-cli",
+ "gizlet-controllers",
+ "gizlet-device",
  "gizlet-device-input",
- "http-body-util",
- "hyper",
- "hyper-util",
+ "gizlet-diagnostics",
+ "gizlet-packages",
+ "gizlet-print",
+ "gizlet-remote",
+ "gizlet-session",
+ "gizlet-system-ui",
+ "gizlet-usb-link",
  "libc",
  "qrcodegen",
  "raylib-sys",
  "rayui",
- "reqwest",
  "ring",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
- "smoltcp",
+ "zbus",
+]
+
+[[package]]
+name = "gizlet-packages"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "flate2",
+ "gizlet-account",
+ "gizlet-base",
+ "gizlet-device",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
  "tar",
  "tokio",
+]
+
+[[package]]
+name = "gizlet-print"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "gizlet-base",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gizlet-remote"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "futures-util",
+ "gizlet-account",
+ "gizlet-base",
+ "gizlet-device",
+ "gizlet-diagnostics",
+ "gizlet-packages",
+ "gizlet-session",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "gizlet-session"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "gizlet-base",
+ "gizlet-controllers",
+ "gizlet-device",
+ "gizlet-device-input",
+ "gizlet-diagnostics",
+ "gizlet-packages",
+ "gizlet-print",
+ "libc",
+ "serde",
+ "serde_json",
  "ttf-parser",
- "zbus",
+]
+
+[[package]]
+name = "gizlet-system-ui"
+version = "0.0.0"
+dependencies = [
+ "gizlet-base",
+ "gizlet-controllers",
+ "gizlet-device",
+ "gizlet-device-input",
+ "gizlet-packages",
+ "gizlet-session",
+ "libc",
+ "rayui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "gizlet-usb-link"
+version = "0.0.0"
+dependencies = [
+ "gizlet-account",
+ "gizlet-base",
+ "gizlet-device",
+ "libc",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,31 @@
+[package]
+name = "gizlet-system-ui"
+description = "Gizlet OS's Launcher: the FN system menu and the volume keys"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = [
+    "gizlet-base/gizlet-os",
+    "gizlet-device/gizlet-os",
+    "gizlet-packages/gizlet-os",
+    "gizlet-controllers/gizlet-os",
+    "gizlet-session/gizlet-os",
+    "rayui/gizlet-os",
+]
+
+[dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-packages.workspace = true
+# For the service, which only the handheld has: gizlet-os brings it in.
+gizlet-controllers = { workspace = true, optional = true }
+gizlet-session.workspace = true
+gizlet-device-input.workspace = true
+rayui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

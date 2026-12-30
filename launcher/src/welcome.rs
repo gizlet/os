@@ -4,7 +4,7 @@
 
 use crate::input::{Action, Input};
 use crate::welcome_audio::WelcomeCue;
-use gizlet_launcher::settings::{Language, LanguageMeta};
+use gizlet_base::settings::{Language, LanguageMeta};
 
 /// Total duration of the localized welcome animation after pressing `A` on a language.
 pub const WELCOME_ANIM_SECONDS: f64 = 2.94;

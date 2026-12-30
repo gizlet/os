@@ -4,8 +4,8 @@
 //! preservation when one target fails transiently during pagination.
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
-use gizlet_launcher::apps::Library;
-use gizlet_launcher::store::{CatalogQuery, CatalogSort, Store};
+use gizlet_packages::apps::Library;
+use gizlet_packages::store::{CatalogQuery, CatalogSort, Store};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

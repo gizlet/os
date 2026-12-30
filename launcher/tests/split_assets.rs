@@ -3,8 +3,8 @@
 //! (`.gzl` Schema 4 + `.gzla` Schema 1).
 #![cfg(all(unix, not(feature = "gizlet-os")))]
 
-use gizlet_launcher::apps::{self, Library};
-use gizlet_launcher::store::{Channel, FileOrigin, Progress, Store};
+use gizlet_packages::apps::{self, Library};
+use gizlet_packages::store::{Channel, FileOrigin, Progress, Store};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

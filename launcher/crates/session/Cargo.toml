@@ -1,0 +1,38 @@
+[package]
+name = "gizlet-session"
+description = "Gizlet OS's Launcher: running apps, and what they may ask for"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = [
+    "gizlet-base/gizlet-os",
+    "gizlet-device/gizlet-os",
+    "gizlet-packages/gizlet-os",
+    "gizlet-controllers/gizlet-os",
+    "gizlet-diagnostics/gizlet-os",
+    "gizlet-print/gizlet-os",
+]
+
+[dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-packages.workspace = true
+gizlet-diagnostics.workspace = true
+gizlet-print.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+gizlet-device-input.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ttf-parser.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gizlet-controllers.workspace = true
+
+[dev-dependencies]
+gizlet-packages = { workspace = true, features = ["testing"] }

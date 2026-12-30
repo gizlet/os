@@ -1289,7 +1289,7 @@ mod tests {
 
     #[test]
     fn reboot_warning_dialog_fits_without_truncation_on_640x480() {
-        use crate::settings::Language;
+        use gizlet_base::settings::Language;
         let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
         let w = 600.0f32.min(640.0 - 80.0);
         let inner_w = w - 36.0 * 2.0;

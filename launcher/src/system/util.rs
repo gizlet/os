@@ -1,8 +1,8 @@
-use gizlet_launcher::process::{self, StdinMode};
+use gizlet_base::process::{self, StdinMode};
 use std::time::Duration;
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
-pub use gizlet_launcher::process::strip_ansi;
+pub use gizlet_base::process::strip_ansi;
 
 /// Runs `program args` and returns `(status, stdout, stderr)` when it exits
 /// within `limit`; a hung tool (and its process group) is killed.

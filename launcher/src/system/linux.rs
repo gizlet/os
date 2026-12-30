@@ -8,11 +8,11 @@
 //! `gizlet-switch`, which keeps the choice on the data partition so it holds
 //! again after a reboot.
 
-use super::timezone::{valid_zone, AutoZone};
-use super::wifi_ip::profiles::{self, known_name};
-use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_for, strip_ansi};
 use super::*;
-use gizlet_launcher::machine::{charge_state, is_inflow};
+use super::timezone::{valid_zone, AutoZone};
+use super::util::{columns, on_path, run, run_for, run_for_eof_stdin, run_status_for, strip_ansi};
+use super::wifi_ip::profiles::{self, known_name};
+use gizlet_base::machine::{charge_state, is_inflow};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -190,7 +190,7 @@ mod dbus {
     /// Reads all BlueZ devices in one `GetManagedObjects` D-Bus call (0 `bluetoothctl` forks).
     pub fn bluez_devices(
         paired_only: bool,
-        cfg: Option<&gizlet_launcher::bt_remote::config::RemoteConfig>,
+        cfg: Option<&gizlet_controllers::bt_remote::config::RemoteConfig>,
     ) -> Option<Vec<BtDevice>> {
         let objects = managed_objects("org.bluez")?;
         let mut out = Vec::new();
@@ -226,9 +226,9 @@ mod dbus {
                 })
                 .unwrap_or_default();
             let force_remote =
-                cfg.is_some_and(|c| gizlet_launcher::bt_remote::config::is_forced_remote(c, address));
-            out.push(gizlet_launcher::bluetooth::from_dbus_properties(
-                gizlet_launcher::bluetooth::DbusDeviceProps {
+                cfg.is_some_and(|c| gizlet_controllers::bt_remote::config::is_forced_remote(c, address));
+            out.push(gizlet_device::bluetooth::from_dbus_properties(
+                gizlet_device::bluetooth::DbusDeviceProps {
                     address,
                     name,
                     alias,
@@ -368,21 +368,16 @@ impl Gauge {
     }
 }
 
-/// The shared library's [`gizlet_launcher::backlight::Backlight`], as a [`Level`].
-pub(crate) struct SysfsBacklight(gizlet_launcher::backlight::Backlight);
+/// [`gizlet_device::backlight::Backlight`] as a [`Level`].
+pub(crate) struct SysfsBacklight(gizlet_device::backlight::Backlight);
 
 impl SysfsBacklight {
     pub(crate) fn detect() -> Result<SysfsBacklight, Missing> {
-        use gizlet_launcher::backlight::{Backlight, Missing as Gone};
+        use gizlet_device::backlight::{Backlight, Missing as Gone};
         Backlight::detect().map(SysfsBacklight).map_err(|missing| match missing {
             Gone::NoHardware => Missing::NoHardware,
             Gone::Error(error) => Missing::Error(error),
         })
-    }
-
-    #[cfg(feature = "gizlet-os")]
-    pub(crate) fn set_toward(&mut self, value: f32, direction: i8) -> Result<f32, String> {
-        self.0.set_toward(value, direction)
     }
 }
 
@@ -404,29 +399,29 @@ impl Level for SysfsBacklight {
     }
 }
 
-/// Output volume delegating to the shared raylib-free `gizlet_launcher::audio_volume::AudioVolume`
+/// Output volume delegating to the shared raylib-free `gizlet_device::audio_volume::AudioVolume`
 /// (onboard ALSA mixer + PipeWire LADSPA boost and PipeWire Bluetooth/USB sink volume).
-struct AudioVolume(gizlet_launcher::audio_volume::AudioVolume);
+struct AudioVolume(gizlet_device::audio_volume::AudioVolume);
 
 impl AudioVolume {
     fn detect() -> Result<AudioVolume, Missing> {
-        gizlet_launcher::audio_volume::AudioVolume::detect()
+        gizlet_device::audio_volume::AudioVolume::detect()
             .map(AudioVolume)
             .map_err(|missing| match missing {
-                gizlet_launcher::audio_volume::AudioMissing::NoHardware => Missing::NoHardware,
-                gizlet_launcher::audio_volume::AudioMissing::NoService(s) => Missing::NoService(s),
-                gizlet_launcher::audio_volume::AudioMissing::Error(e) => Missing::Error(e),
+                gizlet_device::audio_volume::AudioMissing::NoHardware => Missing::NoHardware,
+                gizlet_device::audio_volume::AudioMissing::NoService(s) => Missing::NoService(s),
+                gizlet_device::audio_volume::AudioMissing::Error(e) => Missing::Error(e),
             })
     }
 }
 
 impl Level for AudioVolume {
     fn get(&mut self) -> Option<f32> {
-        gizlet_launcher::audio_volume::VolumeLevel::get(&mut self.0)
+        gizlet_device::audio_volume::VolumeLevel::get(&mut self.0)
     }
 
     fn set(&mut self, value: f32) -> Result<(), String> {
-        gizlet_launcher::audio_volume::VolumeLevel::set(&mut self.0, value)
+        gizlet_device::audio_volume::VolumeLevel::set(&mut self.0, value)
     }
 
     fn apply_audio_tuning(
@@ -589,7 +584,7 @@ impl Iwd {
                 if !target(&path) {
                     return Err("Another Wi-Fi network connected".into());
                 }
-                if plan.address_ready(iface, &gizlet_launcher::network::links()) {
+                if plan.address_ready(iface, &gizlet_base::network::links()) {
                     return Ok(());
                 }
             }
@@ -956,7 +951,7 @@ impl Bluez {
         if !on_path("bluetoothctl") {
             return Err(Missing::NoService("bluez"));
         }
-        let device_dir = gizlet_launcher::apps::Library::new(gizlet_launcher::paths::prefix()).device_dir().to_path_buf();
+        let device_dir = gizlet_packages::apps::Library::new(gizlet_base::paths::prefix()).device_dir().to_path_buf();
         Ok(Bluez { device_dir, br_edr_cache: None })
     }
 
@@ -991,10 +986,10 @@ impl Bluez {
         });
         let product = usb_dir
             .as_ref()
-            .and_then(|p| gizlet_launcher::usb::read_descriptor_string(&p.join("product")));
+            .and_then(|p| gizlet_device::usb::read_descriptor_string(&p.join("product")));
 
-        let (max2_v, max2_p) = gizlet_launcher::bluetooth::MAX2_ONBOARD_USB;
-        let (esp_v, esp_p) = gizlet_launcher::bluetooth::ESP_HOSTED_USB;
+        let (max2_v, max2_p) = gizlet_device::bluetooth::MAX2_ONBOARD_USB;
+        let (esp_v, esp_p) = gizlet_device::bluetooth::ESP_HOSTED_USB;
         let onboard_max2 = matches!(usb_id.as_ref(), Some((v, p)) if v == max2_v && p == max2_p);
         let is_esp_hosted = matches!(usb_id.as_ref(), Some((v, p)) if v == esp_v && p == esp_p);
 
@@ -1019,7 +1014,7 @@ impl Bluez {
                     // /dev/null fails epoll_ctl with EPERM and hangs forever, whereas
                     // an immediately closed pipe at EOF satisfies epoll and returns ~25 ms.
                     run_for_eof_stdin(Duration::from_secs(3), "btmgmt", &["--index", &index_str, "info"])
-                        .map(|out| gizlet_launcher::bluetooth::parse_btmgmt_br_edr(&out))
+                        .map(|out| gizlet_device::bluetooth::parse_btmgmt_br_edr(&out))
                         .unwrap_or(!onboard_max2)
                 } else {
                     !onboard_max2
@@ -1033,15 +1028,15 @@ impl Bluez {
     }
 
     fn device_info(
-        cfg: &gizlet_launcher::bt_remote::config::RemoteConfig,
+        cfg: &gizlet_controllers::bt_remote::config::RemoteConfig,
         address: &str,
         fallback_name: &str,
         paired_hint: bool,
     ) -> BtDevice {
-        let force_remote = gizlet_launcher::bt_remote::config::is_forced_remote(cfg, address);
+        let force_remote = gizlet_controllers::bt_remote::config::is_forced_remote(cfg, address);
         match Self::bluetoothctl(&["info", address], 3) {
             Ok(out) => {
-                let mut dev = gizlet_launcher::bluetooth::parse_bluetoothctl_info_with_override(
+                let mut dev = gizlet_device::bluetooth::parse_bluetoothctl_info_with_override(
                     &out,
                     address,
                     force_remote,
@@ -1071,20 +1066,20 @@ impl Bluez {
     }
 
     fn wait_for_audio_sync(&self, address: &str) {
-        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let cfg = gizlet_controllers::bt_remote::config::RemoteConfig::load(&self.device_dir);
         let info = Self::device_info(&cfg, address, "", true);
         if info.kind == DeviceKind::Remote || info.has_voice_mic {
-            let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::paths::prefix());
-            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+            let _ = gizlet_controllers::bt_remote::ensure_running(&gizlet_base::paths::prefix());
+            gizlet_controllers::bt_remote::send_one_shot(&gizlet_controllers::bt_remote::DaemonCommand::Reload);
         }
-        if !gizlet_launcher::pipewire::current_audio_ready(&self.device_dir) {
+        if !gizlet_device::pipewire::current_audio_ready(&self.device_dir) {
             return;
         }
         if info.kind == DeviceKind::Speaker {
             for _ in 0..15 {
-                if let Ok(graph) = gizlet_launcher::pipewire::query_graph() {
+                if let Ok(graph) = gizlet_device::pipewire::query_graph() {
                     if let Some(sink) = graph.active_bluetooth_sink() {
-                        if let gizlet_launcher::pipewire::SinkKind::Bluetooth { mac, .. } = &sink.kind {
+                        if let gizlet_device::pipewire::SinkKind::Bluetooth { mac, .. } = &sink.kind {
                             if mac.eq_ignore_ascii_case(address) {
                                 return;
                             }
@@ -1105,8 +1100,8 @@ impl Bluez {
         Ok(())
     }
 
-    fn find_device_path_and_name(conn: &mut gizlet_launcher::dbus::Connection, address: &str, hci_idx: usize) -> (String, String) {
-        use gizlet_launcher::dbus::Value;
+    fn find_device_path_and_name(conn: &mut gizlet_base::dbus::Connection, address: &str, hci_idx: usize) -> (String, String) {
+        use gizlet_base::dbus::Value;
         let canonical = address.to_ascii_uppercase();
         if let Ok(reply) = conn.call("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", Vec::new()) {
             if let Some(objs) = reply.body.first().and_then(Value::as_dict_entries) {
@@ -1135,7 +1130,7 @@ impl Bluez {
         cancel: &std::sync::atomic::AtomicBool,
         on_passkey: &mut dyn FnMut(Option<BtPasskey>),
     ) -> Result<(), String> {
-        use gizlet_launcher::dbus::{Connection, MsgType, Value};
+        use gizlet_base::dbus::{Connection, MsgType, Value};
         use std::sync::atomic::Ordering;
 
         if cancel.load(Ordering::Acquire) {
@@ -1264,7 +1259,7 @@ impl Bluez {
 impl Bluetooth for Bluez {
     fn state(&mut self) -> Result<BtState, String> {
         let adapter = self.read_adapter().map(|(_, info)| info);
-        let audio_ready = gizlet_launcher::pipewire::current_audio_ready(&self.device_dir);
+        let audio_ready = gizlet_device::pipewire::current_audio_ready(&self.device_dir);
         let Some(adapter) = adapter else {
             return Ok(BtState {
                 adapter: None,
@@ -1281,7 +1276,7 @@ impl Bluetooth for Bluez {
                 devices: Vec::new(),
             });
         }
-        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let cfg = gizlet_controllers::bt_remote::config::RemoteConfig::load(&self.device_dir);
         let mut devices = if let Some(dbus_devs) = dbus::bluez_devices(true, Some(&cfg)) {
             dbus_devs
         } else {
@@ -1293,7 +1288,7 @@ impl Bluetooth for Bluez {
                     devices: Vec::new(),
                 });
             };
-            gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+            gizlet_device::bluetooth::parse_bluetoothctl_devices(&out)
                 .into_iter()
                 .map(|(addr, fallback)| {
                     let mut dev = Self::device_info(&cfg, &addr, &fallback, true);
@@ -1304,12 +1299,12 @@ impl Bluetooth for Bluez {
         };
         let has_connected_speaker = devices.iter().any(|d| d.connected && d.kind == DeviceKind::Speaker);
         let active_sink = if audio_ready && has_connected_speaker {
-            gizlet_launcher::pipewire::query_graph().ok().and_then(|g| {
+            gizlet_device::pipewire::query_graph().ok().and_then(|g| {
                 let sink = g.active_bluetooth_sink()?;
-                let gizlet_launcher::pipewire::SinkKind::Bluetooth { mac, codec } = &sink.kind else {
+                let gizlet_device::pipewire::SinkKind::Bluetooth { mac, codec } = &sink.kind else {
                     return None;
                 };
-                Some(gizlet_launcher::bluetooth::ActiveBtAudio {
+                Some(gizlet_device::bluetooth::ActiveBtAudio {
                     sink_name: sink.name.clone(),
                     mac: mac.clone(),
                     codec: codec.clone(),
@@ -1347,18 +1342,18 @@ impl Bluetooth for Bluez {
         }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
         let _ = Self::bluetoothctl(&["--timeout", "12", "scan", "on"], 18);
-        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let cfg = gizlet_controllers::bt_remote::config::RemoteConfig::load(&self.device_dir);
         let all: Vec<BtDevice> = if let Some(dbus_devs) = dbus::bluez_devices(false, Some(&cfg)) {
             dbus_devs.into_iter().filter(|d| !d.paired).collect()
         } else {
             let out = Self::bluetoothctl(&["devices"], 5)?;
-            gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+            gizlet_device::bluetooth::parse_bluetoothctl_devices(&out)
                 .into_iter()
                 .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
                 .filter(|d| !d.paired)
                 .collect()
         };
-        Ok(gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr))
+        Ok(gizlet_device::bluetooth::filter_and_sort_nearby(all, adapter.br_edr))
     }
 
     fn scan_guided(
@@ -1376,7 +1371,7 @@ impl Bluetooth for Bluez {
         }
         let _ = Self::bluetoothctl(&["power", "on"], 3);
 
-        let mut dbus_conn = gizlet_launcher::dbus::Connection::connect_system(false).ok();
+        let mut dbus_conn = gizlet_base::dbus::Connection::connect_system(false).ok();
         let adapter_path = format!("/org/bluez/hci{hci_idx}");
         if let Some(ref mut c) = dbus_conn {
             let _ = c.call("org.bluez", &adapter_path, "org.bluez.Adapter1", "StartDiscovery", Vec::new());
@@ -1384,7 +1379,7 @@ impl Bluetooth for Bluez {
             let _ = Self::bluetoothctl(&["scan", "on"], 3);
         }
 
-        let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let cfg = gizlet_controllers::bt_remote::config::RemoteConfig::load(&self.device_dir);
         let started = std::time::Instant::now();
         let mut last_snapshot: Vec<BtDevice> = Vec::new();
         while started.elapsed() < Duration::from_secs(30) && !cancel.load(Ordering::Acquire) {
@@ -1397,7 +1392,7 @@ impl Bluetooth for Bluez {
                 )
             } else if let Ok(out) = Self::bluetoothctl(&["devices"], 4) {
                 Some(
-                    gizlet_launcher::bluetooth::parse_bluetoothctl_devices(&out)
+                    gizlet_device::bluetooth::parse_bluetoothctl_devices(&out)
                         .into_iter()
                         .map(|(addr, fallback)| Self::device_info(&cfg, &addr, &fallback, false))
                         .filter(|d| !d.paired && d.kind != DeviceKind::Speaker)
@@ -1407,7 +1402,7 @@ impl Bluetooth for Bluez {
                 None
             };
             if let Some(all) = candidates {
-                let list = gizlet_launcher::bluetooth::filter_and_sort_nearby(all, adapter.br_edr);
+                let list = gizlet_device::bluetooth::filter_and_sort_nearby(all, adapter.br_edr);
                 if list != last_snapshot {
                     last_snapshot = list.clone();
                     on_update(list);
@@ -1479,10 +1474,10 @@ impl Bluetooth for Bluez {
 
     fn forget(&mut self, address: &str) -> Result<(), String> {
         Self::bluetoothctl(&["remove", address], 10)?;
-        let mut cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
+        let mut cfg = gizlet_controllers::bt_remote::config::RemoteConfig::load(&self.device_dir);
         if cfg.remove(address) {
             let _ = cfg.save(&self.device_dir);
-            gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
+            gizlet_controllers::bt_remote::send_one_shot(&gizlet_controllers::bt_remote::DaemonCommand::Reload);
         }
         Ok(())
     }
@@ -1504,14 +1499,14 @@ impl Sshd {
 
 impl Ssh for Sshd {
     fn state(&mut self) -> Result<SshState, String> {
-        let on = gizlet_launcher::paths::system_device_path("settings/switches/ssh").exists();
+        let on = gizlet_base::paths::system_device_path("settings/switches/ssh").exists();
         let running = active("ssh");
         let keys = running.then(|| {
             fs::read_to_string(SSH_KEYS)
                 .map(|t| t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count())
                 .unwrap_or(0)
         });
-        let password = fs::read_to_string(gizlet_launcher::paths::system_device_path("settings/ssh/password"))
+        let password = fs::read_to_string(gizlet_base::paths::system_device_path("settings/ssh/password"))
             .ok()
             .filter(|p| !p.is_empty());
         Ok(SshState { on, running, keys, password })
@@ -1603,7 +1598,7 @@ impl GizletUsbPorts {
     fn parse_ports(raw: &str) -> Result<Vec<UsbPortState>, String> {
         let parsed: UsbModeStatusJson =
             serde_json::from_str(raw.trim()).map_err(|e| e.to_string())?;
-        let relay = gizlet_launcher::relay_status::read().filter(|r| r.connected);
+        let relay = gizlet_base::relay_status::read().filter(|r| r.connected);
         Ok(parsed
             .ports
             .into_iter()
@@ -1638,7 +1633,7 @@ impl GizletUsbPorts {
                     ipv6_ll: p.ipv6_ll,
                     relay_host: if is_dev { relay.as_ref().map(|r| r.host.clone()) } else { None },
                     relay_sharing: is_dev && relay.as_ref().is_some_and(|r| r.sharing),
-                    gamepad_available: is_dev && (p.gamepad_available || gizlet_launcher::usb_gamepad::hid_available()),
+                    gamepad_available: is_dev && (p.gamepad_available || gizlet_usb_link::usb_gamepad::hid_available()),
                 }
             })
             .collect())
@@ -1653,7 +1648,7 @@ impl GizletUsbPorts {
         let awaiting_unplug = parsed.mode == "awaiting_unplug";
         let is_dev = parsed.mode == "device" || awaiting_unplug;
         let mode = if is_dev { UsbPortMode::Device } else { UsbPortMode::Host };
-        let relay = gizlet_launcher::relay_status::read().filter(|r| r.connected);
+        let relay = gizlet_base::relay_status::read().filter(|r| r.connected);
         Ok(vec![UsbPortState {
             id: "port-otg".into(),
             label: "otg".into(),
@@ -1672,7 +1667,7 @@ impl GizletUsbPorts {
             ipv6_ll: parsed.ipv6_ll,
             relay_host: if is_dev { relay.as_ref().map(|r| r.host.clone()) } else { None },
             relay_sharing: is_dev && relay.as_ref().is_some_and(|r| r.sharing),
-            gamepad_available: is_dev && gizlet_launcher::usb_gamepad::hid_available(),
+            gamepad_available: is_dev && gizlet_usb_link::usb_gamepad::hid_available(),
         }])
     }
 
@@ -1834,7 +1829,7 @@ impl UsbPorts for GizletUsbPorts {
 }
 
 /// The time zone through `gizlet-switch`; manual time, RTC sync and NTP mode
-/// through `gizlet_launcher::manual_time` so OTA updates work without rootfs changes.
+/// through `gizlet_base::manual_time` so OTA updates work without rootfs changes.
 struct GizletClock {
     prefix: PathBuf,
     auto: AutoZone,
@@ -1850,7 +1845,7 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        let prefix = PathBuf::from(gizlet_launcher::paths::system_data_root());
+        let prefix = PathBuf::from(gizlet_base::paths::system_data_root());
         Ok(GizletClock {
             auto: AutoZone::new(prefix.join("device/settings")),
             prefix,
@@ -1858,13 +1853,13 @@ impl GizletClock {
     }
 
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
-        use gizlet_launcher::{network, sites};
+        use gizlet_base::{network, sites};
 
-        let usb_online = gizlet_launcher::relay_status::read().is_some_and(|r| r.connected && r.sharing);
+        let usb_online = gizlet_base::relay_status::read().is_some_and(|r| r.connected && r.sharing);
         if network.is_empty() && !usb_online {
             return AutoTimeZone::Unavailable;
         }
-        let Some(selection) = sites::cached_on(&gizlet_launcher::paths::prefix(), network::key(network)) else {
+        let Some(selection) = sites::cached_on(&gizlet_base::paths::prefix(), network::key(network)) else {
             return AutoTimeZone::Detecting;
         };
         let directory = Path::new(ZONE_INFO);
@@ -1886,7 +1881,7 @@ impl GizletClock {
             if let Err(error) = run(SWITCH, &["apply-timezone"]) {
                 return AutoTimeZone::Failed(error);
             }
-            crate::clock::invalidate_tz();
+            gizlet_base::clock::invalidate_tz();
         }
         AutoTimeZone::Applied
     }
@@ -1894,7 +1889,7 @@ impl GizletClock {
 
 impl Clock for GizletClock {
     fn state(&mut self, network: &[Link]) -> Result<ClockState, String> {
-        let cfg = gizlet_launcher::manual_time::load_config(&self.prefix);
+        let cfg = gizlet_base::manual_time::load_config(&self.prefix);
         let stored = fs::read_to_string(self.prefix.join("device/settings/timezone"))
             .ok()
             .and_then(|text| text.lines().next().map(str::trim).map(String::from))
@@ -1922,12 +1917,12 @@ impl Clock for GizletClock {
             return self.auto.enable(current.trim()).map_err(|error| error.to_string());
         }
         run(SWITCH, &["timezone", zone])?;
-        crate::clock::invalidate_tz();
+        gizlet_base::clock::invalidate_tz();
         Ok(())
     }
 
     fn set_time(&mut self, epoch_secs: i64) -> Result<bool, String> {
-        use gizlet_launcher::manual_time;
+        use gizlet_base::manual_time;
 
         if !manual_time::is_valid_epoch(epoch_secs) {
             return Err(format!("timestamp out of supported range: {epoch_secs}"));
@@ -1941,7 +1936,7 @@ impl Clock for GizletClock {
             eprintln!("gizlet: cannot stop systemd-timesyncd before setting manual time: {err}");
         }
         let rtc_synced = manual_time::apply_system_time(epoch_secs)?;
-        crate::clock::invalidate_time();
+        gizlet_base::clock::invalidate_time();
         let cfg = manual_time::ClockConfig {
             auto_sync: false,
             saved_epoch: Some(epoch_secs),
@@ -1955,7 +1950,7 @@ impl Clock for GizletClock {
     }
 
     fn set_auto_sync(&mut self, on: bool) -> Result<(), String> {
-        use gizlet_launcher::manual_time;
+        use gizlet_base::manual_time;
 
         if !Path::new("/run/gizlet-data.ready").is_file() {
             return Err("the data partition is not mounted".into());
@@ -1983,7 +1978,7 @@ impl Clock for GizletClock {
             }
         }
         manual_time::mark_restored(&manual_time::clock_stamp_path(&self.prefix));
-        crate::clock::invalidate_time();
+        gizlet_base::clock::invalidate_time();
         Ok(())
     }
 }
@@ -2032,8 +2027,8 @@ impl Power for LinuxPower {
     /// reaches no app.
     fn run(&mut self, action: PowerAction) -> Result<(), String> {
         if matches!(action, PowerAction::Sleep | PowerAction::Reboot | PowerAction::PowerOff) {
-            let prefix = PathBuf::from(gizlet_launcher::paths::system_data_root());
-            gizlet_launcher::manual_time::save_current_if_manual(&prefix);
+            let prefix = PathBuf::from(gizlet_base::paths::system_data_root());
+            gizlet_base::manual_time::save_current_if_manual(&prefix);
         }
         let args: &[&str] = match action {
             PowerAction::Sleep => &["kill", "--kill-whom=main", "--signal=SIGUSR1", "gizlet-power.service"],
@@ -2050,7 +2045,7 @@ struct LinuxFreqScaling {
 
 impl LinuxFreqScaling {
     fn detect() -> Option<Self> {
-        gizlet_launcher::freq::detect_on_device().map(|state| Self { state })
+        gizlet_device::freq::detect_on_device().map(|state| Self { state })
     }
 }
 
@@ -2065,16 +2060,16 @@ impl FreqScaling for LinuxFreqScaling {
             return Err("invalid clock frequency range for this board".into());
         }
         if next.is_default() {
-            gizlet_launcher::freq::reset_on_device().map_err(|e| e.to_string())?;
+            gizlet_device::freq::reset_on_device().map_err(|e| e.to_string())?;
         } else {
-            gizlet_launcher::freq::save_on_device(&next).map_err(|e| e.to_string())?;
+            gizlet_device::freq::save_on_device(&next).map_err(|e| e.to_string())?;
         }
         self.state = next;
         Ok(())
     }
 
     fn refresh(&mut self) {
-        let _ = gizlet_launcher::freq::refresh_on_device(&mut self.state);
+        let _ = gizlet_device::freq::refresh_on_device(&mut self.state);
     }
 }
 

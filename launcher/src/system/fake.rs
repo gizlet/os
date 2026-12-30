@@ -10,7 +10,7 @@ pub const STORAGE: Storage = Storage { total: 58 << 30, used: 21 << 30, availabl
 pub const LOCAL_AUDIO: LocalAudioOutput = LocalAudioOutput::Speaker;
 
 pub fn audio_tuning(prefix: &std::path::Path) -> AudioTuningState {
-    use gizlet_launcher::audio_tuning::{
+    use gizlet_device::audio_tuning::{
         AudioTuning, AudioTuningCaps, DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
     };
     let caps = AudioTuningCaps {
@@ -30,7 +30,7 @@ pub fn audio_tuning(prefix: &std::path::Path) -> AudioTuningState {
 
 /// Simulated R36MAX2 USB route and VBUS regulator state matching [`usb_devices`].
 pub fn usb_route() -> UsbRouteReport {
-    use gizlet_launcher::diagnostics::{
+    use gizlet_diagnostics::{
         BoardModel,
         usb_route::{AttachedUsbSummary, RegulatorStatus, UsbRouteTarget},
     };
@@ -350,7 +350,7 @@ impl Bluetooth for FakeBluetooth {
             .filter(|n| !self.devices.iter().any(|d| d.address == n.address))
             .cloned()
             .collect();
-        Ok(gizlet_launcher::bluetooth::filter_and_sort_nearby(
+        Ok(gizlet_device::bluetooth::filter_and_sort_nearby(
             unpaired,
             self.adapter.br_edr,
         ))
@@ -371,7 +371,7 @@ impl Bluetooth for FakeBluetooth {
                 })
                 .cloned()
                 .collect();
-            gizlet_launcher::bluetooth::filter_and_sort_nearby(unpaired, self.adapter.br_edr)
+            gizlet_device::bluetooth::filter_and_sort_nearby(unpaired, self.adapter.br_edr)
         };
 
         for _ in 0..10 {
@@ -583,15 +583,15 @@ impl Clock for FakeClock {
     }
     fn set_time(&mut self, epoch_secs: i64) -> Result<bool, String> {
         let was_auto = self.auto_sync;
-        let now = gizlet_launcher::manual_time::current_unix_epoch();
-        crate::clock::set_simulated_offset(Some(epoch_secs.saturating_sub(now)));
+        let now = gizlet_base::manual_time::current_unix_epoch();
+        gizlet_base::clock::set_simulated_offset(Some(epoch_secs.saturating_sub(now)));
         self.auto_sync = false;
         Ok(was_auto)
     }
     fn set_auto_sync(&mut self, on: bool) -> Result<(), String> {
         self.auto_sync = on;
         if on {
-            crate::clock::set_simulated_offset(None);
+            gizlet_base::clock::set_simulated_offset(None);
         }
         Ok(())
     }

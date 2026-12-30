@@ -5,12 +5,12 @@
 use super::{App, Dialog, DialogAction, DialogDetail, Page};
 use crate::i18n::T;
 use crate::input::Action;
-use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::local_assets::{self, MountedVolumes, ScanMode, ScanProgress};
-use gizlet_launcher::rom_catalog::{
+use gizlet_packages::apps::{Kind, Library};
+use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, ScanProgress};
+use gizlet_packages::rom_catalog::{
     self, RomCard, RomGameRow, RomGameState, RomRulesCache, VolumeMatchCache,
 };
-use gizlet_launcher::store::{Channel, Rating, Store, Summary};
+use gizlet_packages::store::{Channel, Rating, Store, Summary};
 use rayui::platform::sound::Sfx;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,7 +97,7 @@ fn load_asset_state(prefix: &std::path::Path) -> LoadedAssetState {
 fn rebind_unready_installed_apps(
     prefix: &std::path::Path,
     library: &Library,
-    apps: &[gizlet_launcher::apps::App],
+    apps: &[gizlet_packages::apps::App],
     mounted: &MountedVolumes,
     cancel: &AtomicBool,
 ) {
@@ -133,7 +133,7 @@ fn finish_roms_worker_snapshot(
     prefix: &std::path::Path,
     library: &Library,
     rules: RomRulesCache,
-    installed_apps: &[gizlet_launcher::apps::App],
+    installed_apps: &[gizlet_packages::apps::App],
     mounted: &MountedVolumes,
     include_mounted: bool,
     rebind: bool,
@@ -160,7 +160,7 @@ fn finish_roms_worker_snapshot(
 fn run_roms_scan_work<F>(
     prefix: &std::path::Path,
     rules: RomRulesCache,
-    installed_apps: &[gizlet_launcher::apps::App],
+    installed_apps: &[gizlet_packages::apps::App],
     mounted: MountedVolumes,
     target_volume: Option<&str>,
     mode: ScanMode,
@@ -480,7 +480,7 @@ impl RomsState {
 }
 
 pub(super) fn canonical_platform_order(plat: &str) -> usize {
-    gizlet_launcher::platforms::current().sort_order(plat)
+    gizlet_base::platforms::current().sort_order(plat)
 }
 
 impl App {
@@ -694,7 +694,7 @@ impl App {
         });
     }
 
-    fn local_asset_apps(&self) -> Vec<gizlet_launcher::apps::App> {
+    fn local_asset_apps(&self) -> Vec<gizlet_packages::apps::App> {
         self.apps
             .iter()
             .filter(|a| {
@@ -725,8 +725,8 @@ impl App {
         specs
     }
 
-    fn fallback_installed_rom_row(&self, pkg: &gizlet_launcher::apps::App) -> RomGameRow {
-        use gizlet_launcher::local_assets::AppPlayability;
+    fn fallback_installed_rom_row(&self, pkg: &gizlet_packages::apps::App) -> RomGameRow {
+        use gizlet_packages::local_assets::AppPlayability;
         let id = pkg.id();
         let (state, online, primary_card_name, missing_slot_names) =
             match self.app_playability.get(id) {
@@ -788,7 +788,7 @@ impl App {
     /// (`self.app_playability`), so an installed game with a valid hosted asset pack stays
     /// playable even if a previously scanned removable card containing a duplicate ROM is ejected.
     fn apply_installed_readiness(&self, rows: &mut [RomGameRow], installing: &HashSet<String>) {
-        use gizlet_launcher::local_assets::AppPlayability;
+        use gizlet_packages::local_assets::AppPlayability;
         for row in rows {
             if !row.installed || installing.contains(&row.id) {
                 continue;
@@ -833,7 +833,7 @@ impl App {
         installing
     }
 
-    fn installed_times_map(apps: &[gizlet_launcher::apps::App]) -> HashMap<&str, u64> {
+    fn installed_times_map(apps: &[gizlet_packages::apps::App]) -> HashMap<&str, u64> {
         apps.iter()
             .map(|pkg| {
                 let secs = pkg
@@ -1137,17 +1137,17 @@ impl App {
         std::thread::spawn(move || {
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
-            let cached_indices: Vec<gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
-                gizlet_launcher::local_assets::file_index::list_volume_file_index_summaries(&prefix)
+            let cached_indices: Vec<gizlet_packages::local_assets::file_index::VolumeFileIndex> =
+                gizlet_packages::local_assets::file_index::list_volume_file_index_summaries(&prefix)
                     .into_iter()
                     .filter_map(|s| {
-                        gizlet_launcher::local_assets::file_index::load_volume_file_index(
+                        gizlet_packages::local_assets::file_index::load_volume_file_index(
                             &prefix,
                             &s.volume_key,
                         )
                     })
                     .collect();
-            let idx_refs: Vec<&gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+            let idx_refs: Vec<&gizlet_packages::local_assets::file_index::VolumeFileIndex> =
                 cached_indices.iter().collect();
             let candidates =
                 rom_catalog::detect_candidate_platforms(&prefix, &idx_refs, &installed_apps);
@@ -1291,20 +1291,20 @@ impl App {
             } else {
                 let built_keys: HashSet<&str> =
                     built_indices.iter().map(|(v, _)| v.key.as_str()).collect();
-                let mut all_indices: Vec<gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
-                    gizlet_launcher::local_assets::file_index::list_volume_file_index_summaries(
+                let mut all_indices: Vec<gizlet_packages::local_assets::file_index::VolumeFileIndex> =
+                    gizlet_packages::local_assets::file_index::list_volume_file_index_summaries(
                         &prefix,
                     )
                     .into_iter()
                     .filter(|s| !built_keys.contains(s.volume_key.as_str()))
                     .filter_map(|s| {
-                        gizlet_launcher::local_assets::file_index::load_volume_file_index(
+                        gizlet_packages::local_assets::file_index::load_volume_file_index(
                             &prefix,
                             &s.volume_key,
                         )
                     })
                     .collect();
-                let mut idx_refs: Vec<&gizlet_launcher::local_assets::file_index::VolumeFileIndex> =
+                let mut idx_refs: Vec<&gizlet_packages::local_assets::file_index::VolumeFileIndex> =
                     built_indices.iter().map(|(_, fi)| fi).collect();
                 idx_refs.extend(all_indices.iter());
                 let candidates =
@@ -2504,7 +2504,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gizlet_launcher::apps::{App as InstalledApp, Manifest, RuntimeUsage};
+    use gizlet_packages::apps::{App as InstalledApp, Manifest, RuntimeUsage};
     use std::path::PathBuf;
 
     fn fake_pkg(id: &str, name: &str, platform: &str, kind: &str) -> InstalledApp {
@@ -2525,7 +2525,7 @@ mod tests {
                 "name": name,
                 "version": "1.0.0",
                 "kind": "runtime",
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "entry": "bin/run",
                 "rootfs": "rootfs.sqfs",
@@ -2538,7 +2538,7 @@ mod tests {
                 "version": "1.0.0",
                 "kind": kind,
                 "platform": platform,
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "entry": "bin/app",
                 "assets": [{
@@ -2557,7 +2557,7 @@ mod tests {
                 "version": "1.0.0",
                 "kind": kind,
                 "platform": platform,
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "entry": "bin/app",
             })
@@ -2632,7 +2632,7 @@ mod tests {
 
         // An installed emulator game with ready hosted assets (not in app_playability) stays
         // ReadyInstalled and searchable in All Cards even when a cached removable card is offline.
-        app.roms.rules.entries.push(gizlet_launcher::rom_catalog::RomRuleEntry {
+        app.roms.rules.entries.push(gizlet_packages::rom_catalog::RomRuleEntry {
             repo: "gizlet/nes-sideload".into(),
             id: "io.gizlet.nes.sideload".into(),
             platform: Some("nes".into()),
@@ -2647,7 +2647,7 @@ mod tests {
             entry: None,
             can_direct_launch: false,
             asset: "rom".into(),
-            kind: gizlet_launcher::apps::AssetKind::File,
+            kind: gizlet_packages::apps::AssetKind::File,
             mount: "rom.nes".into(),
             download: false,
             required: true,
@@ -2673,11 +2673,11 @@ mod tests {
             "tf2-ejected".into(),
             VolumeMatchCache {
                 volume_key: "tf2-ejected".into(),
-                results: vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                results: vec![gizlet_packages::local_assets::StatelessRuleResult {
                     id: "io.gizlet.nes.sideload".into(),
                     asset: "rom".into(),
                     repo: "gizlet/nes-sideload".into(),
-                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                    matches: vec![gizlet_packages::local_assets::StatelessMatch {
                         volume: "tf2-ejected".into(),
                         label: "TF2".into(),
                         display_path: "roms/nes/homebrew.nes".into(),
@@ -2703,8 +2703,8 @@ mod tests {
 
     #[test]
     fn rom_scan_rebinds_installed_game_with_missing_rom_and_makes_it_launchable() {
-        use gizlet_launcher::apps::{AssetKind, DetectRule};
-        use gizlet_launcher::local_assets::{AppPlayability, VolumeInfo};
+        use gizlet_packages::apps::{AssetKind, DetectRule};
+        use gizlet_packages::local_assets::{AppPlayability, VolumeInfo};
 
         let base = std::env::temp_dir().join(format!("gizlet-roms-rebind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2727,7 +2727,7 @@ mod tests {
             "kind": "app",
             "category": "game",
             "platform": "nes",
-            "target": gizlet_launcher::apps::device_target(),
+            "target": gizlet_packages::apps::device_target(),
             "tier": "lite",
             "entry": "bin/run",
             "assets": [{
@@ -2782,9 +2782,9 @@ mod tests {
             fame: 0,
             detect: vec![DetectRule {
                 extensions: vec![".nes".into()],
-                checks: vec![gizlet_launcher::apps::DetectCheck {
+                checks: vec![gizlet_packages::apps::DetectCheck {
                     offset: Some(0),
-                    equals: Some(gizlet_launcher::apps::StringOrVec(vec!["NES\x1a".into()])),
+                    equals: Some(gizlet_packages::apps::StringOrVec(vec!["NES\x1a".into()])),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -2928,7 +2928,7 @@ mod tests {
 
     #[test]
     fn pending_rom_launch_waits_for_apps_refresh_without_overwriting_installed_manifest() {
-        use gizlet_launcher::local_assets::VolumeInfo;
+        use gizlet_packages::local_assets::VolumeInfo;
 
         let base = std::env::temp_dir().join(format!("gizlet-roms-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2951,7 +2951,7 @@ mod tests {
                 "name": "NES Runtime",
                 "version": "1.0.0",
                 "kind": "runtime",
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "entry": "bin/run",
                 "rootfs": "rootfs.sqfs",
@@ -2995,14 +2995,14 @@ mod tests {
             entry: Some("rom.nes".into()),
             can_direct_launch: true,
             asset: "rom".into(),
-            kind: gizlet_launcher::apps::AssetKind::File,
+            kind: gizlet_packages::apps::AssetKind::File,
             mount: "rom.nes".into(),
             download: false,
             required: true,
             generic: false,
             downloads: 0,
             fame: 0,
-            detect: vec![gizlet_launcher::apps::DetectRule {
+            detect: vec![gizlet_packages::apps::DetectRule {
                 extensions: vec![".nes".into()],
                 ..Default::default()
             }],
@@ -3054,7 +3054,7 @@ mod tests {
             "version": "2.3.4",
             "kind": "app",
             "platform": "nes",
-            "target": gizlet_launcher::apps::device_target(),
+            "target": gizlet_packages::apps::device_target(),
             "tier": "lite",
             "entry": "bin/app",
         })
@@ -3198,7 +3198,7 @@ mod tests {
             entry: None,
             can_direct_launch: true,
             asset: "rom".into(),
-            kind: gizlet_launcher::apps::AssetKind::File,
+            kind: gizlet_packages::apps::AssetKind::File,
             mount: "rom.nes".into(),
             required: true,
             download: false,
@@ -3224,11 +3224,11 @@ mod tests {
             "tf2".into(),
             VolumeMatchCache {
                 volume_key: "tf2".into(),
-                results: vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                results: vec![gizlet_packages::local_assets::StatelessRuleResult {
                     id: "io.gizlet.nes.contra".into(),
                     asset: "rom".into(),
                     repo: "gizlet/contra".into(),
-                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                    matches: vec![gizlet_packages::local_assets::StatelessMatch {
                         volume: "tf2".into(),
                         label: "TF2".into(),
                         display_path: "roms/nes/contra.nes".into(),
@@ -3301,7 +3301,7 @@ mod tests {
                 entry: None,
                 can_direct_launch: true,
                 asset: "rom".into(),
-                kind: gizlet_launcher::apps::AssetKind::File,
+                kind: gizlet_packages::apps::AssetKind::File,
                 mount: "rom.bin".into(),
                 required: true,
                 download: false,
@@ -3310,11 +3310,11 @@ mod tests {
                 fame: 0,
                 detect: Vec::new(),
             });
-            results.push(gizlet_launcher::local_assets::StatelessRuleResult {
+            results.push(gizlet_packages::local_assets::StatelessRuleResult {
                 id,
                 asset: "rom".into(),
                 repo,
-                matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                matches: vec![gizlet_packages::local_assets::StatelessMatch {
                     volume: "tf2".into(),
                     label: "TF2".into(),
                     display_path: format!("roms/{plat}/g{i:02}.bin"),
@@ -3417,7 +3417,7 @@ mod tests {
 
     #[test]
     fn disk_load_skips_unchanged_rom_rules_and_select_loads_async() {
-        use gizlet_launcher::rom_catalog::{save_rom_rules, RomRuleEntry, RomRulesCache};
+        use gizlet_packages::rom_catalog::{save_rom_rules, RomRuleEntry, RomRulesCache};
 
         let prefix = crate::app::tests::test_prefix("roms-stamp-async-select");
         let rules = RomRulesCache {
@@ -3438,7 +3438,7 @@ mod tests {
                 entry: None,
                 can_direct_launch: true,
                 asset: "rom".into(),
-                kind: gizlet_launcher::apps::AssetKind::File,
+                kind: gizlet_packages::apps::AssetKind::File,
                 mount: "rom.nes".into(),
                 required: true,
                 download: false,
@@ -3495,8 +3495,8 @@ mod tests {
 
     #[test]
     fn offline_card_removal_via_empty_button_y_shortcut_and_tools_clear_all() {
-        use gizlet_launcher::local_assets::file_index::{self, VolumeFileIndex};
-        use gizlet_launcher::rom_catalog::{
+        use gizlet_packages::local_assets::file_index::{self, VolumeFileIndex};
+        use gizlet_packages::rom_catalog::{
             save_volume_match_cache, volume_match_cache_path, RomRuleEntry, VolumeMatchCache,
         };
 
@@ -3514,11 +3514,11 @@ mod tests {
             };
             file_index::save_volume_file_index(&prefix, &idx).unwrap();
             let results = if with_game {
-                vec![gizlet_launcher::local_assets::StatelessRuleResult {
+                vec![gizlet_packages::local_assets::StatelessRuleResult {
                     id: "io.gizlet.nes.contra".into(),
                     asset: "rom".into(),
                     repo: "gizlet/contra".into(),
-                    matches: vec![gizlet_launcher::local_assets::StatelessMatch {
+                    matches: vec![gizlet_packages::local_assets::StatelessMatch {
                         volume: vk.into(),
                         label: label.into(),
                         display_path: "roms/nes/contra.nes".into(),
@@ -3565,7 +3565,7 @@ mod tests {
             entry: None,
             can_direct_launch: true,
             asset: "rom".into(),
-            kind: gizlet_launcher::apps::AssetKind::File,
+            kind: gizlet_packages::apps::AssetKind::File,
             mount: "rom.nes".into(),
             required: true,
             download: false,

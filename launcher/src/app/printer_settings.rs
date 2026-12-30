@@ -6,8 +6,7 @@ use super::{App, Category, Dialog, DialogAction, Item, ItemId, ItemValue, Page};
 use crate::i18n::T;
 use crate::keyboard::{self, Keyboard};
 use crate::printers;
-use crate::settings::Language;
-use gizlet_launcher::print;
+use gizlet_base::settings::Language;
 
 impl App {
     /// Keeps Settings → Printers current while it is open, and takes in finished changes.
@@ -39,30 +38,30 @@ impl App {
     }
 
     /// The words for a printer's status.
-    pub fn print_status(&self, status: &print::Status) -> String {
+    pub fn print_status(&self, status: &gizlet_print::Status) -> String {
         let t = match status {
-            print::Status::Ready => T::PrinterReady,
-            print::Status::Printing => T::PrinterPrinting,
-            print::Status::Offline => T::PrinterOffline,
-            print::Status::OutOfPaper => T::PrinterOutOfPaper,
-            print::Status::Jam => T::PrinterJam,
-            print::Status::DoorOpen => T::PrinterDoorOpen,
-            print::Status::OutOfInk => T::PrinterOutOfInk,
-            print::Status::Stopped(message) if !message.is_empty() => return format!("{}: {message}", self.t(T::PrinterStopped)),
-            print::Status::Stopped(_) => T::PrinterStopped,
+            gizlet_print::Status::Ready => T::PrinterReady,
+            gizlet_print::Status::Printing => T::PrinterPrinting,
+            gizlet_print::Status::Offline => T::PrinterOffline,
+            gizlet_print::Status::OutOfPaper => T::PrinterOutOfPaper,
+            gizlet_print::Status::Jam => T::PrinterJam,
+            gizlet_print::Status::DoorOpen => T::PrinterDoorOpen,
+            gizlet_print::Status::OutOfInk => T::PrinterOutOfInk,
+            gizlet_print::Status::Stopped(message) if !message.is_empty() => return format!("{}: {message}", self.t(T::PrinterStopped)),
+            gizlet_print::Status::Stopped(_) => T::PrinterStopped,
         };
         self.t(t).into()
     }
 
-    fn job_status(&self, job: &print::spool::Job) -> String {
-        use print::spool::JobState;
+    fn job_status(&self, job: &gizlet_print::spool::Job) -> String {
+        use gizlet_print::spool::JobState;
         let l = self.lang();
         match job.state {
             JobState::Completed => self.t(T::JobCompleted).into(),
             JobState::Canceled => self.t(T::JobCanceled).into(),
             JobState::Aborted if job.message.is_empty() => self.t(T::JobAborted).into(),
             JobState::Aborted => format!("{}: {}", self.t(T::JobAborted), job.message),
-            _ => match print::Status::of_job(job) {
+            _ => match gizlet_print::Status::of_job(job) {
                 Some(status) if !status.ok() => T::JobWaitingFor.fmt(l, &[&self.print_status(&status)]),
                 _ if job.state == JobState::Processing && job.pages.1 > 0 => {
                     T::JobPrintingPages.fmt(l, &[&job.pages.0.max(1).to_string(), &job.pages.1.to_string()])
@@ -73,14 +72,14 @@ impl App {
         }
     }
 
-    fn print_preferences(&self) -> print::Preferences {
+    fn print_preferences(&self) -> gizlet_print::Preferences {
         self.print_prefs.clone()
     }
 
-    fn save_print_preferences(&mut self, preferences: &print::Preferences) {
+    fn save_print_preferences(&mut self, preferences: &gizlet_print::Preferences) {
         self.print_prefs = preferences.clone();
         self.bg_writer.write_atomic(
-            print::Preferences::path(self.library.profile()),
+            gizlet_print::Preferences::path(self.library.profile()),
             preferences.render().into_bytes(),
         );
         self.revision += 1;
@@ -89,9 +88,9 @@ impl App {
     /// Moves the default paper by `step` through the sizes offered.
     pub(super) fn cycle_paper(&mut self, step: i32) {
         let mut preferences = self.print_preferences();
-        let n = print::media::MEDIA.len() as i32;
-        let at = print::media::MEDIA.iter().position(|m| m.pwg == preferences.media()).unwrap_or(0) as i32;
-        preferences.media = Some(print::media::MEDIA[(at + step).rem_euclid(n) as usize].pwg.into());
+        let n = gizlet_print::media::MEDIA.len() as i32;
+        let at = gizlet_print::media::MEDIA.iter().position(|m| m.pwg == preferences.media()).unwrap_or(0) as i32;
+        preferences.media = Some(gizlet_print::media::MEDIA[(at + step).rem_euclid(n) as usize].pwg.into());
         self.save_print_preferences(&preferences);
     }
 
@@ -99,7 +98,7 @@ impl App {
         let t = |k: T| self.t(k).to_string();
         let zh = self.lang() == Language::ZhCn;
         let preferences = self.print_preferences();
-        let listed: Vec<print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
+        let listed: Vec<gizlet_print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
         let default = preferences.printer(&listed).map(|p| p.name.clone());
         items.push(Item::section(t(T::PrintersAdded)));
         if self.printers.printers.is_empty() {
@@ -112,7 +111,7 @@ impl App {
             }
             items.push(Item::new(ItemId::Printer(shown.printer.name.clone()), shown.printer.device.name.clone(), ItemValue::Info(status)));
         }
-        items.push(Item::new(ItemId::PrintPaper, t(T::PrintPaper), ItemValue::Choice(print::media::label(preferences.media(), zh))));
+        items.push(Item::new(ItemId::PrintPaper, t(T::PrintPaper), ItemValue::Choice(gizlet_print::media::label(preferences.media(), zh))));
         if !self.printers.jobs.is_empty() {
             items.push(Item::section(t(T::PrintQueue)));
             for job in &self.printers.jobs {
@@ -148,7 +147,7 @@ impl App {
     fn printer_menu(&mut self, name: &str) {
         let Some(shown) = self.printers.printers.iter().find(|s| s.printer.name == name) else { return };
         let label = shown.printer.device.name.clone();
-        let listed: Vec<print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
+        let listed: Vec<gizlet_print::spool::Printer> = self.printers.printers.iter().map(|s| s.printer.clone()).collect();
         let is_default = self.print_preferences().printer(&listed).is_some_and(|p| p.name == name);
         let mut buttons = vec![(self.t(T::PrintTestPage).into(), DialogAction::PrinterTestPage(name.into()))];
         if !is_default {
@@ -226,7 +225,7 @@ impl App {
 /// Whether text typed on the keyboard is an address to add a printer by. The
 /// keyboard stays open to fix one that is not.
 pub(super) fn is_printer_address(text: &str) -> bool {
-    print::transport::http_url(text.trim()).is_ok()
+    gizlet_print::transport::http_url(text.trim()).is_ok()
 }
 
 #[cfg(test)]
@@ -236,7 +235,7 @@ mod tests {
 
     #[test]
     fn printer_settings_list_the_printers_and_keep_the_profile_paper() {
-        use gizlet_launcher::print::{self, device::Device, spool::Spool};
+        use gizlet_print::{device::Device, spool::Spool};
         let prefix = test_prefix("printers");
         let mut app = App::with_prefix(prefix.clone(), None);
         let items = app.settings_items(Category::Printers);
@@ -258,13 +257,13 @@ mod tests {
         assert!(matches!(&printer.value, ItemValue::Info(status) if status.starts_with(app.t(T::PrintDefault))));
         let zh = app.lang() == Language::ZhCn;
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap().clone();
-        assert_eq!(paper.value, ItemValue::Choice(print::media::label("iso_a4_210x297mm", zh)));
+        assert_eq!(paper.value, ItemValue::Choice(gizlet_print::media::label("iso_a4_210x297mm", zh)));
         app.activate(&paper);
         app.flush_saves();
         let items = app.settings_items(Category::Printers);
         let paper = items.iter().find(|i| i.id == ItemId::PrintPaper).unwrap();
-        assert_eq!(paper.value, ItemValue::Choice(print::media::label("na_letter_8.5x11in", zh)));
-        let saved = print::Preferences::load(&print::Preferences::path(app.library.profile()));
+        assert_eq!(paper.value, ItemValue::Choice(gizlet_print::media::label("na_letter_8.5x11in", zh)));
+        let saved = gizlet_print::Preferences::load(&gizlet_print::Preferences::path(app.library.profile()));
         assert_eq!(saved.media(), "na_letter_8.5x11in");
         // A printer opens what can be done with it.
         app.activate(&Item::new(ItemId::Printer("Office_Laser".into()), "Office Laser", ItemValue::Info(String::new())));
@@ -278,7 +277,7 @@ mod tests {
 
     #[test]
     fn printer_remove_asks_then_removes() {
-        use gizlet_launcher::print::{device::Device, spool::Spool};
+        use gizlet_print::{device::Device, spool::Spool};
         let prefix = test_prefix("printer-remove");
         let mut app = App::with_prefix(prefix.clone(), None);
         let device = Device { name: "Office Laser".into(), formats: vec!["application/pdf".into()], ..Device::default() };

@@ -1,20 +1,20 @@
 #![cfg(unix)]
 
-use gizlet_launcher::accounts::resolve_tf1_shared_bind;
-use gizlet_launcher::apps::{self, AssetInput, AssetKind, AssetSource, Kind, Library, CHECKSUMS};
-use gizlet_launcher::host_broker::{call, code, mock::Mock, Ctx, Volume};
-use gizlet_launcher::local_assets::{
+use gizlet_base::users::resolve_tf1_shared_bind;
+use gizlet_base::machine::BatteryLevel;
+use gizlet_packages::apps::{self, AssetInput, AssetKind, AssetSource, Kind, Library, CHECKSUMS};
+use gizlet_packages::local_assets::{
     self, file_index, AssetIndex, BindingMode, MountedVolumes, SlotBinding, VolumeInfo,
 };
-use gizlet_launcher::machine::BatteryLevel;
-use gizlet_launcher::permissions::{Mode, Permission};
-use gizlet_launcher::storage_v2::{
+use gizlet_packages::permissions::{Mode, Permission};
+use gizlet_packages::storage_v2::{
     align_up_256m, calculate_migration_p3_mib, finish_migrate_v2, format_migrate_req,
     native_app_needs_overlay, request_migrate_v2, take_migrate_done_summary, target_p3_mib,
     FinishMigrateOpts, MigrateRequestOpts, Tf1Volume, FIXED_HEAD_MIB, MIGRATE_LOG_FILE,
     MIGRATE_REQ_FILE, NATIVE_PAYLOAD_SQFS, P3_UUID, P4_LABEL_V2,
 };
-use gizlet_launcher::store::{DroppedGzlError, Store};
+use gizlet_packages::store::{DroppedGzlError, Store};
+use gizlet_session::host_broker::{call, code, mock::Mock, Ctx, Volume};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -721,7 +721,7 @@ fn local_assets_indexes_tf1_skips_apps_and_shared_and_never_prompts_as_new_card(
     let private_rw = VolumeInfo {
         key: tf1_info.key.clone(),
         label: P4_LABEL_V2.into(),
-        mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+        mount_root: PathBuf::from(gizlet_packages::storage_v2::TF1_RW_ROOT),
     };
     let mounted = MountedVolumes::from_volumes(vec![
         private_rw,
@@ -842,7 +842,7 @@ fn mountinfo_excludes_tf1_private_rw_and_prefers_public_mount_for_scanning() {
     assert!(
         !volumes
             .iter()
-            .any(|v| v.mount_root == Path::new(gizlet_launcher::storage_v2::TF1_RW_ROOT)),
+            .any(|v| v.mount_root == Path::new(gizlet_packages::storage_v2::TF1_RW_ROOT)),
         "root-private /run/gizlet/tf1-rw/mnt must never be exposed in MountedVolumes: {volumes:?}"
     );
     let parsed_mounted = MountedVolumes::from_volumes(volumes);
@@ -861,7 +861,7 @@ fn mountinfo_excludes_tf1_private_rw_and_prefers_public_mount_for_scanning() {
     let rw_dup = VolumeInfo {
         key: "uuid:TF1-DATA-4444".into(),
         label: P4_LABEL_V2.into(),
-        mount_root: PathBuf::from(gizlet_launcher::storage_v2::TF1_RW_ROOT),
+        mount_root: PathBuf::from(gizlet_packages::storage_v2::TF1_RW_ROOT),
     };
     let private_only = MountedVolumes::from_volumes(vec![rw_dup.clone()]);
     assert!(!private_only.is_volume_mounted(&rw_dup.key));
@@ -1537,7 +1537,7 @@ fn native_app_with_declared_rootfs_keeps_rootfs_accessible_outside_payload_sqfs(
 
 #[test]
 fn exfat_migration_detects_case_insensitive_filename_collisions() {
-    use gizlet_launcher::storage_v2::find_case_collision;
+    use gizlet_packages::storage_v2::find_case_collision;
 
     // 1. Always-run deterministic detector tests (even on case-insensitive macOS APFS).
     assert_eq!(find_case_collision(["a.txt", "b.txt", "sub"]), None);
@@ -1915,7 +1915,7 @@ fn stage_native_app_for_tf1_packs_directly_with_zero_ext4_scratch_and_exclusions
     .unwrap();
     fs::write(src_app.join("runtime/root.sqfs"), b"fake-rootfs").unwrap();
 
-    gizlet_launcher::storage_v2::stage_native_app_for_tf1(
+    gizlet_packages::storage_v2::stage_native_app_for_tf1(
         &src_app,
         &manifest,
         &dst_stage,
@@ -2079,7 +2079,7 @@ fn tf1_app_install_stages_on_tf1_not_p3_and_preserves_sqfs_modes() {
     }
     let exfat_dst = root.join("exfat-dst");
     let execs: BTreeSet<String> = ["bin/run".into(), "bin/my tool".into()].into_iter().collect();
-    gizlet_launcher::storage_v2::stage_native_app_for_tf1_with_modes(
+    gizlet_packages::storage_v2::stage_native_app_for_tf1_with_modes(
         &exfat_src,
         &verified,
         &exfat_dst,
@@ -2127,15 +2127,15 @@ fn bulk_download_staging_uses_protected_tf1_root_and_survives_library_recover() 
     let legacy_prefix = root.join("legacy-prefix");
     // Background downloads: shared jobs stage on TF1 `p4`; private per-profile `save` jobs stay on `p3`.
     assert_eq!(
-        gizlet_launcher::downloads::bulk_root_for(&prefix, Some(&tf1), true),
+        gizlet_packages::downloads::bulk_root_for(&prefix, Some(&tf1), true),
         tf1.apps_rw_dir().join(".gizlet-staging/downloads")
     );
     assert_eq!(
-        gizlet_launcher::downloads::bulk_root_for(&prefix, Some(&tf1), false),
+        gizlet_packages::downloads::bulk_root_for(&prefix, Some(&tf1), false),
         prefix.join("device/downloads")
     );
     assert_eq!(
-        gizlet_launcher::downloads::bulk_root_for(&legacy_prefix, None, true),
+        gizlet_packages::downloads::bulk_root_for(&legacy_prefix, None, true),
         legacy_prefix.join("device/downloads")
     );
 
@@ -2178,7 +2178,7 @@ fn copy_dir_verified_preserves_sibling_migtmp_and_long_filenames() {
     fs::write(src.join(&long_name), b"long-file-bytes").unwrap();
     fs::write(src.join(".gizlet-migtmp-user"), b"keep-user-file").unwrap();
 
-    let (files, bytes) = gizlet_launcher::storage_v2::copy_dir_verified(&src, &dst).unwrap();
+    let (files, bytes) = gizlet_packages::storage_v2::copy_dir_verified(&src, &dst).unwrap();
     assert_eq!(files, 4);
     assert_eq!(bytes, (b"real-foo".len() + b"legitimate-dot-migtmp".len() + b"long-file-bytes".len() + b"keep-user-file".len()) as u64);
     assert_eq!(fs::read(dst.join("foo")).unwrap(), b"real-foo");
@@ -2192,8 +2192,8 @@ fn copy_dir_verified_preserves_sibling_migtmp_and_long_filenames() {
 
 #[test]
 fn tf1_apps_readme_syncs_cleanly_fits_exfat_cluster_and_reports_unpack_stages() {
-    use gizlet_launcher::apps::UnpackStage;
-    use gizlet_launcher::storage_v2::{
+    use gizlet_packages::apps::UnpackStage;
+    use gizlet_packages::storage_v2::{
         ensure_tf1_apps_readme, sync_tf1_apps_readme_in, TF1_APPS_README_CONTENT,
         TF1_APPS_README_NAME,
     };

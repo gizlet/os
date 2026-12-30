@@ -4,11 +4,11 @@
 //! and `gizlet-lan` Unix-socket IPC calls run off the UI thread so the Launcher
 //! stays responsive at 60 fps.
 
-use gizlet_launcher::account::{Device, LanGateway};
-use gizlet_launcher::lan::{self, DaemonStatus, SavedLanGateway};
-use gizlet_launcher::sites;
-use gizlet_launcher::wifi_access::Identity;
-use gizlet_launcher::wifi_power_save::{self, Backend, LeaseReason, SystemBackend};
+use gizlet_account::wifi_access::Identity;
+use gizlet_account::{Device, LanGateway};
+use gizlet_base::sites;
+use gizlet_device::lan::{self, DaemonStatus, SavedLanGateway};
+use gizlet_device::wifi_power_save::{self, Backend, LeaseReason, SystemBackend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};

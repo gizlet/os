@@ -2,8 +2,8 @@
 //! with: the boot session's is 077. A test binary of its own, as it sets its process's umask.
 #![cfg(unix)]
 
-use gizlet_launcher::host_broker::{call, mock::Mock, Ctx, Volume};
-use gizlet_launcher::permissions::{Mode, Permission};
+use gizlet_session::host_broker::{call, mock::Mock, Ctx, Volume};
+use gizlet_packages::permissions::{Mode, Permission};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

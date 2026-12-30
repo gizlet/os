@@ -11,17 +11,17 @@ use crate::app::{grid_step_by, DenseListSearchState, PlatformFilter, StoreListRo
 use crate::assets::{LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::T;
 use crate::input::Action;
-use crate::settings::Language;
-use gizlet_launcher::account::{Account, Device, DeviceCode};
-use gizlet_launcher::apps::{Kind, Library};
-use gizlet_launcher::confirm::InstallRequest;
-use gizlet_launcher::store::{
+use gizlet_account::{Account, Device, DeviceCode};
+use gizlet_base::settings::Language;
+use gizlet_packages::apps::{Kind, Library};
+use gizlet_packages::store::{
     self, Channel, Channels, Detail, Error, Featured, Minimum, Origin, Progress, Store, Summary,
     UpdateStatus,
 };
-use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
+use gizlet_packages::store_jobs::{Job, Operation, Request, Snapshot};
+use gizlet_session::confirm::InstallRequest;
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
-use gizlet_launcher::store_jobs::Queue;
+use gizlet_packages::store_jobs::Queue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -559,7 +559,7 @@ enum RemoteReply {
     Cancelled(Result<(), Error>),
 }
 
-/// Non-blocking IPC worker around [`gizlet_launcher::store_jobs::Remote`] so
+/// Non-blocking IPC worker around [`gizlet_packages::store_jobs::Remote`] so
 /// Unix socket connect/read/write and `systemd-run` never stall the UI thread.
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 struct RemoteWorker {
@@ -572,7 +572,7 @@ struct RemoteWorker {
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 impl RemoteWorker {
     #[cfg_attr(test, allow(dead_code))]
-    fn start(remote: gizlet_launcher::store_jobs::Remote, store: Store, prefix: PathBuf) -> Self {
+    fn start(remote: gizlet_packages::store_jobs::Remote, store: Store, prefix: PathBuf) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (reply_tx, reply_rx) = mpsc::channel();
         let reply_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1121,7 +1121,7 @@ impl Storefront {
         let store = Store::with_api(library, "http://127.0.0.1:9");
         // Tests have no systemd to run the Store's service: like a computer, they queue jobs here.
         #[cfg(all(feature = "gizlet-os", target_os = "linux", not(test)))]
-        let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
+        let jobs = Jobs::Remote(RemoteWorker::start(gizlet_packages::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
         #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
         Storefront::with_store(store, prefix, jobs)
@@ -1258,7 +1258,7 @@ impl Storefront {
         let hero_query = Self::hero_query();
         let prefix = self.prefix.clone();
         self.spawn(move |store| {
-            gizlet_launcher::platforms::load_into_current(&prefix);
+            gizlet_base::platforms::load_into_current(&prefix);
             let browse_featured = store.load_browse_cache(&featured_query);
             let hero_items = store
                 .load_browse_cache(&hero_query)
@@ -5291,7 +5291,7 @@ mod tests {
             "share_url": "https://gizlet.io/github.com/o/a", "links": { "x": "https://x.com/a" },
         }))
         .unwrap();
-        page.developer = Some(gizlet_launcher::store::Developer { login: "o".into(), github_url: "https://github.com/o".into(), ..Default::default() });
+        page.developer = Some(gizlet_packages::store::Developer { login: "o".into(), github_url: "https://github.com/o".into(), ..Default::default() });
         s.detail.as_mut().unwrap().data = Load::Ready(page);
         s.move_detail(Action::Down, 3);
         assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Links(0));
@@ -5352,7 +5352,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "repo": "github.com/o/a", "id": "dev.a", "name": "A", "description": null, "category": "game", "color": null, "license": null,
             "device_icon_url": null, "device_cover_url": null, "version": "0.2.2", "updated_at": null, "channels": channels,
-            "packages": [{ "file": "a.gzl", "target": gizlet_launcher::apps::device_target(), "tier": "lite", "size": 1, "sha256": null, "url": null }],
+            "packages": [{ "file": "a.gzl", "target": gizlet_packages::apps::device_target(), "tier": "lite", "size": 1, "sha256": null, "url": null }],
         }))
         .unwrap()
     }
@@ -5684,7 +5684,7 @@ mod tests {
             "channel": "stable",
             "package": {
                 "file": "rt.gzl",
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "size": 1,
                 "sha256": null,

@@ -2,8 +2,8 @@
 //! nearby. Everything that talks to a printer or the network runs on a
 //! worker thread, so the page never waits for a printer that is off.
 
-use gizlet_launcher::mdns::{self, Found};
-use gizlet_launcher::print::{self, device::Device, spool::{Job, JobState, Printer, Spool}, Status};
+use gizlet_base::mdns::{self, Found};
+use gizlet_print::{device::Device, spool::{Job, JobState, Printer, Spool}, Status};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -99,7 +99,7 @@ impl PrintersUi {
             let shown = std::thread::scope(|scope| {
                 let asks: Vec<_> = printers
                     .iter()
-                    .map(|p| scope.spawn(|| Status::of_answer(&print::device::state(&p.uri, p.device.version(), print::QUERY_TIMEOUT))))
+                    .map(|p| scope.spawn(|| Status::of_answer(&gizlet_print::device::state(&p.uri, p.device.version(), gizlet_print::QUERY_TIMEOUT))))
                     .collect();
                 printers.iter().zip(asks).map(|(p, ask)| Shown { printer: p.clone(), status: ask.join().ok() }).collect()
             });
@@ -137,7 +137,7 @@ impl PrintersUi {
                     ..Found::default()
                 }])
             } else {
-                mdns::browse(print::BROWSE_TIME)
+                mdns::browse(gizlet_print::BROWSE_TIME)
             };
             let _ = send.send(found);
         });
@@ -179,10 +179,10 @@ impl PrintersUi {
         } else {
             std::thread::spawn(move || {
                 let done = match op {
-                    Op::Add(found) => print::add_found(&prefix, &found).map(|p| Done::Added(p.device.name)),
-                    Op::AddUri(uri) => print::add_uri(&prefix, &uri, None).map(|p| Done::Added(p.device.name)),
-                    Op::Remove(name) => print::remove(&prefix, &name).map(|p| Done::Removed(p.device.name)),
-                    Op::TestPage(name) => print::test_page(&prefix, &name).map(|_| Done::TestPage),
+                    Op::Add(found) => gizlet_print::add_found(&prefix, &found).map(|p| Done::Added(p.device.name)),
+                    Op::AddUri(uri) => gizlet_print::add_uri(&prefix, &uri, None).map(|p| Done::Added(p.device.name)),
+                    Op::Remove(name) => gizlet_print::remove(&prefix, &name).map(|p| Done::Removed(p.device.name)),
+                    Op::TestPage(name) => gizlet_print::test_page(&prefix, &name).map(|_| Done::TestPage),
                     Op::Cancel(id) => Spool::new(&prefix).cancel(id).map(|_| Done::Canceled),
                 };
                 let _ = send.send(done.unwrap_or_else(Done::Failed));
@@ -267,7 +267,7 @@ fn recent(jobs: Vec<Job>) -> Vec<Job> {
 
 fn fake_printer(name: &str, uri: &str) -> Printer {
     Printer {
-        name: gizlet_launcher::print::spool::unique_name(name, &[]),
+        name: gizlet_print::spool::unique_name(name, &[]),
         uri: uri.into(),
         device: Device { name: name.into(), formats: vec!["application/pdf".into()], color: true, duplex: true, ..Device::default() },
         added: 0,
@@ -281,7 +281,7 @@ fn simulated() -> (Vec<Shown>, Vec<Job>) {
     ];
     let job = |id: u32, printer: &str, title: &str, state: JobState, pages: (u32, u32)| Job {
         id,
-        printer: gizlet_launcher::print::spool::unique_name(printer, &[]),
+        printer: gizlet_print::spool::unique_name(printer, &[]),
         title: title.into(),
         app: None,
         state,

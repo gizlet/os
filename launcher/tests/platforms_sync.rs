@@ -1,9 +1,9 @@
 //! Integration test for `Store::sync_platforms` (`GET /api/v1/platforms` + ETag/304 + disk cache).
 #![cfg(unix)]
 
-use gizlet_launcher::apps::Library;
-use gizlet_launcher::platforms;
-use gizlet_launcher::store::Store;
+use gizlet_packages::apps::Library;
+use gizlet_base::platforms;
+use gizlet_packages::store::Store;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
