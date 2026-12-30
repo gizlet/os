@@ -258,15 +258,14 @@ pub struct RomsState {
     pub match_caches: HashMap<String, VolumeMatchCache>,
     /// Unfiltered matched games for `active_card_volume` (all platforms).
     pub scope_games: Vec<RomGameRow>,
-    /// Unified activity-sorted catalog of all resolved rule/generic matches plus
-    /// unmatched installed local-asset apps (single source of truth for `AllCards`,
-    /// per-card views, and sidebar counts).
-    all_resolved_games: Vec<RomGameRow>,
     /// Cached `RomsScope::AllCards` game list (all playable games + installed unplayable
     /// games) so switching sidebar cards back to `AllCards` avoids rebuilding from rules.
     all_cards_scope_games: Vec<RomGameRow>,
-    /// Per-card visible game counts derived from `all_resolved_games` (`O(1)` in draw).
-    card_game_counts: HashMap<String, usize>,
+    /// Precomputed per-card visible game lists (built with `Some(volume_key)` before
+    /// cross-repository deduplication so two repositories sharing an app ID across
+    /// different cards each appear on their matching card, while keeping sidebar counts
+    /// and right-pane lists strictly identical).
+    card_scope_games: HashMap<String, Vec<RomGameRow>>,
     /// All currently playable games across all online storage cards & platforms
     /// (shown in `Page::Roms`'s `Select` quick-search list).
     pub all_playable_games: Vec<RomGameRow>,
@@ -342,9 +341,8 @@ impl Default for RomsState {
             cards: Vec::new(),
             match_caches: HashMap::new(),
             scope_games: Vec::new(),
-            all_resolved_games: Vec::new(),
             all_cards_scope_games: Vec::new(),
-            card_game_counts: HashMap::new(),
+            card_scope_games: HashMap::new(),
             all_playable_games: Vec::new(),
             revision: 0,
             platforms: vec![None],
@@ -472,7 +470,7 @@ impl RomsState {
     /// Count displayed beside a storage card in the sidebar and caption bar; matches
     /// the exact number of unfiltered games shown in `RomsScope::Card(volume_key)`.
     pub fn card_games_count(&self, volume_key: &str) -> usize {
-        self.card_game_counts.get(volume_key).copied().unwrap_or(0)
+        self.card_scope_games.get(volume_key).map_or(0, Vec::len)
     }
 
     pub fn busy(&self) -> bool {
@@ -930,31 +928,9 @@ impl App {
         self.apply_roms_platform_filter(keep_id);
     }
 
-    fn build_card_scope_games(&self, volume_key: &str) -> Vec<RomGameRow> {
-        let card = self.roms.cards.iter().find(|c| c.volume_key == volume_key);
-        let card_online = card.map_or(true, |c| c.online);
-        let card_name = card.map(|c| c.display_name.as_str());
-        self.roms
-            .all_resolved_games
-            .iter()
-            .filter(|g| {
-                g.volume_keys.iter().any(|vk| vk == volume_key)
-                    && rom_row_visible_in_scope(g, Some(card_online))
-            })
-            .cloned()
-            .map(|mut row| {
-                if let Some(name) = card_name.filter(|n| !n.is_empty()) {
-                    if row.volume_keys.len() > 1 {
-                        row.primary_card_name = name.to_owned();
-                    }
-                }
-                row
-            })
-            .collect()
-    }
-
     /// Rebuilds ONLY `scope_games`, `platforms`, and filtered `games` for the active
-    /// sidebar card scope directly from cached `all_resolved_games` (zero rule rescan).
+    /// sidebar card scope directly from cached `all_cards_scope_games` / `card_scope_games`
+    /// (zero rule rescan).
     fn rebuild_roms_scope(&mut self, focus_id: Option<&str>) {
         let keep_id = focus_id
             .map(ToOwned::to_owned)
@@ -963,15 +939,20 @@ impl App {
 
         self.roms.scope_games = match &self.roms.active_scope {
             RomsScope::AllCards => self.roms.all_cards_scope_games.clone(),
-            RomsScope::Card(vk) => self.build_card_scope_games(vk),
+            RomsScope::Card(vk) => self
+                .roms
+                .card_scope_games
+                .get(vk)
+                .cloned()
+                .unwrap_or_default(),
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
         self.refresh_roms_platforms_and_filter(keep_plat.as_deref(), keep_id.as_deref());
     }
 
-    /// Recomputes `all_resolved_games`, `all_playable_games`, `all_cards_scope_games`,
-    /// `card_game_counts`, `scope_games`, dynamic `platforms`, and filtered `games` purely
-    /// in RAM (zero disk I/O) while preserving focus by ID.
+    /// Recomputes `all_playable_games`, `all_cards_scope_games`, `card_scope_games`,
+    /// `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
+    /// (zero disk I/O) while preserving focus by ID.
     pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
         let keep_id = focus_id
             .map(ToOwned::to_owned)
@@ -989,7 +970,17 @@ impl App {
             (p.max(i), p, i)
         };
 
-        let mut all_cards_games = rom_catalog::build_rom_games_with_runtimes(
+        let fallback_installed: Vec<RomGameRow> = self
+            .apps
+            .iter()
+            .filter(|pkg| {
+                self.is_local_asset_package(pkg)
+                    && !pkg.manifest.is_generic_rom_descriptor()
+            })
+            .map(|pkg| self.fallback_installed_rom_row(pkg))
+            .collect();
+
+        let mut all_resolved = rom_catalog::build_rom_games_with_runtimes(
             &self.roms.rules,
             &self.roms.cards,
             &self.roms.match_caches,
@@ -999,23 +990,13 @@ impl App {
             &installing,
             self.lang_code(),
         );
-        self.apply_installed_readiness(&mut all_cards_games, &installing);
-        let emitted_ids: HashSet<String> = all_cards_games.iter().map(|g| g.id.clone()).collect();
-        let unmatched_installed: Vec<RomGameRow> = self
-            .apps
-            .iter()
-            .filter(|pkg| {
-                self.is_local_asset_package(pkg)
-                    && !pkg.manifest.is_generic_rom_descriptor()
-                    && !emitted_ids.contains(pkg.id())
-            })
-            .map(|pkg| self.fallback_installed_rom_row(pkg))
-            .collect();
-
-        let mut all_resolved: Vec<RomGameRow> = all_cards_games
-            .into_iter()
-            .chain(unmatched_installed)
-            .collect();
+        self.apply_installed_readiness(&mut all_resolved, &installing);
+        let all_emitted: HashSet<String> = all_resolved.iter().map(|g| g.id.clone()).collect();
+        for row in &fallback_installed {
+            if !all_emitted.contains(&row.id) {
+                all_resolved.push(row.clone());
+            }
+        }
         all_resolved.sort_by(|a, b| activity(b).cmp(&activity(a)));
 
         let playable: Vec<RomGameRow> = all_resolved
@@ -1024,32 +1005,49 @@ impl App {
             .cloned()
             .collect();
         let all_cards_scope: Vec<RomGameRow> = all_resolved
-            .iter()
+            .into_iter()
             .filter(|g| rom_row_visible_in_scope(g, None))
-            .cloned()
             .collect();
 
-        let mut card_counts = HashMap::with_capacity(self.roms.cards.len());
+        let mut card_scopes = HashMap::with_capacity(self.roms.cards.len());
         for card in &self.roms.cards {
-            let count = all_resolved
-                .iter()
-                .filter(|g| {
-                    g.volume_keys.iter().any(|vk| vk == &card.volume_key)
-                        && rom_row_visible_in_scope(g, Some(card.online))
-                })
-                .count();
-            card_counts.insert(card.volume_key.clone(), count);
+            let mut card_games = rom_catalog::build_rom_games_with_runtimes(
+                &self.roms.rules,
+                &self.roms.cards,
+                &self.roms.match_caches,
+                Some(&card.volume_key),
+                &self.apps,
+                &runtime_specs,
+                &installing,
+                self.lang_code(),
+            );
+            self.apply_installed_readiness(&mut card_games, &installing);
+            let card_emitted: HashSet<String> = card_games.iter().map(|g| g.id.clone()).collect();
+            for row in &fallback_installed {
+                if !card_emitted.contains(&row.id)
+                    && row.volume_keys.iter().any(|vk| vk == &card.volume_key)
+                {
+                    card_games.push(row.clone());
+                }
+            }
+            card_games.retain(|g| rom_row_visible_in_scope(g, Some(card.online)));
+            card_games.sort_by(|a, b| activity(b).cmp(&activity(a)));
+            card_scopes.insert(card.volume_key.clone(), card_games);
         }
 
         self.roms.all_playable_games = playable;
         self.roms.all_cards_scope_games = all_cards_scope;
-        self.roms.card_game_counts = card_counts;
+        self.roms.card_scope_games = card_scopes;
         self.roms.total_matched_games = self.roms.all_cards_scope_games.len();
-        self.roms.all_resolved_games = all_resolved;
 
         self.roms.scope_games = match &self.roms.active_scope {
             RomsScope::AllCards => self.roms.all_cards_scope_games.clone(),
-            RomsScope::Card(vk) => self.build_card_scope_games(vk),
+            RomsScope::Card(vk) => self
+                .roms
+                .card_scope_games
+                .get(vk)
+                .cloned()
+                .unwrap_or_default(),
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
         self.roms.rule_unique_games = self.roms.rules.unique_game_count();
@@ -3968,6 +3966,137 @@ mod tests {
         app.rebuild_roms_scope(None);
         assert_eq!(app.roms.games.len(), 1);
         assert_eq!(app.roms.games[0].id, "io.gizlet.nes.off");
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn two_repos_sharing_app_id_across_two_cards_stay_visible_on_both_cards() {
+        use gizlet_packages::apps::AssetKind;
+        use gizlet_packages::local_assets::{ScanMode, StatelessMatch, StatelessRuleResult};
+        use gizlet_packages::rom_catalog::{RomCard, RomRuleEntry, VolumeMatchCache};
+        use std::collections::BTreeMap;
+
+        let prefix = std::env::temp_dir().join(format!(
+            "gizlet-roms-two-repos-two-cards-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.roms.loaded = true;
+
+        let mk_rule = |repo: &str| RomRuleEntry {
+            repo: repo.into(),
+            id: "io.gizlet.shared.rpg".into(),
+            platform: Some("gba".into()),
+            name: "Shared RPG".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("io.gizlet.runtime.rag".into()),
+            runtimes: Vec::new(),
+            args: Vec::new(),
+            entry: Some("rom.gba".into()),
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom.gba".into(),
+            download: false,
+            required: true,
+            generic: false,
+            downloads: 0,
+            fame: 0,
+            detect: Vec::new(),
+        };
+        app.roms.rules.entries = vec![mk_rule("gizlet/rpg-rev-a"), mk_rule("gizlet/rpg-rev-b")];
+        app.roms.cards = vec![
+            RomCard {
+                volume_key: "uuid:CARD-A".into(),
+                label: "CardA".into(),
+                display_name: "TF1 · CardA".into(),
+                online: true,
+                indexed: true,
+                indexed_at: None,
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 1,
+                zips_count: 0,
+                mount_root: Some(PathBuf::from("/media/tf1")),
+                matched_games: 1,
+            },
+            RomCard {
+                volume_key: "uuid:CARD-B".into(),
+                label: "CardB".into(),
+                display_name: "TF2 · CardB".into(),
+                online: true,
+                indexed: true,
+                indexed_at: None,
+                scan_mode: Some(ScanMode::Fast),
+                files_count: 1,
+                zips_count: 0,
+                mount_root: Some(PathBuf::from("/media/tf2")),
+                matched_games: 1,
+            },
+        ];
+        app.roms.match_caches.insert(
+            "uuid:CARD-A".into(),
+            VolumeMatchCache {
+                volume_key: "uuid:CARD-A".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.shared.rpg".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/rpg-rev-a".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "uuid:CARD-A".into(),
+                        label: "CardA".into(),
+                        display_path: "roms/gba/rev-a.gba".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+        app.roms.match_caches.insert(
+            "uuid:CARD-B".into(),
+            VolumeMatchCache {
+                volume_key: "uuid:CARD-B".into(),
+                results: vec![StatelessRuleResult {
+                    id: "io.gizlet.shared.rpg".into(),
+                    asset: "rom".into(),
+                    repo: "gizlet/rpg-rev-b".into(),
+                    matches: vec![StatelessMatch {
+                        volume: "uuid:CARD-B".into(),
+                        label: "CardB".into(),
+                        display_path: "roms/gba/rev-b.gba".into(),
+                        zip_entry: None,
+                    }],
+                }],
+                ..Default::default()
+            },
+        );
+
+        app.rebuild_roms_games(None);
+
+        // AllCards deduplicates by app ID to 1 game.
+        assert_eq!(app.roms.all_cards_games_count(), 1);
+        assert_eq!(app.roms.games.len(), 1);
+
+        // Card A keeps its own repository match and path.
+        assert_eq!(app.roms.card_games_count("uuid:CARD-A"), 1);
+        app.roms.active_scope = RomsScope::Card("uuid:CARD-A".into());
+        app.rebuild_roms_scope(None);
+        assert_eq!(app.roms.games.len(), 1);
+        assert_eq!(app.roms.games[0].repo, "gizlet/rpg-rev-a");
+        assert_eq!(app.roms.games[0].primary_path, "roms/gba/rev-a.gba");
+
+        // Card B also keeps its own repository match and path (never dropped by AllCards dedup).
+        assert_eq!(app.roms.card_games_count("uuid:CARD-B"), 1);
+        app.roms.active_scope = RomsScope::Card("uuid:CARD-B".into());
+        app.rebuild_roms_scope(None);
+        assert_eq!(app.roms.games.len(), 1);
+        assert_eq!(app.roms.games[0].repo, "gizlet/rpg-rev-b");
+        assert_eq!(app.roms.games[0].primary_path, "roms/gba/rev-b.gba");
 
         let _ = std::fs::remove_dir_all(&prefix);
     }
