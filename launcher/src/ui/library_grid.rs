@@ -8,8 +8,8 @@ use super::home::{empty_card, scroll_indicator};
 use super::tile::Tile;
 use super::{approach, ease_out, initial_font_size, Ui};
 use crate::app::{tag_label, App, Page, PlatformFilter, GRID_COLUMNS, GRID_PAGE_SIZE};
-use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
+use gizlet_packages::apps::{App as Package, Kind};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -246,11 +246,11 @@ pub fn draw(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 }
                 let play_badge = if !services {
                     match app.app_playability(package.id()) {
-                        gizlet_launcher::local_assets::AppPlayability::Ready => None,
-                        gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                        gizlet_packages::local_assets::AppPlayability::Ready => None,
+                        gizlet_packages::local_assets::AppPlayability::Offline { .. } => {
                             Some((carousel::AssetBadgeKind::Offline, app.t(T::BadgeNeedCard)))
                         }
-                        gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                        gizlet_packages::local_assets::AppPlayability::Missing { .. } => {
                             Some((carousel::AssetBadgeKind::Missing, app.t(T::BadgeMissingAsset)))
                         }
                     }

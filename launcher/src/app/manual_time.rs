@@ -1,7 +1,7 @@
 //! Inline offline manual date & time editor in Settings → Date & Time.
 use super::{App, Category, Item, ItemId, ItemValue, Page, Request, T};
-use crate::clock;
-use gizlet_launcher::manual_time::{Field, LocalDateTime};
+use gizlet_base::clock;
+use gizlet_base::manual_time::{Field, LocalDateTime};
 
 pub(super) struct TimeEditor {
     draft: LocalDateTime,
@@ -66,7 +66,7 @@ impl App {
         }
         let dt = editor.draft;
         let h24 = self.settings.clock_24h;
-        let preview = format!("{}  {}", dt.format_date(l == crate::settings::Language::ZhCn), dt.format_time(h24));
+        let preview = format!("{}  {}", dt.format_date(l == gizlet_base::settings::Language::ZhCn), dt.format_time(h24));
         items.push(Item::info(t(T::TimeNow), preview));
         items.push(Item::new(
             ItemId::TimeManualField(Field::Year),

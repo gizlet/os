@@ -29,7 +29,7 @@ use crate::i18n::T;
 use crate::input::RawPad;
 use crate::theme;
 use art::{ArtCache, Shape};
-use gizlet_launcher::apps;
+use gizlet_packages::apps;
 use rayui::ffi;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn missing_rom_keeps_the_action_ahead_of_the_name_in_shelf_and_grid() {
         use crate::app::HomeView;
-        use crate::settings::Language;
+        use gizlet_base::settings::Language;
         let prefix = std::env::temp_dir().join(format!("gizlet-caption-{}", std::process::id()));
         let id = "dev.example.pocket";
         let dir = prefix.join("device/packages/apps").join(id);
@@ -246,8 +246,8 @@ mod tests {
     #[test]
     fn prewarm_home_handles_pending_downloads_and_past_end_focus_without_panicking() {
         use crate::app::{HomeView, Page};
-        use gizlet_launcher::apps::Kind;
-        use gizlet_launcher::store_jobs::Job;
+        use gizlet_packages::apps::Kind;
+        use gizlet_packages::store_jobs::Job;
         use rayui::platform::fonts::Fonts;
         use rayui::theme::Theme;
 
@@ -359,7 +359,7 @@ struct SettingsItemsKey {
     revision: u64,
     apps_revision: u64,
     category: crate::app::Category,
-    lang: gizlet_launcher::settings::Language,
+    lang: gizlet_base::settings::Language,
     kids: bool,
     /// Date/minute bucket for `Category::Time` so live clock rollover invalidates automatically.
     time_minute: Option<(i32, u32, u32, u32, u32)>,
@@ -387,7 +387,7 @@ struct SettingsItemsCache {
 impl SettingsItemsCache {
     fn ensure(&mut self, app: &App, cat: crate::app::Category) {
         let time_minute = (cat == crate::app::Category::Time).then(|| {
-            let now = crate::clock::now();
+            let now = gizlet_base::clock::now();
             (now.year, now.month, now.day, now.hour, now.minute)
         });
         let key = SettingsItemsKey {
@@ -479,7 +479,7 @@ pub struct Ui {
     /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
     /// Staggered large-title prewarm tracker `(language, set of (kind, text_hash))`.
-    prewarm_seen: (Option<gizlet_launcher::settings::Language>, HashSet<(u8, u64)>),
+    prewarm_seen: (Option<gizlet_base::settings::Language>, HashSet<(u8, u64)>),
     /// The Store tab shown, and since when.
     store_tab: (usize, f64),
     /// The active Store Games/Apps platform filter, and since when.
@@ -1417,7 +1417,7 @@ fn prewarm_visible_text(
     p: &mut Painter,
     app: &App,
     settings_cache: &mut SettingsItemsCache,
-    prewarm_seen: &mut (Option<gizlet_launcher::settings::Language>, HashSet<(u8, u64)>),
+    prewarm_seen: &mut (Option<gizlet_base::settings::Language>, HashSet<(u8, u64)>),
 ) {
     let lang = app.lang_code();
     if prewarm_seen.0 != Some(app.lang()) {
@@ -1799,7 +1799,7 @@ fn prewarm_visible_text(
         Page::AudioTest => {
             p.prewarm_text(app.t(T::AudioTestTitle), 34.0, Weight::Display);
             p.prewarm_text(app.t(T::AudioTestTitleGeneric), 34.0, Weight::Display);
-            for &pat in gizlet_launcher::diagnostics::audio::TestPattern::ALL {
+            for &pat in gizlet_diagnostics::audio::TestPattern::ALL {
                 p.prewarm_text(app.t(crate::app::audio_test::pattern_label(pat)), 17.0, Weight::Bold);
             }
         }
@@ -1807,7 +1807,7 @@ fn prewarm_visible_text(
             p.prewarm_text(app.t(T::HardwareDiagnosticsTitle), 34.0, Weight::Display);
             p.prewarm_text(app.t(T::DiagReportTitle), 34.0, Weight::Display);
             p.prewarm_text(app.t(T::DiagViewReport), 21.0, Weight::Bold);
-            for &tab in gizlet_launcher::diagnostics::report::ReportTab::ALL {
+            for &tab in gizlet_diagnostics::report::ReportTab::ALL {
                 p.prewarm_text(app.t(crate::app::diagnostics::report_tab_label(tab)), 18.0, Weight::Bold);
             }
             for &jump in crate::app::DiagQuickJump::ALL {

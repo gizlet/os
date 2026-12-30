@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds launcher/assets/rir-geoip.bin from the five official RIR delegated tables.
+"""Builds launcher/crates/base/assets/rir-geoip.bin from the five official RIR delegated tables.
 
 Usage:
     # Build from local copies (afrinic.txt, apnic.txt, arin.txt, lacnic.txt, ripencc.txt):
@@ -219,13 +219,13 @@ def main() -> int:
     parser.add_argument(
         "--territories",
         type=pathlib.Path,
-        default=repo_root / "launcher/src/territories.tsv",
-        help="Path to launcher/src/territories.tsv",
+        default=repo_root / "launcher/crates/base/src/territories.tsv",
+        help="Path to launcher/crates/base/src/territories.tsv",
     )
     parser.add_argument(
         "--out",
         type=pathlib.Path,
-        default=repo_root / "launcher/assets/rir-geoip.bin",
+        default=repo_root / "launcher/crates/base/assets/rir-geoip.bin",
         help="Output compressed binary path",
     )
     args = parser.parse_args()

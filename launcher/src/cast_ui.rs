@@ -5,14 +5,14 @@
 //! `gizlet-castd` Unix-socket calls run off the UI thread so the Launcher stays
 //! responsive at 60 fps.
 
-use gizlet_launcher::cast::{
-    self, discovery, CastConfig, CastRequest, CastResponse, PairingStore, RAOP_CODEC_ALAC,
+use gizlet_base::BgWriter;
+use gizlet_cast::{
+    discovery, CastConfig, CastRequest, CastResponse, PairingStore, RAOP_CODEC_ALAC,
     RAOP_CODEC_PCM, RAOP_ENC_NONE,
 };
-use gizlet_launcher::cast_status::{
+use gizlet_device::cast_status::{
     read_status, CastAudioMode, CastDevice, CastMode, CastPhase, CastProtocol, CastQuality, CastStatus,
 };
-use gizlet_launcher::BgWriter;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -247,7 +247,7 @@ impl CastUi {
                 std::thread::sleep(Duration::from_millis(350));
                 simulated_devices()
             } else {
-                discovery::scan_all(cast::SCAN_TIMEOUT).unwrap_or_default()
+                discovery::scan_all(gizlet_cast::SCAN_TIMEOUT).unwrap_or_default()
             };
             let _ = tx.send(devices);
         });
@@ -302,7 +302,7 @@ impl CastUi {
             let prefix = self.prefix.clone();
             std::thread::spawn(move || {
                 let req = CastRequest::Connect { device: device.clone(), mode };
-                let res = match cast::request(&prefix, &req, IPC_TIMEOUT) {
+                let res = match gizlet_cast::request(&prefix, &req, IPC_TIMEOUT) {
                     Ok(CastResponse::Status(status)) => match status.phase {
                         CastPhase::PinRequired => {
                             let dev = status.device.clone().unwrap_or(device);
@@ -361,7 +361,7 @@ impl CastUi {
         } else {
             let prefix = self.prefix.clone();
             std::thread::spawn(move || {
-                let res = match cast::request(&prefix, &CastRequest::SubmitPin { device_id, pin }, IPC_TIMEOUT) {
+                let res = match gizlet_cast::request(&prefix, &CastRequest::SubmitPin { device_id, pin }, IPC_TIMEOUT) {
                     Ok(CastResponse::Status(status)) => {
                         if status.is_casting() {
                             OpResult::Connected(status)
@@ -399,7 +399,7 @@ impl CastUi {
         }
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let _ = cast::request(&prefix, &CastRequest::CancelPin, Duration::from_secs(3));
+            let _ = gizlet_cast::request(&prefix, &CastRequest::CancelPin, Duration::from_secs(3));
         });
     }
 
@@ -423,7 +423,7 @@ impl CastUi {
         let (tx, rx) = mpsc::channel();
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let res = match cast::request(&prefix, &CastRequest::Disconnect, Duration::from_secs(5)) {
+            let res = match gizlet_cast::request(&prefix, &CastRequest::Disconnect, Duration::from_secs(5)) {
                 Ok(CastResponse::Status(s)) => OpResult::Disconnected { prev_mode, status: s },
                 Ok(CastResponse::Error(message)) => OpResult::Failed(message),
                 Ok(_) => OpResult::Disconnected { prev_mode, status: CastStatus::default() },
@@ -480,7 +480,7 @@ impl CastUi {
         let (tx, rx) = mpsc::channel();
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let res = match cast::request(&prefix, &CastRequest::SetOptions { quality, audio_mode }, Duration::from_secs(5)) {
+            let res = match gizlet_cast::request(&prefix, &CastRequest::SetOptions { quality, audio_mode }, Duration::from_secs(5)) {
                 Ok(CastResponse::Status(s)) => OpResult::OptionsUpdated(s),
                 Ok(CastResponse::Error(message)) => OpResult::Failed(message),
                 Ok(_) => OpResult::OptionsUpdated(CastStatus::default()),
@@ -736,7 +736,7 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
-        let sock_path = cast::socket_path(&dir);
+        let sock_path = gizlet_cast::socket_path(&dir);
         std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();

@@ -1,13 +1,13 @@
-//! The profile's own launcher, as the built-in Launcher sees it (see `gizlet_launcher::handoff`):
+//! The profile's own launcher, as the built-in Launcher sees it (see `gizlet_session::handoff`):
 //! handing it the screen, the pages opened here for it (`--open`) that hand the screen back when
 //! left, the dock's way back to it, choosing one for a profile,
-//! and the permissions each profile grants apps (`gizlet_launcher::permissions`).
+//! and the permissions each profile grants apps (`gizlet_packages::permissions`).
 
 use super::{App, Category, Item, ItemId, ItemValue, Page};
-use crate::apps;
 use crate::i18n::T;
-use gizlet_launcher::handoff::{self, LauncherMode, SystemTarget, Target};
-use gizlet_launcher::permissions::{self, Grants, Permission};
+use gizlet_packages::apps;
+use gizlet_packages::permissions::{self, Grants, Permission};
+use gizlet_session::handoff::{self, LauncherMode, SystemTarget, Target};
 
 /// A page opened here for a launcher (`--open`): leaving it hands the screen back.
 #[derive(Clone, Debug, PartialEq)]
@@ -353,8 +353,8 @@ impl App {
         }
         let chosen = id.clone();
         self.bg_writer.run_job(move || {
-            let settings_path = crate::settings::settings_path(&dir);
-            let mut settings = crate::settings::Settings::load(&settings_path);
+            let settings_path = gizlet_base::settings::settings_path(&dir);
+            let mut settings = gizlet_base::settings::Settings::load(&settings_path);
             settings.launcher = chosen;
             settings.save(&settings_path)?;
             if let Some(package) = package {
@@ -384,8 +384,8 @@ impl App {
         if let Some(known) = self.profile_launchers.get(profile) {
             return known.clone();
         }
-        let path = crate::settings::settings_path(&self.prefix.join("profiles").join(profile));
-        crate::settings::Settings::load(&path).launcher
+        let path = gizlet_base::settings::settings_path(&self.prefix.join("profiles").join(profile));
+        gizlet_base::settings::Settings::load(&path).launcher
     }
 
     /// Whether `package` is offered as a launcher: an app that reads the apps here or starts them,
@@ -533,7 +533,7 @@ impl App {
         let installed = |id: &str| self.apps.iter().any(|app| app.id() == id);
         // Gone from the library and from the settings on disk: not one an update is replacing.
         let uninstalled = self.settings.launcher.as_deref().is_some_and(|id| {
-            !installed(id) && crate::settings::Settings::load(&self.settings_path).launcher.as_deref() != Some(id)
+            !installed(id) && gizlet_base::settings::Settings::load(&self.settings_path).launcher.as_deref() != Some(id)
         });
         if uninstalled {
             self.settings.launcher = None;
@@ -583,8 +583,8 @@ mod tests {
     #[test]
     fn every_permission_has_a_title() {
         for permission in Permission::ALL {
-            let zh = permission_title(permission).get(crate::settings::Language::ZhCn);
-            let en = permission_title(permission).get(crate::settings::Language::En);
+            let zh = permission_title(permission).get(gizlet_base::settings::Language::ZhCn);
+            let en = permission_title(permission).get(gizlet_base::settings::Language::En);
             assert!(!zh.is_empty() && !en.is_empty() && zh != en, "{permission:?}");
         }
     }
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn now_playing_asked_for_opens_once_the_service_says_what_plays() {
         use crate::app::now_playing::NowPlayingUi;
-        use gizlet_launcher::system_ui::client::{fake_now_playing, NowPlaying, Watch};
+        use gizlet_session::system_ui::client::{fake_now_playing, NowPlaying, Watch};
         let root = prefix("open-now-playing");
         // As the Launcher starts, the service has yet to answer.
         let mut app = App::with_prefix(root.clone(), None);
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn a_launcher_a_computer_is_changing_takes_the_screen_once_the_change_is_made() {
-        use gizlet_launcher::inbox::{Change, Outcome, Pending, Plan, Results, State, Status};
+        use gizlet_packages::inbox::{Change, Outcome, Pending, Plan, Results, State, Status};
         let root = prefix("inbox-launcher");
         install(&root, HALL, &["apps.read"]);
         let mut app = App::with_prefix(root.clone(), None);
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(app.pages, [Page::Home]);
         assert_eq!(app.take_handoff(), Some(launcher()), "home again: the launcher takes the screen");
         app.flush_writes();
-        let settings = crate::settings::Settings::load(&crate::settings::settings_path(app.library.profile()));
+        let settings = gizlet_base::settings::Settings::load(&gizlet_base::settings::settings_path(app.library.profile()));
         assert_eq!(settings.launcher.as_deref(), Some(HALL));
         let saved = Grants::load(&Grants::path(app.library.profile()));
         assert_eq!(saved.granted(HALL).len(), 3);
@@ -954,14 +954,14 @@ mod tests {
         app.flush_writes();
         // Uninstalled by the Store's queue, in a process of its own.
         std::fs::remove_dir_all(root.join("device/packages/apps").join(HALL)).unwrap();
-        gizlet_launcher::permissions::forget_everywhere(&root, HALL);
+        gizlet_packages::permissions::forget_everywhere(&root, HALL);
         app.apps = app.library.scan();
         app.reload_grants();
         assert_eq!(app.settings.launcher, None);
         // Any setting saved after does not bring it back.
         app.save();
         app.flush_writes();
-        assert_eq!(crate::settings::Settings::load(&app.settings_path).launcher, None);
+        assert_eq!(gizlet_base::settings::Settings::load(&app.settings_path).launcher, None);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -977,7 +977,7 @@ mod tests {
         let path = Grants::path(app.library.profile());
         assert!(Grants::load(&path).granted(HALL).contains(&Permission::FsExternal));
         // Uninstalled elsewhere (the Store's queue), while this Launcher still has its old grants.
-        gizlet_launcher::permissions::forget_everywhere(&root, HALL);
+        gizlet_packages::permissions::forget_everywhere(&root, HALL);
         app.activate_launcher_item(&ItemId::Permission(PLAYER.into(), "status.read"));
         app.flush_writes();
         let saved = Grants::load(&path);

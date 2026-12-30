@@ -14,7 +14,7 @@
 //!   `low` frame uploads while `Store::Featured` is actively sliding (`|store_x - target| > 2.0`).
 
 use super::{prepare_frame, prepare_icon};
-use gizlet_launcher::apps;
+use gizlet_packages::apps;
 use rayui::ffi::{self, Color, ShaderUniformDataType};
 use rayui::paint::Painter;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -702,7 +702,7 @@ pub(super) struct ArtCache {
 
 impl Default for ArtCache {
     fn default() -> Self {
-        let dir = gizlet_launcher::paths::prefix().join("device/cache/launcher/art-v1");
+        let dir = gizlet_base::paths::prefix().join("device/cache/launcher/art-v1");
         Self::with_cache_dir(Some(dir))
     }
 }

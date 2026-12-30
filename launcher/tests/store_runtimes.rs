@@ -155,7 +155,7 @@ fn cli_store_and_local_gzl_runtimes_updates_execution_and_gc() {
     let _ = fs::remove_dir_all(&dir.0);
     let prefix = dir.0.join("prefix");
     fs::create_dir_all(&prefix).unwrap();
-    let target = gizlet_launcher::apps::device_target();
+    let target = gizlet_packages::apps::device_target();
 
     let runner_script = b"#!/bin/sh
 echo \"CMD:$*\"
@@ -337,7 +337,7 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     ok(cli(&prefix, &origin, &["uninstall", "dev.example.cli-app-two"]));
     assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-runner").is_dir());
     assert!(prefix.join("device/packages/runtimes/io.gizlet.cli-engine").is_dir());
-    let mut removed = gizlet_launcher::apps::Library::new(prefix.clone()).gc_runtimes();
+    let mut removed = gizlet_packages::apps::Library::new(prefix.clone()).gc_runtimes();
     removed.sort();
     assert_eq!(removed, vec!["io.gizlet.cli-engine", "io.gizlet.cli-runner"]);
     assert!(!prefix.join("device/packages/runtimes/io.gizlet.cli-runner").exists());
@@ -347,9 +347,9 @@ echo \"RUNTIMES_JSON=$GIZLET_RUNTIMES_JSON\"
     let _env_guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("GIZLET_MIRROR", &origin);
     std::env::set_var("GIZLET_TIER", "lite");
-    let library = gizlet_launcher::apps::Library::new(prefix.clone());
-    let store = gizlet_launcher::store::Store::new(&library);
-    let file_origin = gizlet_launcher::store::FileOrigin {
+    let library = gizlet_packages::apps::Library::new(prefix.clone());
+    let store = gizlet_packages::store::Store::new(&library);
+    let file_origin = gizlet_packages::store::FileOrigin {
         repo: "github.com/gizlet/cli-app".into(),
         category: Some("game".into()),
         platform: None,
@@ -379,7 +379,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_server_order() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     )));
     let prefix = dir.0.join("prefix");
-    let target = gizlet_launcher::apps::device_target();
+    let target = gizlet_packages::apps::device_target();
 
     let app_gzl = make_gzl(&[
         (
@@ -470,8 +470,8 @@ fn store_install_updates_tags_backfill_and_services_catalog_server_order() {
 
     // 1. Store install persists platform and tags returned by `/install` into `origins.json`.
     ok(cli(&prefix, &origin, &["store", "install", "github.com/gizlet/taggame"]));
-    let library = gizlet_launcher::apps::Library::new(prefix.clone());
-    let store = gizlet_launcher::store::Store::new(&library);
+    let library = gizlet_packages::apps::Library::new(prefix.clone());
+    let store = gizlet_packages::store::Store::new(&library);
     assert_eq!(store.origin("dev.example.taggame").unwrap().platform.as_deref(), Some("native"));
     assert_eq!(store.origin("dev.example.taggame").unwrap().tags.as_deref(), Some(&["action".to_string(), "arcade".to_string()][..]));
 
@@ -494,7 +494,7 @@ fn store_install_updates_tags_backfill_and_services_catalog_server_order() {
     // 5. `list_services_catalog` queries `kind=service` (no category/platform) and keeps server rank even when Fame differs.
     let _env_guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("GIZLET_MIRROR", &origin);
-    let page = gizlet_launcher::store::Store::new(&library).list_services_catalog(None);
+    let page = gizlet_packages::store::Store::new(&library).list_services_catalog(None);
     std::env::remove_var("GIZLET_MIRROR");
     drop(_env_guard);
     let page = page.unwrap();

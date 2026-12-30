@@ -160,7 +160,7 @@ pub(super) mod profiles {
             return Ok(());
         }
         let updated = patch(&raw, &old, ip);
-        gizlet_launcher::permissions::write_private_with_mtime(&path, updated.as_bytes(), Some(connected_at))
+        gizlet_packages::permissions::write_private_with_mtime(&path, updated.as_bytes(), Some(connected_at))
     }
 
     fn parse(raw: &str) -> Option<WifiIp> {

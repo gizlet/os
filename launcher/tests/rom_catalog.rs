@@ -6,16 +6,16 @@
 //!   exact-over-generic precedence, descriptor tie-breaking, deterministic synthetic IDs,
 //!   and isolated per-ROM direct-launch shell provisioning + manual slot binding.
 
-use gizlet_launcher::apps::{self, AssetKind, DetectCheck, DetectRule, Library, Manifest, StringOrVec};
-use gizlet_launcher::local_assets::file_index::{IndexedFileEntry, VolumeFileIndex, FILE_INDEX_VERSION};
-use gizlet_launcher::local_assets::{self, BindingMode, MountedVolumes, ScanMode, VolumeInfo};
-use gizlet_launcher::rom_catalog::{
+use gizlet_packages::apps::{self, AssetKind, DetectCheck, DetectRule, Library, Manifest, StringOrVec};
+use gizlet_packages::local_assets::file_index::{IndexedFileEntry, VolumeFileIndex, FILE_INDEX_VERSION};
+use gizlet_packages::local_assets::{self, BindingMode, MountedVolumes, ScanMode, VolumeInfo};
+use gizlet_packages::rom_catalog::{
     self, build_rom_games, detect_candidate_platforms, list_rom_cards, load_rom_rules,
     match_mounted_volume_and_save, provision_direct_launch_shell, rom_rules_index_path,
     rom_rules_path, rom_rules_shard_path, sync_rom_rules_for_platforms, RomGameState, RomRuleEntry,
     RomRulesCache, DIRECT_LAUNCH_VERSION, ROM_RULES_SCHEMA,
 };
-use gizlet_launcher::store::Store;
+use gizlet_packages::store::Store;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -707,7 +707,7 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
     assert_eq!(gm.title, "My Homebrew Game");
     assert_eq!(gm.descriptor_repo, "gizlet.io/idy/platform-nes", "installed runner descriptor must win");
     assert!(gm.synthetic_id.starts_with("io.gizlet.rom.nes."));
-    assert!(gizlet_launcher::names::is_valid_id(&gm.synthetic_id));
+    assert!(gizlet_base::names::is_valid_id(&gm.synthetic_id));
 
     let library = Library::new(base.clone());
     let store = Store::new(&library);

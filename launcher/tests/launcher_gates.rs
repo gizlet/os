@@ -155,8 +155,8 @@ fn write_all_profile_settings(prefix: &Path, lang: &str, theme: &str) {
 fn populate_prefix(prefix: &Path) {
     let _ = fs::remove_dir_all(prefix);
     fs::create_dir_all(prefix).expect("create prefix");
-    let target = gizlet_launcher::apps::device_target();
-    let lib = gizlet_launcher::apps::Library::new(prefix.to_path_buf());
+    let target = gizlet_packages::apps::device_target();
+    let lib = gizlet_packages::apps::Library::new(prefix.to_path_buf());
 
     // 2 installed runtimes: retroarch (used + has update) & love (unused).
     let ra_dir = lib.runtimes_dir().join("io.gizlet.runtime-retroarch");
@@ -445,7 +445,7 @@ fn handle_client(
 }
 
 fn start_mock_store() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
-    let target = gizlet_launcher::apps::device_target();
+    let target = gizlet_packages::apps::device_target();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock store");
     let port = listener.local_addr().unwrap().port();
     let mirror = format!("http://127.0.0.1:{port}");

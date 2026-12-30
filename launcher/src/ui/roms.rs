@@ -23,9 +23,9 @@ use crate::app::roms::{
 use crate::app::{App, Drawer};
 use crate::assets::platform;
 use crate::i18n::T;
-use crate::settings::Language;
-use gizlet_launcher::local_assets::{ScanPhase, ScanProgress};
-use gizlet_launcher::rom_catalog::{RomGameRow, RomGameState};
+use gizlet_base::settings::Language;
+use gizlet_packages::local_assets::{ScanPhase, ScanProgress};
+use gizlet_packages::rom_catalog::{RomGameRow, RomGameState};
 use rayui::ffi::{Color, Texture2D};
 use rayui::geom::Rect;
 use rayui::icons;
@@ -236,7 +236,7 @@ fn platform_label(app: &App, key: Option<&str>) -> (std::borrow::Cow<'static, st
     match key {
         None => (std::borrow::Cow::Borrowed(T::StoreKindAll.get(l)), rgb(TEAL)),
         Some(k) => {
-            let reg = gizlet_launcher::platforms::current();
+            let reg = gizlet_base::platforms::current();
             if let Some(entry) = reg.resolve(k) {
                 let hue = entry
                     .color_hex()
@@ -251,7 +251,7 @@ fn platform_label(app: &App, key: Option<&str>) -> (std::borrow::Cow<'static, st
                 std::borrow::Cow::Borrowed(match k {
                     "portmaster" => "PortMaster",
                     "other" => {
-                        if l == crate::settings::Language::En {
+                        if l == gizlet_base::settings::Language::En {
                             "Other"
                         } else {
                             "其他"
@@ -270,7 +270,7 @@ fn game_accent(game: &RomGameRow) -> Color {
         return Color { r, g, b, a: 255 };
     }
     if let Some(plat) = game.platform.as_deref() {
-        if let Some(hex) = gizlet_launcher::platforms::current().color_hex(plat) {
+        if let Some(hex) = gizlet_base::platforms::current().color_hex(plat) {
             return rgb(hex);
         }
         if let Some(pl) = platform(plat) {
@@ -1558,13 +1558,13 @@ fn draw_tools_pane(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gizlet_launcher::platforms::{PlatformEntry, PlatformRegistry};
+    use gizlet_base::platforms::{PlatformEntry, PlatformRegistry};
     use std::collections::BTreeMap;
 
     struct ResetPlatforms;
     impl Drop for ResetPlatforms {
         fn drop(&mut self) {
-            gizlet_launcher::platforms::update_current(PlatformRegistry::default_builtin());
+            gizlet_base::platforms::update_current(PlatformRegistry::default_builtin());
         }
     }
 
@@ -1593,7 +1593,7 @@ mod tests {
             }],
             Some("W/\"test\"".into()),
         );
-        gizlet_launcher::platforms::update_current(reg);
+        gizlet_base::platforms::update_current(reg);
 
         let (label_zh, color) = platform_label(&app, Some("colecovision"));
         assert_eq!(label_zh.as_ref(), "科莱科");

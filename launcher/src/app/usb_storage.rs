@@ -1,5 +1,5 @@
 use super::*;
-use gizlet_launcher::local_assets::{MountedVolumes, UsbMount};
+use gizlet_packages::local_assets::{MountedVolumes, UsbMount};
 
 impl App {
     pub(super) fn usb_storage_items(&self, items: &mut Vec<Item>) {
@@ -76,16 +76,16 @@ impl App {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn update_storage_mounts(&mut self, mounted: MountedVolumes) {
-        let bindings = gizlet_launcher::local_assets::load_bindings(&self.prefix);
-        let index = gizlet_launcher::local_assets::load_index(&self.prefix);
+        let bindings = gizlet_packages::local_assets::load_bindings(&self.prefix);
+        let index = gizlet_packages::local_assets::load_index(&self.prefix);
         self.update_storage_mounts_with(mounted, bindings, index);
     }
 
     pub(super) fn update_storage_mounts_with(
         &mut self,
         mounted: MountedVolumes,
-        bindings: gizlet_launcher::local_assets::AssetBindings,
-        index: gizlet_launcher::local_assets::AssetIndex,
+        bindings: gizlet_packages::local_assets::AssetBindings,
+        index: gizlet_packages::local_assets::AssetIndex,
     ) {
         self.update_tf2_mounts(&mounted);
         if self.dialog.as_ref().is_some_and(|dialog| {

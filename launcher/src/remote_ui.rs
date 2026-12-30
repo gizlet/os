@@ -1,11 +1,11 @@
 //! Settings → Remote Connection's Wi-Fi Access, as the Launcher shows and
 //! switches it. The service itself is `gizlet remote serve`
-//! (`gizlet_launcher::remote`): the Launcher turns it on and off, reads where
+//! (`gizlet_remote`): the Launcher turns it on and off, reads where
 //! it listens and who is connected, disconnects a client, and tells what the
 //! page installed or removed and who connected.
 
-use gizlet_launcher::remote::{self, lan::ClientInfo, Notice, Status};
-use gizlet_launcher::wifi_access::RemoteSettings;
+use gizlet_account::wifi_access::RemoteSettings;
+use gizlet_remote::{lan::ClientInfo, Notice, Status};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::SystemTime;
@@ -122,7 +122,7 @@ impl RemoteUi {
         let (tx, rx) = mpsc::channel();
         if cfg!(feature = "gizlet-os") {
             std::thread::spawn(move || {
-                let _ = tx.send(remote::set_enabled(&prefix, on));
+                let _ = tx.send(gizlet_remote::set_enabled(&prefix, on));
             });
         } else {
             let saved = RemoteSettings { enabled: on, ..RemoteSettings::load(&prefix) }.save(&prefix).map_err(|e| e.to_string());
@@ -173,7 +173,7 @@ impl RemoteUi {
                 if status.is_some() && !self.stopping {
                     self.stopping = true;
                     let prefix = self.prefix.clone();
-                    std::thread::spawn(move || remote::stop_local(&prefix));
+                    std::thread::spawn(move || gizlet_remote::stop_local(&prefix));
                 }
             } else {
                 self.stopping = false;
@@ -190,16 +190,16 @@ impl RemoteUi {
             self.retried = now;
             let prefix = self.prefix.clone();
             std::thread::spawn(move || {
-                if let Err(error) = remote::ensure_running(&prefix) {
+                if let Err(error) = gizlet_remote::ensure_running(&prefix) {
                     eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
                 }
             });
         }
         if self.status.is_some() {
-            let clients_stamp = file_stamp(&remote::clients_path(&self.prefix));
+            let clients_stamp = file_stamp(&gizlet_remote::clients_path(&self.prefix));
             if clients_stamp != self.clients_stamp {
                 self.clients_stamp = clients_stamp;
-                let clients = if clients_stamp.is_some() { remote::clients(&self.prefix) } else { Vec::new() };
+                let clients = if clients_stamp.is_some() { gizlet_remote::clients(&self.prefix) } else { Vec::new() };
                 if clients != self.clients {
                     self.clients = clients;
                     polled.changed = true;
@@ -225,7 +225,7 @@ impl RemoteUi {
 
     /// Whether the service should run and does not, and the last try is a while ago.
     fn should_start(&self, now: f64) -> bool {
-        self.enabled && self.switching.is_none() && self.work.is_none() && self.status.is_none() && now - self.retried >= RETRY_SECONDS && gizlet_launcher::account::signed_in(&self.prefix)
+        self.enabled && self.switching.is_none() && self.work.is_none() && self.status.is_none() && now - self.retried >= RETRY_SECONDS && gizlet_account::signed_in(&self.prefix)
     }
 
     /// On a computer: runs this program's `remote serve` while the switch is on.
@@ -235,7 +235,7 @@ impl RemoteUi {
                 self.child = None;
             }
         }
-        if !self.enabled || self.child.is_some() || status_running || !gizlet_launcher::account::signed_in(&self.prefix) {
+        if !self.enabled || self.child.is_some() || status_running || !gizlet_account::signed_in(&self.prefix) {
             return;
         }
         let Ok(exe) = std::env::current_exe() else { return };
@@ -246,7 +246,7 @@ impl RemoteUi {
         }
         let mut cmd = std::process::Command::new(exe);
         cmd.args(["remote", "serve"]).env("GIZLET_PREFIX", &self.prefix);
-        gizlet_launcher::process::isolate_fds(&mut cmd);
+        gizlet_base::process::isolate_fds(&mut cmd);
         match cmd.spawn() {
             Ok(child) => self.child = Some(child),
             Err(error) => eprintln!("Gizlet launcher: cannot start Remote Connection: {error}"),
@@ -272,7 +272,7 @@ impl RemoteUi {
 
     /// Switches Browser Access; the service follows within two seconds.
     pub fn set_browsers(&mut self, on: bool) -> Result<(), String> {
-        remote::set_browsers(&self.prefix, on)?;
+        gizlet_remote::set_browsers(&self.prefix, on)?;
         self.browsers = on;
         Ok(())
     }
@@ -280,7 +280,7 @@ impl RemoteUi {
     /// Ends a client's session; it is gone from the list at once, and from
     /// the service within a few seconds.
     pub fn disconnect(&mut self, id: &str) -> Result<(), String> {
-        remote::disconnect(&self.prefix, id)?;
+        gizlet_remote::disconnect(&self.prefix, id)?;
         self.clients.retain(|c| c.id != id);
         Ok(())
     }
@@ -340,7 +340,7 @@ mod tests {
     fn off_stops_a_page_an_earlier_launcher_left_running() {
         let prefix = std::env::temp_dir().join(format!("gizlet-remote-orphan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prefix);
-        std::fs::create_dir_all(gizlet_launcher::paths::run_dir(&prefix)).unwrap();
+        std::fs::create_dir_all(gizlet_base::paths::run_dir(&prefix)).unwrap();
         // A page the Launcher that crashed started: only its status says it runs.
         let mut page = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::fs::write(Status::path(&prefix), format!(r#"{{"port":8080,"pid":{}}}"#, page.id())).unwrap();
@@ -384,7 +384,7 @@ mod tests {
     fn a_notice_written_before_the_launcher_started_is_not_told() {
         let prefix = std::env::temp_dir().join(format!("gizlet-remote-notice-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&prefix);
-        std::fs::create_dir_all(gizlet_launcher::paths::run_dir(&prefix)).unwrap();
+        std::fs::create_dir_all(gizlet_base::paths::run_dir(&prefix)).unwrap();
         std::fs::write(Notice::path(&prefix), br#"{"seq":1,"event":"installed","name":"Old"}"#).unwrap();
         let mut ui = RemoteUi::new(prefix.clone());
         assert!(ui.poll(10.0).notice.is_none());

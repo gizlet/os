@@ -1,11 +1,11 @@
 //! Settings → Gizlet Account's AI rows: whether apps may use AI, whether the
 //! account connected an AI provider on the site, and the test.
 
-use gizlet_launcher::account::Device;
-use gizlet_launcher::ai::{check::Clip, AiSettings};
-use gizlet_launcher::gizlet_io::Error;
-use gizlet_launcher::settings::Language;
-use gizlet_launcher::BgWriter;
+use gizlet_account::gizlet_io::Error;
+use gizlet_account::Device;
+use gizlet_ai::{check::Clip, AiSettings};
+use gizlet_base::settings::Language;
+use gizlet_base::BgWriter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -124,7 +124,7 @@ impl AiUi {
         let (send, receive) = mpsc::channel();
         self.testing = Some(receive);
         std::thread::spawn(move || {
-            let _ = send.send(gizlet_launcher::ai::check::run(lang));
+            let _ = send.send(gizlet_ai::check::run(lang));
         });
     }
 

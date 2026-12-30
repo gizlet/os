@@ -6,15 +6,16 @@ exports_files([
     "Cargo.lock",
     "UNICODE-LICENSE.txt",
     "assets/launcher-readme.md",
-    "assets/tf1-apps-README.md",
     "build_card.sh",
-    "pack_release.sh",
+    "crates/packages/assets/tf1-apps-README.md",
     # What the boot scripts' release-rules must answer as the Launcher does (rootfs_test.py).
-    "src/ota/release_vectors.json",
+    "crates/packages/src/ota/release_vectors.json",
+    "pack_release.sh",
     "start.sh",
 ])
 
-# The Gizlet launcher for the card: home, settings and the button test. It
+# The Gizlet launcher for the card: home, settings and the button test, with
+# the crates in crates/ that hold everything but its interface. It
 # links Gizlet runtime 1's raylib, and start.sh runs it against the runtime.
 # The card installs the launcher, its CLI and start.sh together: see the
 # launcher entries in rootfs/rootfs.bzl and rootfs/usr/lib/gizlet/launcher-release.
@@ -25,23 +26,28 @@ gizlet_launcher(
     srcs = [
         "Cargo.lock",
         "Cargo.toml",
-        "build.rs",
-    ] + glob(["src/**", "assets/**"]),
+    ] + glob([
+        "assets/**",
+        "crates/**",
+        "src/**",
+    ]),
 )
 
 # The launcher's tests (`cargo test`), built as the card's launcher is, with
 # its features and runtime 1's raylib, and run in the build VM. CI and the
 # releases run them in //targets/sd_image/soc/rockchip/rk3326:release_tests.
+# tests/layers.rs holds the README's table of crates against the crates.
 gizlet_launcher_test(
     name = "cargo_test",
     size = "large",
     srcs = [
         "Cargo.lock",
         "Cargo.toml",
-        "build.rs",
+        "README.md",
     ] + glob([
-        "src/**",
         "assets/**",
+        "crates/**",
+        "src/**",
         "tests/**",
     ]),
 )

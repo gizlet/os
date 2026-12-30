@@ -107,7 +107,7 @@ fn draw_session_art(
             Some((cached, ok)) if cached == cp => *ok,
             _ => {
                 let ok = path.is_file()
-                    && gizlet_launcher::image_size::fits(gizlet_launcher::image_size::file_dimensions(path), COVER_PIXELS_MAX);
+                    && gizlet_base::image_size::fits(gizlet_base::image_size::file_dimensions(path), COVER_PIXELS_MAX);
                 ui.np_art = Some((cp.to_owned(), ok));
                 ok
             }

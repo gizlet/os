@@ -3,13 +3,13 @@
 use super::{App, Page};
 use crate::i18n::T;
 use crate::input::{Action, Input};
-use gizlet_launcher::diagnostics::audio::{
+use gizlet_device::mixer::{MixerState, MixerVolume, PlaybackMux};
+use gizlet_diagnostics::audio::{
     write_snapshot_report, AlsaCard, AlsaDevice, AudioBaseline, AudioDiagSession,
     AudioHardwareReport, AudioPaths, PcmSubstreamInfo, PopReproConfig, Rk817Regmap, SampleRate,
     SynthOptions, TestPattern,
 };
-use gizlet_launcher::diagnostics::{format_utc_timestamp, BoardModel, DebugGpioPin, GpioDirection};
-use gizlet_launcher::mixer::{MixerState, MixerVolume, PlaybackMux};
+use gizlet_diagnostics::{format_utc_timestamp, BoardModel, DebugGpioPin, GpioDirection};
 use rayui::platform::sound::Player;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -160,7 +160,7 @@ pub struct AudioTestState {
     pub regmap_page: usize,
     /// Dynamic rows-per-page measured by `ui::audio_test` from the active screen height.
     pub controls_per_page: std::cell::Cell<usize>,
-    pub pending_exit_tuning: Option<gizlet_launcher::audio_tuning::AudioTuning>,
+    pub pending_exit_tuning: Option<gizlet_device::audio_tuning::AudioTuning>,
     /// Onboard logical volume captured right before entering Audio Diagnostics
     /// so saving tuning on exit reapplies the new curve at the original slider level.
     pub pre_diag_onboard_volume: Option<f32>,
@@ -686,8 +686,8 @@ fn run_hardware_worker(
     cmd_rx: Receiver<WorkerCmd>,
     event_tx: Sender<WorkerEvent>,
 ) {
-    let cards = gizlet_launcher::diagnostics::audio::list_cards(&paths);
-    let card = gizlet_launcher::usb_audio::onboard_card_from(&paths.asound_dir)
+    let cards = gizlet_diagnostics::audio::list_cards(&paths);
+    let card = gizlet_device::usb_audio::onboard_card_from(&paths.asound_dir)
         .or_else(|| {
             cards
                 .iter()
@@ -1063,13 +1063,13 @@ fn run_simulated_worker(
                     if ext_high { "hi" } else { "lo" }
                 ),
             }),
-            clk_i2s1_out: Some(gizlet_launcher::diagnostics::audio::ClockSummaryEntry {
+            clk_i2s1_out: Some(gizlet_diagnostics::audio::ClockSummaryEntry {
                 name: "clk_i2s1_out".into(),
                 enable_cnt: u32::from(playing.is_some()),
                 prepare_cnt: u32::from(playing.is_some()),
                 rate_hz: playing.map_or(12_288_000, |r| u64::from(r) * 256),
             }),
-            audio_clock: Some(gizlet_launcher::diagnostics::audio::ClockSummaryEntry {
+            audio_clock: Some(gizlet_diagnostics::audio::ClockSummaryEntry {
                 name: "clk_i2s1_out".into(),
                 enable_cnt: u32::from(playing.is_some()),
                 prepare_cnt: u32::from(playing.is_some()),
@@ -1092,7 +1092,7 @@ fn run_simulated_worker(
             pmdown_time_ms: Some(pmdown_ms),
             rk817: Some(simulated_rk817_registers()),
             boost_gain_db: Some(boost_db),
-            boost_max_db: Some(gizlet_launcher::pipewire::BOOST_MAX_DB),
+            boost_max_db: Some(gizlet_device::pipewire::BOOST_MAX_DB),
             pipewire_sink: Some("Gizlet Onboard Audio · 48 kHz".into()),
             pipewire_suspended: false,
         }
@@ -1157,8 +1157,8 @@ fn run_simulated_worker(
                 }
                 WorkerCmd::SetBoost { db, seq } => {
                     boost_db = db.clamp(
-                        gizlet_launcher::pipewire::BOOST_MIN_DB,
-                        gizlet_launcher::pipewire::BOOST_MAX_DB,
+                        gizlet_device::pipewire::BOOST_MIN_DB,
+                        gizlet_device::pipewire::BOOST_MAX_DB,
                     );
                     ack_mixer_seq = ack_mixer_seq.max(seq);
                 }
@@ -1496,9 +1496,9 @@ impl App {
                     .report
                     .as_ref()
                     .and_then(|r| r.boost_max_db)
-                    .unwrap_or(gizlet_launcher::pipewire::BOOST_LEGACY_MAX_DB);
+                    .unwrap_or(gizlet_device::pipewire::BOOST_LEGACY_MAX_DB);
                 let next = ((self.audio_test.boost_db + step as f32).round())
-                    .clamp(gizlet_launcher::pipewire::BOOST_MIN_DB, max_db);
+                    .clamp(gizlet_device::pipewire::BOOST_MIN_DB, max_db);
                 self.audio_test.boost_db = next;
                 self.audio_test.boost_edited = true;
                 let seq = self.audio_test.next_mixer_seq();
@@ -1572,7 +1572,7 @@ impl App {
     }
 
     fn save_audio_test_tuning(&mut self) {
-        use gizlet_launcher::audio_tuning::{
+        use gizlet_device::audio_tuning::{
             caps_from_mixer_with_board, snap_boost_db, snap_headroom_db_for, AudioTuning,
             BoardAudioConfig,
         };
@@ -1591,7 +1591,7 @@ impl App {
                     &rep.mixer,
                     rep.boost_max_db.is_some(),
                     rep.boost_max_db
-                        .unwrap_or(gizlet_launcher::pipewire::BOOST_LEGACY_MAX_DB),
+                        .unwrap_or(gizlet_device::pipewire::BOOST_LEGACY_MAX_DB),
                     None,
                     board.as_ref(),
                 )

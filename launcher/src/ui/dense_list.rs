@@ -20,7 +20,7 @@ use crate::assets::platform;
 use crate::i18n::T;
 use crate::search_index::{DirectResolveKind, MatchKind, SearchPrefixMode};
 use crate::storefront::{CatalogStatus, JobStatus, StoreSection};
-use gizlet_launcher::rom_catalog::RomGameState;
+use gizlet_packages::rom_catalog::RomGameState;
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -186,7 +186,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     }
 }
 
-fn match_badge_text(kind: MatchKind, l: crate::settings::Language) -> Option<&'static str> {
+fn match_badge_text(kind: MatchKind, l: gizlet_base::settings::Language) -> Option<&'static str> {
     match kind {
         MatchKind::PinyinInitials | MatchKind::PinyinFull | MatchKind::PinyinMixed => {
             Some(T::SearchMatchPinyin.get(l))
@@ -475,13 +475,13 @@ pub fn draw_home_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                         None
                     } else {
                         match app.app_playability(pkg.id()) {
-                            gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                            gizlet_packages::local_assets::AppPlayability::Missing { .. } => {
                                 Some(UnplayableOverlayKind::MissingAsset)
                             }
-                            gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                            gizlet_packages::local_assets::AppPlayability::Offline { .. } => {
                                 Some(UnplayableOverlayKind::OfflineCard)
                             }
-                            gizlet_launcher::local_assets::AppPlayability::Ready => app
+                            gizlet_packages::local_assets::AppPlayability::Ready => app
                                 .dropped_gzl_missing_runtime
                                 .contains_key(pkg.id())
                                 .then_some(UnplayableOverlayKind::MissingRuntime),
@@ -812,7 +812,7 @@ fn roms_platform_pill_visual(app: &App, key: Option<&str>) -> (Color, &'static s
                 rgb(0x4f7bd9),
                 match k {
                     "portmaster" => "PortMaster",
-                    "other" => if l == crate::settings::Language::En { "Other" } else { "其他" },
+                    "other" => if l == gizlet_base::settings::Language::En { "Other" } else { "其他" },
                     _ => "ROM",
                 },
             ),

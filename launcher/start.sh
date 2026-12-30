@@ -7,7 +7,7 @@
 # ID` over ssh), and the session runs the app with `bin/cli run ID` and starts
 # the launcher again when it exits. A profile may name a launcher of its own
 # (launcher = ID in its settings.ini): the built-in Launcher hands it the screen
-# at boot, and the apps it opens come back to it (see launcher/src/handoff.rs).
+# at boot, and the apps it opens come back to it (see launcher/crates/session/src/handoff.rs).
 # Without a request, the launcher's exit ends the entry (and boot-session opens
 # the serial recovery shell). While an app runs, pressing Home (FN) ends it.
 # Services are system units, not children of this script, and keep running
@@ -114,7 +114,7 @@ rm -f /run/gizlet-launcher-return.json
 # Pure OTA compatibility: on older cards without baked gizlet-inputd.service in rootfs,
 # start gizlet-inputd via transient systemd-run before the Launcher/session launches.
 "$cli" inputd ensure || :
-# The CLI's session takes the loop from here (launcher/src/handoff.rs): each turn it
+# The CLI's session takes the loop from here (launcher/crates/session/src/handoff.rs): each turn it
 # resolves gizlet-run again (an update's trial runtime first) and, while a system update
 # is on trial, runs the Launcher under gizlet-ota-boot supervise, as this script did.
 exec "$cli" session --launcher "$launcher"

@@ -1,9 +1,7 @@
 //! The launcher's state and what each control does. Pages in `ui` only draw it.
 
 use crate::ai_ui::{AiUi, Provider};
-use crate::apps::{self, Library};
 use crate::cast_ui::{CastToast, CastUi};
-use crate::clock;
 use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
 use crate::input::{Action, Input, TextInput};
@@ -11,38 +9,39 @@ use crate::keyboard::{self, Keyboard};
 use crate::lan_ui::{LanToast, LanUi};
 use crate::printers::PrintersUi;
 use crate::remote_ui::RemoteUi;
-use crate::settings::{Language, Power, Settings, Theme};
-use crate::welcome::{SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeStage, WelcomeState};
-use crate::welcome_audio::WelcomeCue;
 use crate::storefront::{self, DetailFocus, Note, Offer, Storefront};
 use crate::system::{
     valid_hostname, BtDevice, BtState, DeviceKind, Event, LocalAudioOutput, Missing, PollTier, PowerAction, Request, Snapshot, Storage, System, WifiNetwork,
     AUTO_TIME_ZONE,
 };
+use crate::welcome::{SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeStage, WelcomeState};
+use crate::welcome_audio::WelcomeCue;
 use crate::zones::{Zone, ZONES};
-use gizlet_launcher::bt_remote::{
+use gizlet_base::clock;
+use gizlet_base::network::{self, Kind as LinkKind};
+use gizlet_base::parental::{self, Parental};
+use gizlet_base::profiles::{self, Profile, Profiles};
+use gizlet_base::settings::{Language, Power, Settings, Theme};
+use gizlet_base::sites;
+use gizlet_base::BgWriter;
+use gizlet_controllers::bt_remote::{
     config::{
         canonical_mac, GamepadButton, PowerKeyAction, RemoteConfig, RemotePreset, RemoteTarget,
         VoiceMode,
     },
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
-use gizlet_launcher::cast_status::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
-use gizlet_launcher::confirm;
-use gizlet_launcher::inbox;
-use gizlet_launcher::inputd::{
+use gizlet_controllers::inputd::{
     DeviceProfile, ExtAction, InputdClient, InputdCommand, InputdConfig, InputdEvent,
     InputdSnapshot, SlotMode, Transport,
 };
-use gizlet_launcher::network::{self, Kind as LinkKind};
-use gizlet_launcher::ota::{self, jobs};
-use gizlet_launcher::parental::{self, Parental};
-use gizlet_launcher::print;
-use gizlet_launcher::profiles::{self, Profile, Profiles};
-use gizlet_launcher::rgb_leds::{self, RgbLedColor, RgbLedConfig, RgbLedMode};
-use gizlet_launcher::services::{self, Service};
-use gizlet_launcher::sites;
-use gizlet_launcher::BgWriter;
+use gizlet_device::cast_status::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
+use gizlet_device::rgb_leds::{self, RgbLedColor, RgbLedConfig, RgbLedMode};
+use gizlet_packages::apps::{self, Library};
+use gizlet_packages::inbox;
+use gizlet_packages::ota::{self, jobs};
+use gizlet_packages::services::{self, Service};
+use gizlet_session::confirm;
 use rayui::platform::sound::Sfx;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -85,8 +84,8 @@ pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
 pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMode};
 #[cfg(test)]
 pub use button_test::{LedCommand, RumbleCommand};
-pub use diagnostics::{DiagQuickJump, DiagnosticsState};
 pub use diagnostics::DiagnosticsRow;
+pub use diagnostics::{DiagQuickJump, DiagnosticsState};
 
 pub const TOAST_SECONDS: f32 = 2.8;
 /// How long Back is held to leave the button test.
@@ -653,7 +652,7 @@ pub enum Category {
 }
 
 impl Category {
-    /// Its key in `settings/<key>` (`gizlet_launcher::handoff::SETTINGS_CATEGORIES`).
+    /// Its key in `settings/<key>` (`gizlet_session::handoff::SETTINGS_CATEGORIES`).
     pub fn key(self) -> &'static str {
         match self {
             Category::Network => "network",
@@ -823,7 +822,7 @@ pub enum ItemId {
     Clock24,
     TimeAutoSync,
     TimeManualOpen,
-    TimeManualField(gizlet_launcher::manual_time::Field),
+    TimeManualField(gizlet_base::manual_time::Field),
     TimeManualSave,
     TimeZone(String),
     Hostname,
@@ -864,13 +863,13 @@ pub enum ItemId {
     /// Opens the 3→4 TF1 partition upgrade confirmation dialog in Settings -> Storage.
     StorageMigrateV2,
     Tf2(crate::system::tf2::Target),
-    UsbEject(gizlet_launcher::local_assets::UsbMount),
+    UsbEject(gizlet_packages::local_assets::UsbMount),
     /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
     AppAsset(String, String),
     /// Rescans local storage / re-matches ROM & asset files for one installed app (`app_id`).
     AppRescanAssets(String),
     /// Makes the Store follow this channel for the installed gizlet with this ID.
-    PackageChannel(String, gizlet_launcher::store::Channel),
+    PackageChannel(String, gizlet_packages::store::Channel),
     /// Installs the update the Store offers for the gizlet with this ID.
     PackageUpdate(String),
     /// A profile, by ID: opens what can be done with it.
@@ -934,7 +933,7 @@ pub enum ItemId {
     RuntimeInstall { repo: String, id: String, name: String },
     RuntimeUpgrade(String),
     RuntimeRemove { repo: String, id: String, name: String },
-    RuntimeChannel { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
+    RuntimeChannel { repo: String, id: String, name: String, channel: gizlet_packages::store::Channel },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1092,7 +1091,7 @@ pub enum DialogAction {
     SiteMirror(Option<String>),
     StoreLink(keyboard::StoreLink),
     /// Install a service from the Store, after saying what a service may do.
-    StoreInstall { repo: String, id: String, name: String, channel: gizlet_launcher::store::Channel },
+    StoreInstall { repo: String, id: String, name: String, channel: gizlet_packages::store::Channel },
     StoreRemove { repo: String, id: String, name: String },
     /// Uninstalls an app AND removes its device-wide `shared/<id>/` folder.
     StoreRemoveWithShared { repo: String, id: String, name: String },
@@ -1104,7 +1103,7 @@ pub enum DialogAction {
     /// Confirms explicit `Library::gc_runtimes()` from Settings → Runtimes.
     RuntimeCleanUnused,
     AssetScanNow,
-    UsbEject(gizlet_launcher::local_assets::UsbMount),
+    UsbEject(gizlet_packages::local_assets::UsbMount),
     AssetOpenDetails(String),
     AssetDownload { repo: String, id: String, app_name: String, slot: String },
     AssetUninstall { repo: String, id: String, app_name: String, slot: String },
@@ -1189,7 +1188,7 @@ const SIMULATED_OLD_SERVICE: (&str, &str) = ("dev.example.clock-sync", "1.1.0");
 
 impl NeedsUpdateUi {
     fn new(prefix: &std::path::Path) -> Self {
-        let boot = (cfg!(feature = "gizlet-os") && gizlet_launcher::paths::is_system_data_root(prefix))
+        let boot = (cfg!(feature = "gizlet-os") && gizlet_base::paths::is_system_data_root(prefix))
             .then(|| PathBuf::from("/run/gizlet/launcher"));
         let marked = |name: &str| boot.as_ref().is_some_and(|dir| dir.join(name).exists());
         NeedsUpdateUi { shown_before: marked(NEEDS_UPDATE_SHOWN), checked: marked(UPDATES_CHECKED), boot, ..Self::default() }
@@ -1736,7 +1735,7 @@ fn services_result_eq(prev: Option<&Result<Vec<Service>, String>>, next: &Result
 }
 
 /// The profiles as the Profiles page shows them, read again after each change.
-/// The changes a computer left on the card ([`gizlet_launcher::inbox`]), as the Launcher shows
+/// The changes a computer left on the card ([`gizlet_packages::inbox`]), as the Launcher shows
 /// them: a banner on Home while `gizlet-inbox.service` makes them and a short summary after,
 /// and each change in Settings → Store.
 #[derive(Default)]
@@ -2016,7 +2015,7 @@ impl DisplayTestState {
 
 enum AssetScanActionDone {
     UsbEjected { disk: String, unmounted: bool },
-    Started(Result<gizlet_launcher::local_assets::jobs::ScanJob, String>),
+    Started(Result<gizlet_packages::local_assets::jobs::ScanJob, String>),
 }
 
 /// Pre-download local asset readiness status exposed to `ui::store::detail`.
@@ -2024,14 +2023,14 @@ enum AssetScanActionDone {
 pub enum StoreDetailAssetProbe<'a> {
     Checking,
     Unavailable,
-    Ready(&'a gizlet_launcher::local_assets::StoreAssetReadiness),
+    Ready(&'a gizlet_packages::local_assets::StoreAssetReadiness),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoreAssetProbeKey {
     repo: String,
     app_id: String,
-    channel: gizlet_launcher::store::Channel,
+    channel: gizlet_packages::store::Channel,
     version: Option<String>,
     package_key: Option<String>,
     asset_gen: u64,
@@ -2039,9 +2038,9 @@ struct StoreAssetProbeKey {
 }
 
 enum StoreAssetProbeLoad {
-    Checking(Receiver<Option<gizlet_launcher::local_assets::StoreAssetReadiness>>),
+    Checking(Receiver<Option<gizlet_packages::local_assets::StoreAssetReadiness>>),
     Unavailable,
-    Ready(gizlet_launcher::local_assets::StoreAssetReadiness),
+    Ready(gizlet_packages::local_assets::StoreAssetReadiness),
 }
 
 struct StoreAssetProbeState {
@@ -2057,7 +2056,7 @@ pub struct PerfDraft {
     pub gpu: Option<crate::system::FreqRange>,
     pub ram: Option<crate::system::FreqRange>,
     pub zram: Option<bool>,
-    pub gpu_driver: Option<gizlet_launcher::gpu_driver::GpuDriver>,
+    pub gpu_driver: Option<gizlet_device::gpu_driver::GpuDriver>,
 }
 
 impl PerfDraft {
@@ -2075,7 +2074,7 @@ impl PerfDraft {
 pub struct PerfSaving {
     pub ranges: crate::system::FreqRanges,
     pub zram: Option<bool>,
-    pub gpu_driver: Option<gizlet_launcher::gpu_driver::GpuDriver>,
+    pub gpu_driver: Option<gizlet_device::gpu_driver::GpuDriver>,
     pub leave_after: bool,
 }
 
@@ -2106,23 +2105,23 @@ pub struct App {
     shared_scan: Option<Receiver<Result<Vec<(String, u64)>, String>>>,
     shared_open: bool,
     tf2_pending: Option<crate::system::tf2::Target>,
-    storage_v2_status: Option<gizlet_launcher::storage_v2::StorageStatus>,
-    storage_v2_scan: Option<Receiver<gizlet_launcher::storage_v2::StorageStatus>>,
+    storage_v2_status: Option<gizlet_packages::storage_v2::StorageStatus>,
+    storage_v2_scan: Option<Receiver<gizlet_packages::storage_v2::StorageStatus>>,
     pending_clear_shared: std::collections::BTreeSet<String>,
     /// Snapshot of currently mounted storage volumes (updated on mount events; ZERO disk scanning).
-    mounted_volumes: gizlet_launcher::local_assets::MountedVolumes,
+    mounted_volumes: gizlet_packages::local_assets::MountedVolumes,
     /// Latest snapshot of the background TF2/storage scan service (`gizlet-asset-scan`).
-    asset_scan_job: Option<gizlet_launcher::local_assets::jobs::ScanJob>,
+    asset_scan_job: Option<gizlet_packages::local_assets::jobs::ScanJob>,
     /// In-flight start/cancel RPC to the background scan service.
     asset_scan_action: Option<Receiver<AssetScanActionDone>>,
     /// In-flight snapshot poll RPC to the background scan service.
-    asset_scan_poll: Option<Receiver<Result<Option<gizlet_launcher::local_assets::jobs::ScanJob>, String>>>,
+    asset_scan_poll: Option<Receiver<Result<Option<gizlet_packages::local_assets::jobs::ScanJob>, String>>>,
     /// Monotonic clock timestamp for the next background scan snapshot poll.
     asset_scan_next_poll: f64,
     /// Job ID for which completion/cancellation/failure toast was already shown.
     asset_scan_notified_id: u64,
     /// Per-app playability cache (`Ready` / `Offline` / `Missing`) for zero-I/O Home & Library badges.
-    app_playability: HashMap<String, gizlet_launcher::local_assets::AppPlayability>,
+    app_playability: HashMap<String, gizlet_packages::local_assets::AppPlayability>,
     /// Monotonic counter incremented on every `refresh_asset_state()` so StoreDetail re-probes
     /// automatically after TF2 plug/unplug, asset scan completion, or manual bind/unbind.
     asset_state_gen: u64,
@@ -2166,7 +2165,7 @@ pub struct App {
     /// Set when the launcher should quit, as when it hands the screen to an app.
     leave: bool,
     /// Where the screen goes as it quits, other than an app it asked for: the profile's launcher.
-    handoff: Option<gizlet_launcher::handoff::Target>,
+    handoff: Option<gizlet_session::handoff::Target>,
     /// A page opened for the profile's launcher (`--open`), which hands the screen back when left.
     opened_for: Option<launcher::OpenedFor>,
     /// A page asked for with `--open` that waits for what it shows.
@@ -2177,7 +2176,7 @@ pub struct App {
     /// and the person is home (`App::await_launcher`).
     awaited_launcher: Option<String>,
     /// What the current profile grants apps.
-    grants: gizlet_launcher::permissions::Grants,
+    grants: gizlet_packages::permissions::Grants,
     /// The launchers of other profiles changed here, until their files are read again.
     profile_launchers: std::collections::HashMap<String, Option<String>>,
     /// Active visual launch ceremony on Gizlet OS before committing `request_launch`.
@@ -2251,12 +2250,12 @@ pub struct App {
     pub perf_draft: PerfDraft,
     pub perf_saving: Option<PerfSaving>,
     perf_focus_applied: bool,
-    pub zram: gizlet_launcher::zram::ZramState,
-    pub wifi_power_save: gizlet_launcher::wifi_power_save::State,
+    pub zram: gizlet_device::zram::ZramState,
+    pub wifi_power_save: gizlet_device::wifi_power_save::State,
     wifi_power_save_pending: Option<bool>,
     cast_was_active: bool,
-    pub gpu_driver: gizlet_launcher::gpu_driver::GpuDriverState,
-    audio_tuning_pending: Option<gizlet_launcher::audio_tuning::AudioTuning>,
+    pub gpu_driver: gizlet_device::gpu_driver::GpuDriverState,
+    audio_tuning_pending: Option<gizlet_device::audio_tuning::AudioTuning>,
     /// The time zone being set, until the device reports it.
     pub zone_switching: Option<String>,
     time_editor: Option<manual_time::TimeEditor>,
@@ -2303,7 +2302,7 @@ pub struct App {
     /// In-flight off-thread parental controls save (`fsync` confirmation).
     parental_work: Option<Receiver<ParentalSaveDone>>,
     /// Cached per-profile printing preferences (avoids 180 disk reads/s on Printers page).
-    print_prefs: print::Preferences,
+    print_prefs: gizlet_print::Preferences,
     /// Coalesced ordered background writer for lightweight preference files.
     bg_writer: Arc<BgWriter>,
     /// Whether the current profile runs in kids mode.
@@ -2328,7 +2327,7 @@ pub struct App {
 
 impl App {
     pub fn new(release: Option<String>) -> App {
-        App::with_prefix(gizlet_launcher::paths::prefix(), release)
+        App::with_prefix(gizlet_base::paths::prefix(), release)
     }
 
     pub fn return_page(&self) -> ReturnPage {
@@ -2490,9 +2489,9 @@ impl App {
         bt_remote_ipc: BtRemoteClient,
     ) -> App {
         let library = Library::new(prefix.clone());
-        let settings_path = crate::settings::settings_path(library.profile());
+        let settings_path = gizlet_base::settings::settings_path(library.profile());
         let settings = Settings::load(&settings_path);
-        let default_language = crate::settings::load_default_language(&prefix);
+        let default_language = gizlet_base::settings::load_default_language(&prefix);
         let mut store = Storefront::new(&library, prefix.clone());
         // At start: whether the session is still good, and ending those a sign-out left offline.
         store.check_account(0.0);
@@ -2500,7 +2499,7 @@ impl App {
         let apps_stamp = library.stamp();
         let runtimes_stamp = library.runtimes_stamp();
         let apps = library.scan();
-        let _ = gizlet_launcher::local_assets::try_sync_local_rules(&library);
+        let _ = gizlet_packages::local_assets::try_sync_local_rules(&library);
         let runtimes = library.scan_runtimes();
         let home_row = if apps.is_empty() {
             HomeRow::Buttons
@@ -2508,10 +2507,10 @@ impl App {
             HomeRow::Tiles
         };
         let bt_input_swap_override =
-            input_config.from_file.then(|| gizlet_launcher::input_resolve::swap_ab_resolved(input_config));
-        let swap_ab_hints = gizlet_launcher::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
-        let print_prefs = print::Preferences::load(&print::Preferences::path(library.profile()));
-        let grants = gizlet_launcher::permissions::Grants::load(&gizlet_launcher::permissions::Grants::path(library.profile()));
+            input_config.from_file.then(|| gizlet_device::input_resolve::swap_ab_resolved(input_config));
+        let swap_ab_hints = gizlet_device::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
+        let print_prefs = gizlet_print::Preferences::load(&gizlet_print::Preferences::path(library.profile()));
+        let grants = gizlet_packages::permissions::Grants::load(&gizlet_packages::permissions::Grants::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
         let fs_watch = FsWatcher::start(prefix.clone(), library.profile().to_path_buf(), apps_stamp, runtimes_stamp);
         let bt_device_dir = library.device_dir();
@@ -2579,7 +2578,7 @@ impl App {
             storage_v2_status: None,
             storage_v2_scan: None,
             pending_clear_shared: std::collections::BTreeSet::new(),
-            mounted_volumes: gizlet_launcher::local_assets::MountedVolumes::detect(),
+            mounted_volumes: gizlet_packages::local_assets::MountedVolumes::detect(),
             asset_scan_job: None,
             asset_scan_action: None,
             asset_scan_poll: None,
@@ -2632,7 +2631,7 @@ impl App {
             inputd_raw_subscribed: false,
             inputd_extra_active: std::collections::BTreeSet::new(),
             gamepad_config_id: None,
-            bt_adapter_seen: gizlet_launcher::bluetooth::has_adapter(),
+            bt_adapter_seen: gizlet_device::bluetooth::has_adapter(),
             bt_text_session: None,
             bt_voice: BtVoiceUi::Idle,
             bt_passkey: None,
@@ -2643,18 +2642,18 @@ impl App {
             perf_draft: PerfDraft::default(),
             perf_saving: None,
             perf_focus_applied: false,
-            zram: gizlet_launcher::zram::ZramState {
-                supported: gizlet_launcher::zram::detect_supported(),
-                configured: gizlet_launcher::zram::load(&prefix),
-                active: gizlet_launcher::zram::detect_active(),
+            zram: gizlet_device::zram::ZramState {
+                supported: gizlet_device::zram::detect_supported(),
+                configured: gizlet_device::zram::load(&prefix),
+                active: gizlet_device::zram::detect_active(),
             },
-            wifi_power_save: gizlet_launcher::wifi_power_save::state(&prefix),
+            wifi_power_save: gizlet_device::wifi_power_save::state(&prefix),
             wifi_power_save_pending: None,
             cast_was_active: false,
-            gpu_driver: gizlet_launcher::gpu_driver::GpuDriverState {
-                supported: gizlet_launcher::gpu_driver::detect_supported(),
-                configured: gizlet_launcher::gpu_driver::load(&prefix),
-                active: gizlet_launcher::gpu_driver::detect_active(),
+            gpu_driver: gizlet_device::gpu_driver::GpuDriverState {
+                supported: gizlet_device::gpu_driver::detect_supported(),
+                configured: gizlet_device::gpu_driver::load(&prefix),
+                active: gizlet_device::gpu_driver::detect_active(),
             },
             audio_tuning_pending: None,
             zone_switching: None,
@@ -2668,7 +2667,7 @@ impl App {
             compat_hud: None,
             test_hold: 0.0,
             usb_gamepad_hold: 0.0,
-            usb_gamepad_request_seq: gizlet_launcher::usb_gamepad::read_request()
+            usb_gamepad_request_seq: gizlet_usb_link::usb_gamepad::read_request()
                 .map(|r| r.seq)
                 .unwrap_or(0),
             button_test: ButtonTestState::default(),
@@ -2703,7 +2702,7 @@ impl App {
         inbox::discard_legacy_stars(&app.prefix, Some(app.library.profile()));
         app.refresh_asset_state();
         let kids = app.profiles.current.as_deref().is_some_and(|id| app.parental.kids(id));
-        if !kids && crate::settings::should_show_welcome(&app.prefix) {
+        if !kids && gizlet_base::settings::should_show_welcome(&app.prefix) {
             app.kids = false;
             app.pages = vec![Page::Welcome];
             app.welcome = Some(WelcomeState::new(app.time));
@@ -2711,14 +2710,14 @@ impl App {
             app.enter_mode();
         }
         app.sync_dropped_gzl_unpacks();
-        if let Some(done) = gizlet_launcher::storage_v2::take_migrate_done_summary(&app.prefix) {
+        if let Some(done) = gizlet_packages::storage_v2::take_migrate_done_summary(&app.prefix) {
             let l = app.lang();
             app.toast(T::StorageUpgradeV2Done.fmt(l, &[&done.migrated_apps.to_string()]));
         }
         // Print jobs left unfinished go on in the background so startup never blocks on spool I/O.
         let spool_prefix = app.prefix.clone();
         let _ = std::thread::Builder::new().name("spool-resume".into()).spawn(move || {
-            if let Err(error) = gizlet_launcher::print::spool::Spool::new(&spool_prefix).resume() {
+            if let Err(error) = gizlet_print::spool::Spool::new(&spool_prefix).resume() {
                 eprintln!("Gizlet launcher: cannot resume printing: {error}");
             }
         });
@@ -3043,8 +3042,8 @@ impl App {
         }
         if self.gpu_driver.needs_reboot() {
             let driver = match self.gpu_driver.configured {
-                gizlet_launcher::gpu_driver::GpuDriver::Mesa => T::GpuDriverMesa.get(l),
-                gizlet_launcher::gpu_driver::GpuDriver::G31 => T::GpuDriverG31.get(l),
+                gizlet_device::gpu_driver::GpuDriver::Mesa => T::GpuDriverMesa.get(l),
+                gizlet_device::gpu_driver::GpuDriver::G31 => T::GpuDriverG31.get(l),
             };
             out.push(PendingRebootItem {
                 category: Category::Performance,
@@ -3539,7 +3538,7 @@ impl App {
         }
     }
 
-    fn update_tf2_mounts(&mut self, mounted: &gizlet_launcher::local_assets::MountedVolumes) {
+    fn update_tf2_mounts(&mut self, mounted: &gizlet_packages::local_assets::MountedVolumes) {
         let inserted = mounted.volumes.iter().any(|v| {
             v.mount_root.starts_with("/media") && mounted.usb_mount(&v.mount_root).is_none()
                 && !self.mounted_volumes.volumes.contains(v)
@@ -3763,7 +3762,7 @@ impl App {
 
     /// The Store updates the installed gizlet `id` from development releases.
     pub fn follows_dev(&self, id: &str) -> bool {
-        self.store.channel_of(id) == Some(gizlet_launcher::store::Channel::Dev)
+        self.store.channel_of(id) == Some(gizlet_packages::store::Channel::Dev)
     }
 
     /// The lowest version that runs without root, when the installed `package` is below it and
@@ -4088,14 +4087,14 @@ impl App {
             self.toast(T::HomeUnpackingWaitToast.fmt(l, &[&name]));
             return;
         }
-        if let Err(err) = gizlet_launcher::local_assets::check_launch_readiness(
+        if let Err(err) = gizlet_packages::local_assets::check_launch_readiness(
             &self.library,
             &app,
             &self.mounted_volumes,
         ) {
             let l = self.lang();
             let (title, buttons) = match err {
-                gizlet_launcher::local_assets::LaunchAssetError::VolumeOffline { slot, volume_label, .. } => {
+                gizlet_packages::local_assets::LaunchAssetError::VolumeOffline { slot, volume_label, .. } => {
                     let slot_title = app
                         .manifest
                         .assets
@@ -4117,7 +4116,7 @@ impl App {
                         ],
                     )
                 }
-                gizlet_launcher::local_assets::LaunchAssetError::MissingRequired { slot, .. } => {
+                gizlet_packages::local_assets::LaunchAssetError::MissingRequired { slot, .. } => {
                     let slot_title = app
                         .manifest
                         .assets
@@ -4139,7 +4138,7 @@ impl App {
                         ],
                     )
                 }
-                gizlet_launcher::local_assets::LaunchAssetError::PrepareFailed(msg) => {
+                gizlet_packages::local_assets::LaunchAssetError::PrepareFailed(msg) => {
                     self.toast(T::Failed.fmt(l, &[&msg]));
                     return;
                 }
@@ -4204,7 +4203,7 @@ impl App {
                 std::env::current_exe().and_then(|exe| {
                     let mut cmd = std::process::Command::new(exe);
                     cmd.args(["run", id]);
-                    gizlet_launcher::process::isolate_fds(&mut cmd);
+                    gizlet_base::process::isolate_fds(&mut cmd);
                     cmd.spawn()
                 }).map(|mut child| {
                     children.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4914,9 +4913,9 @@ impl App {
     /// Reads everything kept in the profile again, after a switch where the device does not restart.
     fn reload_profile(&mut self) {
         self.library = Library::new(self.prefix.clone());
-        self.settings_path = crate::settings::settings_path(self.library.profile());
+        self.settings_path = gizlet_base::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
-        self.print_prefs = print::Preferences::load(&print::Preferences::path(self.library.profile()));
+        self.print_prefs = gizlet_print::Preferences::load(&gizlet_print::Preferences::path(self.library.profile()));
         inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.apps_stamp = self.library.stamp();
         self.apps = self.library.scan();
@@ -5884,15 +5883,15 @@ impl App {
         // welcome-pending stays until the Setup Wizard completes or is skipped so power cuts
         // mid-onboarding resume cleanly.
         self.bg_writer.run_job(move || {
-            gizlet_launcher::write_atomic(&settings_path, &settings_bytes)?;
-            crate::settings::save_default_language(&prefix, concrete)?;
+            gizlet_base::write_atomic(&settings_path, &settings_bytes)?;
+            gizlet_base::settings::save_default_language(&prefix, concrete)?;
             Ok(())
         });
     }
 
     fn finish_welcome(&mut self) {
         let prefix = self.prefix.clone();
-        self.bg_writer.run_job(move || crate::settings::clear_welcome_pending(&prefix));
+        self.bg_writer.run_job(move || gizlet_base::settings::clear_welcome_pending(&prefix));
         self.welcome = None;
         self.enter_mode_active();
         self.revision += 1;
@@ -5958,13 +5957,13 @@ impl App {
     /// Gizlet Desktop over `gizlet-usb-relay.service`.
     pub fn poll_usb_gamepad_request(&mut self) {
         self.poll_usb_gamepad_request_from(
-            Path::new(gizlet_launcher::usb_gamepad::REQUEST_PATH),
-            gizlet_launcher::usb_gamepad::hid_available(),
+            Path::new(gizlet_usb_link::usb_gamepad::REQUEST_PATH),
+            gizlet_usb_link::usb_gamepad::hid_available(),
         );
     }
 
     pub fn poll_usb_gamepad_request_from(&mut self, req_path: &Path, hid_ready: bool) {
-        let Some(req) = gizlet_launcher::usb_gamepad::read_request_from(req_path) else {
+        let Some(req) = gizlet_usb_link::usb_gamepad::read_request_from(req_path) else {
             return;
         };
         if req.seq == self.usb_gamepad_request_seq {
@@ -6062,7 +6061,7 @@ impl App {
                         {
                             let prefix = self.prefix.clone();
                             std::thread::spawn(move || {
-                                if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&prefix) {
+                                if let Err(error) = gizlet_controllers::bt_remote::ensure_running(&prefix) {
                                     eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
                                 }
                             });
@@ -6365,15 +6364,15 @@ impl App {
                         if let Some(enabled) = saving.and_then(|s| s.zram) {
                             self.zram.configured = enabled;
                             self.bg_writer.write_atomic(
-                                gizlet_launcher::zram::config_path(&self.prefix),
-                                gizlet_launcher::zram::render_config(enabled).into_bytes(),
+                                gizlet_device::zram::config_path(&self.prefix),
+                                gizlet_device::zram::render_config(enabled).into_bytes(),
                             );
                         }
                         if let Some(driver) = saving.and_then(|s| s.gpu_driver) {
                             self.gpu_driver.configured = driver;
                             self.bg_writer.write_atomic(
-                                gizlet_launcher::gpu_driver::config_path(&self.prefix),
-                                gizlet_launcher::gpu_driver::render_config(driver).into_bytes(),
+                                gizlet_device::gpu_driver::config_path(&self.prefix),
+                                gizlet_device::gpu_driver::render_config(driver).into_bytes(),
                             );
                         }
                         self.perf_draft = PerfDraft::default();
@@ -6404,10 +6403,10 @@ impl App {
                         let apply = state.apply.clone();
                         self.wifi_power_save = state;
                         match apply {
-                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Unsupported) => {
+                            Some(gizlet_device::wifi_power_save::ApplyOutcome::Unsupported) => {
                                 self.toast(self.t(T::WifiPowerSaveUnsupported));
                             }
-                            Some(gizlet_launcher::wifi_power_save::ApplyOutcome::Failed(err)) => {
+                            Some(gizlet_device::wifi_power_save::ApplyOutcome::Failed(err)) => {
                                 self.toast(T::WifiPowerSaveApplyFailed.fmt(l, &[&err]));
                             }
                             _ if paused => {
@@ -6753,7 +6752,7 @@ impl App {
                 }
                 let msg = match code.as_str() {
                     "ai_disabled" | "account_required" | "offline" | "rate_limited" | "upstream_error" => {
-                        gizlet_launcher::ai::message(&code, self.lang(), "", 0)
+                        gizlet_ai::message(&code, self.lang(), "", 0)
                     }
                     _ => message,
                 };
@@ -7820,8 +7819,8 @@ impl App {
                 Note::ChannelSet { name, channel } => {
                     refresh_apps = true;
                     let key = match channel {
-                        gizlet_launcher::store::Channel::Stable => T::ChannelNowStable,
-                        gizlet_launcher::store::Channel::Dev => T::ChannelNowDev,
+                        gizlet_packages::store::Channel::Stable => T::ChannelNowStable,
+                        gizlet_packages::store::Channel::Dev => T::ChannelNowDev,
                     };
                     self.toast(key.fmt(l, &[&name]));
                 }
@@ -8112,7 +8111,7 @@ impl App {
         });
     }
 
-    fn open_store_card(&mut self, card: gizlet_launcher::store::Summary) {
+    fn open_store_card(&mut self, card: gizlet_packages::store::Summary) {
         self.store.open(&card.repo.clone(), Some(card));
         self.push(Page::StoreDetail);
     }
@@ -8300,7 +8299,7 @@ impl App {
     }
 
     /// Does `offer` for the gizlet `summary` from the repository `repo`.
-    fn store_offer_for(&mut self, repo: &str, summary: &gizlet_launcher::store::Summary, offer: Offer) {
+    fn store_offer_for(&mut self, repo: &str, summary: &gizlet_packages::store::Summary, offer: Offer) {
         if let Offer::CancelDownload(id) = &offer {
             let result = self.store.cancel(id);
             self.store_job_result(result);
@@ -8910,9 +8909,9 @@ impl App {
                         }
                         Some((ItemId::RuntimeCatalogChannel, _)) => {
                             let wanted = if a == Action::Left {
-                                gizlet_launcher::store::Channel::Stable
+                                gizlet_packages::store::Channel::Stable
                             } else {
-                                gizlet_launcher::store::Channel::Dev
+                                gizlet_packages::store::Channel::Dev
                             };
                             if self.store.runtime_catalog_channel != wanted {
                                 self.store.ensure_runtime_catalog(wanted, true);
@@ -8922,11 +8921,11 @@ impl App {
                         }
                         Some((ItemId::RuntimeChannel { repo, id, name, .. }, _)) => {
                             let wanted = if a == Action::Left {
-                                gizlet_launcher::store::Channel::Stable
+                                gizlet_packages::store::Channel::Stable
                             } else {
-                                gizlet_launcher::store::Channel::Dev
+                                gizlet_packages::store::Channel::Dev
                             };
-                            if self.store.channel_of(id).unwrap_or(gizlet_launcher::store::Channel::Stable) != wanted {
+                            if self.store.channel_of(id).unwrap_or(gizlet_packages::store::Channel::Stable) != wanted {
                                 let res = self.store.set_channel(repo, id, name, wanted);
                                 self.store_job_result(res);
                                 self.ui_sound(Sfx::Move);
@@ -9322,7 +9321,7 @@ impl App {
         self.perf_draft.zram.unwrap_or(self.zram.configured)
     }
 
-    fn displayed_gpu_driver(&self) -> gizlet_launcher::gpu_driver::GpuDriver {
+    fn displayed_gpu_driver(&self) -> gizlet_device::gpu_driver::GpuDriver {
         if let Some(saving) = self.perf_saving {
             if let Some(driver) = saving.gpu_driver {
                 return driver;
@@ -9506,16 +9505,16 @@ impl App {
                 self.zram.configured = enabled;
                 self.perf_draft.zram = None;
                 self.bg_writer.write_atomic(
-                    gizlet_launcher::zram::config_path(&self.prefix),
-                    gizlet_launcher::zram::render_config(enabled).into_bytes(),
+                    gizlet_device::zram::config_path(&self.prefix),
+                    gizlet_device::zram::render_config(enabled).into_bytes(),
                 );
             }
             if let Some(driver) = gpu_driver_next {
                 self.gpu_driver.configured = driver;
                 self.perf_draft.gpu_driver = None;
                 self.bg_writer.write_atomic(
-                    gizlet_launcher::gpu_driver::config_path(&self.prefix),
-                    gizlet_launcher::gpu_driver::render_config(driver).into_bytes(),
+                    gizlet_device::gpu_driver::config_path(&self.prefix),
+                    gizlet_device::gpu_driver::render_config(driver).into_bytes(),
                 );
             }
             self.toast_perf_saved();
@@ -9558,18 +9557,18 @@ impl App {
 
     pub(super) fn commit_audio_tuning(
         &mut self,
-        next: gizlet_launcher::audio_tuning::AudioTuning,
-        caps: &gizlet_launcher::audio_tuning::AudioTuningCaps,
+        next: gizlet_device::audio_tuning::AudioTuning,
+        caps: &gizlet_device::audio_tuning::AudioTuningCaps,
         write_hardware: bool,
-    ) -> Result<gizlet_launcher::audio_tuning::AudioTuning, String> {
-        let saved = gizlet_launcher::audio_tuning::normalize_for_caps(next, caps);
+    ) -> Result<gizlet_device::audio_tuning::AudioTuning, String> {
+        let saved = gizlet_device::audio_tuning::normalize_for_caps(next, caps);
         if saved.is_empty() {
             let prefix = self.prefix.clone();
-            self.bg_writer.run_job(move || gizlet_launcher::audio_tuning::remove(&prefix));
+            self.bg_writer.run_job(move || gizlet_device::audio_tuning::remove(&prefix));
         } else {
             let mut bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
             bytes.push(b'\n');
-            let path = gizlet_launcher::audio_tuning::audio_tuning_path(&self.prefix);
+            let path = gizlet_device::audio_tuning::audio_tuning_path(&self.prefix);
             self.bg_writer.write_atomic(path, bytes);
         }
         self.audio_tuning_pending = Some(saved);
@@ -9588,7 +9587,7 @@ impl App {
         Ok(saved)
     }
 
-    fn apply_audio_tuning_step(&mut self, next: gizlet_launcher::audio_tuning::AudioTuning) -> bool {
+    fn apply_audio_tuning_step(&mut self, next: gizlet_device::audio_tuning::AudioTuning) -> bool {
         let Some(caps) = self
             .snapshot
             .as_ref()
@@ -9641,7 +9640,7 @@ impl App {
     }
 
     fn reset_audio_tuning(&mut self) {
-        if self.apply_audio_tuning_step(gizlet_launcher::audio_tuning::AudioTuning::default()) {
+        if self.apply_audio_tuning_step(gizlet_device::audio_tuning::AudioTuning::default()) {
             self.toast(self.t(T::AudioTuningResetDone));
         }
     }
@@ -10077,7 +10076,7 @@ impl App {
             }
             ItemId::AppRescanAssets(app_id) => {
                 if let Some(pkg) = self.apps.iter().find(|a| a.id() == app_id).cloned() {
-                    let _ = gizlet_launcher::local_assets::bind_single_app_from_file_index(
+                    let _ = gizlet_packages::local_assets::bind_single_app_from_file_index(
                         &self.prefix,
                         &pkg.manifest,
                         &self.mounted_volumes,
@@ -10694,7 +10693,7 @@ impl App {
                             ));
                         }
                         DialogAction::AssetUnbind { id, slot, .. } => {
-                            match gizlet_launcher::local_assets::unbind(&self.library, &id, &slot) {
+                            match gizlet_packages::local_assets::unbind(&self.library, &id, &slot) {
                                 Ok(_) => {
                                     self.refresh_asset_state();
                                     self.toast(self.t(T::AssetUnboundOk));
@@ -11047,7 +11046,7 @@ impl App {
         }
     }
 
-    fn store_job_result<Done>(&mut self, result: Result<Done, gizlet_launcher::store::Error>) {
+    fn store_job_result<Done>(&mut self, result: Result<Done, gizlet_packages::store::Error>) {
         if let Err(error) = result {
             self.toast(self.store_error_text(&error));
         }
@@ -11118,7 +11117,7 @@ impl App {
         if let Some(why) = &self.ai.failure {
             items.push(Item::notice(self.t(T::AiTestFailed), why.clone()));
         }
-        items.push(Item::new(ItemId::None, self.t(T::AiGateway), ItemValue::WideInfo(gizlet_launcher::names::BASE_URL.into())));
+        items.push(Item::new(ItemId::None, self.t(T::AiGateway), ItemValue::WideInfo(gizlet_base::names::BASE_URL.into())));
     }
 
     /// While Settings → Gizlet Account is shown, keeps the AI rows current.
@@ -11137,7 +11136,7 @@ impl App {
     }
 
     /// The AI test's speech, for the main loop to play on the speaker.
-    pub fn take_clip(&mut self) -> Option<gizlet_launcher::ai::check::Clip> {
+    pub fn take_clip(&mut self) -> Option<gizlet_ai::check::Clip> {
         self.ai.take_clip()
     }
 
@@ -11218,8 +11217,8 @@ impl App {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             for client in &self.remote.clients {
                 let kind = match client.kind {
-                    gizlet_launcher::remote::lan::ClientKind::Desktop => t(T::RemoteComputer),
-                    gizlet_launcher::remote::lan::ClientKind::Browser => t(T::RemoteBrowser),
+                    gizlet_remote::lan::ClientKind::Desktop => t(T::RemoteComputer),
+                    gizlet_remote::lan::ClientKind::Browser => t(T::RemoteBrowser),
                 };
                 let ago = now.saturating_sub(client.last);
                 let when = if ago < 60 {
@@ -11247,7 +11246,7 @@ impl App {
             self.remote.qr = false;
         }
         if let Some(notice) = polled.notice {
-            use gizlet_launcher::remote::NoticeEvent;
+            use gizlet_remote::NoticeEvent;
             let lang = self.lang();
             let text = match notice.event {
                 NoticeEvent::Installed => T::StoreInstalled.fmt(lang, &[&notice.name]),
@@ -11759,8 +11758,8 @@ impl App {
                 if self.gpu_driver.supported {
                     items.push(Item::section(t(T::GpuDriverSection)));
                     let driver_label = match self.displayed_gpu_driver() {
-                        gizlet_launcher::gpu_driver::GpuDriver::Mesa => t(T::GpuDriverMesa),
-                        gizlet_launcher::gpu_driver::GpuDriver::G31 => t(T::GpuDriverG31),
+                        gizlet_device::gpu_driver::GpuDriver::Mesa => t(T::GpuDriverMesa),
+                        gizlet_device::gpu_driver::GpuDriver::G31 => t(T::GpuDriverG31),
                     };
                     items.push(Item::new(
                         ItemId::GpuDriver,
@@ -11898,7 +11897,7 @@ impl App {
                 }
                 if !self.kids
                     && self.storage_v2_status.as_ref().is_some_and(|s| {
-                        s.layout == gizlet_launcher::storage_v2::StorageLayout::V1ThreePart
+                        s.layout == gizlet_packages::storage_v2::StorageLayout::V1ThreePart
                             && s.storage_v2_base
                     })
                 {
@@ -12213,8 +12212,8 @@ impl App {
         std::thread::spawn(move || {
             let library = Library::new(prefix);
             let result = (|| {
-                if let Some(id) = clear { gizlet_launcher::downloads::clear(&library, &id)?; }
-                gizlet_launcher::downloads::usage(&library, None).map_err(|e| e.to_string())
+                if let Some(id) = clear { gizlet_packages::downloads::clear(&library, &id)?; }
+                gizlet_packages::downloads::usage(&library, None).map_err(|e| e.to_string())
             })();
             let _ = tx.send(result);
         });
@@ -12224,7 +12223,7 @@ impl App {
         let status = self
             .storage_v2_status
             .clone()
-            .unwrap_or_else(|| gizlet_launcher::storage_v2::probe_storage_status(&self.library));
+            .unwrap_or_else(|| gizlet_packages::storage_v2::probe_storage_status(&self.library));
         self.storage_v2_status = Some(status.clone());
         let l = self.lang();
         if !status.eligible_for_migration {
@@ -12265,9 +12264,9 @@ impl App {
     fn start_storage_migrate_v2(&mut self) {
         self.bg_writer.flush();
         let l = self.lang();
-        match gizlet_launcher::storage_v2::request_migrate_v2(
+        match gizlet_packages::storage_v2::request_migrate_v2(
             &self.library,
-            gizlet_launcher::storage_v2::MigrateRequestOpts {
+            gizlet_packages::storage_v2::MigrateRequestOpts {
                 yes: true,
                 no_reboot: false,
                 ..Default::default()
@@ -12293,7 +12292,7 @@ impl App {
         self.storage_v2_scan = Some(rx);
         std::thread::spawn(move || {
             let library = Library::new(prefix);
-            let status = gizlet_launcher::storage_v2::probe_storage_status(&library);
+            let status = gizlet_packages::storage_v2::probe_storage_status(&library);
             let _ = tx.send(status);
         });
     }
@@ -12328,9 +12327,9 @@ impl App {
         }
     }
 
-    pub fn app_playability(&self, id: &str) -> &gizlet_launcher::local_assets::AppPlayability {
-        static READY: gizlet_launcher::local_assets::AppPlayability =
-            gizlet_launcher::local_assets::AppPlayability::Ready;
+    pub fn app_playability(&self, id: &str) -> &gizlet_packages::local_assets::AppPlayability {
+        static READY: gizlet_packages::local_assets::AppPlayability =
+            gizlet_packages::local_assets::AppPlayability::Ready;
         self.app_playability.get(id).unwrap_or(&READY)
     }
 
@@ -12340,7 +12339,7 @@ impl App {
     /// `2` = Missing required ROM / local asset.
     pub fn package_playability_tier(&self, id: &str) -> u8 {
         match self.app_playability(id) {
-            gizlet_launcher::local_assets::AppPlayability::Ready => {
+            gizlet_packages::local_assets::AppPlayability::Ready => {
                 if self.dropped_gzl_missing_runtime.contains_key(id) {
                     1
                 } else {
@@ -12370,7 +12369,7 @@ impl App {
         match &probe.state {
             StoreAssetProbeLoad::Checking(_) => Some(StoreDetailAssetProbe::Checking),
             StoreAssetProbeLoad::Unavailable => Some(StoreDetailAssetProbe::Unavailable),
-            StoreAssetProbeLoad::Ready(gizlet_launcher::local_assets::StoreAssetReadiness::NotRequired) => None,
+            StoreAssetProbeLoad::Ready(gizlet_packages::local_assets::StoreAssetReadiness::NotRequired) => None,
             StoreAssetProbeLoad::Ready(readiness) => Some(StoreDetailAssetProbe::Ready(readiness)),
         }
     }
@@ -12382,7 +12381,7 @@ impl App {
     }
 
     fn sync_store_asset_probe(&mut self) {
-        use gizlet_launcher::local_assets::{self, AppPlayability, StoreAssetReadiness};
+        use gizlet_packages::local_assets::{self, AppPlayability, StoreAssetReadiness};
 
         let Some(view) = self.store.detail.as_ref().filter(|_| self.page() == Page::StoreDetail && !self.kids) else {
             self.cancel_store_asset_probe();
@@ -12510,11 +12509,11 @@ impl App {
     pub fn asset_scan_running(&self) -> bool {
         self.asset_scan_job
             .as_ref()
-            .is_some_and(gizlet_launcher::local_assets::jobs::ScanJob::is_running)
+            .is_some_and(gizlet_packages::local_assets::jobs::ScanJob::is_running)
     }
 
     fn refresh_asset_state(&mut self) {
-        use gizlet_launcher::local_assets;
+        use gizlet_packages::local_assets;
         let bindings = local_assets::load_bindings(&self.prefix);
         let index = local_assets::load_index(&self.prefix);
         self.apply_asset_state_loaded_inner(bindings, index, true);
@@ -12522,11 +12521,11 @@ impl App {
 
     pub(super) fn apply_asset_state_loaded_inner(
         &mut self,
-        bindings: gizlet_launcher::local_assets::AssetBindings,
-        index: gizlet_launcher::local_assets::AssetIndex,
+        bindings: gizlet_packages::local_assets::AssetBindings,
+        index: gizlet_packages::local_assets::AssetIndex,
         notify_roms: bool,
     ) {
-        use gizlet_launcher::local_assets::{self, AppPlayability};
+        use gizlet_packages::local_assets::{self, AppPlayability};
         let grid_id = (self.page() == Page::Library)
             .then(|| self.grid_package().map(|p| p.id().to_owned()))
             .flatten();
@@ -12582,7 +12581,7 @@ impl App {
     }
 
     fn package_asset_items(&self, items: &mut Vec<Item>, package: &apps::App) {
-        use gizlet_launcher::local_assets::{self, BindingMode, SlotStatus};
+        use gizlet_packages::local_assets::{self, BindingMode, SlotStatus};
         let l = self.lang();
         let lang_code = self.lang_code();
         items.push(Item::section(T::AppAssetsSection.get(l)));
@@ -12647,7 +12646,7 @@ impl App {
     }
 
     fn start_manual_asset_scan(&mut self) {
-        use gizlet_launcher::local_assets::{MountedVolumes, ScanMode};
+        use gizlet_packages::local_assets::{MountedVolumes, ScanMode};
         if self.kids || self.tf2_pending.is_some() || self.asset_scan_running() || self.asset_scan_action.is_some() {
             return;
         }
@@ -12666,13 +12665,13 @@ impl App {
         self.asset_scan_next_poll = 0.0;
         self.revision += 1;
         std::thread::spawn(move || {
-            let res = gizlet_launcher::local_assets::jobs::start_for_mounts(&prefix, roots, ScanMode::Fast, usb);
+            let res = gizlet_packages::local_assets::jobs::start_for_mounts(&prefix, roots, ScanMode::Fast, usb);
             let _ = tx.send(AssetScanActionDone::Started(res));
         });
     }
 
-    fn apply_asset_scan_job(&mut self, job: Option<gizlet_launcher::local_assets::jobs::ScanJob>, from_startup: bool) {
-        use gizlet_launcher::local_assets::jobs::ScanJobState;
+    fn apply_asset_scan_job(&mut self, job: Option<gizlet_packages::local_assets::jobs::ScanJob>, from_startup: bool) {
+        use gizlet_packages::local_assets::jobs::ScanJobState;
         let was_running = self.asset_scan_running();
         if self.asset_scan_job == job {
             return;
@@ -12686,7 +12685,7 @@ impl App {
                 }
                 ScanJobState::Completed(summary) => {
                     self.asset_scan_next_poll = f64::INFINITY;
-                    self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
+                    self.mounted_volumes = gizlet_packages::local_assets::MountedVolumes::detect();
                     self.refresh_asset_state();
                     self.apps_revision += 1;
                     if !from_startup && (was_running || self.asset_scan_notified_id != current.id) {
@@ -12751,7 +12750,7 @@ impl App {
         self.revision += 1;
         std::thread::spawn(move || {
             let library = Library::new(prefix);
-            let res = gizlet_launcher::local_assets::import_archive(&library, &id, &slot, &archive)
+            let res = gizlet_packages::local_assets::import_archive(&library, &id, &slot, &archive)
                 .map(|(_, files, _)| T::AssetImportedOk.fmt(l, &[&slot, &files.to_string()]));
             let _ = tx.send(res);
         });
@@ -12767,7 +12766,7 @@ impl App {
                         AssetScanActionDone::UsbEjected { disk, unmounted } => {
                             // Mount events can arrive after the helper returns but before this frame.
                             // Never overwrite a more recent hotplug event with a worker snapshot.
-                            let mounted = gizlet_launcher::local_assets::MountedVolumes::detect();
+                            let mounted = gizlet_packages::local_assets::MountedVolumes::detect();
                             let safe = unmounted && !mounted.usb_drives().any(|m| m.disk() == disk);
                             self.update_storage_mounts(mounted);
                             if safe {
@@ -12831,7 +12830,7 @@ impl App {
                 f64::INFINITY
             };
             std::thread::spawn(move || {
-                let _ = tx.send(gizlet_launcher::local_assets::jobs::snapshot(&prefix));
+                let _ = tx.send(gizlet_packages::local_assets::jobs::snapshot(&prefix));
             });
         }
 
@@ -12860,7 +12859,7 @@ impl App {
     }
 
     fn open_asset_slot_dialog(&mut self, app_id: &str, slot_name: &str) {
-        use gizlet_launcher::local_assets::{self, BindingMode, SlotStatus};
+        use gizlet_packages::local_assets::{self, BindingMode, SlotStatus};
         if self.kids {
             return;
         }
@@ -12957,7 +12956,7 @@ impl App {
     fn open_asset_browser_dialog(&mut self, id: String, slot: String, dir: PathBuf, kind: apps::AssetKind) {
         let l = self.lang();
         let mut buttons: Vec<(String, DialogAction)> = Vec::new();
-        if kind == apps::AssetKind::Dir && !gizlet_launcher::local_assets::is_forbidden_path(&dir, false) {
+        if kind == apps::AssetKind::Dir && !gizlet_packages::local_assets::is_forbidden_path(&dir, false) {
             buttons.push((
                 T::AssetBrowseSelectHere.fmt(l, &[&dir.to_string_lossy()]),
                 DialogAction::AssetBindPath { id: id.clone(), slot: slot.clone(), path: dir.clone() },
@@ -12989,7 +12988,7 @@ impl App {
                 }
                 let path = e.path();
                 if ft.is_dir() {
-                    if gizlet_launcher::local_assets::is_forbidden_dir_name(&name.to_ascii_lowercase()) {
+                    if gizlet_packages::local_assets::is_forbidden_dir_name(&name.to_ascii_lowercase()) {
                         return None;
                     }
                     Some((true, name, path))
@@ -13030,8 +13029,8 @@ impl App {
     }
 
     fn bind_local_asset_path(&mut self, id: &str, slot: &str, path: &std::path::Path) {
-        self.mounted_volumes = gizlet_launcher::local_assets::MountedVolumes::detect();
-        match gizlet_launcher::local_assets::manual_bind(&self.library, id, slot, path, &self.mounted_volumes) {
+        self.mounted_volumes = gizlet_packages::local_assets::MountedVolumes::detect();
+        match gizlet_packages::local_assets::manual_bind(&self.library, id, slot, path, &self.mounted_volumes) {
             Ok(binding) => {
                 self.refresh_asset_state();
                 let display = binding
@@ -13166,7 +13165,7 @@ impl App {
         let kind = self.package_kind_label(package);
         items.push(Item::info(t(T::PackageKind), t(kind)));
         // Its owner and name: a GitHub repository's, or a hosted gizlet's (gizlet.io/<owner>/<slug>).
-        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| gizlet_launcher::store::source_name(&origin.repo).to_string());
+        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| gizlet_packages::store::source_name(&origin.repo).to_string());
         items.push(Item::info(t(T::PackageSource), source));
         let size = self.package_size.as_ref().filter(|(dir, _)| *dir == package.dir).and_then(|(_, size)| *size);
         items.push(Item::info(t(T::StoreSize), size.map_or_else(|| "…".into(), human_size)));
@@ -13175,8 +13174,8 @@ impl App {
 
     /// An installed gizlet's update channel: each channel with the version it offers, A choosing
     /// one, then what the Store offers on the one followed, as checked once it was chosen.
-    fn channel_items(&self, items: &mut Vec<Item>, package: &apps::App, origin: &gizlet_launcher::store::Origin) {
-        use gizlet_launcher::store::{keeps_dev_notice, Channel, Channels};
+    fn channel_items(&self, items: &mut Vec<Item>, package: &apps::App, origin: &gizlet_packages::store::Origin) {
+        use gizlet_packages::store::{keeps_dev_notice, Channel, Channels};
         let l = self.lang();
         let id = package.id();
         items.push(Item::section(T::UpdateChannel.get(l)));
@@ -13810,13 +13809,13 @@ fn compact_store_error_detail(raw: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// What went wrong with the Store, as the launcher says it.
-pub fn store_error(lang: Language, error: &gizlet_launcher::store::Error) -> String {
+pub fn store_error(lang: Language, error: &gizlet_packages::store::Error) -> String {
     match error {
-        gizlet_launcher::store::Error::Offline => T::StoreOffline.get(lang).to_string(),
-        gizlet_launcher::store::Error::UpdateGameRequired { asset, .. } => {
+        gizlet_packages::store::Error::Offline => T::StoreOffline.get(lang).to_string(),
+        gizlet_packages::store::Error::UpdateGameRequired { asset, .. } => {
             T::AssetUpdateGameFirst.fmt(lang, &[asset])
         }
-        gizlet_launcher::store::Error::MissingRuntimeOffline { runtimes, .. } => {
+        gizlet_packages::store::Error::MissingRuntimeOffline { runtimes, .. } => {
             T::DroppedGzlMissingRuntimeTitle.get(lang).to_string() + ": " + &runtimes.join(", ")
         }
         error if error.code() == Some("unpublished") => T::StoreTakenDown.get(lang).to_string(),
@@ -14190,8 +14189,8 @@ mod tests {
     /// A data root of its own, so a test never touches the user's launcher folder.
     #[test]
     fn settings_account_signs_the_device_in_and_out() {
-        use gizlet_launcher::account::{Account, DeviceCode};
-        use gizlet_launcher::store::Error;
+        use gizlet_account::{Account, DeviceCode};
+        use gizlet_packages::store::Error;
 
         let prefix = test_prefix("store-account");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -14303,7 +14302,7 @@ mod tests {
         assert!(items.contains(&Item::new(ItemId::None, app.t(T::AiGateway), ItemValue::WideInfo("http://127.0.0.1:8766/v1".into()))));
         app.activate(&off);
         app.flush_saves();
-        assert!(gizlet_launcher::ai::AiSettings::load(&prefix).enabled, "a device setting the gateway reads");
+        assert!(gizlet_ai::AiSettings::load(&prefix).enabled, "a device setting the gateway reads");
         assert!(app.settings_items(Category::Account).contains(&Item::new(ItemId::AiEnabled, app.t(T::AiAllow), ItemValue::Toggle(true))));
         assert!(App::with_prefix(prefix.clone(), None).ai.enabled, "kept across a restart");
 
@@ -14414,7 +14413,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         let profiles = Profiles::new(prefix.clone());
         let profile = profiles.create("Ann").unwrap();
-        let path = crate::settings::settings_path(&profiles.dir().join(&profile.id));
+        let path = gizlet_base::settings::settings_path(&profiles.dir().join(&profile.id));
         let settings = Settings { theme: Theme::Light, ..Settings::default() };
         settings.save(&path).unwrap();
         services::prepare_switch(&app.library, &profiles, &profile.id, None).unwrap();
@@ -14428,7 +14427,7 @@ mod tests {
 
     #[test]
     fn storage_settings_shows_v2_upgrade_dialog_and_gates() {
-        use gizlet_launcher::storage_v2::{StorageLayout, StorageStatus};
+        use gizlet_packages::storage_v2::{StorageLayout, StorageStatus};
         let prefix = test_prefix("storage-v2-ui");
         let mut app = App::with_prefix(prefix.clone(), None);
         app.snapshot = Some(crate::system::probe(prefix.clone()));
@@ -14607,8 +14606,8 @@ mod tests {
         // Reinsert before the next capacity poll. Retract both the row and toast immediately.
         app.snapshot.as_mut().unwrap().tf2 = Some(tf2::fixture(false));
         app.toast(app.t(T::Tf2Safe));
-        let inserted = gizlet_launcher::local_assets::MountedVolumes::from_volumes(vec![
-            gizlet_launcher::local_assets::VolumeInfo {
+        let inserted = gizlet_packages::local_assets::MountedVolumes::from_volumes(vec![
+            gizlet_packages::local_assets::VolumeInfo {
                 key: "uuid:REPLACEMENT".into(), label: "Games".into(), mount_root: "/media/tf2".into(),
             },
         ]);
@@ -14795,7 +14794,7 @@ mod tests {
     #[test]
     #[cfg_attr(feature = "gizlet-os", ignore = "a computer's Remote Connection: off until switched on, run by the Launcher")]
     fn remote_connection_puts_wifi_access_above_ssh_for_the_signed_in_account() {
-        use gizlet_launcher::account::Account;
+        use gizlet_account::Account;
         let prefix = test_prefix("remote");
         let mut app = App::with_prefix(prefix.clone(), None);
         // The system's own reports would replace the address this test gives.
@@ -14834,8 +14833,8 @@ mod tests {
         app.activate(&web);
         assert!(app.settings_items(Category::Ssh).contains(&Item::new(ItemId::None, app.t(T::RemoteStarting), ItemValue::Busy)));
         app.update(&Input::default(), 0.01);
-        assert!(gizlet_launcher::wifi_access::RemoteSettings::load(&prefix).enabled);
-        let run = gizlet_launcher::paths::run_dir(&prefix);
+        assert!(gizlet_account::wifi_access::RemoteSettings::load(&prefix).enabled);
+        let run = gizlet_base::paths::run_dir(&prefix);
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(run.join("remote.json"), format!(r#"{{"port":80,"tls_port":443,"pid":{}}}"#, std::process::id())).unwrap();
         app.time += 2.0;
@@ -14848,7 +14847,7 @@ mod tests {
         assert!(items.contains(&browsers) && items.contains(&Item::notice(app.t(T::RemoteBrowsersOff), "")));
         assert!(!items.iter().any(|item| item.id == ItemId::RemoteQr), "no address for browsers yet");
         app.activate(&browsers);
-        assert!(gizlet_launcher::wifi_access::RemoteSettings::load(&prefix).browsers);
+        assert!(gizlet_account::wifi_access::RemoteSettings::load(&prefix).browsers);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::RemoteAddress), "http://192.168.1.23")));
         assert!(items.contains(&Item::info("", "http://gizlet-a1b2.local")));
@@ -14875,7 +14874,7 @@ mod tests {
         assert!(app.toasts.iter().any(|toast| toast.text == "Mae's MacBook connected"));
 
         // Each client connected is a row; A on one asks, and Disconnect asks the service to end it.
-        let now = gizlet_launcher::remote::lan::unix_now();
+        let now = gizlet_remote::lan::unix_now();
         let clients = serde_json::json!({ "clients": [
             { "id": "0a1b2c3d4e5f6a7b", "kind": "desktop", "name": "Mae's MacBook", "address": "10.0.8.41", "since": now - 10, "last": now - 10 },
             { "id": "1122334455667788", "kind": "browser", "name": "Safari", "address": "10.0.8.42", "since": now - 400, "last": now - 300 },
@@ -14893,7 +14892,7 @@ mod tests {
         assert_eq!(dialog.title, "Disconnect Mae's MacBook? It has to confirm with gizlet.io again to reconnect.");
         assert_eq!(dialog.buttons[0].1, DialogAction::RemoteDisconnect("0a1b2c3d4e5f6a7b".into()));
         app.dialog_input(&Input { pressed: vec![Action::A], ..Input::default() });
-        assert!(gizlet_launcher::remote::disconnect_dir(&prefix).join("0a1b2c3d4e5f6a7b").exists(), "the service is asked to end it");
+        assert!(gizlet_remote::disconnect_dir(&prefix).join("0a1b2c3d4e5f6a7b").exists(), "the service is asked to end it");
         assert!(!app.settings_items(Category::Ssh).contains(&mac), "gone from the list at once");
 
         // Without a network, the way to Wi-Fi.
@@ -15120,7 +15119,7 @@ mod tests {
 
     #[test]
     fn store_update_ignores_requirements_removed_from_the_offered_package() {
-        use gizlet_launcher::local_assets::{self, AppPlayability, StoreAssetReadiness};
+        use gizlet_packages::local_assets::{self, AppPlayability, StoreAssetReadiness};
         let prefix = test_prefix("store-update-drops-slot");
         let id = "dev.example.two-files";
         let repo = "github.com/fixture/two-files";
@@ -15164,7 +15163,7 @@ mod tests {
 
     #[test]
     fn store_checks_required_files_for_an_installed_service() {
-        use gizlet_launcher::local_assets::StoreAssetReadiness;
+        use gizlet_packages::local_assets::StoreAssetReadiness;
 
         let prefix = test_prefix("store-service-assets");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -15528,7 +15527,7 @@ mod tests {
         {
             let mut app = App::with_prefix(prefix.clone(), None);
             settings_path = app.settings_path.clone();
-            let persister = gizlet_launcher::device_levels::LevelPersister::with_stamps(
+            let persister = gizlet_device::device_levels::LevelPersister::with_stamps(
                 prefix.clone(),
                 Arc::clone(&app.bg_writer),
                 prefix.join("b.restored"),
@@ -15553,10 +15552,10 @@ mod tests {
 
         assert!(gate.load(std::sync::atomic::Ordering::Acquire), "Drop for App must flush BgWriter");
         assert_eq!(Settings::load(&settings_path).theme, Theme::Dark);
-        assert_eq!(gizlet_launcher::device_levels::load_brightness(&prefix), Some(45));
+        assert_eq!(gizlet_device::device_levels::load_brightness(&prefix), Some(45));
         assert_eq!(
-            gizlet_launcher::device_levels::AudioVolumeStore::load(&prefix).onboard,
-            Some(gizlet_launcher::device_levels::SavedVolume::new(55, false))
+            gizlet_device::device_levels::AudioVolumeStore::load(&prefix).onboard,
+            Some(gizlet_device::device_levels::SavedVolume::new(55, false))
         );
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -15686,7 +15685,7 @@ mod tests {
 
     #[test]
     fn y_switches_the_update_channel_of_a_gizlet_from_the_store() {
-        use gizlet_launcher::store::Channel;
+        use gizlet_packages::store::Channel;
         let prefix = test_prefix("app-channel");
         let stored = "dev.example.stored";
         install_app(&prefix, stored);
@@ -15752,8 +15751,8 @@ mod tests {
         let actions: Vec<_> = items.iter().map(|item| item.id.clone()).filter(|id| *id != ItemId::None).collect();
         assert_eq!(actions, [
             ItemId::PackageOpen(stored.into()),
-            ItemId::PackageChannel(stored.into(), gizlet_launcher::store::Channel::Stable),
-            ItemId::PackageChannel(stored.into(), gizlet_launcher::store::Channel::Dev),
+            ItemId::PackageChannel(stored.into(), gizlet_packages::store::Channel::Stable),
+            ItemId::PackageChannel(stored.into(), gizlet_packages::store::Channel::Dev),
             ItemId::PackageStorePage("github.com/example/stored".into()),
             ItemId::PackageUninstall(stored.into()),
         ]);
@@ -16295,7 +16294,7 @@ mod tests {
 
     #[test]
     fn screen_cast_ui_handles_scan_connect_pin_quality_and_sound_output() {
-        use gizlet_launcher::cast::CastConfig;
+        use gizlet_cast::CastConfig;
 
         let prefix = test_prefix("screen-cast");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -16592,8 +16591,8 @@ mod tests {
     mod now_playing {
         use super::*;
         use crate::app::now_playing::Row;
-        use gizlet_launcher::system_ui::client::{fake_now_playing, NowPlaying as State};
-        use gizlet_launcher::system_ui::proto::{Command, ControlLine};
+        use gizlet_session::system_ui::client::{fake_now_playing, NowPlaying as State};
+        use gizlet_session::system_ui::proto::{Command, ControlLine};
 
         const LIVE: &str = "io.gizlet.live";
         const DLNA: &str = "io.gizlet.dlna";
@@ -17170,12 +17169,12 @@ mod tests {
 
     #[test]
     fn a_request_the_broker_defers_is_the_one_the_launchers_dialog_asks_about() {
-        use gizlet_launcher::cli::{request_install, Requested};
+        use gizlet_cli::{request_install, Requested};
         let prefix = test_prefix("confirm-broker");
-        let library = gizlet_launcher::apps::Library::new(prefix.clone());
+        let library = gizlet_packages::apps::Library::new(prefix.clone());
         // The broker's CLI, without an overlay to ask on: the request waits, and nothing is queued yet.
         let request = install_request("RetroArch");
-        let dev = Some(gizlet_launcher::store::Channel::Dev);
+        let dev = Some(gizlet_packages::store::Channel::Dev);
         let answer = request_install(&library, &request, dev, || panic!("queued before anyone was asked"));
         assert_eq!(answer, Ok(Requested::Waiting));
         let waiting = confirm::pending(&confirm::queue_dir(&prefix));
@@ -17202,7 +17201,7 @@ mod tests {
 
     #[test]
     fn gizlets_below_their_minimum_need_an_update_and_home_updates_them_all() {
-        use gizlet_launcher::store::{Minimum, Origin};
+        use gizlet_packages::store::{Minimum, Origin};
         let prefix = test_prefix("needs-update");
         let (old, current) = ("dev.example.old", "dev.example.current");
         install_app(&prefix, old);
@@ -17285,7 +17284,7 @@ mod tests {
     fn bt_remote_swap_ab_follows_resolved_input_config_over_saved_setting() {
         let prefix = test_prefix("bt-remote-swap-override");
         let lib = Library::new(prefix.clone());
-        let settings_path = crate::settings::settings_path(lib.profile());
+        let settings_path = gizlet_base::settings::settings_path(lib.profile());
         std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
 
         // Case 1: saved swap_ab=false, GIZLET_INPUT_CONFIG maps A->south, B->east (swapped).
@@ -17363,7 +17362,7 @@ mod tests {
     #[test]
     fn games_platform_filters_exclude_runtimes_and_storage_shows_runtimes() {
         let prefix = test_prefix("games-platform-runtimes");
-        let target = gizlet_launcher::apps::device_target();
+        let target = gizlet_packages::apps::device_target();
 
         let install_pkg = |name: &str, m: serde_json::Value, extra: &[(&str, &[u8], u32)]| {
             let mut files: Vec<(&str, Vec<u8>, u32)> = vec![("manifest.json", m.to_string().into_bytes(), 0o100644)];
@@ -17552,14 +17551,14 @@ mod tests {
         assert!(runtime_items.iter().any(|item| item.label.contains("Retro Core")));
 
         // Direct Store install of a runtime summary propagates Kind::Runtime (not Kind::App).
-        let runtime_summary: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+        let runtime_summary: gizlet_packages::store::Summary = serde_json::from_value(serde_json::json!({
             "repo": "github.com/gizlet/runtime-new",
             "id": "io.gizlet.runtime-new",
             "name": "New Runtime",
             "kind": "runtime"
         }))
         .unwrap();
-        app.store_offer_for("github.com/gizlet/runtime-new", &runtime_summary, Offer::Install(gizlet_launcher::store::Channel::Stable));
+        app.store_offer_for("github.com/gizlet/runtime-new", &runtime_summary, Offer::Install(gizlet_packages::store::Channel::Stable));
         assert!(app.dialog.is_none());
         assert_eq!(app.store.last_install_kind, Some(apps::Kind::Runtime));
 
@@ -17676,7 +17675,7 @@ mod tests {
         // 2. Store origin without tag metadata (`tags: None`, e.g. pre-tags install): falls back to manifest.tags.
         app.store.origins.insert(
             "dev.example.tagged".into(),
-            gizlet_launcher::store::Origin { repo: "github.com/gizlet/tagged".into(), tags: None, ..Default::default() },
+            gizlet_packages::store::Origin { repo: "github.com/gizlet/tagged".into(), tags: None, ..Default::default() },
         );
         assert_eq!(app.package_tag_mask(&app.apps[0]), puzzle_bit);
 
@@ -17701,7 +17700,7 @@ mod tests {
         // Both manifests lack `platform` and `tags`; Store origin initially lacks both (pre-v0.12 install).
         app.store.origins.insert(
             "dev.example.legacy-pm".into(),
-            gizlet_launcher::store::Origin { repo: "gizlet.io/idy/stardew".into(), ..Default::default() },
+            gizlet_packages::store::Origin { repo: "gizlet.io/idy/stardew".into(), ..Default::default() },
         );
         assert!(app.installed_library_platforms().is_empty());
         assert!(app.needs_origin_metadata_backfill());
@@ -17709,9 +17708,9 @@ mod tests {
         // Even when per-boot `updates-checked` is already true (OTA restart), backfill still wants a check when online.
         let mut online = crate::system::probe(prefix.clone());
         online.simulated = false;
-        online.network = vec![gizlet_launcher::network::Link {
+        online.network = vec![gizlet_base::network::Link {
             name: "wlan0".into(),
-            kind: gizlet_launcher::network::Kind::Wifi,
+            kind: gizlet_base::network::Kind::Wifi,
             addresses: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 5))],
             connection: 1,
         }];
@@ -17774,7 +17773,7 @@ mod tests {
         // Attached USB Audio headset takes precedence over onboard speaker/headphones
         // and triggers an audio_reset on snapshot transition.
         let mut usb_snap = snap.clone();
-        usb_snap.usb_audio = Some(gizlet_launcher::usb_audio::UsbAudioCard {
+        usb_snap.usb_audio = Some(gizlet_device::usb_audio::UsbAudioCard {
             card: 1,
             id: "Audio".into(),
             usbid: "3302:29e3".into(),
@@ -17868,7 +17867,7 @@ mod tests {
 
     #[test]
     fn usb_settings_displays_route_and_vbus_rows() {
-        use gizlet_launcher::diagnostics::{
+        use gizlet_diagnostics::{
             BoardModel,
             usb_route::{RegulatorStatus, UsbRouteReport, UsbRouteTarget},
         };
@@ -18108,7 +18107,7 @@ mod tests {
 
     #[test]
     fn audio_test_alsa_handoff_parameter_cycling_snapshot_and_restore() {
-        use gizlet_launcher::diagnostics::audio::{AlsaDevice, AudioPaths, SampleRate, TestPattern};
+        use gizlet_diagnostics::audio::{AlsaDevice, AudioPaths, SampleRate, TestPattern};
         use std::time::{Duration, Instant};
 
         let prefix = test_prefix("audio-test-ui");
@@ -18290,13 +18289,13 @@ mod tests {
 
     #[test]
     fn performance_speaker_tuning_and_h700_audio_test_save() {
-        use gizlet_launcher::audio_tuning::{
+        use gizlet_device::audio_tuning::{
             audio_tuning_path, AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps,
             DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
         };
-        use gizlet_launcher::diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
-        use gizlet_launcher::diagnostics::BoardModel;
-        use gizlet_launcher::mixer::{MixerState, MixerVolume, SimpleMixerControl};
+        use gizlet_device::mixer::{MixerState, MixerVolume, SimpleMixerControl};
+        use gizlet_diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
+        use gizlet_diagnostics::BoardModel;
 
         let prefix = test_prefix("audio-tuning-ui");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -18309,12 +18308,12 @@ mod tests {
 
         // 1. H700 with +12 dB plugin: Speaker Tuning lives in Performance (not Sound)
         //    and shows boost bar + Line Out bar, no headroom, no reset at default.
-        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+        let h700_board = gizlet_device::audio_tuning::BoardAudioConfig {
             line_out_default: Some(31),
             line_out_stock_max: Some(31),
             line_out_max: Some(31),
             line_out_headphone: Some(31),
-            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+            ..gizlet_device::audio_tuning::BoardAudioConfig::default()
         };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
@@ -18405,13 +18404,13 @@ mod tests {
         assert!(!app.settings_items(Category::Performance).iter().any(|i| i.id == ItemId::AudioTuningReset));
 
         // 1b. RG40XX H board-declared Line Out safe ceiling (28/31): defaults clean, stepping to 29 warns red.
-        let rg40xx_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+        let rg40xx_board = gizlet_device::audio_tuning::BoardAudioConfig {
             line_out_min: Some(16),
             line_out_default: Some(28),
             line_out_stock_max: Some(28),
             line_out_max: Some(31),
             line_out_headphone: Some(31),
-            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+            ..gizlet_device::audio_tuning::BoardAudioConfig::default()
         };
         let rg40xx_caps = AudioTuningCaps {
             line_out: LineOutCaps::from_hw_with_board(0, 31, Some((-46.5, 0.0)), Some(28), Some(&rg40xx_board)),
@@ -18713,23 +18712,23 @@ mod tests {
 
     #[test]
     fn audio_test_ignores_stale_worker_reports_across_tuning_edits_and_save() {
-        use gizlet_launcher::audio_tuning::{
+        use gizlet_device::audio_tuning::{
             AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps, DEFAULT_BOOST_DB,
         };
-        use gizlet_launcher::diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
-        use gizlet_launcher::diagnostics::BoardModel;
-        use gizlet_launcher::mixer::{MixerState, MixerVolume};
+        use gizlet_device::mixer::{MixerState, MixerVolume};
+        use gizlet_diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
+        use gizlet_diagnostics::BoardModel;
 
         let prefix = test_prefix("audio-test-stale-seq");
         let mut app = App::with_prefix(prefix.clone(), None);
         let (system, _requests) = System::for_test();
         app.system = system;
-        let h700_board = gizlet_launcher::audio_tuning::BoardAudioConfig {
+        let h700_board = gizlet_device::audio_tuning::BoardAudioConfig {
             line_out_default: Some(31),
             line_out_stock_max: Some(31),
             line_out_max: Some(31),
             line_out_headphone: Some(31),
-            ..gizlet_launcher::audio_tuning::BoardAudioConfig::default()
+            ..gizlet_device::audio_tuning::BoardAudioConfig::default()
         };
         let h700_caps = AudioTuningCaps {
             has_boost: true,
@@ -18864,7 +18863,7 @@ mod tests {
 
     #[test]
     fn diagnostics_led_lifecycle_restore_and_all_four_quick_jumps() {
-        use gizlet_launcher::diagnostics::{read_trimmed, SystemTelemetryPaths};
+        use gizlet_diagnostics::{read_trimmed, SystemTelemetryPaths};
 
         let prefix = test_prefix("hw-diagnostics-ui");
         let sys_root = prefix.join("mock-sys");
@@ -18950,7 +18949,7 @@ mod tests {
         let boot_mock = prefix.join("mock-boot");
         std::fs::create_dir_all(&boot_mock).unwrap();
         std::fs::write(boot_mock.join("uboot.log"), "# GIZLET UBOOT LOG v2\nhwrev=r33s\ngizlet_dtb=dtbs/r36s-v30.dtb\n").unwrap();
-        let report_paths = gizlet_launcher::diagnostics::report::ReportPaths {
+        let report_paths = gizlet_diagnostics::report::ReportPaths {
             compatible: sys_root.join("dt/compatible"),
             model: sys_root.join("dt/model"),
             cpufreq_dir: sys_root.join("cpufreq"),
@@ -18958,7 +18957,7 @@ mod tests {
             power_supply_dir: sys_root.join("power_supply"),
             boot_dir_override: Some(boot_mock.clone()),
             run_commands: false,
-            ..gizlet_launcher::diagnostics::report::ReportPaths::for_prefix(&prefix)
+            ..gizlet_diagnostics::report::ReportPaths::for_prefix(&prefix)
         };
         app.diagnostics.set_test_report_roots(report_paths, boot_mock.clone());
 
@@ -18971,12 +18970,12 @@ mod tests {
         app.update(&press(Action::A), 0.016);
         assert!(app.diagnostics.report_viewer_open);
         assert!(app.diagnostics.report.is_some());
-        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Overview);
+        assert_eq!(app.diagnostics.report_tab, gizlet_diagnostics::report::ReportTab::Overview);
         // Viewing the report automatically overwrites the single snapshot on data & GIZLETBOOT.
         assert!(prefix.join("device/diagnostics/hw-report-latest.txt").is_file());
         assert!(boot_mock.join("diagnostics/hw-report.txt").is_file());
         app.update(&press(Action::R), 0.016);
-        assert_eq!(app.diagnostics.report_tab, gizlet_launcher::diagnostics::report::ReportTab::Sleep);
+        assert_eq!(app.diagnostics.report_tab, gizlet_diagnostics::report::ReportTab::Sleep);
         app.update(&press(Action::B), 0.016);
         assert!(!app.diagnostics.report_viewer_open);
         assert_eq!(app.page(), Page::Diagnostics);
@@ -19406,11 +19405,11 @@ mod tests {
 
         // Remote desktop request enters and exits Page::UsbGamepad cleanly.
         let req_path = prefix.join("usb-gamepad-request.json");
-        gizlet_launcher::usb_gamepad::write_request_to(&req_path, true).unwrap();
+        gizlet_usb_link::usb_gamepad::write_request_to(&req_path, true).unwrap();
         app.poll_usb_gamepad_request_from(&req_path, true);
         assert_eq!(app.page(), Page::UsbGamepad);
 
-        gizlet_launcher::usb_gamepad::write_request_to(&req_path, false).unwrap();
+        gizlet_usb_link::usb_gamepad::write_request_to(&req_path, false).unwrap();
         app.poll_usb_gamepad_request_from(&req_path, true);
         assert_eq!(app.page(), Page::Settings);
 
@@ -19501,10 +19500,10 @@ mod tests {
             assert!(PlatformFilter::ALL.contains(&variant));
             assert!(variant.matches(Some(slug)));
             assert!(!variant.matches(Some("native")));
-            let reg = gizlet_launcher::platforms::current();
+            let reg = gizlet_base::platforms::current();
             assert_eq!(reg.canonical_id(slug), Some(slug));
-            assert_eq!(variant.label().get(crate::settings::Language::En), display);
-            assert_eq!(variant.label().get(crate::settings::Language::ZhCn), display);
+            assert_eq!(variant.label().get(gizlet_base::settings::Language::En), display);
+            assert_eq!(variant.label().get(gizlet_base::settings::Language::ZhCn), display);
             for &alias in aliases {
                 assert_eq!(PlatformFilter::from_platform(Some(alias)), Some(variant), "alias {alias}");
                 assert_eq!(reg.canonical_id(alias), Some(slug), "registry alias {alias}");
@@ -19564,7 +19563,7 @@ mod tests {
         drop(existing);
 
         // 2. Fresh card with welcome-pending opens Page::Welcome directly.
-        let marker = crate::settings::welcome_pending_path(&prefix);
+        let marker = gizlet_base::settings::welcome_pending_path(&prefix);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"").unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -19593,7 +19592,7 @@ mod tests {
         assert_eq!(app.lang(), Language::En);
         assert_eq!(app.lang_code(), "en");
         assert!(marker.is_file(), "welcome-pending stays until setup finishes or skips");
-        assert_eq!(crate::settings::load_default_language(&prefix), Some(Language::En));
+        assert_eq!(gizlet_base::settings::load_default_language(&prefix), Some(Language::En));
         assert_eq!(Settings::load(&app.settings_path).language, Language::En);
         assert_eq!(app.take_welcome_cues(), vec![WelcomeCue::ConfirmSpark]);
         assert!(app.take_welcome_rumble());
@@ -19638,7 +19637,7 @@ mod tests {
         use crate::system::{WifiLink, WifiState};
 
         let prefix = test_prefix("oobe-setup-paths");
-        let marker = crate::settings::welcome_pending_path(&prefix);
+        let marker = gizlet_base::settings::welcome_pending_path(&prefix);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, b"").unwrap();
 
@@ -19739,7 +19738,7 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ItemId::LanOpenAccount));
 
         // 2. Signed in, binary missing shows system update notice.
-        app.store.account = Some(gizlet_launcher::account::Account {
+        app.store.account = Some(gizlet_account::Account {
             origin: "https://gizlet.io".into(),
             name: "Alice".into(),
             email: "alice@example.com".into(),
@@ -19753,7 +19752,7 @@ mod tests {
         // 3. Binary available + active & invited gateways + connected peers toggle.
         app.lan.binary_available = true;
         app.lan.gateways = Some(vec![
-            gizlet_launcher::account::LanGateway {
+            gizlet_account::LanGateway {
                 id: "gw_1".into(),
                 name: "Weekend".into(),
                 owner_user_id: "u_alice".into(),
@@ -19767,7 +19766,7 @@ mod tests {
                 max_devices: 32,
                 rev: 1,
             },
-            gizlet_launcher::account::LanGateway {
+            gizlet_account::LanGateway {
                 id: "gw_2".into(),
                 name: "Friends".into(),
                 owner_user_id: "u_bob".into(),
@@ -19782,7 +19781,7 @@ mod tests {
                 rev: 1,
             },
         ]);
-        app.lan.status = gizlet_launcher::lan::DaemonStatus {
+        app.lan.status = gizlet_device::lan::DaemonStatus {
             version: Some("0.3.1".into()),
             mode: "client".into(),
             state: "connected".into(),
@@ -19793,7 +19792,7 @@ mod tests {
             shared: true,
             path: Some("p2p".into()),
             rtt_ms: Some(14),
-            peers: vec![gizlet_launcher::lan::LanPeer {
+            peers: vec![gizlet_device::lan::LanPeer {
                 ip: "10.199.0.1".into(),
                 hostname: "mac-mini".into(),
                 is_host: true,
@@ -19841,7 +19840,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.system = system;
         app.settings.language = Language::En;
-        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: false, active: false };
+        app.zram = gizlet_device::zram::ZramState { supported: true, configured: false, active: false };
 
         // Hidden when the board / image does not advertise /gizlet-freq, and Battery stays pure.
         let mut snap = crate::system::probe(prefix.clone());
@@ -20182,7 +20181,7 @@ mod tests {
         let mut app = App::with_prefix(prefix.clone(), None);
         app.system = system;
         app.settings.language = Language::En;
-        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: false, active: false };
+        app.zram = gizlet_device::zram::ZramState { supported: true, configured: false, active: false };
 
         let default_cpu = FreqRange { min_mhz: 1008, max_mhz: 1008 };
         let mut snap = crate::system::probe(prefix.clone());
@@ -20211,7 +20210,7 @@ mod tests {
         // Toggling ON stages ZRAM without writing zram.ini until Y Save is pressed.
         app.activate(&zram_item);
         app.flush_saves();
-        assert!(!gizlet_launcher::zram::load(&prefix), "zram.ini must not be written before Save");
+        assert!(!gizlet_device::zram::load(&prefix), "zram.ini must not be written before Save");
         assert!(app.perf_dirty());
         let staged = app.settings_items(Category::Performance);
         assert!(staged.iter().any(|i| i.id == ItemId::Zram && i.value == ItemValue::Toggle(true)));
@@ -20220,7 +20219,7 @@ mod tests {
         app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
         assert_eq!(requests.try_recv().ok(), None, "ZRAM-only save must not touch GIZLETBOOT");
-        assert!(gizlet_launcher::zram::load(&prefix));
+        assert!(gizlet_device::zram::load(&prefix));
         assert!(!app.perf_dirty());
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
         assert_eq!(app.category_pending_reboot(Category::Performance), Some(false));
@@ -20249,10 +20248,10 @@ mod tests {
             Some(Request::SaveFreq(FreqRanges { cpu: Some(r_cpu), gpu: None, ram: None }))
         );
         app.flush_saves();
-        assert!(gizlet_launcher::zram::load(&prefix), "zram.ini must wait until SaveFreq settles Ok");
+        assert!(gizlet_device::zram::load(&prefix), "zram.ini must wait until SaveFreq settles Ok");
         app.on_event(Event::FreqSettled { result: Err("bootfs busy".into()) });
         app.flush_saves();
-        assert!(gizlet_launcher::zram::load(&prefix), "failed SaveFreq must not half-commit ZRAM");
+        assert!(gizlet_device::zram::load(&prefix), "failed SaveFreq must not half-commit ZRAM");
         assert!(app.perf_dirty());
 
         // Retrying succeeds and commits both clock and ZRAM changes together.
@@ -20265,7 +20264,7 @@ mod tests {
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         app.on_event(Event::FreqSettled { result: Ok(()) });
         app.flush_saves();
-        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert!(!gizlet_device::zram::load(&prefix));
         assert!(!app.perf_dirty());
 
         // When both non-overclock custom freq and ZRAM have pending changes, unified reboot dialog
@@ -20290,21 +20289,21 @@ mod tests {
         app.activate(&zram_item);
         app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
-        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert!(!gizlet_device::zram::load(&prefix));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::PerfSaved)));
         assert!(!app.has_unified_reboot_dock());
 
         // When ZRAM was active at boot, turning it OFF also uses Save + restart-to-apply (no runtime swapoff).
-        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: true };
+        app.zram = gizlet_device::zram::ZramState { supported: true, configured: true, active: true };
         app.activate(&zram_item);
         app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
         app.flush_saves();
-        assert!(!gizlet_launcher::zram::load(&prefix));
+        assert!(!gizlet_device::zram::load(&prefix));
         assert_eq!(app.toasts.last().map(|t| t.text.as_str()), Some(app.t(T::ZramSavedRestart)));
         assert!(app.has_unified_reboot_dock());
 
         // On older base systems without /usr/lib/gizlet/gizlet-zram (OTA-only), show reflash notice instead of toggle.
-        app.zram = gizlet_launcher::zram::ZramState { supported: false, configured: true, active: false };
+        app.zram = gizlet_device::zram::ZramState { supported: false, configured: true, active: false };
         let unsupported_items = app.settings_items(Category::Performance);
         assert!(!unsupported_items.iter().any(|i| i.id == ItemId::Zram));
         assert!(!app.has_unified_reboot_dock());
@@ -20319,7 +20318,7 @@ mod tests {
 
     #[test]
     fn wifi_power_save_toggle_applies_immediately_and_shows_override_notices() {
-        use gizlet_launcher::wifi_power_save::{ApplyOutcome, LeaseReason, State as WifiPsState};
+        use gizlet_device::wifi_power_save::{ApplyOutcome, LeaseReason, State as WifiPsState};
 
         let prefix = test_prefix("wifi-ps-ui");
         let (system, requests) = System::for_test();
@@ -20448,7 +20447,7 @@ mod tests {
 
     #[test]
     fn performance_gpu_driver_stages_saves_and_restarts() {
-        use gizlet_launcher::gpu_driver::{self, GpuDriver, GpuDriverState};
+        use gizlet_device::gpu_driver::{self, GpuDriver, GpuDriverState};
 
         let prefix = test_prefix("perf-gpu-driver");
         let (system, requests) = System::for_test();
@@ -20521,7 +20520,7 @@ mod tests {
     #[test]
     fn unified_reboot_dock_combines_ota_and_performance_changes() {
         use crate::system::{FreqDomainState, FreqRange, FreqState};
-        use gizlet_launcher::gpu_driver::{GpuDriver, GpuDriverState};
+        use gizlet_device::gpu_driver::{GpuDriver, GpuDriverState};
 
         let prefix = test_prefix("unified-reboot-dock");
         let (system, requests) = System::for_test();
@@ -20544,7 +20543,7 @@ mod tests {
             ram: None,
         });
         app.snapshot = Some(snap);
-        app.zram = gizlet_launcher::zram::ZramState { supported: true, configured: true, active: false };
+        app.zram = gizlet_device::zram::ZramState { supported: true, configured: true, active: false };
         app.gpu_driver = GpuDriverState {
             supported: true,
             configured: GpuDriver::G31,
@@ -20615,7 +20614,7 @@ mod tests {
 
     #[test]
     fn assets_scan_category_playability_badges_and_library_sorting() {
-        use gizlet_launcher::local_assets::{
+        use gizlet_packages::local_assets::{
             self, AppPlayability, AssetIndex, AssetRuleEntry, AssetRuleSource, AssetRulesFile,
             BindingMode,
             IndexMatch, MountedVolumes, SlotBinding, VolumeIndex, VolumeInfo,
@@ -20840,7 +20839,7 @@ mod tests {
 
     #[test]
     fn inserting_unindexed_card_never_prompts_outside_my_roms() {
-        use gizlet_launcher::local_assets::{MountedVolumes, VolumeInfo};
+        use gizlet_packages::local_assets::{MountedVolumes, VolumeInfo};
 
         let prefix = test_prefix("no-card-insert-prompt");
         let tf2 = prefix.join("mock-tf2");
@@ -20912,7 +20911,7 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(
             app.now_playing.watch.sent().last(),
-            Some(&gizlet_launcher::system_ui::proto::ControlLine::RgbLeds(reloaded))
+            Some(&gizlet_session::system_ui::proto::ControlLine::RgbLeds(reloaded))
         );
 
         // Off mode hides both Color and Brightness.
@@ -21004,9 +21003,9 @@ mod tests {
 
     #[test]
     fn downloading_app_shows_in_top_bar_shelf_and_all_apps_and_locks_focus_on_install() {
-        use gizlet_launcher::apps::Kind;
-        use gizlet_launcher::store::Progress;
-        use gizlet_launcher::store_jobs::Job;
+        use gizlet_packages::apps::Kind;
+        use gizlet_packages::store::Progress;
+        use gizlet_packages::store_jobs::Job;
 
         let prefix = test_prefix("home-downloading-tile");
         install_app(&prefix, "dev.example.old1");
@@ -21339,7 +21338,7 @@ mod tests {
         // Active frequency save blocks Reboot/PowerOff safely.
         app.perf_saving = Some(PerfSaving {
             ranges: crate::system::FreqRanges {
-                cpu: Some(gizlet_launcher::freq::FreqRange { min_mhz: 408, max_mhz: 1296 }),
+                cpu: Some(gizlet_device::freq::FreqRange { min_mhz: 408, max_mhz: 1296 }),
                 gpu: None,
                 ram: None,
             },
@@ -21367,10 +21366,10 @@ mod tests {
 
     #[test]
     fn gzl_unpacking_indicators_pin_on_home_top_bar_and_never_block_launch() {
-        use gizlet_launcher::apps::Kind;
-        use gizlet_launcher::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
-        use gizlet_launcher::store::Progress;
-        use gizlet_launcher::store_jobs::Job;
+        use gizlet_packages::apps::Kind;
+        use gizlet_packages::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
+        use gizlet_packages::store::Progress;
+        use gizlet_packages::store_jobs::Job;
 
         let prefix = test_prefix("gzl-unpack-indicators");
         install_app(&prefix, "dev.example.old1");
@@ -21568,7 +21567,7 @@ mod tests {
 
     #[test]
     fn phase2_store_direct_lookup_power_guards_fullscreen_drawer_and_inbox_safety() {
-        use gizlet_launcher::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
+        use gizlet_packages::inbox::{LiveProgress, Pending, PendingItem, Plan, ProgressPhase, State};
 
         let prefix = test_prefix("phase2-interactions");
         install_app(&prefix, "dev.example.a");
@@ -21751,7 +21750,7 @@ mod tests {
         // 1. Settings hints stay hidden when focus is in the sidebar (!in_content),
         //    Storage has no Y hint, and signed-out Nets has no Y hint.
         assert!(Category::ALL.iter().all(|c| c.key() != "assets"));
-        assert_eq!(Category::ALL.len(), gizlet_launcher::handoff::SETTINGS_CATEGORIES.len());
+        assert_eq!(Category::ALL.len(), gizlet_session::handoff::SETTINGS_CATEGORIES.len());
         app.open_settings_cat_focus(Category::Storage, false);
         assert_eq!(app.settings_hints(&[]), (None, None));
         app.focus.in_content = true;
@@ -21823,7 +21822,7 @@ mod tests {
         assert!(app.wifi.switching.is_none(), "missing Wi-Fi adapter must refuse Quick toggle");
 
         // 8. Downloads hides cancel button when !job.can_cancel.
-        app.store.job = Some(gizlet_launcher::store_jobs::Job {
+        app.store.job = Some(gizlet_packages::store_jobs::Job {
             id: "io.gizlet.drop".into(),
             repo: String::new(),
             name: "Dropped".into(),
@@ -21832,7 +21831,7 @@ mod tests {
             switching: None,
             can_cancel: false,
             cancelling: false,
-            progress: Some(gizlet_launcher::store::Progress::Unpacking(10, 100)),
+            progress: Some(gizlet_packages::store::Progress::Unpacking(10, 100)),
             kind: Some(apps::Kind::App),
         });
         let dl_items = app.downloads_settings_items();
@@ -21849,11 +21848,11 @@ mod tests {
             .position(|i| i.id == ItemId::RuntimeCatalogChannel)
             .unwrap();
         app.focus.item = ch_idx;
-        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Stable);
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_packages::store::Channel::Stable);
         app.settings_input(&press(Action::Right));
-        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Dev);
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_packages::store::Channel::Dev);
         app.settings_input(&press(Action::Left));
-        assert_eq!(app.store.runtime_catalog_channel, gizlet_launcher::store::Channel::Stable);
+        assert_eq!(app.store.runtime_catalog_channel, gizlet_packages::store::Channel::Stable);
 
         let _ = std::fs::remove_dir_all(prefix);
     }
@@ -21887,7 +21886,7 @@ mod tests {
     #[test]
     fn start_runs_the_focused_store_app_without_activating_the_selected_offer() {
         use crate::storefront::{Load, SearchView, StoreSection};
-        use gizlet_launcher::store::Summary;
+        use gizlet_packages::store::Summary;
 
         let prefix = test_prefix("store-start");
         let id = "dev.example.ready";
@@ -21956,8 +21955,8 @@ mod tests {
 
     #[test]
     fn start_reports_pending_downloads_in_both_modules() {
-        use gizlet_launcher::store::Progress;
-        use gizlet_launcher::store_jobs::Job;
+        use gizlet_packages::store::Progress;
+        use gizlet_packages::store_jobs::Job;
 
         let prefix = test_prefix("start-downloading");
         let installed = "dev.example.ready";
@@ -22209,7 +22208,7 @@ mod tests {
         assert_eq!(app.store_view_mode(), ViewMode::Grid);
 
         // Seed Store All with an icon URL: default Grid loads icons; Y Quick List skips icon downloads.
-        let card: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+        let card: gizlet_packages::store::Summary = serde_json::from_value(serde_json::json!({
             "id": "dev.example.art", "repo": "github.com/fixture/art", "name": "Art",
             "kind": "app", "version": "1.0.0", "category": "game",
             "device_icon_url": "https://example.invalid/icon.png"
@@ -22263,7 +22262,7 @@ mod tests {
 
     #[test]
     fn installed_installer_exposes_manage_in_store_detail_to_toggle_permissions() {
-        use gizlet_launcher::permissions::Permission;
+        use gizlet_packages::permissions::Permission;
         let prefix = test_prefix("store-detail-installer-permissions");
         let id = "io.gizlet.installer.retro";
         let dir = prefix.join("device/packages/apps").join(id);
@@ -22297,7 +22296,7 @@ mod tests {
         assert!(app.home_filtered_apps().is_empty(), "installer must stay excluded from Home");
 
         // Opening the installed installer in the Store exposes Offer::Manage next to Open.
-        let card: gizlet_launcher::store::Summary = serde_json::from_value(serde_json::json!({
+        let card: gizlet_packages::store::Summary = serde_json::from_value(serde_json::json!({
             "id": id,
             "repo": "github.com/gizlet/installer-retro",
             "name": "Retro Installer",
@@ -22366,7 +22365,7 @@ mod tests {
         let raw_ro = format!(
             "/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl: Read-only file system (os error 30)"
         );
-        let err_ro = gizlet_launcher::store::Error::Other(raw_ro.clone());
+        let err_ro = gizlet_packages::store::Error::Other(raw_ro.clone());
         // Raw Display keeps the full path for CLI and diagnostic logs.
         assert_eq!(err_ro.to_string(), raw_ro);
         // User-facing store_error strips the noisy staging path and leads with the real failure reason.
@@ -22384,28 +22383,28 @@ mod tests {
             "/run/gizlet/tf1-rw/mnt/apps/.gizlet-staging/store-downloads/{sha}.gzl has no CHECKSUMS"
         );
         assert_eq!(
-            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_checksums)),
+            store_error(Language::En, &gizlet_packages::store::Error::Other(raw_checksums)),
             "Failed: 01234567….gzl has no CHECKSUMS"
         );
 
         // Embedded staging path inside a prefixed install error compacts only the staging path.
         let raw_embedded = "cannot install /run/gizlet/tf1-rw/mnt/apps/.staging-io.gizlet.game-42/bin/run: No space left on device (os error 28)".to_string();
         assert_eq!(
-            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_embedded)),
+            store_error(Language::En, &gizlet_packages::store::Error::Other(raw_embedded)),
             "Failed: cannot install run: No space left on device (os error 28)"
         );
 
         // Non-staging paths and normal errors are untouched.
         let raw_plain = "download failed (curl 28)".to_string();
         assert_eq!(
-            store_error(Language::En, &gizlet_launcher::store::Error::Other(raw_plain)),
+            store_error(Language::En, &gizlet_packages::store::Error::Other(raw_plain)),
             "Failed: download failed (curl 28)"
         );
     }
 
     #[test]
     fn controls_settings_and_gamepad_config_manage_inputd_profiles() {
-        use gizlet_launcher::inputd::{ExtAction, InputdConfig, PhysicalDeviceInfo, SlotMode, Transport};
+        use gizlet_controllers::inputd::{ExtAction, InputdConfig, PhysicalDeviceInfo, SlotMode, Transport};
 
         let prefix = test_prefix("controls-inputd");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -22575,7 +22574,7 @@ mod tests {
     #[test]
     fn store_offline_error_tracks_network_and_retries_on_usb_reconnect() {
         use crate::system::{Link, LinkKind, UsbPortMode, UsbPortState};
-        use gizlet_launcher::store::Error;
+        use gizlet_packages::store::Error;
         use std::net::{IpAddr, Ipv4Addr};
 
         let prefix = test_prefix("store-usb-reconnect");

@@ -1,7 +1,7 @@
 //! The Launcher's colors: rayui's dark or light scheme, as the theme setting
 //! chooses, and greener variants for kids mode.
 
-use crate::settings::Theme;
+use gizlet_base::settings::Theme;
 use rayui::theme::{rgb, ColorScheme};
 
 pub fn colors(theme: Theme, kids: bool) -> ColorScheme {

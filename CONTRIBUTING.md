@@ -110,10 +110,10 @@ Track 2 PRs may touch `launcher/` **only** when a genuine SoC/hardware differenc
 
 **Permitted hardware-facing touchpoints:**
 
-- **TF2 card slot detection:** [launcher/src/system/tf2.rs](launcher/src/system/tf2.rs) and [launcher/src/host_broker/removable.rs](launcher/src/host_broker/removable.rs) (registering a new `*_DISK_ROLE=tf2` udev property if not reusing an existing one).
-- **Audio mixer / speaker tuning:** [launcher/src/audio_volume.rs](launcher/src/audio_volume.rs), [launcher/src/audio_tuning.rs](launcher/src/audio_tuning.rs), and [launcher/src/mixer.rs](launcher/src/mixer.rs) — only when the codec topology cannot be expressed via `/gizlet-audio` DT properties.
-- **Built-in gamepad normalization:** [launcher/src/inputd](launcher/src/inputd), [launcher/src/input_resolve.rs](launcher/src/input_resolve.rs), or [launcher/src/input.rs](launcher/src/input.rs) — prefer emitting standard Linux `EV_KEY`/`EV_ABS` gamepad codes in the kernel driver first.
-- **Dedicated hardware peripherals & diagnostics:** [launcher/src/rgb_leds.rs](launcher/src/rgb_leds.rs) (RGB joystick MCU), [launcher/src/osd.rs](launcher/src/osd.rs) (`/dev/gizlet-osd`), [launcher/src/backlight.rs](launcher/src/backlight.rs), and [launcher/src/diagnostics](launcher/src/diagnostics) probes.
+- **TF2 card slot detection:** [launcher/src/system/tf2.rs](launcher/src/system/tf2.rs) and [launcher/crates/session/src/host_broker/removable.rs](launcher/crates/session/src/host_broker/removable.rs) (registering a new `*_DISK_ROLE=tf2` udev property if not reusing an existing one).
+- **Audio mixer / speaker tuning:** [launcher/crates/device/src/audio_volume.rs](launcher/crates/device/src/audio_volume.rs), [launcher/crates/device/src/audio_tuning.rs](launcher/crates/device/src/audio_tuning.rs), and [launcher/crates/device/src/mixer.rs](launcher/crates/device/src/mixer.rs) — only when the codec topology cannot be expressed via `/gizlet-audio` DT properties.
+- **Built-in gamepad normalization:** [launcher/crates/controllers/src/inputd](launcher/crates/controllers/src/inputd), [launcher/crates/device/src/input_resolve.rs](launcher/crates/device/src/input_resolve.rs), or [launcher/src/input.rs](launcher/src/input.rs) — prefer emitting standard Linux `EV_KEY`/`EV_ABS` gamepad codes in the kernel driver first.
+- **Dedicated hardware peripherals & diagnostics:** [launcher/crates/device/src/rgb_leds.rs](launcher/crates/device/src/rgb_leds.rs) (RGB joystick MCU), [launcher/crates/device/src/osd.rs](launcher/crates/device/src/osd.rs) (`/dev/gizlet-osd`), [launcher/crates/device/src/backlight.rs](launcher/crates/device/src/backlight.rs), and [launcher/crates/diagnostics/src](launcher/crates/diagnostics/src) probes.
 - **Unconventional screen resolution / aspect-ratio layout fixes:** [launcher/src/ui](launcher/src/ui) — only if existing responsive layouts clip or misalign on the target display.
 
 **Mandatory requirements for any `launcher/` change:**

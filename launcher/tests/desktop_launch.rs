@@ -23,11 +23,11 @@ fn place(root: &std::path::Path, id: &str, extra: serde_json::Value) {
         "name": "Desktop Test",
         "version": "1.0.0",
         "tier": "lite",
-        "target": gizlet_launcher::apps::device_target(),
+        "target": gizlet_packages::apps::device_target(),
         "entry": "hello",
     });
     manifest.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-    fs::write(app.join(gizlet_launcher::apps::MANIFEST), manifest.to_string()).unwrap();
+    fs::write(app.join(gizlet_packages::apps::MANIFEST), manifest.to_string()).unwrap();
     let entry = app.join("hello");
     fs::write(&entry, "#!/bin/sh\ntest -d \"$GIZLET_SHARED_DIR\" && test \"$GIZLET_SHARED_DIR\" = \"$GIZLET_PREFIX/device/shared/$GIZLET_APP_ID\" || exit 1\nprintf '%s\\n' \"$GIZLET_APP_ID\" \"$GIZLET_SAVE_DIR\"\n").unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
@@ -50,7 +50,8 @@ fn cli(root: &std::path::Path, args: &[&str]) -> String {
 
 #[test]
 fn first_party_clients_follow_the_device_site() {
-    use gizlet_launcher::{apps, ota, sites, store::Store, stun};
+    use gizlet_base::{sites, stun};
+    use gizlet_packages::{apps, ota, store::Store};
     use std::io::{BufRead, BufReader, Write};
     use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
@@ -59,7 +60,7 @@ fn first_party_clients_follow_the_device_site() {
         // Redirect-contract cases exercise the mock curl path on https://gizlet.cc
         // without resolving live DNS or hitting direct mirror IPv4 HTTPS.
         if std::env::var_os("GIZLET_TEST_DISABLE_MIRROR_IP").is_some() {
-            gizlet_launcher::mirror_ip::record_fallback("gizlet.cc");
+            gizlet_base::mirror_ip::record_fallback("gizlet.cc");
         }
         let current = ota::installed();
         assert!(matches!(ota::check(&current).unwrap(), ota::CheckOutcome::Current));
@@ -173,7 +174,7 @@ esac
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
-    let links = gizlet_launcher::network::links();
+    let links = gizlet_base::network::links();
     let auto_host = if links.is_empty() {
         "gizlet.io"
     } else {
@@ -181,7 +182,7 @@ esac
     };
     assert_eq!(cli(&["network", "site"]), format!("https://{auto_host}\n"));
     if !links.is_empty() {
-        let cached = sites::cached_on(&root.0, gizlet_launcher::network::key(&links)).unwrap();
+        let cached = sites::cached_on(&root.0, gizlet_base::network::key(&links)).unwrap();
         assert_eq!(cached.time_zone(), Some("Asia/Tokyo"));
         assert_eq!(cached.endpoint, Some(jp_endpoint));
         assert_eq!(cli(&["network", "endpoint"]), format!("{jp_endpoint}\n"));
@@ -352,12 +353,12 @@ esac
 }
 
 fn current_profile(root: &std::path::Path) -> PathBuf {
-    gizlet_launcher::profiles::Profiles::new(root.to_path_buf()).current_dir().unwrap()
+    gizlet_base::profiles::Profiles::new(root.to_path_buf()).current_dir().unwrap()
 }
 
 #[test]
 fn controlled_profile_checks_external_launches_and_switches() {
-    use gizlet_launcher::{parental::Parental, profiles::Profiles};
+    use gizlet_base::{parental::Parental, profiles::Profiles};
     use std::io::Write;
     use std::process::Stdio;
 
@@ -472,11 +473,11 @@ fn service_exec_runs_the_entry_with_its_folders() {
         "name": "Desktop Service",
         "version": "1.0.0",
         "tier": "lite",
-        "target": gizlet_launcher::apps::device_target(),
+        "target": gizlet_packages::apps::device_target(),
         "entry": "serve",
         "settings": "settings",
     });
-    fs::write(dir.join(gizlet_launcher::apps::MANIFEST), manifest.to_string()).unwrap();
+    fs::write(dir.join(gizlet_packages::apps::MANIFEST), manifest.to_string()).unwrap();
     let entry = dir.join("serve");
     fs::write(&entry, "#!/bin/sh\nprintf '%s\\n' \"$GIZLET_SERVICE_ID\" \"$GIZLET_SERVICE_DIR\" \"$GIZLET_STATE_DIR\" \"$GIZLET_RUNTIME_DIR\" \"$HOME\" \"$PWD\"\n").unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
@@ -514,7 +515,7 @@ fn service_exec_runs_the_entry_with_its_folders() {
     assert_eq!(fs::canonicalize(&lines[4]).unwrap(), fs::canonicalize(&dir).unwrap());
     let mut without = manifest.clone();
     without.as_object_mut().unwrap().remove("settings");
-    fs::write(dir.join(gizlet_launcher::apps::MANIFEST), without.to_string()).unwrap();
+    fs::write(dir.join(gizlet_packages::apps::MANIFEST), without.to_string()).unwrap();
     let child = run(&root.0, id);
     assert!(!child.status.success() && String::from_utf8_lossy(&child.stderr).contains("not compatible with this Gizlet OS"), "{child:?}");
     let child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli")).args(["service", "exec", "dev.gizlet.none"]).env("GIZLET_PREFIX", &root.0).output().unwrap();

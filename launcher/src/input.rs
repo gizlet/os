@@ -203,7 +203,7 @@ impl Controls {
     /// (`device-input` ignores `swap_ab`), so hints follow the resolved file
     /// mapping rather than `swap_ab`.
     pub fn swap_ab_hints(&self, swap_ab: bool) -> bool {
-        gizlet_launcher::input_resolve::effective_swap_ab(self.raw.config(), swap_ab)
+        gizlet_device::input_resolve::effective_swap_ab(self.raw.config(), swap_ab)
     }
 
     /// Reads this frame's controls.

@@ -78,7 +78,7 @@ fn zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
 fn package(id: &str, version: &str) -> Vec<u8> {
     let manifest = serde_json::json!({
         "schema": 1, "id": id, "name": id, "version": version, "runtime": 1,
-        "target": gizlet_launcher::apps::device_target(), "tier": "lite", "entry": "bin/hello",
+        "target": gizlet_packages::apps::device_target(), "tier": "lite", "entry": "bin/hello",
     }).to_string();
     let exe: &[u8] = b"#!/bin/sh\necho hello\n";
     let mut files: Vec<(&str, &[u8], u32)> = vec![("manifest.json", manifest.as_bytes(), 0o100644), ("bin/hello", exe, 0o100755)];
@@ -107,7 +107,7 @@ fn offer(repo: &str, (version, data): &(String, Vec<u8>)) -> serde_json::Value {
     serde_json::json!({
         "repo": repo, "repository_id": repository_id(repo), "id": format!("dev.example.{name}"), "name": name, "kind": "app",
         "category": "game", "version": version, "tag": format!("v{version}"),
-        "package": { "file": "x.gzl", "target": gizlet_launcher::apps::device_target(), "tier": "lite",
+        "package": { "file": "x.gzl", "target": gizlet_packages::apps::device_target(), "tier": "lite",
             "size": data.len(), "sha256": sha(data), "url": format!("https://gizlet.io/assets/{repo}/v{version}/x.gzl") },
     })
 }
@@ -401,7 +401,7 @@ fn a_hosted_gizlet_installs_and_updates_under_its_key() {
 
 #[test]
 fn update_checks_keep_the_lowest_versions_that_run_without_root() {
-    use gizlet_launcher::{apps::Library, store};
+    use gizlet_packages::{apps::Library, store};
     let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-rooted-{}", std::process::id())));
     let _ = fs::remove_dir_all(&dir.0);
     fs::create_dir_all(&dir.0).unwrap();

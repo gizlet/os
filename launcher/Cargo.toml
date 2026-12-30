@@ -13,14 +13,92 @@ path = "src/main.rs"
 [[bin]]
 name = "gizlet-cli"
 path = "src/cli_main.rs"
+# The crate of the same name has the documentation.
+doc = false
+
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
 
 [features]
 # Gizlet OS: link Gizlet runtime 1's DRM raylib (see BUILD.bazel) instead of
 # letting raylib-sys build a desktop raylib, and read the handheld's controls
-# from evdev.
-gizlet-os = ["rayui/gizlet-os"]
+# from evdev. Every crate has this feature and passes it on.
+gizlet-os = [
+    "gizlet-base/gizlet-os",
+    "gizlet-device/gizlet-os",
+    "gizlet-account/gizlet-os",
+    "gizlet-packages/gizlet-os",
+    "gizlet-ai/gizlet-os",
+    "gizlet-cast/gizlet-os",
+    "gizlet-controllers/gizlet-os",
+    "gizlet-diagnostics/gizlet-os",
+    "gizlet-print/gizlet-os",
+    "gizlet-usb-link/gizlet-os",
+    "gizlet-session/gizlet-os",
+    "gizlet-remote/gizlet-os",
+    "gizlet-cli/gizlet-os",
+    "gizlet-system-ui/gizlet-os",
+    "rayui/gizlet-os",
+]
 
 [dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-account.workspace = true
+gizlet-packages.workspace = true
+gizlet-ai.workspace = true
+gizlet-cast.workspace = true
+gizlet-controllers.workspace = true
+gizlet-diagnostics.workspace = true
+gizlet-print.workspace = true
+gizlet-usb-link.workspace = true
+gizlet-session.workspace = true
+gizlet-remote.workspace = true
+gizlet-cli.workspace = true
+# Only the handheld has the menu above apps: gizlet-os brings it in.
+gizlet-system-ui = { workspace = true, optional = true }
+bytes.workspace = true
+gizlet-device-input.workspace = true
+qrcodegen.workspace = true
+raylib-sys.workspace = true
+rayui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+flate2.workspace = true
+ring.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+
+# Every version, once.
+[workspace.dependencies]
+gizlet-base = { path = "crates/base" }
+gizlet-device = { path = "crates/device" }
+gizlet-account = { path = "crates/account" }
+gizlet-packages = { path = "crates/packages" }
+gizlet-ai = { path = "crates/ai" }
+gizlet-cast = { path = "crates/cast" }
+gizlet-controllers = { path = "crates/controllers" }
+gizlet-diagnostics = { path = "crates/diagnostics" }
+gizlet-print = { path = "crates/print" }
+gizlet-usb-link = { path = "crates/usb-link" }
+gizlet-session = { path = "crates/session" }
+gizlet-remote = { path = "crates/remote" }
+gizlet-cli = { path = "crates/cli" }
+gizlet-system-ui = { path = "crates/system-ui" }
 base64 = "0.23"
 bytes = "1"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
@@ -45,11 +123,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Gizlet Sans outlines for the install confirmation bar, drawn on the CPU (already in rayui).
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
 
 [profile.release]

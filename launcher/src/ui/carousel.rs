@@ -10,9 +10,9 @@ use super::art::ArtCache;
 use super::chrome::{BOTTOM_H, TOP_H};
 use super::initial_font_size;
 use crate::app::{App, CarouselMove, Page, HOME_RECENT_LIMIT};
-use crate::apps::{App as Package, Kind};
 use crate::i18n::T;
-use gizlet_launcher::services::{self, Service};
+use gizlet_packages::apps::{App as Package, Kind};
+use gizlet_packages::services::{self, Service};
 use rayui::element::Id;
 use rayui::ffi::Color;
 use rayui::icons;
@@ -566,11 +566,11 @@ impl LibraryCarousel {
                     let follows_dev = page != Page::Kids && app.follows_dev(package.id());
                     let needs_update = (page != Page::Kids && app.needs_update(package).is_some()).then(|| app.t(T::NeedsUpdate));
                     let asset_badge = match app.app_playability(package.id()) {
-                        gizlet_launcher::local_assets::AppPlayability::Ready => None,
-                        gizlet_launcher::local_assets::AppPlayability::Offline { .. } => {
+                        gizlet_packages::local_assets::AppPlayability::Ready => None,
+                        gizlet_packages::local_assets::AppPlayability::Offline { .. } => {
                             Some((AssetBadgeKind::Offline, app.t(T::BadgeNeedCard)))
                         }
-                        gizlet_launcher::local_assets::AppPlayability::Missing { .. } => {
+                        gizlet_packages::local_assets::AppPlayability::Missing { .. } => {
                             Some((AssetBadgeKind::Missing, app.t(T::BadgeMissingAsset)))
                         }
                     };

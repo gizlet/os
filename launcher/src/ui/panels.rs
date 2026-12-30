@@ -275,7 +275,7 @@ pub fn module_glyph(m: NavModule) -> Glyph {
     }
 }
 
-fn home_nav_visual(item: HomeNavItem, l: crate::settings::Language) -> (Option<(Glyph, u32)>, &'static str, T) {
+fn home_nav_visual(item: HomeNavItem, l: gizlet_base::settings::Language) -> (Option<(Glyph, u32)>, &'static str, T) {
     match item {
         HomeNavItem::Shelf => (Some((Glyph::Clock, 0x2f9de8)), T::HomeTabRecent.get(l), T::HomeNavRecentBlurb),
         HomeNavItem::Games => (Some((Glyph::Gamepad, 0x2fae78)), T::StoreKindGame.get(l), T::StoreNavGamesBlurb),
@@ -651,7 +651,7 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
                     .apps
                     .iter()
                     .filter(|p| {
-                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                        p.manifest.kind() != gizlet_packages::apps::Kind::Runtime
                             && !app.is_hidden_from_home(p)
                             && app.is_game(p)
                             && !crate::app::launcher_tagged(app.package_tags(p))
@@ -661,7 +661,7 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
                     .apps
                     .iter()
                     .filter(|p| {
-                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                        p.manifest.kind() != gizlet_packages::apps::Kind::Runtime
                             && !app.is_hidden_from_home(p)
                             && !app.is_game(p)
                             && !crate::app::launcher_tagged(app.package_tags(p))
@@ -672,7 +672,7 @@ fn draw_home_nav(p: &mut Painter, app: &App, t: f32, platforms: &PlatformArt, ar
                     .apps
                     .iter()
                     .filter(|p| {
-                        p.manifest.kind() != gizlet_launcher::apps::Kind::Runtime
+                        p.manifest.kind() != gizlet_packages::apps::Kind::Runtime
                             && !app.is_hidden_from_home(p)
                             && crate::app::launcher_tagged(app.package_tags(p))
                     })

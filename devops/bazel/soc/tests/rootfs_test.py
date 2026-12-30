@@ -1467,7 +1467,7 @@ def main():
 def check_release_rules(root):
     """The boot scripts that choose the Launcher release and the OTA generation and that
     mount the data partition share /usr/lib/gizlet/release-rules, which answers the release
-    versions and system-channel settings of launcher/src/ota/release_vectors.json under sh
+    versions and system-channel settings of launcher/crates/packages/src/ota/release_vectors.json under sh
     as the Launcher's tests have it answer them."""
     rules = root / "usr/lib/gizlet/release-rules"
     assert "/var/lib/gizlet/device/settings/system-channel" in rules.read_text(), "release-rules reads the system channel"
@@ -1480,7 +1480,7 @@ def check_release_rules(root):
     def sh(*args):
         return subprocess.run(["sh", "-c", '. "$0"; "$@"', rules, *args], capture_output=True, text=True)
 
-    vectors = json.loads((Path(__file__).resolve().parents[4] / "launcher/src/ota/release_vectors.json").read_text())
+    vectors = json.loads((Path(__file__).resolve().parents[4] / "launcher/crates/packages/src/ota/release_vectors.json").read_text())
     order = vectors["order"]
     for version in order:
         assert sh("valid_version", version).returncode == 0, f"{version} is a release version"

@@ -24,7 +24,7 @@ use crate::welcome::{
     SetupNetworkMode, SetupNetworkRow, SetupStep, WelcomeMove, WelcomeStage, WelcomeState,
     WELCOME_ANIM_SECONDS, WELCOME_SKIP_AFTER,
 };
-use gizlet_launcher::settings::{Language, LanguageMeta};
+use gizlet_base::settings::{Language, LanguageMeta};
 use rayui::element::Id;
 use rayui::ffi::{self, Color, Shader, ShaderUniformDataType};
 use rayui::geom::Rect;

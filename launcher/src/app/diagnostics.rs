@@ -4,9 +4,9 @@ use super::{App, Category, Item, Page};
 use crate::i18n::T;
 use crate::input::{Action, Input};
 use crate::system::Request;
-use gizlet_launcher::diagnostics::leds::{LedController, LedInfo};
-use gizlet_launcher::diagnostics::report::{self, HardwareReport, ReportPaths, ReportTab};
-use gizlet_launcher::diagnostics::{
+use gizlet_diagnostics::leds::{LedController, LedInfo};
+use gizlet_diagnostics::report::{self, HardwareReport, ReportPaths, ReportTab};
+use gizlet_diagnostics::{
     probe_system_telemetry, probe_system_telemetry_from, BatteryDetail, BoardModel,
     SystemHwTelemetry, SystemTelemetryPaths, ThermalZoneInfo,
 };
@@ -493,10 +493,10 @@ impl App {
 
     fn start_compatibility_test(
         &mut self,
-        mode: gizlet_launcher::compatibility::Mode,
+        mode: gizlet_diagnostics::compatibility::Mode,
     ) -> Result<(), String> {
         self.diagnostics.close_and_restore()?;
-        gizlet_launcher::compatibility::request(mode)
+        gizlet_diagnostics::compatibility::request(mode)
             .map_err(|error| format!("cannot start compatibility test: {error}"))
     }
 
@@ -531,10 +531,10 @@ impl App {
                         | DiagnosticsRow::CompatibilityManual => {
                             let mode = match row {
                                 DiagnosticsRow::CompatibilityAuto => {
-                                    gizlet_launcher::compatibility::Mode::Auto
+                                    gizlet_diagnostics::compatibility::Mode::Auto
                                 }
                                 DiagnosticsRow::CompatibilityManual => {
-                                    gizlet_launcher::compatibility::Mode::Manual
+                                    gizlet_diagnostics::compatibility::Mode::Manual
                                 }
                                 _ => unreachable!(),
                             };
@@ -542,10 +542,10 @@ impl App {
                                 self.toast(T::Failed.fmt(self.lang(), &[&error]));
                             } else {
                                 let message = match mode {
-                                    gizlet_launcher::compatibility::Mode::Auto => {
+                                    gizlet_diagnostics::compatibility::Mode::Auto => {
                                         T::DiagCompatibilityAuto
                                     }
-                                    gizlet_launcher::compatibility::Mode::Manual => {
+                                    gizlet_diagnostics::compatibility::Mode::Manual => {
                                         T::DiagCompatibilityManual
                                     }
                                 };

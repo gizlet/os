@@ -12,8 +12,8 @@
 //! 8. `GIZLET_LOCAL_ASSETS_JSON` (for `runtime-pm`), `GIZLET_ASSETS_JSON`,
 //!    `GIZLET_ASSET_<UPPER_SNAKE>_PATH`, and non-`runtime-pm` `MountPlan` generation
 
-use gizlet_launcher::apps::{self, AssetKind, DetectCheck, DetectRule, Library, StringOrVec};
-use gizlet_launcher::local_assets::{
+use gizlet_packages::apps::{self, AssetKind, DetectCheck, DetectRule, Library, StringOrVec};
+use gizlet_packages::local_assets::{
     self,
     rule_tree::{CompiledRuleTree, RuleSource},
     zip_inspect, AssetRuleEntry, AssetRuleSource, AssetRulesFile, BindingMode, LaunchAssetError,
@@ -21,8 +21,8 @@ use gizlet_launcher::local_assets::{
     SlotStatus, VolumeInfo,
 };
 #[cfg(not(feature = "gizlet-os"))]
-use gizlet_launcher::store::{self, Channel};
-use gizlet_launcher::store::Store;
+use gizlet_packages::store::{self, Channel};
+use gizlet_packages::store::Store;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -3373,10 +3373,10 @@ fn local_asset_rules_v2_install_update_uninstall_and_cli_offline_noop() {
 /// `NotRequired` / `Unindexed` / `Ready` / `Missing` (detect + manual-only) / `Offline`.
 #[test]
 fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
-    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use gizlet_packages::local_assets::StoreAssetReadiness;
     use std::sync::atomic::AtomicBool;
 
-    let spec = |v: serde_json::Value| -> gizlet_launcher::store::AssetSpec { serde_json::from_value(v).unwrap() };
+    let spec = |v: serde_json::Value| -> gizlet_packages::store::AssetSpec { serde_json::from_value(v).unwrap() };
     let tetris_slot = spec(serde_json::json!({
         "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
         "download": false, "required": true,
@@ -3418,7 +3418,7 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
         mount_root: fs::canonicalize(&tf2).unwrap(),
     }]);
     let cancel = AtomicBool::new(false);
-    let probe = |id: &str, name: &str, names: &BTreeMap<String, String>, assets: &[gizlet_launcher::store::AssetSpec], m: &MountedVolumes| {
+    let probe = |id: &str, name: &str, names: &BTreeMap<String, String>, assets: &[gizlet_packages::store::AssetSpec], m: &MountedVolumes| {
         local_assets::probe_store_package_readiness(&prefix, id, name, names, assets, m, "en", &cancel)
     };
 
@@ -3502,7 +3502,7 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
 
     // A different release can reuse the app ID and slot name but require a different ROM.
     // Neither a cached hit nor the automatic binding from the old release proves a match.
-    let preview = |slot: &gizlet_launcher::store::AssetSpec| {
+    let preview = |slot: &gizlet_packages::store::AssetSpec| {
         probe("io.gizlet.s.tetris", "Tetris", &zh, std::slice::from_ref(slot), &mounted)
     };
     let old_version = serde_json::json!({
@@ -3566,7 +3566,7 @@ fn store_pre_download_probe_reports_readiness_without_scanning_or_writing() {
 /// with only its filename index. The Store probe promises Ready on B, so installing must bind B.
 #[test]
 fn install_binds_inserted_card_over_cached_match_on_unplugged_card() {
-    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use gizlet_packages::local_assets::StoreAssetReadiness;
     use std::sync::atomic::AtomicBool;
 
     let tmp = TempDir::new("two-card-probe-install");
@@ -3631,7 +3631,7 @@ fn install_binds_inserted_card_over_cached_match_on_unplugged_card() {
     assert!(index.volumes.contains_key("uuid:CARD-B"), "card B's index must survive scanning card A");
     let only_b = &cards[1].1;
 
-    let slot: gizlet_launcher::store::AssetSpec = serde_json::from_value(serde_json::json!({
+    let slot: gizlet_packages::store::AssetSpec = serde_json::from_value(serde_json::json!({
         "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
         "download": false, "required": true, "detect": detect
     }))
@@ -3668,7 +3668,7 @@ fn install_binds_inserted_card_over_cached_match_on_unplugged_card() {
 /// probe and installing must both settle on the surviving copy, never on the deleted path.
 #[test]
 fn deleted_preferred_match_falls_back_to_surviving_copy_for_probe_and_install() {
-    use gizlet_launcher::local_assets::StoreAssetReadiness;
+    use gizlet_packages::local_assets::StoreAssetReadiness;
     use std::sync::atomic::AtomicBool;
 
     let tmp = TempDir::new("deleted-preferred-match");
@@ -3722,7 +3722,7 @@ fn deleted_preferred_match_falls_back_to_surviving_copy_for_probe_and_install() 
     assert_eq!(cached.len(), 2, "the scan must record both copies");
     fs::remove_file(card.join("Roms/GB/a-俄罗斯方块.zip")).unwrap();
 
-    let slot: gizlet_launcher::store::AssetSpec = serde_json::from_value(serde_json::json!({
+    let slot: gizlet_packages::store::AssetSpec = serde_json::from_value(serde_json::json!({
         "name": "rom", "title": "ROM", "kind": "file", "mount": "rom/tetris.gb",
         "download": false, "required": true, "detect": detect
     }))

@@ -1,0 +1,21 @@
+[package]
+name = "gizlet-usb-link"
+description = "Gizlet OS's Launcher: a computer's network over USB, and the handheld as a USB gamepad"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = ["gizlet-base/gizlet-os", "gizlet-device/gizlet-os", "gizlet-account/gizlet-os"]
+
+[dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-account.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -6,8 +6,8 @@
 use super::{App, HomeButton, HomeRow, Page};
 use crate::i18n::T;
 use crate::input::{Action, Input};
-use gizlet_launcher::system_ui::client::{self, NowPlaying, Session, Watch};
-use gizlet_launcher::system_ui::proto::{Command, ControlLine};
+use gizlet_session::system_ui::client::{self, NowPlaying, Session, Watch};
+use gizlet_session::system_ui::proto::{Command, ControlLine};
 use rayui::platform::sound::Sfx;
 use std::time::Instant;
 
@@ -607,11 +607,11 @@ impl App {
     }
 
     /// Tells the system UI service to apply a new joystick RGB LED setting at once.
-    pub(super) fn notify_rgb_leds(&mut self, cfg: gizlet_launcher::rgb_leds::RgbLedConfig) {
+    pub(super) fn notify_rgb_leds(&mut self, cfg: gizlet_device::rgb_leds::RgbLedConfig) {
         self.now_playing.watch.send(&ControlLine::RgbLeds(cfg));
     }
 
-    pub(super) fn notify_audio_tuning(&mut self, cfg: gizlet_launcher::audio_tuning::AudioTuning) {
+    pub(super) fn notify_audio_tuning(&mut self, cfg: gizlet_device::audio_tuning::AudioTuning) {
         self.now_playing.watch.send(&ControlLine::AudioTuning(cfg));
     }
 }

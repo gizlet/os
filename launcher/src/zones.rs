@@ -1,7 +1,7 @@
 //! The time zones offered in Settings: one or more places for each standard
 //! UTC offset in use, as IANA names (files under /usr/share/zoneinfo).
 
-use crate::settings::Language;
+use gizlet_base::settings::Language;
 
 pub struct Zone {
     pub name: &'static str,

@@ -1,7 +1,6 @@
 //! Embedded platform cover art, blurred backdrops, and launcher BGM.
 //!
-//! Kept in the `gizlet-launcher` binary (not the shared `gizlet_launcher`
-//! library) so `gizlet-cli` stays compact.
+//! Kept with the interface, not in one of the crates, so `gizlet-cli` stays compact.
 
 /// A platform shown in the 3D platform picker (Store & Home).
 #[derive(Clone, Copy, Debug)]
@@ -218,8 +217,8 @@ pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
 }
 
 impl PlatformSpec {
-    pub fn display_name(&self, lang: crate::settings::Language) -> &'static str {
-        if lang == crate::settings::Language::En {
+    pub fn display_name(&self, lang: gizlet_base::settings::Language) -> &'static str {
+        if lang == gizlet_base::settings::Language::En {
             match self.key {
                 "service" => return "Services",
                 "port" => return "Ports",
@@ -256,8 +255,8 @@ mod tests {
         assert_eq!(app_card_key(Some("port"), &[], true), None, "local-asset ports live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("nes"), &[], true), None, "local-asset ROMs live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("portmaster"), &[], true), None, "local-asset portmaster lives in My ROMs, not Home");
-        assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(crate::settings::Language::En), "Launchers");
-        assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(crate::settings::Language::En), "Installers");
+        assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(gizlet_base::settings::Language::En), "Launchers");
+        assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(gizlet_base::settings::Language::En), "Installers");
         assert_eq!(HOME_PLATFORMS.len(), 14);
         assert_eq!(ROM_PLATFORMS.len(), 23);
         let keys: Vec<_> = HOME_PLATFORMS.iter().map(|p| p.key).collect();
@@ -276,8 +275,8 @@ mod tests {
             let found = platform(spec.key).expect("rom platform resolves");
             assert_eq!(found.key, spec.key);
             assert_ne!(found.hue, 0);
-            assert!(!found.display_name(crate::settings::Language::En).is_empty());
-            assert!(!found.display_name(crate::settings::Language::ZhCn).is_empty());
+            assert!(!found.display_name(gizlet_base::settings::Language::En).is_empty());
+            assert!(!found.display_name(gizlet_base::settings::Language::ZhCn).is_empty());
         }
         assert_eq!(platform("megadrive").map(|p| p.key), Some("md"));
         assert_eq!(platform("PS1").map(|p| p.key), Some("psx"));

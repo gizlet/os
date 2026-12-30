@@ -3,7 +3,7 @@
 //! panel, a desktop window and anything between.
 //!
 //! Options: `--probe` prints what the device reports and exits; `--version`.
-//! The session (`gizlet session`, see `gizlet_launcher::handoff`) starts it with
+//! The session (`gizlet session`, see `gizlet_session::handoff`) starts it with
 //! `--open PAGE` (a page for the profile's launcher, which gets the screen back
 //! when it is left) and `--stay-home`.
 //!
@@ -13,7 +13,7 @@
 //! - `GIZLET_FAKE_DEVICES=1`: simulated battery, backlight, volume, Wi-Fi and ssh;
 //!   with `GIZLET_FAKE_CHARGING=1` the battery charges.
 //! - `GIZLET_PREFIX`: the data root, with `device/` and `profiles/` (see
-//!   `gizlet_launcher::profiles`); `/data` on Gizlet OS.
+//!   `gizlet_base::profiles`); `/data` on Gizlet OS.
 //! - `GIZLET_SCRIPT`: scripted input, see `script.rs`.
 //! - `GIZLET_FRAME_LOG`: path to write per-frame microsecond timings (CSV) on exit.
 //! - `GIZLET_HIDDEN=1`: on a computer, a hidden window that never takes the
@@ -26,7 +26,7 @@ mod app;
 mod compat_test;
 mod assets;
 mod cast_ui;
-mod clock;
+mod custom_audio;
 mod frame_log;
 mod fs_watch;
 mod i18n;
@@ -39,25 +39,26 @@ mod qr;
 mod remote_ui;
 mod script;
 mod search_index;
+mod splash;
 mod storefront;
 mod system;
-// The system UI talks to apps over Unix sockets.
-#[cfg(unix)]
-mod sysui;
 mod theme;
 mod ui;
 mod welcome;
 mod welcome_audio;
 mod zones;
 
-use gizlet_launcher::handoff::{self, BuiltinArgs, LauncherMode, Target};
-use gizlet_launcher::splash::{self, Splash};
-use gizlet_launcher::{apps, paths, settings, version};
+use gizlet_base::{clock, paths, settings, version};
+use gizlet_packages::apps;
+use gizlet_session::handoff::{self, BuiltinArgs, LauncherMode, Target};
 use rayui::ffi::{self, ConfigFlags as F};
 use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
 use rayui::platform::{fonts::Fonts, sound};
 use rayui::theme::Theme;
+use splash::Splash;
 use std::ffi::CString;
+
+gizlet_base::same_target!();
 
 /// Without a window system: raylib's DRM platform on the whole panel.
 const KMS: bool = cfg!(feature = "gizlet-os");
@@ -81,16 +82,16 @@ const BGM_FADE_SECS: f32 = 0.35;
 
 fn main() {
     // Root never reads configuration from the apps' home (`~/.asoundrc` and the like).
-    gizlet_launcher::accounts::secure_root_env();
+    gizlet_base::users::secure_root_env();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         None => {}
         // The desktop shelf starts another copy to supervise the selected app.
-        Some("run") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
+        Some("run") if !KMS => std::process::exit(gizlet_cli::main(&args)),
         // Systemd runs `service exec ID` with this program.
-        Some("service") => std::process::exit(gizlet_launcher::cli::main(&args)),
+        Some("service") => std::process::exit(gizlet_cli::main(&args)),
         // On a computer, Remote Connection runs this program as its service.
-        Some("remote") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
+        Some("remote") if !KMS => std::process::exit(gizlet_cli::main(&args)),
         Some("--version") => {
             println!("gizlet-launcher {}", version::launcher_release_tag().as_deref().unwrap_or("development"));
             return;
@@ -105,7 +106,7 @@ fn main() {
             return;
         }
         Some("--castd") if args.len() == 1 => {
-            if let Err(error) = gizlet_launcher::cast::daemon::run(paths::prefix()) {
+            if let Err(error) = gizlet_cast::daemon::run(paths::prefix()) {
                 eprintln!("gizlet-castd: {error}");
                 std::process::exit(1);
             }
@@ -113,7 +114,7 @@ fn main() {
         }
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--system-ui") if args.len() == 1 => {
-            if let Err(error) = sysui::service::run(None) {
+            if let Err(error) = gizlet_system_ui::service::run(None) {
                 eprintln!("system ui: {error}");
                 std::process::exit(1);
             }
@@ -123,7 +124,7 @@ fn main() {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         Some("--volume-keys") if args.len() == 2 => {
             let device = Some(args[1].as_str()).filter(|d| *d != "-");
-            if let Err(error) = sysui::service::run(device) {
+            if let Err(error) = gizlet_system_ui::service::run(device) {
                 eprintln!("system ui: {error}");
                 std::process::exit(1);
             }
@@ -162,9 +163,9 @@ fn main() {
     // while a computer's changes to it wait to be made (`gizlet inbox apply`, beside this
     // Launcher at boot), only once they are: while it runs, they would wait for another boot.
     let auto = if KMS { handoff::auto_launcher(&paths::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
-    // SELECT held as the handheld starts keeps the system home (see `gizlet_launcher::hold_select`).
+    // SELECT held as the handheld starts keeps the system home (see `gizlet_session::hold_select`).
     let auto = auto.filter(|id| {
-        let held = gizlet_launcher::hold_select::held();
+        let held = gizlet_session::hold_select::held();
         if held {
             println!("Gizlet launcher: SELECT is held, so the system home stays instead of {id}");
             handoff::Paths::system().stay_home(true);
@@ -172,7 +173,7 @@ fn main() {
         !held
     });
     let on_trial = KMS && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
-    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&paths::prefix(), id));
+    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_packages::inbox::holds(&paths::prefix(), id));
     let mut boot_splash = boot_splash;
     if let (Some(id), false, false) = (&auto, on_trial, inbox_holds) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -211,7 +212,7 @@ fn main() {
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 fn restore_device_levels_once() {
     use crate::system::{Backlight, Level};
-    use gizlet_launcher::device_levels;
+    use gizlet_device::device_levels;
 
     if std::env::var_os("GIZLET_FAKE_DEVICES").is_some_and(|v| v == "1") {
         return;
@@ -224,9 +225,9 @@ fn restore_device_levels_once() {
     });
     let volume_stamp = device_levels::volume_stamp_path(&prefix);
     device_levels::restore_onboard_volume_once(&prefix, &volume_stamp, |v| {
-        gizlet_launcher::audio_volume::set_onboard_volume(v)
+        gizlet_device::audio_volume::set_onboard_volume(v)
     });
-    gizlet_launcher::manual_time::restore_once(&prefix);
+    gizlet_base::manual_time::restore_once(&prefix);
 }
 
 /// rayui gives a portrait window 720 units across. The Launcher's pages are
@@ -375,7 +376,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
         if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
             if let Some(id) = saved.page.launched.as_deref() {
-                if let Err(error) = gizlet_launcher::compatibility::mark_handoff_return(&paths::prefix(), id) {
+                if let Err(error) = gizlet_diagnostics::compatibility::mark_handoff_return(&paths::prefix(), id) {
                     eprintln!("gizlet compatibility test: handoff return record failed: {error}");
                 }
             }
@@ -420,12 +421,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut boot_fade = boot_splash.is_some();
     let mut boot_fade_started = None;
     let mut g31_confirmed = !KMS
-        || gizlet_launcher::gpu_driver::detect_active() != gizlet_launcher::gpu_driver::GpuDriver::G31
-        || gizlet_launcher::gpu_driver::is_regular_file(std::path::Path::new(
-            gizlet_launcher::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
+        || gizlet_device::gpu_driver::detect_active() != gizlet_device::gpu_driver::GpuDriver::G31
+        || gizlet_device::gpu_driver::is_regular_file(std::path::Path::new(
+            gizlet_device::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
         ));
     let g31_kmsg_seq = if !g31_confirmed {
-        gizlet_launcher::gpu_driver::kmsg_latest_seq()
+        gizlet_device::gpu_driver::kmsg_latest_seq()
     } else {
         None
     };
@@ -494,16 +495,16 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut controls = input::Controls::default();
     app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    let volume_feedback = gizlet_launcher::volume_keys::feedback_socket().ok();
+    let volume_feedback = gizlet_device::volume_keys::feedback_socket().ok();
     // Discover custom BGM/SFX off the UI thread so boot never stalls scanning
     // `/media/tf1/shared/launcher/` or reading up to 11 MiB of custom SFX bytes.
     let (custom_audio_tx, custom_audio_rx) = std::sync::mpsc::channel();
     let audio_prefix = paths::prefix();
     let _ = std::thread::Builder::new().name("custom-audio".into()).spawn(move || {
-        let _ = custom_audio_tx.send(gizlet_launcher::custom_audio::CustomAudio::discover_for_prefix(&audio_prefix));
+        let _ = custom_audio_tx.send(crate::custom_audio::CustomAudio::discover_for_prefix(&audio_prefix));
     });
     let mut custom_audio_rx = Some(custom_audio_rx);
-    let mut custom_audio = gizlet_launcher::custom_audio::CustomAudio::default();
+    let mut custom_audio = crate::custom_audio::CustomAudio::default();
     let mut player = sound::Player::default();
     let mut sfx_applied = true;
     let mut bgm_playing = false;
@@ -524,20 +525,20 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     std::thread::spawn(|| {
-        if let Err(error) = gizlet_launcher::storage_v2::sync_tf1_apps_readme_for_prefix(&paths::prefix()) {
+        if let Err(error) = gizlet_packages::storage_v2::sync_tf1_apps_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync apps/README.md: {error}");
         }
-        if let Err(error) = gizlet_launcher::custom_audio::sync_launcher_readme_for_prefix(&paths::prefix()) {
+        if let Err(error) = crate::custom_audio::sync_launcher_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync shared/launcher/README.md: {error}");
         }
-        if let Err(error) = gizlet_launcher::ai::ensure_running(&paths::prefix()) {
+        if let Err(error) = gizlet_ai::ensure_running(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
         }
-        if let Err(error) = gizlet_launcher::remote::ensure_running(&paths::prefix()) {
+        if let Err(error) = gizlet_remote::ensure_running(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
         }
-        if gizlet_launcher::bluetooth::has_adapter() {
-            if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&paths::prefix()) {
+        if gizlet_device::bluetooth::has_adapter() {
+            if let Err(error) = gizlet_controllers::bt_remote::ensure_running(&paths::prefix()) {
                 eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
             }
         }
@@ -549,8 +550,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
-    let mut last_boot = gizlet_launcher::network::BootInstant::now();
-    let mut last_suspend_epoch = gizlet_launcher::network::suspend_epoch();
+    let mut last_boot = gizlet_base::network::BootInstant::now();
+    let mut last_suspend_epoch = gizlet_base::network::suspend_epoch();
     let mut last_present: Option<std::time::Instant> = None;
     let mut compatibility_was_active = false;
     let mut active_at = 0.0;
@@ -565,7 +566,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     if was_in_button_test {
         app.button_test.enter(controls.capabilities());
     }
-    let mut hid_gamepad: Option<gizlet_launcher::usb_gamepad::HidWriter> = None;
+    let mut hid_gamepad: Option<gizlet_usb_link::usb_gamepad::HidWriter> = None;
     let mut was_usb_cable_connected = app.active_usb_gamepad_cable_connected();
 
     while !app.can_leave() || !unsafe { ffi::WindowShouldClose() } {
@@ -594,8 +595,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let raw_dt = (now - last).max(0.0);
         let dt = (raw_dt as f32).min(0.1);
         last = now;
-        let now_boot = gizlet_launcher::network::BootInstant::now();
-        let cur_suspend_epoch = gizlet_launcher::network::suspend_epoch();
+        let now_boot = gizlet_base::network::BootInstant::now();
+        let cur_suspend_epoch = gizlet_base::network::suspend_epoch();
         if cur_suspend_epoch != last_suspend_epoch {
             let slept_secs = (now_boot.saturating_duration_since(last_boot).as_secs_f64() - raw_dt).max(0.0);
             last_suspend_epoch = cur_suspend_epoch;
@@ -689,7 +690,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let in_usb_gamepad = app.page() == app::Page::UsbGamepad;
         if in_usb_gamepad {
             if hid_gamepad.is_none() {
-                match gizlet_launcher::usb_gamepad::HidWriter::open() {
+                match gizlet_usb_link::usb_gamepad::HidWriter::open() {
                     Ok(writer) => hid_gamepad = Some(writer),
                     Err(err) => {
                         eprintln!("Gizlet launcher: failed to open USB HID gamepad: {err}");
@@ -705,8 +706,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 }
                 was_usb_cable_connected = cable_connected;
                 let report = usb_gamepad_report(&pad, app.swap_ab_hints);
-                if writer.send(&report) == gizlet_launcher::usb_gamepad::WriteOutcome::Disconnected
-                    && !gizlet_launcher::usb_gamepad::hid_available()
+                if writer.send(&report) == gizlet_usb_link::usb_gamepad::WriteOutcome::Disconnected
+                    && !gizlet_usb_link::usb_gamepad::hid_available()
                 {
                     hid_gamepad = None;
                     app.exit_usb_gamepad();
@@ -754,7 +755,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
         app.sync_resolved_swap_ab(controls.swap_ab_hints(app.settings.swap_ab));
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        if let Some(step) = volume_feedback.as_ref().and_then(gizlet_launcher::volume_keys::latest_step) {
+        if let Some(step) = volume_feedback.as_ref().and_then(gizlet_device::volume_keys::latest_step) {
             app.hardware_volume(step);
         }
         if app.take_welcome_rumble() {
@@ -999,7 +1000,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                         .saturating_mul(image.height as usize)
                         .saturating_mul(4);
                     let bytes = std::slice::from_raw_parts(image.data as *const u8, len);
-                    gizlet_launcher::gpu_driver::frame_has_visible_pixels(bytes)
+                    gizlet_device::gpu_driver::frame_has_visible_pixels(bytes)
                 } else {
                     false
                 };
@@ -1036,7 +1037,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             compatibility.after_frame(&mut app);
         }
         if let Some(visible) = g31_probe_visible {
-            let faulted = gizlet_launcher::gpu_driver::has_panfrost_fault_after_seq(g31_kmsg_seq);
+            let faulted = gizlet_device::gpu_driver::has_panfrost_fault_after_seq(g31_kmsg_seq);
             if !visible || faulted {
                 eprintln!(
                     "Gizlet launcher: G31 initial frame health check failed (visible={visible}, panfrost_fault={faulted}); exiting for Mesa fallback"
@@ -1044,8 +1045,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 app.flush_writes();
                 std::process::exit(1);
             }
-            if let Err(err) = gizlet_launcher::gpu_driver::mark_healthy(std::path::Path::new(
-                gizlet_launcher::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
+            if let Err(err) = gizlet_device::gpu_driver::mark_healthy(std::path::Path::new(
+                gizlet_device::gpu_driver::GPU_DRIVER_HEALTHY_PATH,
             )) {
                 eprintln!("Gizlet launcher: failed to mark G31 healthy: {err}");
             }
@@ -1058,12 +1059,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 let confirm = move || {
                     let mut cmd = std::process::Command::new("/usr/lib/gizlet/gizlet-ota-boot");
                     cmd.arg("confirm");
-                    let confirmed = gizlet_launcher::process::isolate_child(&mut cmd)
+                    let confirmed = gizlet_base::process::isolate_child(&mut cmd)
                         .status()
                         .is_ok_and(|status| status.success());
                     if confirmed {
                         // The system update is installed: desktop Launchers read what runs now.
-                        gizlet_launcher::inbox::describe_device(&paths::prefix());
+                        gizlet_packages::inbox::describe_device(&paths::prefix());
                     }
                     confirmed
                 };
@@ -1158,8 +1159,8 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             } else {
                 None
             };
-            let _ = gizlet_launcher::system_ui::client::request(
-                &gizlet_launcher::system_ui::proto::ControlLine::LaunchStart { id, origin },
+            let _ = gizlet_session::system_ui::client::request(
+                &gizlet_session::system_ui::proto::ControlLine::LaunchStart { id, origin },
                 std::time::Duration::from_millis(250),
             );
         }
@@ -1224,7 +1225,7 @@ struct Speech {
 
 impl Speech {
     /// Starts playing `clip` off the UI thread.
-    fn play(&mut self, player: &mut sound::Player, clip: gizlet_launcher::ai::check::Clip) {
+    fn play(&mut self, player: &mut sound::Player, clip: gizlet_ai::check::Clip) {
         self.stop();
         // Hand the UI sound worker to the speech thread so its shutdown and
         // `InitAudioDevice()` never block the UI loop.
@@ -1330,8 +1331,8 @@ impl Drop for Speech {
     }
 }
 
-fn usb_gamepad_report(pad: &input::RawPad, swapped_ab: bool) -> gizlet_launcher::usb_gamepad::GamepadReport {
-    use gizlet_launcher::usb_gamepad::{GamepadInput, GamepadReport};
+fn usb_gamepad_report(pad: &input::RawPad, swapped_ab: bool) -> gizlet_usb_link::usb_gamepad::GamepadReport {
+    use gizlet_usb_link::usb_gamepad::{GamepadInput, GamepadReport};
     use input::Button;
     // Physical face positions stay invariant regardless of the launcher's menu
     // A/B swap setting: South = b0, East = b1, North = b2, West = b3.

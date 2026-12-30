@@ -12,10 +12,10 @@ use crate::app::{
 use crate::frame_log::FrameSample;
 use crate::input::{Action, Button, Input, RawPad, TextInput};
 use crate::storefront::{CatalogStatus, DetailFocus, Load, Offer};
-use gizlet_launcher::apps::Library;
-use gizlet_launcher::compatibility::{self, BootLogSyncer, Mode, State, Status, StepResult};
-use gizlet_launcher::diagnostics::audio::LocalAudioOutput;
-use gizlet_launcher::store::{Error as StoreError, Store};
+use gizlet_diagnostics::audio::LocalAudioOutput;
+use gizlet_diagnostics::compatibility::{self, BootLogSyncer, Mode, State, Status, StepResult};
+use gizlet_packages::apps::Library;
+use gizlet_packages::store::{Error as StoreError, Store};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
@@ -3094,7 +3094,7 @@ mod runner_tests {
     use crate::app::HomeView;
     use crate::storefront::{DetailView, StoreSection};
     use crate::system::{Battery, Charge, Missing, PowerAction, Snapshot};
-    use gizlet_launcher::store::{Channel, Detail, Summary};
+    use gizlet_packages::store::{Channel, Detail, Summary};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::SystemTime;
 
@@ -3173,7 +3173,7 @@ mod runner_tests {
             "name": id,
             "version": "1.0.0",
             "runtime": 1,
-            "target": gizlet_launcher::apps::device_target(),
+            "target": gizlet_packages::apps::device_target(),
             "tier": "lite",
             "entry": "bin/run"
         });
@@ -3205,7 +3205,7 @@ mod runner_tests {
             "version": "1.0.0",
             "description": "test game",
             "packages": [{
-                "target": gizlet_launcher::apps::device_target(),
+                "target": gizlet_packages::apps::device_target(),
                 "tier": "lite",
                 "file": "game.gzl",
                 "url": "https://example.invalid/game.gzl",
@@ -3807,7 +3807,7 @@ mod runner_tests {
         runner.state.as_mut().unwrap().step_index = idx;
 
         runner.begin_step();
-        let mut report = gizlet_launcher::diagnostics::report::simulated_report();
+        let mut report = gizlet_diagnostics::report::simulated_report();
         report.connectivity.failed_units.push("gizlet-audio.service".into());
         runner.diagnostics_waiting = true;
         app.diagnostics.report = Some(report);
@@ -3937,7 +3937,7 @@ mod runner_tests {
             "name": id,
             "version": "1.0.0",
             "runtime": 1,
-            "target": gizlet_launcher::apps::device_target(),
+            "target": gizlet_packages::apps::device_target(),
             "tier": "lite",
             "entry": "bin/run",
             "assets": [{
