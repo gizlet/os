@@ -11,6 +11,7 @@ pub mod backlight;
 pub mod bluetooth;
 pub mod cast_status;
 pub mod device_levels;
+pub mod drm;
 pub mod drm_reset;
 pub mod freq;
 pub mod gpu_driver;

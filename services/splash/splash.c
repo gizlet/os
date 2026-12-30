@@ -70,7 +70,6 @@
 #define BOOT_GUARD_STAMP "/run/gizlet-boot-guard.done"
 #define SPLASH_STAMP "/run/gizlet-splash.done"
 #define FB_PATH "/dev/fb0"
-#define DRM_PATH "/dev/dri/card0"
 #define LAUNCHER_PID "/run/gizlet-launcher.pid"
 #define FRAME_SECONDS (1.0 / 60)
 #define MAX_CLIENTS 4
@@ -203,37 +202,117 @@ struct splash_drm_crtc {
     uint32_t count_connectors, crtc_id, fb_id, x, y, gamma_size, mode_valid;
     struct splash_drm_modeinfo mode;
 };
+#define SPLASH_DRM_DROP_MASTER _IO('d', 0x1f)
 #define SPLASH_DRM_GETRESOURCES _IOWR('d', 0xA0, struct splash_drm_card_res)
 #define SPLASH_DRM_GETCRTC _IOWR('d', 0xA1, struct splash_drm_crtc)
+
+static int drm_ioctl_retry(int fd, unsigned long req, void *arg) {
+    int rc;
+    do {
+        rc = ioctl(fd, req, arg);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+/* Parses "card<N>" (non-empty ASCII digits only) into *index_out. */
+static bool parse_drm_card_index(const char *name, uint32_t *index_out) {
+    if (strncmp(name, "card", 4) != 0 || name[4] == '\0')
+        return false;
+    uint32_t val = 0;
+    for (const char *p = name + 4; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return false;
+        uint32_t digit = (uint32_t)(*p - '0');
+        if (val > (UINT32_MAX - digit) / 10u)
+            return false;
+        val = val * 10u + digit;
+    }
+    if (index_out)
+        *index_out = val;
+    return true;
+}
+
+/* Discovers up to max_cards "card<N>" entries in dir_path, sorted numerically. */
+static size_t discover_drm_cards(const char *dir_path, uint32_t *indices, size_t max_cards) {
+    if (max_cards == 0)
+        return 0;
+    DIR *dir = opendir(dir_path);
+    if (!dir)
+        return 0;
+    size_t count = 0;
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        uint32_t idx = 0;
+        if (!parse_drm_card_index(e->d_name, &idx))
+            continue;
+        if (count == max_cards && idx >= indices[count - 1])
+            continue;
+        size_t pos = count < max_cards ? count++ : max_cards - 1;
+        while (pos > 0 && indices[pos - 1] > idx) {
+            indices[pos] = indices[pos - 1];
+            pos--;
+        }
+        indices[pos] = idx;
+    }
+    closedir(dir);
+    return count;
+}
+
+static bool has_drm_card(const char *dir_path) {
+    uint32_t idx[1];
+    return discover_drm_cards(dir_path, idx, 1) > 0;
+}
+
+static unsigned crtc_refresh_rate(const struct splash_drm_modeinfo *m) {
+    if (m->vrefresh)
+        return m->vrefresh;
+    if (!m->htotal || !m->vtotal)
+        return 0;
+    return (unsigned)((m->clock * 1000.0) / (m->htotal * (double)m->vtotal) + 0.5);
+}
 
 /* The refresh rate of the active CRTC, or 0. Asked once, before the first
  * frame, while the screen is still black. */
 static unsigned refresh_rate(void) {
-    int fd = open(DRM_PATH, O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-        return 0;
-    unsigned rate = 0;
-    uint32_t crtcs[16];
-    struct splash_drm_card_res res = {0};
-    if (ioctl(fd, SPLASH_DRM_GETRESOURCES, &res) == 0 && res.count_crtcs > 0 && res.count_crtcs <= 16) {
-        uint32_t count = res.count_crtcs;
-        memset(&res, 0, sizeof(res));
-        res.count_crtcs = count;
-        res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
-        if (ioctl(fd, SPLASH_DRM_GETRESOURCES, &res) == 0 && res.count_crtcs == count) {
-            for (uint32_t i = 0; i < count && !rate; i++) {
-                struct splash_drm_crtc crtc = {.crtc_id = crtcs[i]};
-                if (ioctl(fd, SPLASH_DRM_GETCRTC, &crtc) == 0 && crtc.mode_valid && crtc.mode.htotal &&
-                    crtc.mode.vtotal) {
-                    rate = crtc.mode.vrefresh;
-                    if (!rate)
-                        rate = (unsigned)((crtc.mode.clock * 1000.0) / (crtc.mode.htotal * (double)crtc.mode.vtotal) + 0.5);
+    uint32_t cards[16];
+    size_t ncards = discover_drm_cards("/dev/dri", cards, 16);
+    unsigned fallback = 0;
+    for (size_t c = 0; c < ncards; c++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/dri/card%u", (unsigned)cards[c]);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        /* Drop master immediately so early boot never blocks DRM handoff. */
+        (void)drm_ioctl_retry(fd, SPLASH_DRM_DROP_MASTER, NULL);
+        uint32_t crtcs[16];
+        struct splash_drm_card_res res = {0};
+        if (drm_ioctl_retry(fd, SPLASH_DRM_GETRESOURCES, &res) == 0 && res.count_crtcs > 0) {
+            uint32_t count = res.count_crtcs < 16 ? res.count_crtcs : 16;
+            memset(&res, 0, sizeof(res));
+            res.count_crtcs = count;
+            res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+            if (drm_ioctl_retry(fd, SPLASH_DRM_GETRESOURCES, &res) == 0) {
+                uint32_t n = res.count_crtcs < count ? res.count_crtcs : count;
+                for (uint32_t i = 0; i < n; i++) {
+                    struct splash_drm_crtc crtc = {.crtc_id = crtcs[i]};
+                    if (drm_ioctl_retry(fd, SPLASH_DRM_GETCRTC, &crtc) == 0 && crtc.mode_valid) {
+                        unsigned r = crtc_refresh_rate(&crtc.mode);
+                        if (r) {
+                            if (crtc.fb_id != 0) {
+                                close(fd);
+                                return r;
+                            }
+                            if (!fallback)
+                                fallback = r;
+                        }
+                    }
                 }
             }
         }
+        close(fd);
     }
-    close(fd);
-    return rate;
+    return fallback;
 }
 
 /* ---- The framebuffer ---- */
@@ -255,7 +334,7 @@ static bool wait_for_framebuffer(void) {
     for (int i = 0; i < 50; i++) {
         if (access(FB_PATH, F_OK) == 0)
             return true;
-        if (access("/sys/class/drm/card0", F_OK) != 0)
+        if (!has_drm_card("/sys/class/drm"))
             return false;
         usleep(20000);
     }

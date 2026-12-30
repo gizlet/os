@@ -623,43 +623,20 @@ impl Default for OsdOverlayCache {
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
+    use gizlet_device::drm::{
+        self, ioctl_ptr, iow, iowr, DrmModeGetPlane, DRM_IOCTL_MODE_GETPLANE,
+    };
     use std::ffi::CString;
-    use std::os::unix::io::RawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+    use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    // Linux ioctl encoding helpers (matches <asm-generic/ioctl.h>)
-    const IOC_NONE: u32 = 0;
-    const IOC_WRITE: u32 = 1;
-    const IOC_READ: u32 = 2;
-    const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-        (((dir as u32) << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
-    }
-    const fn iow<T>(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_WRITE, ty, nr, std::mem::size_of::<T>())
-    }
-    const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_READ | IOC_WRITE, ty, nr, std::mem::size_of::<T>())
-    }
-    const fn io_none(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_NONE, ty, nr, 0)
-    }
-
-    // DRM ioctls (`'d' = 0x64`)
-    const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = iow::<DrmSetClientCap>(b'd', 0x0d);
-    const DRM_IOCTL_DROP_MASTER: libc::c_ulong = io_none(b'd', 0x1f);
+    // Capture-specific DRM ioctls (`'d' = 0x64`)
     const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = iow::<DrmGemClose>(b'd', 0x09);
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = iowr::<DrmPrimeHandle>(b'd', 0x2d);
-    const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = iowr::<DrmModeGetProperty>(b'd', 0xaa);
-    const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = iowr::<DrmModeGetPlaneRes>(b'd', 0xb5);
-    const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = iowr::<DrmModeGetPlane>(b'd', 0xb6);
-    const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = iowr::<DrmModeObjGetProperties>(b'd', 0xb9);
     const DRM_IOCTL_MODE_GETFB2: libc::c_ulong = iowr::<DrmModeFbCmd2>(b'd', 0xce);
-    const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
-    const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
-    const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
-    const DRM_PROP_NAME_LEN: usize = 32;
     const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
 
     // DMA-BUF sync ioctl (`'b' = 0x62`)
@@ -667,13 +644,6 @@ pub mod linux {
     const DMA_BUF_SYNC_READ: u64 = 1 << 0;
     const DMA_BUF_SYNC_START: u64 = 0 << 2;
     const DMA_BUF_SYNC_END: u64 = 1 << 2;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmSetClientCap {
-        capability: u64,
-        value: u64,
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -688,62 +658,6 @@ pub mod linux {
         handle: u32,
         flags: u32,
         fd: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmModeGetPlaneRes {
-        plane_id_ptr: u64,
-        count_planes: u32,
-        _pad: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmModeGetPlane {
-        plane_id: u32,
-        crtc_id: u32,
-        fb_id: u32,
-        possible_crtcs: u32,
-        gamma_size: u32,
-        count_format_types: u32,
-        format_type_ptr: u64,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmModeObjGetProperties {
-        props_ptr: u64,
-        prop_values_ptr: u64,
-        count_props: u32,
-        obj_id: u32,
-        obj_type: u32,
-        _pad: u32,
-    }
-
-    #[repr(C)]
-    struct DrmModeGetProperty {
-        values_ptr: u64,
-        enum_blob_ptr: u64,
-        prop_id: u32,
-        flags: u32,
-        name: [u8; DRM_PROP_NAME_LEN],
-        count_values: u32,
-        count_enum_blobs: u32,
-    }
-
-    impl Default for DrmModeGetProperty {
-        fn default() -> Self {
-            Self {
-                values_ptr: 0,
-                enum_blob_ptr: 0,
-                prop_id: 0,
-                flags: 0,
-                name: [0; DRM_PROP_NAME_LEN],
-                count_values: 0,
-                count_enum_blobs: 0,
-            }
-        }
     }
 
     #[repr(C)]
@@ -763,6 +677,24 @@ pub mod linux {
     #[repr(C)]
     struct DmaBufSync {
         flags: u64,
+    }
+
+    /// RAII guard closing unique non-zero GEM handles returned by `GETFB2`.
+    struct GemHandles {
+        drm_fd: RawFd,
+        handles: [u32; 4],
+    }
+
+    impl Drop for GemHandles {
+        fn drop(&mut self) {
+            for i in 0..4 {
+                let h = self.handles[i];
+                if h != 0 && !self.handles[..i].contains(&h) {
+                    let mut gc = DrmGemClose { handle: h, pad: 0 };
+                    let _ = unsafe { ioctl_ptr(self.drm_fd, DRM_IOCTL_GEM_CLOSE, &mut gc) };
+                }
+            }
+        }
     }
 
     // V4L2 M2M constants for Rockchip RGA (`'V' = 0x56`)
@@ -1146,75 +1078,8 @@ pub mod linux {
 
     const MAX_SLOTS: usize = 8;
 
-    /// Moves `DRM_PLANE_TYPE_PRIMARY` planes ahead of overlay/cursor planes so
-    /// SoCs that enumerate an overlay plane first (e.g. Allwinner DE33 VI ch 0
-    /// before primary UI ch 6) still sample the primary scanout framebuffer first.
-    fn order_planes_primary_first(drm_fd: RawFd, plane_ids: Vec<u32>) -> Vec<u32> {
-        let mut type_prop_id: Option<u32> = None;
-        let mut primary = Vec::with_capacity(plane_ids.len());
-        let mut others = Vec::with_capacity(plane_ids.len());
-        for pid in plane_ids {
-            let mut query = DrmModeObjGetProperties {
-                obj_id: pid,
-                obj_type: DRM_MODE_OBJECT_PLANE,
-                ..Default::default()
-            };
-            let is_primary = if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut query) } == 0
-                && query.count_props > 0
-            {
-                let count = (query.count_props as usize).min(256);
-                let mut props = vec![0u32; count];
-                let mut values = vec![0u64; count];
-                let mut fetch = DrmModeObjGetProperties {
-                    props_ptr: props.as_mut_ptr() as u64,
-                    prop_values_ptr: values.as_mut_ptr() as u64,
-                    count_props: count as u32,
-                    obj_id: pid,
-                    obj_type: DRM_MODE_OBJECT_PLANE,
-                    _pad: 0,
-                };
-                if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut fetch) } == 0 {
-                    let n = (fetch.count_props as usize).min(count);
-                    let mut found = false;
-                    if let Some(known) = type_prop_id {
-                        for i in 0..n {
-                            if props[i] == known {
-                                found = values[i] == DRM_PLANE_TYPE_PRIMARY;
-                                break;
-                            }
-                        }
-                    } else {
-                        for i in 0..n {
-                            let mut prop = DrmModeGetProperty { prop_id: props[i], ..Default::default() };
-                            if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop) } == 0 {
-                                let name_len = prop.name.iter().position(|&b| b == 0).unwrap_or(prop.name.len());
-                                if &prop.name[..name_len] == b"type" {
-                                    type_prop_id = Some(props[i]);
-                                    found = values[i] == DRM_PLANE_TYPE_PRIMARY;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    found
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if is_primary {
-                primary.push(pid);
-            } else {
-                others.push(pid);
-            }
-        }
-        primary.extend(others);
-        primary
-    }
-
     pub struct DrmGrabber {
-        drm_fd: RawFd,
+        drm_fd: OwnedFd,
         plane_ids: Vec<u32>,
         slots: [FbSlot; MAX_SLOTS],
         use_seq: u64,
@@ -1234,39 +1099,11 @@ pub mod linux {
         pub fn open_with_osd_mirror(
             osd_mirror: Option<Arc<gizlet_device::osd_mirror::OsdMirrorHost>>,
         ) -> Result<Self, String> {
-            let path = CString::new("/dev/dri/card0").unwrap();
-            let drm_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if drm_fd < 0 {
-                return Err(format!("open /dev/dri/card0 failed: {}", std::io::Error::last_os_error()));
-            }
-            // Drop master immediately if we happened to open while no client held it,
-            // so screen casting never blocks foreground app or handoff DRM master acquisition.
-            let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_DROP_MASTER, 0 as libc::c_ulong) };
-            let cap = DrmSetClientCap {
-                capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
-                value: 1,
-            };
-            let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_SET_CLIENT_CAP, &cap) };
-
-            let mut pres = DrmModeGetPlaneRes::default();
-            if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres) } < 0 || pres.count_planes == 0 {
-                unsafe { libc::close(drm_fd) };
-                return Err("cannot read DRM plane resources".into());
-            }
-            let count_planes = (pres.count_planes as usize).min(128);
-            let mut plane_ids = vec![0u32; count_planes];
-            pres.count_planes = count_planes as u32;
-            pres.plane_id_ptr = plane_ids.as_mut_ptr() as u64;
-            if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres) } < 0 {
-                unsafe { libc::close(drm_fd) };
-                return Err("cannot list DRM planes".into());
-            }
-            plane_ids.truncate((pres.count_planes as usize).min(count_planes));
-            let plane_ids = order_planes_primary_first(drm_fd, plane_ids);
+            let card = drm::open_kms_card(Path::new("/dev/dri"))?;
 
             Ok(DrmGrabber {
-                drm_fd,
-                plane_ids,
+                drm_fd: card.fd,
+                plane_ids: card.plane_ids,
                 slots: std::array::from_fn(|_| FbSlot::empty()),
                 use_seq: 0,
                 row_tmp: vec![0u8; 4096 * 4],
@@ -1283,11 +1120,14 @@ pub mod linux {
         }
 
         fn active_slot(&mut self) -> Option<usize> {
+            let drm_fd = self.drm_fd.as_raw_fd();
             let count = self.plane_ids.len();
             for i in 0..count {
                 let pid = self.plane_ids[i];
                 let mut pl = DrmModeGetPlane { plane_id: pid, ..Default::default() };
-                if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETPLANE, &mut pl) } == 0 && pl.fb_id != 0 {
+                if unsafe { ioctl_ptr(drm_fd, DRM_IOCTL_MODE_GETPLANE, &mut pl) }.is_ok()
+                    && pl.fb_id != 0
+                {
                     if let Some(slot) = self.map_fb_slot(pl.fb_id) {
                         return Some(slot);
                     }
@@ -1297,21 +1137,13 @@ pub mod linux {
         }
 
         fn map_fb_slot(&mut self, fb_id: u32) -> Option<usize> {
+            let drm_fd = self.drm_fd.as_raw_fd();
             let mut fb2 = DrmModeFbCmd2 { fb_id, ..Default::default() };
-            if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETFB2, &mut fb2) } < 0 {
+            if unsafe { ioctl_ptr(drm_fd, DRM_IOCTL_MODE_GETFB2, &mut fb2) }.is_err() {
                 return None;
             }
-            let close_handles = |drm_fd: RawFd, handles: &[u32; 4]| {
-                for i in 0..4 {
-                    let h = handles[i];
-                    if h != 0 && !handles[..i].contains(&h) {
-                        let gc = DrmGemClose { handle: h, pad: 0 };
-                        let _ = unsafe { libc::ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc) };
-                    }
-                }
-            };
+            let gem_handles = GemHandles { drm_fd, handles: fb2.handles };
             if fb2.handles[0] == 0 {
-                close_handles(self.drm_fd, &fb2.handles);
                 return None;
             }
 
@@ -1325,9 +1157,11 @@ pub mod linux {
             let w = fb2.width as usize;
             let h = fb2.height as usize;
             let stride = fb2.pitches[0] as usize;
-            let required_sz = w.checked_mul(4).and_then(|row| (stride >= row).then_some(())).and_then(|()| stride.checked_mul(h));
+            let required_sz = w
+                .checked_mul(4)
+                .and_then(|row| (stride >= row).then_some(()))
+                .and_then(|()| stride.checked_mul(h));
             if !format_ok || !linear_ok || fb2.offsets[0] != 0 || w == 0 || h == 0 || required_sz.is_none() {
-                close_handles(self.drm_fd, &fb2.handles);
                 return None;
             }
             let map_sz = required_sz.unwrap();
@@ -1337,15 +1171,18 @@ pub mod linux {
                 flags: DRM_CLOEXEC,
                 fd: -1,
             };
-            let prime_rc = unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime) };
-            close_handles(self.drm_fd, &fb2.handles);
-            if prime_rc < 0 || prime.fd < 0 {
+            let prime_res = unsafe { ioctl_ptr(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut prime) };
+            drop(gem_handles);
+            if prime_res.is_err() || prime.fd < 0 {
                 return None;
             }
+            let prime_fd = unsafe { OwnedFd::from_raw_fd(prime.fd) };
 
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(prime.fd, &mut st) } < 0 || st.st_size < 0 || (st.st_size > 0 && (st.st_size as usize) < map_sz) {
-                unsafe { libc::close(prime.fd) };
+            if unsafe { libc::fstat(prime_fd.as_raw_fd(), &mut st) } < 0
+                || st.st_size < 0
+                || (st.st_size > 0 && (st.st_size as usize) < map_sz)
+            {
                 return None;
             }
 
@@ -1353,7 +1190,6 @@ pub mod linux {
             let seq = self.use_seq;
             for i in 0..MAX_SLOTS {
                 if !self.slots[i].map.is_null() && self.slots[i].ino == st.st_ino && self.slots[i].map_sz >= map_sz {
-                    unsafe { libc::close(prime.fd) };
                     self.slots[i].w = w;
                     self.slots[i].h = h;
                     self.slots[i].stride = stride;
@@ -1362,9 +1198,17 @@ pub mod linux {
                 }
             }
 
-            let ptr = unsafe { libc::mmap(std::ptr::null_mut(), map_sz, libc::PROT_READ, libc::MAP_SHARED, prime.fd, 0) };
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_sz,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    prime_fd.as_raw_fd(),
+                    0,
+                )
+            };
             if ptr == libc::MAP_FAILED {
-                unsafe { libc::close(prime.fd) };
                 return None;
             }
 
@@ -1381,12 +1225,12 @@ pub mod linux {
             self.slots[victim].clear();
             self.slots[victim] = FbSlot {
                 ino: st.st_ino,
-                prime_fd: prime.fd,
+                prime_fd: prime_fd.into_raw_fd(),
                 map: ptr.cast(),
                 map_sz,
-                w: fb2.width as usize,
-                h: fb2.height as usize,
-                stride: fb2.pitches[0] as usize,
+                w,
+                h,
+                stride,
                 last_used: seq,
             };
             Some(victim)
@@ -1455,8 +1299,8 @@ pub mod linux {
             if self.row_tmp.len() < row_bytes {
                 self.row_tmp.resize(row_bytes, 0);
             }
-            let sync_start = DmaBufSync { flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-            let _ = unsafe { libc::ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_start) };
+            let mut sync_start = DmaBufSync { flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+            let _ = unsafe { ioctl_ptr(prime_fd, DMA_BUF_IOCTL_SYNC, &mut sync_start) };
 
             let src = unsafe { std::slice::from_raw_parts(self.slots[idx].map, self.slots[idx].map_sz) };
             #[cfg(target_arch = "aarch64")]
@@ -1472,8 +1316,8 @@ pub mod linux {
                 xrgb_to_i420_scalar(src, sw, sh, stride, dw, dh, dst);
             }
 
-            let sync_end = DmaBufSync { flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
-            let _ = unsafe { libc::ioctl(prime_fd, DMA_BUF_IOCTL_SYNC, &sync_end) };
+            let mut sync_end = DmaBufSync { flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+            let _ = unsafe { ioctl_ptr(prime_fd, DMA_BUF_IOCTL_SYNC, &mut sync_end) };
             true
         }
     }
@@ -1484,7 +1328,6 @@ pub mod linux {
             for slot in &mut self.slots {
                 slot.clear();
             }
-            unsafe { libc::close(self.drm_fd) };
         }
     }
 
