@@ -35,7 +35,7 @@ exports_files([
     "boards/anbernic/h700/90-h700-disks.rules",
     "boards/anbernic/h700/verify.py",
     "config/80-gizlet-volume-keys.rules",
-    "config/gizlet-rtw88.conf",
+    "config/gizlet-rtl8821cs.conf",
     "rootfs_checks.py",
 ])
 

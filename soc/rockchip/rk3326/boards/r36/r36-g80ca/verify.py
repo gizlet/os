@@ -24,7 +24,7 @@ def check(dtb, fdt, check_device_tree):
         "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
         "M clock=30000 horizontal=640,150,50,150 vertical=480,20,6,12 default=1",
     ], init=st7703)
-    board.panel_profile("nv3051d", "30 52 01", [
+    board.panel_profile("nv3051d", "30 52 01 30 52 02", [
         "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xe03",
         "M clock=30000 horizontal=640,168,8,161 vertical=480,16,2,14 default=1",
         "M clock=30000 horizontal=640,46,2,44 vertical=480,16,2,14",

@@ -1187,6 +1187,10 @@ def main():
     aic_conf = (root / "usr/lib/modprobe.d/aic8800dc.conf").read_text()
     assert "options aic_load_fw aic_fw_path=/lib/firmware/aic8800" in aic_conf, aic_conf
     assert "options aic8800_fdrv ps_on=0 use_2040=0" in aic_conf, aic_conf
+    rtw88_conf = (root / "usr/lib/modprobe.d/gizlet-rtw88.conf").read_text()
+    assert "options rtw88_core disable_lps_deep=y" in rtw88_conf, rtw88_conf
+    assert not (root / "etc/modprobe.d/gizlet-rtw88.conf").exists(), \
+        "legacy /etc/modprobe.d/gizlet-rtw88.conf must be removed so it cannot shadow /usr/lib/modprobe.d/gizlet-rtw88.conf"
     castd_unit = (units / "gizlet-castd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --castd" in castd_unit, castd_unit
     assert "Nice=10" in castd_unit, castd_unit
@@ -1404,6 +1408,9 @@ def main():
     for modalias, module_name in expected_modules:
         deps = output("modprobe", "-d", root, "-S", release, "--show-depends", modalias)
         assert f"/{module_name}" in deps, f"{modalias} did not resolve to {module_name}: {deps}"
+    rtw88_usb_plan = rootfs.modprobe("usb:v0BDApC811d0000dc00dsc00dp00icFFiscFFipFFin00", "-C", root / "usr/lib/modprobe.d")
+    assert "/rtw88_8821cu.ko" in rtw88_usb_plan and "disable_lps_deep=y" in rtw88_usb_plan, \
+        f"rtw88_8821cu must load rtw88_core with disable_lps_deep=y: {rtw88_usb_plan}"
     # Every declared firmware file of in-tree wireless and r8152 modules is installed and non-empty
     # (ignoring PCIe-only mt7610e.bin shared with mt76x0u and non-existent legacy rtl8723bu_bt.bin).
     fw_root = (root / "usr/lib/firmware").resolve()

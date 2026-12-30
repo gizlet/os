@@ -35,7 +35,7 @@ gizlet_soc_image(
         _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _COMMON + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/h700.conf",
         _COMMON + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/h700.conf",
-        _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",
+        _SOC + "config/gizlet-rtl8821cs.conf": "usr/lib/modprobe.d/gizlet-rtl8821cs.conf",
         "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
         "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
         "//third_party/linux:Linux-syscall-note": "usr/share/licenses/linux/LICENSES/exceptions/Linux-syscall-note",

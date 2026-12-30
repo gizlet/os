@@ -50,6 +50,7 @@ ROOTFS_FILES = {
     # The release versions and system update channel, as launcher-release
     # and gizlet-ota-boot read them: they source this file.
     "//rootfs:usr/lib/gizlet/release-rules": "usr/lib/gizlet/release-rules",
+    "//rootfs:usr/lib/modprobe.d/gizlet-rtw88.conf": "usr/lib/modprobe.d/gizlet-rtw88.conf",
     "//rootfs:usr/lib/sysctl.d/gizlet.conf": "usr/lib/sysctl.d/gizlet.conf",
     "//rootfs:usr/lib/systemd/network/19-gizlet-usb-gadget.network": "usr/lib/systemd/network/19-gizlet-usb-gadget.network",
     "//rootfs:usr/lib/systemd/network/20-gizlet-wired.network": "usr/lib/systemd/network/20-gizlet-wired.network",

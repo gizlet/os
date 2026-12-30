@@ -13,7 +13,7 @@ Select **Kinhank K36** in the Gizlet desktop app when flashing or configuring a 
 Both Clone Type 1 display variants share four-lane MIPI DSI, power on `GPIO0_PB5` (`vcc18_lcd0`), reset on `GPIO3_PB7`, and `pwm1` backlight. Before DRM registers modes, the kernel probes MIPI DCS `0x04` (falling back to `0xDA` / `0xDB` / `0xDC`):
 
 - **Panel 8 (ST7703, default)**: 640×480 @ 30 MHz (58.50 Hz stock timing default, 60.02 Hz alternate), matching the community K36 DTB and R36S-V20 Panel 8 initialization sequence byte for byte.
-- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03`, 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]` or `[fe 52 02]`.
+- **Panel 9 (NV3051D)**: 640×480 @ 30 MHz (`flags=0xe03`, 59.97 Hz default, 80.05 Hz alternate), selected automatically when the reported display ID matches `[30 52 01]`, `[30 52 02]`, or `[fe 52 02]`.
 
 ## Hardware notes
 
