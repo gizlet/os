@@ -1212,9 +1212,10 @@ impl App {
                     Some(Kind::Service | Kind::Runtime) => false,
                     None => !self.is_non_app_job_id(&job.id),
                 };
-                let hidden_by_summary = self.store.summary_for_job(job).is_some_and(|s| {
-                    super::installer_tagged(&s.tags) || s.requires_local_assets
-                });
+                let hidden_by_summary = self
+                    .store
+                    .summary_for_job(job)
+                    .is_some_and(|s| s.requires_local_assets);
                 let hidden_by_rom_rule = self
                     .roms
                     .rules
@@ -1302,7 +1303,7 @@ impl App {
     }
 
     /// Pending `Kind::App` packages currently being unpacked by `gizlet-inbox.service`
-    /// that are not yet installed on disk (excludes Store installers).
+    /// that are not yet installed on disk (excludes local-asset apps).
     pub fn home_inbox_unpacking_items(&self) -> Vec<(&inbox::PendingItem, JobStatus)> {
         if self.kids {
             return Vec::new();
@@ -1314,7 +1315,6 @@ impl App {
             .iter()
             .filter(|item| {
                 item.kind == Kind::App
-                    && !super::installer_tagged(&item.tags)
                     && !item.requires_local_assets
                     && !self.apps.iter().any(|pkg| pkg.id() == item.id)
             })
@@ -2405,7 +2405,6 @@ impl App {
                     StoreSection::Apps => T::StoreKindApp.get(l),
                     StoreSection::Services => T::StoreKindService.get(l),
                     StoreSection::Launchers => T::TagLauncher.get(l),
-                    StoreSection::Installers => T::StoreNavInstallers.get(l),
                     StoreSection::Downloads | StoreSection::Fame | StoreSection::Newest | StoreSection::Updated
                     | StoreSection::All => T::StoreSecAll.get(l),
                     StoreSection::Platforms => {

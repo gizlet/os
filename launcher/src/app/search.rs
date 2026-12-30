@@ -225,11 +225,6 @@ impl DenseListSearchState {
         if super::launcher_tagged(&g.tags) {
             meta.push(T::TagLauncher.get(l));
         }
-        if super::installer_tagged(&g.tags) {
-            meta.push(T::TagInstaller.get(l));
-            meta.push("installer");
-            meta.push("安装器");
-        }
         meta.extend(g.tags.iter().map(String::as_str));
         SearchEntry::build(&g.id, &g.repo, primary, names, meta)
     }
@@ -1118,7 +1113,6 @@ impl App {
                                 StoreSection::Featured
                                     | StoreSection::Updates
                                     | StoreSection::Launchers
-                                    | StoreSection::Installers
                             )
                         },
                     );
@@ -2241,8 +2235,8 @@ mod tests {
     }
 
     #[test]
-    fn installed_installers_are_excluded_from_home_shelves_grids_lists_and_launchers() {
-        let (mut app, prefix) = test_app("home-excludes-installers");
+    fn local_asset_apps_are_excluded_from_home_shelves_grids_lists_and_launchers() {
+        let (mut app, prefix) = test_app("home-excludes-local-assets");
         let write_pkg = |id: &str, name: &str, platform: &str, tags: &[&str], perms: &[&str], local_asset: bool| {
             let dir = prefix.join("device/packages/apps").join(id);
             std::fs::create_dir_all(&dir).unwrap();
@@ -2262,46 +2256,26 @@ mod tests {
             };
             std::fs::write(dir.join(apps::MANIFEST), manifest.to_string()).unwrap();
         };
-        write_pkg("io.gizlet.installer-nes", "NES Installer", "native", &["installer"], &["apps.read", "apps.launch", "assets.scan", "store.install"], false);
-        // Also install an installer whose manifest omits tags (tagged only via Store origins.json).
-        write_pkg("io.gizlet.installer-origin", "Origin Installer", "native", &[], &["apps.read", "apps.launch", "assets.scan", "store.install"], false);
         write_pkg("io.gizlet.normal-game", "Normal Game", "native", &["action"], &[], false);
-        write_pkg("io.gizlet.legacy-pm", "Legacy PM", "portmaster", &["rpg"], &[], true);
+        write_pkg("io.gizlet.legacy-pm", "Legacy PM", "portmaster", &["rpg"], &["apps.read", "apps.launch", "assets.scan", "store.install"], true);
         write_pkg("io.gizlet.self-contained-port", "Open Port", "port", &["rpg"], &[], false);
-        app.store.origins.insert(
-            "io.gizlet.installer-origin".into(),
-            serde_json::from_value(serde_json::json!({
-                "repo": "github.com/gizlet/installer-origin",
-                "version": "1.0.0",
-                "tag": "v1.0.0",
-                "sha256": "0",
-                "tags": ["installer"]
-            }))
-            .unwrap(),
-        );
         app.apps = app.library.scan();
         app.apps_revision += 1;
 
-        assert_eq!(app.apps.len(), 5, "installers and local-asset ports remain in app.apps for My ROMs/Settings");
+        assert_eq!(app.apps.len(), 3, "local-asset ports remain in app.apps for My ROMs/Settings");
         // Excluded from Home shelf, grid, list, platform cards, and launcher candidates.
         let shelf_ids: Vec<&str> = app.home_shelf_items().into_iter().map(|i| i.id()).collect();
-        assert!(!shelf_ids.contains(&"io.gizlet.installer-nes"));
-        assert!(!shelf_ids.contains(&"io.gizlet.installer-origin"));
         assert!(!shelf_ids.contains(&"io.gizlet.legacy-pm"), "local-asset port/portmaster apps belong in My ROMs");
         assert!(shelf_ids.contains(&"io.gizlet.normal-game"));
         assert!(shelf_ids.contains(&"io.gizlet.self-contained-port"), "self-contained ports stay visible on Home");
 
         let grid_ids: Vec<&str> = app.home_grid_items().into_iter().map(|i| i.id()).collect();
-        assert!(!grid_ids.contains(&"io.gizlet.installer-nes"));
-        assert!(!grid_ids.contains(&"io.gizlet.installer-origin"));
         assert!(!grid_ids.contains(&"io.gizlet.legacy-pm"));
         assert!(grid_ids.contains(&"io.gizlet.normal-game"));
         assert!(grid_ids.contains(&"io.gizlet.self-contained-port"));
 
         app.sync_search_indices();
         let list_ids: Vec<&str> = app.home_list_rows().into_iter().map(|r| r.item.id()).collect();
-        assert!(!list_ids.contains(&"io.gizlet.installer-nes"));
-        assert!(!list_ids.contains(&"io.gizlet.installer-origin"));
         assert!(!list_ids.contains(&"io.gizlet.legacy-pm"));
         assert!(list_ids.contains(&"io.gizlet.normal-game"));
         assert!(list_ids.contains(&"io.gizlet.self-contained-port"));
@@ -2311,19 +2285,16 @@ mod tests {
             .into_iter()
             .map(|i| crate::assets::HOME_PLATFORMS[i].key)
             .collect();
-        assert!(!plat_keys.contains(&"installer"));
         assert!(!plat_keys.contains(&"portmaster"));
 
-        let installer_pkg = app.apps.iter().find(|a| a.id() == "io.gizlet.installer-nes").unwrap();
-        assert!(!app.is_launcher_candidate(installer_pkg));
-        let origin_pkg = app.apps.iter().find(|a| a.id() == "io.gizlet.installer-origin").unwrap();
-        assert!(!app.is_launcher_candidate(origin_pkg), "origin-tagged installer must not be a launcher candidate");
+        let pm_pkg = app.apps.iter().find(|a| a.id() == "io.gizlet.legacy-pm").unwrap();
+        assert!(!app.is_launcher_candidate(pm_pkg), "local-asset app must not be a launcher candidate");
         assert!(app.launcher_candidates().is_empty());
 
-        // AppDetails for an origin-tagged installer exposes Permissions switches but never Set/Try Launcher rows.
-        app.open_details("io.gizlet.installer-origin".into(), gizlet_packages::apps::Kind::App);
+        // AppDetails for a local-asset app exposes Permissions switches but never Set/Try Launcher rows.
+        app.open_details("io.gizlet.legacy-pm".into(), gizlet_packages::apps::Kind::App);
         let detail_items = app.app_items();
-        assert!(detail_items.iter().any(|i| i.id == crate::app::ItemId::Permission("io.gizlet.installer-origin".into(), "assets.scan")));
+        assert!(detail_items.iter().any(|i| i.id == crate::app::ItemId::Permission("io.gizlet.legacy-pm".into(), "assets.scan")));
         assert!(!detail_items.iter().any(|i| matches!(i.id, crate::app::ItemId::LauncherSet(_) | crate::app::ItemId::LauncherTry(_))));
 
         let _ = std::fs::remove_dir_all(prefix);

@@ -113,7 +113,6 @@ strings! {
     TagUtility => "实用工具", "Utilities";
     TagDeveloper => "开发者工具", "Developer tools";
     TagLauncher => "启动器", "Launchers";
-    TagInstaller => "安装器", "Installers";
     TagNetwork => "网络与远程", "Network & remote";
     TagSync => "同步与备份", "Sync & backup";
     TagServer => "服务器", "Servers";
@@ -1560,12 +1559,10 @@ strings! {
     StoreRefreshing => "刷新中…", "Refreshing…";
     StoreSecDownloads => "下载排行", "Top Downloads";
     StoreGizletsBlurb => "原生游戏与移植作品", "Native games and ports";
-    StoreNavInstallers => "安装器", "Installers";
     StoreNavGamesBlurb => "原生、移植与精选游戏", "Native, port and featured games";
     StoreNavAppsBlurb => "效率、影音与实用工具", "Media, productivity and utilities";
     StoreNavServicesBlurb => "后台服务与系统扩展", "Background and system services";
     StoreNavLaunchersBlurb => "个性化主屏与启动界面", "Custom home screens and launchers";
-    StoreNavInstallersBlurb => "扫描存储卡并批量安装游戏壳", "Scan storage cards and batch-install game shells";
     StoreNoAwesomeCategory => "该分类暂无精选项目", "No featured picks yet";
     StoreNoAwesomeCategoryHint => "按 SELECT 浏览全部或按 Y 切换分类", "Press SELECT to browse all or Y to switch category";
     StorePlatformBlurb => "浏览这台主机的游戏", "Browse games for this system";

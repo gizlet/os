@@ -967,7 +967,6 @@ impl App {
             .iter()
             .filter(|pkg| {
                 self.is_local_asset_package(pkg)
-                    && !self.is_installer_package(pkg)
                     && !pkg.manifest.is_generic_rom_descriptor()
                     && !emitted_ids.contains(pkg.id())
             })

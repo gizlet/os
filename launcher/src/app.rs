@@ -195,13 +195,6 @@ const LAUNCHER_TAG: TagDef = TagDef {
     label: T::TagLauncher,
 };
 
-const INSTALLER_TAG: TagDef = TagDef {
-    id: crate::assets::INSTALLER_CARD,
-    service: false,
-    aliases: &["installers"],
-    label: T::TagInstaller,
-};
-
 /// Canonical 23 tags (20 app/game + 3 service) in Explore display order.
 pub const CANONICAL_TAGS: &[TagDef] = &[
     TagDef { id: "action", service: false, aliases: &["fighting", "beat-em-up", "hack-and-slash"], label: T::TagAction },
@@ -245,21 +238,12 @@ pub fn canonical_tag(raw: &str, kind: apps::Kind) -> Option<&'static str> {
 
 /// Localized display label for a canonical tag ID.
 pub fn tag_label(id: &str) -> Option<T> {
-    if id == INSTALLER_TAG.id {
-        return Some(INSTALLER_TAG.label);
-    }
     CANONICAL_TAGS.iter().find(|def| def.id == id).map(|def| def.label)
 }
 
 /// Whether an app's Store tags (or legacy aliases) put it on the Launchers card.
 pub fn launcher_tagged(tags: &[String]) -> bool {
     tags.iter().any(|tag| LAUNCHER_TAG.matches(tag))
-}
-
-/// Whether an app's Store tags mark it as a Store Installer (`subcategories = ["installer"]`).
-/// Installers are excluded from Home (My Pocket) and Store shelves.
-pub fn installer_tagged(tags: &[String]) -> bool {
-    tags.iter().any(|tag| INSTALLER_TAG.matches(tag))
 }
 
 /// Platform filter tabs in the Games / Apps carousels (`L` / `R`) and the
@@ -2852,7 +2836,7 @@ impl App {
         let mut out: Vec<&apps::App> = self
             .apps
             .iter()
-            .filter(|app| !self.is_installer_package(app) && self.parental.allowed(profile, app.id()))
+            .filter(|app| self.parental.allowed(profile, app.id()))
             .collect();
         out.sort_by_key(|app| self.package_playability_tier(app.id()));
         out
@@ -7284,12 +7268,6 @@ impl App {
         self.store.origins.get(package.id()).and_then(|o| o.tags.as_deref()).unwrap_or(&package.manifest.tags)
     }
 
-    /// Whether an installed package is a Store Installer (`subcategories = ["installer"]`),
-    /// excluded from Home (My Pocket) shelves, grids, lists, and kids mode.
-    pub fn is_installer_package(&self, package: &apps::App) -> bool {
-        package.manifest.kind() == apps::Kind::App && installer_tagged(self.package_tags(package))
-    }
-
     /// Whether an installed package requires user-supplied local assets and therefore belongs
     /// in `我的 ROM` (`Page::Roms`) rather than Home (My Pocket).
     pub fn is_local_asset_package(&self, package: &apps::App) -> bool {
@@ -7303,9 +7281,9 @@ impl App {
     }
 
     /// Whether an installed app is hidden from Home (My Pocket), Library, and Kids mode
-    /// (legacy Store installers and apps requiring user-supplied local assets, which belong in `我的 ROM`).
+    /// (apps requiring user-supplied local assets, which belong in `我的 ROM`).
     pub fn is_hidden_from_home(&self, package: &apps::App) -> bool {
-        self.is_installer_package(package) || self.is_local_asset_package(package)
+        self.is_local_asset_package(package)
     }
 
     /// Bitmask of [`CANONICAL_TAGS`] matching `package`.
@@ -22261,10 +22239,10 @@ mod tests {
     }
 
     #[test]
-    fn installed_installer_exposes_manage_in_store_detail_to_toggle_permissions() {
+    fn installed_permissioned_app_exposes_manage_in_store_detail_to_toggle_permissions() {
         use gizlet_packages::permissions::Permission;
-        let prefix = test_prefix("store-detail-installer-permissions");
-        let id = "io.gizlet.installer.retro";
+        let prefix = test_prefix("store-detail-app-permissions");
+        let id = "io.gizlet.tool.manager";
         let dir = prefix.join("device/packages/apps").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -22273,13 +22251,13 @@ mod tests {
                 "schema": 3,
                 "kind": "app",
                 "id": id,
-                "name": "Retro Installer",
+                "name": "Package Manager",
                 "version": "1.0.0",
                 "target": apps::device_target(),
                 "tier": "lite",
                 "entry": "run.sh",
                 "category": "app",
-                "tags": ["installer"],
+                "tags": ["utility"],
                 "permissions": ["apps.read", "apps.launch", "assets.scan", "store.install"]
             })
             .to_string(),
@@ -22292,18 +22270,15 @@ mod tests {
         app.pages = vec![Page::Home];
         assert_eq!(app.installed_kind(id), Some(apps::Kind::App));
 
-        // Installers stay hidden from every Home shelf/grid view.
-        assert!(app.home_filtered_apps().is_empty(), "installer must stay excluded from Home");
-
-        // Opening the installed installer in the Store exposes Offer::Manage next to Open.
+        // Opening the installed permissioned app in the Store exposes Offer::Manage next to Open.
         let card: gizlet_packages::store::Summary = serde_json::from_value(serde_json::json!({
             "id": id,
-            "repo": "github.com/gizlet/installer-retro",
-            "name": "Retro Installer",
+            "repo": "github.com/gizlet/tool-manager",
+            "name": "Package Manager",
             "kind": "app",
             "version": "1.0.0",
             "category": "app",
-            "tags": ["installer"],
+            "tags": ["utility"],
             "permissions": ["apps.read", "apps.launch", "assets.scan", "store.install"]
         }))
         .unwrap();
@@ -22315,11 +22290,11 @@ mod tests {
         let manage_idx = offers
             .iter()
             .position(|o| matches!(o, Offer::Manage))
-            .expect("StoreDetail must offer Manage for installed installers");
+            .expect("StoreDetail must offer Manage for installed permissioned apps");
         let open_idx = offers
             .iter()
             .position(|o| matches!(o, Offer::Open))
-            .expect("StoreDetail must offer Open for installed installers");
+            .expect("StoreDetail must offer Open for installed permissioned apps");
         assert_eq!(manage_idx, open_idx + 1);
 
         // Kids mode hides Manage (permission switches are hidden and blocked in kids mode).
@@ -22341,7 +22316,7 @@ mod tests {
             .iter()
             .position(|i| i.id == ItemId::Permission(id.into(), "store.install"))
             .expect("AppDetails must expose store.install toggle");
-        assert!(app.grants.granted(id).is_empty(), "fresh installer starts with all permissions off");
+        assert!(app.grants.granted(id).is_empty(), "fresh app starts with all permissions off");
 
         // Toggle assets.scan and store.install ON through AppDetails UI.
         app.focus.item = scan_pos;
