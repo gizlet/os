@@ -19,29 +19,30 @@ SOC_PREFIXES = {
     "a133": ("soc/allwinner/a133/", "targets/sd_image/soc/allwinner/a133/"),
     "rk3566": ("soc/rockchip/rk3566/", "targets/sd_image/soc/rockchip/rk3566/"),
 }
-ALLWINNER_COMMON = "soc/allwinner/common/"
-ALLWINNER_PREFIXES = (ALLWINNER_COMMON,) + SOC_PREFIXES["h700"] + SOC_PREFIXES["a133"]
+# What the two SoCs of a vendor share. A change there concerns both of them.
+COMMON_PREFIXES = {
+    "soc/rockchip/common/": ("rk3326", "rk3566"),
+    "soc/allwinner/common/": ("h700", "a133"),
+}
 # Shared ARM64 userspace trees whose QEMU guest checks run the same Cortex-A35
 # virtual machine across all four boards. On PRs limited to these (and optional
 # SoC trees), RK3326 runs the complete release_tests suite while untouched
 # boards still build their card images and run image/rootfs checks without
 # repeating QEMU boot_test; pushes to main and /ci full run QEMU on all four.
 SHARED_USERSPACE = ("launcher/", "rootfs/", "runtime/", "services/", "examples/")
-KNOWN_SOC_PREFIXES = (ALLWINNER_COMMON,) + tuple(p for prefixes in SOC_PREFIXES.values() for p in prefixes)
+KNOWN_SOC_PREFIXES = tuple(COMMON_PREFIXES) + tuple(p for prefixes in SOC_PREFIXES.values() for p in prefixes)
 FULL = ("full", [(soc, True) for soc in ALL_SOCS])
 
 # Keep this list narrow. Some Markdown (e.g. launcher/assets/) ships on the card.
 DOCS = re.compile(
-    r"AGENTS\.md|(?:README|CONTRIBUTING)(?:\.zh-CN)?\.md|\.github/pull_request_template\.md"
+    r"(?:AGENTS|CLAUDE)\.md|(?:README|CONTRIBUTING)(?:\.zh-CN)?\.md|\.github/pull_request_template\.md"
     r"|(?:launcher|runtime|devops/bazel/(?:soc|krun))/README\.md"
     r"|docs/(?:[\w./-]+\.md|screenshots/[\w-]+\.png)"
 )
 
 
 def _touches_soc(paths, soc):
-    prefixes = SOC_PREFIXES[soc]
-    if soc in ("h700", "a133"):
-        prefixes = prefixes + (ALLWINNER_COMMON,)
+    prefixes = SOC_PREFIXES[soc] + tuple(common for common, socs in COMMON_PREFIXES.items() if soc in socs)
     return any(path.startswith(prefixes) for path in paths)
 
 
@@ -54,8 +55,10 @@ def select(paths):
     for soc in ALL_SOCS:
         if all(path.startswith(SOC_PREFIXES[soc]) for path in code):
             return "soc", [(soc, True)]
-    if all(path.startswith(ALLWINNER_PREFIXES) for path in code):
-        return "soc", [("h700", True), ("a133", True)]
+    for common, socs in COMMON_PREFIXES.items():
+        vendor = (common,) + tuple(p for soc in socs for p in SOC_PREFIXES[soc])
+        if all(path.startswith(vendor) for path in code):
+            return "soc", [(soc, True) for soc in socs]
     # Fail closed: anything outside shared userspace and known SoC trees
     # (such as .github/, devops/, third_party/, MODULE.bazel, targets/sd_image/soc/defs.bzl)
     # runs QEMU on all four boards.

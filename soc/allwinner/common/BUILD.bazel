@@ -1,7 +1,9 @@
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
+    "config/gizlet-power.conf",
     "storage/media.mount",
     "storage/sunxi-disk@.service",
     "storage/sunxi-mount-disk",

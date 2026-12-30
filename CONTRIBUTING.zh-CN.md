@@ -55,12 +55,12 @@
 
 **允许修改的文件白名单：**
 
-- **单板独立目录（核心改动全部收敛在此）：** `soc/<vendor>/<soc>/boards/<series>/<model>/`
+- **单板独立目录（核心改动全部收敛在此）：** `soc/<vendor>/<soc>/boards/<brand>/<model>/`（没有品牌的 R36 机型放在 `r36/` 下）
   - 板级设备树（`gizlet-<model>.dts`）与面板初始化文件（`<model>-panel*.dtsi`），按需声明 `/gizlet-audio`、`/gizlet-usb-ports`、`/gizlet-freq` 等设备树契约。
   - 板级元信息（RK3326 的 `board.bzl`）、四语展示提示 `hint`（`en`、`zh-CN`、`zh-TW`、`ja`）与机型 `README.md`。
   - 板级磁盘挂载规则（`90-*-disks.rules`）：必须严格匹配本板精确的 `compatible` 字符串，严禁通配影响其他机型。
   - 编译后 DTB 断言脚本（`verify.py`）：校验关键节点、GPIO 与面板 DCS 序列 SHA-256（由 `image_test` 自动执行）。
-  - 仅在万不得已时的板级专用内置驱动（例如 [rg351v/board.bzl](soc/rockchip/rk3326/boards/r36/rg351v/board.bzl) 中的 `builtin_sources`）：入口必须检查 `of_machine_is_compatible()`，保证在其他板子上完全不生效。
+  - 仅在万不得已时的板级专用内置驱动（例如 [rg351v/board.bzl](soc/rockchip/rk3326/boards/anbernic/rg351v/board.bzl) 中的 `builtin_sources`）：入口必须检查 `of_machine_is_compatible()`，保证在其他板子上完全不生效。
 - **同 SoC 内的最小注册点（仅追加目标板，禁止改动他人条目）：**
   - `soc/<vendor>/<soc>/boards/registry.bzl`（例如 [RK3326 注册表](soc/rockchip/rk3326/boards/registry.bzl)）：追加新板条目，**默认必须设 `detect = None`（仅手动选板）**，绝不改动 `BOARDS[0]` 兜底板或已有板型的自动识别条件。构建期会自动生成 `dtbs/boards.json` 供桌面端选板和启动脚本使用，**无需改动启动器或桌面端**。
   - `soc/<vendor>/<soc>/boot/update-models`：按相同顺序追加新板设备树根节点的 `model` 字符串（供本地 `--update` 校验）。
@@ -73,7 +73,7 @@
 **通道 1 明确禁区：**
 
 - `launcher/`、`rootfs/`、`runtime/`、`services/`、`examples/`
-- 同 SoC 共享层：`soc/<vendor>/<soc>/boot/`（U-Boot 补丁、`boot.cmd.in`、defconfig、`sdcard.cfg.in`）、共享 `soc/<vendor>/<soc>/kernel/`（`kernel.config` 与共享补丁）、`soc/<vendor>/<soc>/config/`、`soc/<vendor>/<soc>/storage/`、`soc/allwinner/common/`，以及任何其他机型的板级目录
+- 同 SoC 共享层：`soc/<vendor>/<soc>/boot/`（U-Boot 补丁、`boot.cmd.in`、defconfig、`sdcard.cfg.in`）、共享 `soc/<vendor>/<soc>/kernel/`（`kernel.config` 与共享补丁）、`soc/<vendor>/<soc>/config/`、`soc/<vendor>/<soc>/storage/`、`soc/<vendor>/<soc>/boards/common/`、`soc/<vendor>/common/`，以及任何其他机型的板级目录
 - `devops/`、`.github/`、`.bazelrc`、`MODULE.bazel` 及其他无关 `third_party/` 包
 
 若某块单板确需开启共享内核选项或修改共享补丁，请先开 Issue 讨论并拆分为独立前置 PR，严禁混在单板 PR 里。

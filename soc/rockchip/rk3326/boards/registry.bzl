@@ -1,16 +1,16 @@
 """Hardware board profiles included in the RK3326 image, with the fallback first."""
 
-load(":boards/r36/dc35v/board.bzl", DC35V = "BOARD")
-load(":boards/r36/k36/board.bzl", K36 = "BOARD")
+load(":boards/anbernic/rg351mp/board.bzl", RG351MP = "BOARD")
+load(":boards/anbernic/rg351v/board.bzl", RG351V = "BOARD")
+load(":boards/kinhank/k36/board.bzl", K36 = "BOARD")
+load(":boards/powkiddy/rgb10x/board.bzl", RGB10X = "BOARD")
+load(":boards/powkiddy/rgb20s/board.bzl", RGB20S = "BOARD")
 load(":boards/r36/r36-g80ca/board.bzl", G80CA = "BOARD")
 load(":boards/r36/r36-max2/board.bzl", MAX2 = "BOARD")
 load(":boards/r36/r36s-v12/board.bzl", V12 = "BOARD")
 load(":boards/r36/r36s-v20/board.bzl", V20 = "BOARD")
 load(":boards/r36/r36s-v30/board.bzl", V30 = "BOARD")
-load(":boards/r36/rg351mp/board.bzl", RG351MP = "BOARD")
-load(":boards/r36/rg351v/board.bzl", RG351V = "BOARD")
-load(":boards/r36/rgb10x/board.bzl", RGB10X = "BOARD")
-load(":boards/r36/rgb20s/board.bzl", RGB20S = "BOARD")
+load(":boards/xifan/dc35v/board.bzl", DC35V = "BOARD")
 
 def _registered(profiles):
     for field in ["path", "name", "dtb"]:

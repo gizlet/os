@@ -6,6 +6,7 @@ load("//targets/sd_image/soc:defs.bzl", "gizlet_soc_image")
 package(default_visibility = ["//visibility:public"])
 
 _SOC = "//soc/rockchip/rk3326:"
+_COMMON = "//soc/rockchip/common:"
 
 gizlet_soc_image(
     image_name = "gizlet-os-rk3326",
@@ -18,29 +19,21 @@ gizlet_soc_image(
     card = RK3326_CARD,
     data_uuid = RK3326_DATA_UUID,
     source_date_epoch = 1704067200,
-    extra_enable = [
-        "gizlet-audio-jack.service",
-        "gizlet-power.service",
-        "gizlet-system-ui.service",
-    ],
+    extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
         _SOC + "config/route-audio": "usr/lib/gizlet/r36-route-audio",
         _SOC + "storage/r36-mount-disk": "usr/lib/gizlet/r36-mount-disk",
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
-        "//services/power:power": "usr/lib/gizlet/gizlet-power",
     },
     extra_files = {
         _SOC + "storage/media.mount": "usr/lib/systemd/system/media.mount",
         _SOC + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
-        "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
-        "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
-        "//services/system-ui:gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
-        _SOC + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
+        _COMMON + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
-        _SOC + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/r36s.conf",
+        _COMMON + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/r36s.conf",
         _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
-        _SOC + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
+        _COMMON + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
         "@rkbin//:LICENSE": "usr/share/licenses/rockchip-rkbin",
         "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
         "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",
@@ -121,10 +114,10 @@ test_suite(
         "//runtime:g31_image_test",
         "//runtime:g31_runtime_test",
         "//runtime:gizlet_app_test",
-        "//runtime:gizlet_boost_test",
         "//runtime:gizlet_run_test",
         "//runtime:miniaudio_alsa_resume_test",
         "//runtime:raylib_es3_patches_test",
+        "//services/audio-boost:gizlet_boost_test",
         "//services/initramfs:init_test",
         "//services/power:battery_test",
         "//services/power:critical_test",

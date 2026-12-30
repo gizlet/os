@@ -177,7 +177,7 @@ jobs:
         run: bazel test --test_output=errors //runtime:miniaudio_alsa_resume_test
 
       - name: Build the system card image (RK3326)
-        if: matrix.target == 'rk3326' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        if: matrix.target == 'rk3326'
         run: bazel build --config=rk3326 //targets/sd_image/soc/rockchip/rk3326:gizlet-os-rk3326
 
       - name: Run the release tests (RK3326)
@@ -187,7 +187,7 @@ jobs:
           //targets/sd_image/soc/rockchip/rk3326:release_tests
 
       - name: Test the image and boot it in QEMU (SoC)
-        if: matrix.target == 'rk3326' && hashFiles('launcher/test_card.sh') == '' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') != ''
+        if: matrix.target == 'rk3326' && hashFiles('launcher/test_card.sh') == ''
         run: >-
           bazel test --config=rk3326 --test_output=errors --local_test_jobs=1
           //runtime:gizlet_run_test //runtime:g31_runtime_test
@@ -203,22 +203,6 @@ jobs:
           //targets/sd_image/soc/rockchip/rk3326:ota_test
           //targets/sd_image/soc/rockchip/rk3326:print_test
           //targets/sd_image/soc/rockchip/rk3326:inbox_test
-
-      - name: Build the system card image (legacy R36)
-        if: matrix.target == 'rk3326' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') == ''
-        run: bazel build --config=r36 //targets/sd_image/gameconsole/r36:gizlet-os-r36
-
-      - name: Test the image and boot it in QEMU (legacy R36)
-        if: matrix.target == 'rk3326' && hashFiles('soc/rockchip/rk3326/BUILD.bazel') == ''
-        run: >-
-          bazel test --config=r36 --test_output=errors --local_test_jobs=1
-          //boards/gameconsole/r36:storage_test
-          //devops/scripts:flash_test
-          //targets/sd_image/gameconsole/r36:image_test
-          //targets/sd_image/gameconsole/r36:boot_test
-          //targets/sd_image/gameconsole/r36:ota_test
-          //targets/sd_image/gameconsole/r36:print_test
-          //targets/sd_image/gameconsole/r36:inbox_test
 
       - name: Build the system card image (H700)
         if: matrix.target == 'h700' && hashFiles('soc/allwinner/h700/BUILD.bazel') != ''

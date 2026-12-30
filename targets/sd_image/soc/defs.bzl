@@ -76,7 +76,7 @@ def gizlet_soc_image(
         for p in boards
     ] + [
         ("dtbs/boards.json", soc_pkg + "boot/boards.json"),
-        ("features", soc_pkg + "boot/features"),
+        ("features", "//targets/sd_image/soc:features"),
     ]
     native.genrule(
         name = "dtbs_tar",
@@ -138,7 +138,7 @@ def gizlet_soc_image(
 
     common_card_files = boot_inputs | {
         "//targets/sd_image/soc:ota_att.flg": "ota_att.flg",
-        soc_pkg + "boot/features": "features",
+        "//targets/sd_image/soc:features": "features",
         soc_pkg + "boot/update-models": "update-models",
         soc_pkg + "boot.scr": "boot.scr",
         soc_pkg + "Image": "Image",

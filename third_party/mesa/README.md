@@ -33,7 +33,7 @@ The local series adapts the [Mesa 26.0.4 work by zenmode-adri](https://github.co
 
 [Zenith’s measurements](https://github.com/zenmode-adri/Zenith/blob/c8f9cd83d426ecceffcd4033e863d882e74f09a8/docs/PANFROST-STUDY.md) describe their firmware and compiler profile. Gizlet uses its own GBM/KMS and GLVND build. The G31 stack requests GLThread by default for OpenGL and GLES applications. Mesa reads the files in `share/drirc.d` in this order.
 
-1. [Gizlet’s default](../../runtime/00-gizlet-g31.conf) requests threaded dispatch, including on the four Cortex-A35 cores.
+1. [Gizlet’s default](../../runtime/g31/00-gizlet-g31.conf) requests threaded dispatch, including on the four Cortex-A35 cores.
 2. `00-mesa-defaults.conf` applies Mesa’s application workarounds. For example, `pol.exe` disables the worker.
 3. [Zenith’s original profiles](patches/zenith/01-zenith-panfrost.conf) request threaded dispatch for RetroArch and PPSSPP and adjust the copy-image extensions for PPSSPP.
 

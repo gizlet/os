@@ -12,6 +12,7 @@ class BuildScopeTest(unittest.TestCase):
         self.assertEqual(
             scope.select([
                 "AGENTS.md",
+                "CLAUDE.md",
                 "CONTRIBUTING.md",
                 "CONTRIBUTING.zh-CN.md",
                 ".github/pull_request_template.md",
@@ -51,6 +52,18 @@ class BuildScopeTest(unittest.TestCase):
             ("soc", [("h700", True), ("a133", True)]),
         )
         self.assertEqual(
+            scope.select(["soc/rockchip/common/config/gizlet-power.conf"]),
+            ("soc", [("rk3326", True), ("rk3566", True)]),
+        )
+        self.assertEqual(
+            scope.select(["soc/rockchip/common/foo", "soc/rockchip/rk3566/bar", "README.md"]),
+            ("soc", [("rk3326", True), ("rk3566", True)]),
+        )
+        self.assertEqual(
+            scope.select(["soc/rockchip/common/foo", "soc/allwinner/common/bar"]),
+            scope.FULL,
+        )
+        self.assertEqual(
             scope.select(["soc/allwinner/h700/a", "soc/rockchip/rk3566/b"]),
             ("pr", [("rk3326", True), ("h700", True), ("a133", False), ("rk3566", True)]),
         )
@@ -63,6 +76,10 @@ class BuildScopeTest(unittest.TestCase):
         self.assertEqual(
             scope.select(["launcher/src/app.rs", "soc/allwinner/common/foo"]),
             ("pr", [("rk3326", True), ("h700", True), ("a133", True), ("rk3566", False)]),
+        )
+        self.assertEqual(
+            scope.select(["launcher/src/app.rs", "soc/rockchip/common/foo"]),
+            ("pr", [("rk3326", True), ("h700", False), ("a133", False), ("rk3566", True)]),
         )
         self.assertEqual(
             scope.select([
@@ -85,6 +102,7 @@ class BuildScopeTest(unittest.TestCase):
             "devops/bazel/soc/tests/qemu_test.py",
             "third_party/linux/patch.diff",
             "targets/sd_image/soc/defs.bzl",
+            "targets/sd_image/soc/features",
             "MODULE.bazel",
             ".bazelrc",
         ]:

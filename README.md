@@ -257,7 +257,7 @@ Gizlet OS builds per-SoC microSD card images that share the same read-only `root
 - **Rockchip RK3326** (`gizlet-os-rk3326.img.gz`):
   - *Auto-detected:* **R36S** (original dual-RAM incl. R36S-V12 Panel 0 ST7703 & V30 NV3051D), **R36MAX2** (1024×768), **R36S V12 Clone** (8 GB eMMC), **G80C / G80CA**, **R36S V20**.
   - *Manual selection (`dtbs/selection.txt`):* **Kinhank K36**, **Anbernic RG351V** (Panel 1 NV3051D & Panel 2 ST7703 auto-probed), **Anbernic RG351MP**, **Powkiddy RGB20S** (NV3051D & ST7703 auto-probed), **Powkiddy RGB10X** (NV3051D & ST7703 auto-probed). [RK3326 guide](soc/rockchip/rk3326/README.md)
-  - *Experimental, manual only:* [XiFan DC35V](soc/rockchip/rk3326/boards/r36/dc35v/README.md) (partial hardware validation).
+  - *Experimental, manual only:* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md) (partial hardware validation).
 - **Rockchip RK3566** (`gizlet-os-rk3566.img.gz`, Mali-G52 MP2 / Panfrost, experimental / manual selection): **Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS** (MIPI DSI v1/v2 panel auto-probed; boots from TF1 without modifying internal eMMC). [RK3566 guide](soc/rockchip/rk3566/README.md)
 - **Allwinner H700** (`gizlet-os-h700.img.gz` for LPDDR4 & `gizlet-os-h700-lpddr3.img.gz` for 2025/2026 LPDDR3 revisions, Mali-G31 MP2 / Panfrost, manual selection): **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX** (DE33 `/dev/gizlet-osd` overlay, joystick RGB LEDs on RG40XX H/V & RG CubeXX). [H700 guide](soc/allwinner/h700/README.md)
 - **Allwinner A133 / A133P** (`gizlet-os-a133.img.gz`, PowerVR GE8300 via mainline `drm/imagination` + Mesa Vulkan / Zink): **TRIMUI Brick Pro** (`TG4040`, 6-panel DSI auto-probe, onboard XR829 Wi-Fi & Bluetooth, Hall-effect sticks; boots from TF without modifying internal eMMC). [A133 guide](soc/allwinner/a133/README.md)
@@ -268,13 +268,15 @@ Use the **[Gizlet desktop app](https://gizlet.io/install)** (macOS / Windows) to
 
 ## Repository Layout
 
+Where a new file goes: [AGENTS.md](AGENTS.md#where-new-code-goes).
+
 | Path | Role |
 | --- | --- |
 | `soc/` | Per-SoC U-Boot, Linux 7.1.2 kernel, board DTBs, panel probing, and card layout ([RK3326](soc/rockchip/rk3326/README.md) · [RK3566](soc/rockchip/rk3566/README.md) · [H700](soc/allwinner/h700/README.md) · [A133](soc/allwinner/a133/README.md)) |
 | `rootfs/` | Locked Debian `trixie` arm64 base packages, PipeWire/WirePlumber, `gizlet-usb-mode`, storage v2 scripts, and system config |
 | [`runtime/`](runtime/README.md) | System Runtime 1 (`1.sqfs`): Debian `forky` libs, Mesa 26.3.2, raylib 6.0 & 6.2, SDL2, GStreamer, PipeWire ALSA plugins, `gptokeyb2`, PDFium, JPEG 62 & 8, PNG, FreeType, OpenGL, OpenAL Soft, `C.UTF-8` locale, Gizlet Sans |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` handheld Launcher, `gizlet` CLI, Store, Asset Scanner, Host Proxy, AI gateway, Wi-Fi Access, Virtual LAN UI, Hardware Diagnostics, and System UI |
-| `services/` | Boot splash (`splash`), power daemon (`power`), audio jack, session, and system UI units |
+| `services/` | Programs that run without the Launcher: boot splash (`splash`), power daemon (`power`), headphone jack (`audio-jack`), speaker boost (`audio-boost`), `session`, and `initramfs` |
 | `examples/` | Minimal example packages (e.g. `print-worksheet`) |
 | `targets/` | Per-SoC SD card image assembly and QEMU / image / OTA / storage-v2 / print / inbox test suites |
 | [`third_party/`](third_party/README.md) | Pinned upstream sources (Linux 7.1.2, U-Boot, TF-A, rkbin, Mesa, firmware, `gizlet/rocknix`, `gptokeyb2`, `gizlet-lan`) and licenses |

@@ -15,8 +15,8 @@ The runtime carries PDFium from [pdfium-binaries](https://github.com/bblanchon/p
 The runtime provides two raylib shared libraries side by side, both built for DRM with OpenGL ES 3.0 through EGL and GBM, presenting frames by flipping scanout buffers (`SUPPORT_DRM_CACHE`), with a `24 × 4096` render batch: 24 vertex buffers of 4,096 quads, about 624 KiB each, so every raylib process holds about 14.6 MiB of batch arrays and as much again in GL buffers. Beyond raylib's default image formats, both load JPEG (`SUPPORT_FILEFORMAT_JPG`), the usual format of album covers:
 
 - **raylib 6.0** (`//runtime:raylib` → `libraylib.so.600`): built from the pinned upstream `raysan5/raylib` 6.0 archive with [raylib-es3.patch](../third_party/raylib/patches/raylib-es3.patch) and [raylib-alsa-resume.patch](../third_party/raylib/patches/raylib-alsa-resume.patch) ([Manifest](../third_party/raylib/repositories.bzl)), with its license notice in `share/doc/raylib-6.0/copyright`. The Launcher, `rayui` and existing 6.0 apps link against it (`-l:libraylib.so.600` or `GIZLET_RAYLIB_LIB=<os>/bazel-bin/runtime`).
-- **raylib 6.2** (`//runtime:raylib62` → `libraylib.so.620`): built from the pinned upstream `raysan5/raylib` 6.2 archive with [raylib62-es3.patch](../third_party/raylib/patches/raylib62-es3.patch) and [raylib-alsa-resume.patch](../third_party/raylib/patches/raylib-alsa-resume.patch) ([Manifest](../third_party/raylib/repositories.bzl)), with its license notice in `share/doc/raylib-6.2/copyright`. New Rust (6.2 bindings) and C/C++ apps link against `bazel-bin/runtime/raylib62/libraylib.so` (`GIZLET_RAYLIB_LIB=<os>/bazel-bin/runtime/raylib62` or `-l:libraylib.so.620`). [raylib build](build_raylib.sh)
-- **Shared Gizlet code:** both ES3 patches only add the calls into what the two versions share: [gizlet_drm.c](gizlet_drm.c) and [gizlet_app.c](gizlet_app.c) at the end of `rcore_drm.c`, and [gizlet_audio.c](gizlet_audio.c) in `raudio.c`. `//runtime:raylib_es3_patches_test` checks that both patches apply with `--fuzz=0` and make the same changes, apart from backports of what the other raylib has upstream, and that `ClosePlatform()` calls `GizletDrmClose()` before its own teardown. raylib frees the GBM device and surface before the EGL context and surface made from them, without releasing the context; with Mesa's glthread, the context's worker still ran on the freed screen, and every raylib program that closed its window died of SIGBUS. `GizletDrmClose()` releases the context, which finishes that work, and destroys the EGL objects while the GBM ones are still there.
+- **raylib 6.2** (`//runtime:raylib62` → `libraylib.so.620`): built from the pinned upstream `raysan5/raylib` 6.2 archive with [raylib62-es3.patch](../third_party/raylib/patches/raylib62-es3.patch) and [raylib-alsa-resume.patch](../third_party/raylib/patches/raylib-alsa-resume.patch) ([Manifest](../third_party/raylib/repositories.bzl)), with its license notice in `share/doc/raylib-6.2/copyright`. New Rust (6.2 bindings) and C/C++ apps link against `bazel-bin/runtime/raylib62/libraylib.so` (`GIZLET_RAYLIB_LIB=<os>/bazel-bin/runtime/raylib62` or `-l:libraylib.so.620`). [raylib build](raylib/build_raylib.sh)
+- **Shared Gizlet code:** both ES3 patches only add the calls into what the two versions share: [gizlet_drm.c](raylib/gizlet_drm.c) and [gizlet_app.c](raylib/gizlet_app.c) at the end of `rcore_drm.c`, and [gizlet_audio.c](raylib/gizlet_audio.c) in `raudio.c`. `//runtime:raylib_es3_patches_test` checks that both patches apply with `--fuzz=0` and make the same changes, apart from backports of what the other raylib has upstream, and that `ClosePlatform()` calls `GizletDrmClose()` before its own teardown. raylib frees the GBM device and surface before the EGL context and surface made from them, without releasing the context; with Mesa's glthread, the context's worker still ran on the freed screen, and every raylib program that closed its window died of SIGBUS. `GizletDrmClose()` releases the context, which finishes that work, and destroys the EGL objects while the GBM ones are still there.
 - **Every drawn frame reaches the screen:** both patches cache 4 DRM framebuffers, one per buffer of Mesa's GBM surface (upstream 6.0 cached 3, so every 4th frame found no framebuffer and was dropped), and when the previous page flip is still pending, `SwapScreenBuffer()` waits for it (up to 3 × 20 ms) instead of throwing the new frame away. On an R36S V30 this raised the frames shown while switching Launcher pages from 64% to 100%. `GIZLET_DRM_STATS=1` logs the counters every 120 swaps; `skip_pending` and `fb_fail` should stay 0.
 
 A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read-only SquashFS image that every profile shares. `gizlet-mount-data` mounts every `runtime/*.sqfs` beside its file, so runtime 1 appears at `/data/device/runtime/1`:
@@ -45,6 +45,22 @@ A card carries it as `/data/device/runtime/1.sqfs` on the data partition, a read
 
 Fresh cards include the runtime built with the image. The card writer's `--update` mode preserves the existing runtime on the data partition.
 
+## Source layout
+
+The top level holds what makes the whole image: [build_runtime.sh](build_runtime.sh), the `gizlet-run` starter, the Debian package lists and the Bazel rules. Each component has its own directory:
+
+| Directory | Contents |
+| --- | --- |
+| `raylib/` | The raylib build, the Gizlet code both versions share, and their tests |
+| `sdl/` | The SDL2 and SDL3 builds |
+| `gptokeyb2/` | The gptokeyb2 build |
+| `media/` | The FFmpeg and libjpeg-turbo builds and the PipeWire client |
+| `fonts/` | Gizlet Sans: the pinned sources and their builder |
+| `g31/` | The Mali-G31 defaults and the tests of the graphics stack |
+| `probes/` | `gizlet-gl-info`, `gizlet-vk-info`, and `gizlet-video-info` with its sample |
+
+A new component gets a directory of its own. The Bazel targets all stay in the `//runtime` package: app repositories build `//runtime:raylib` and link `bazel-bin/runtime/libraylib.so`. Patches to upstream code belong in [`third_party/`](../third_party/README.md), and what the base system installs instead of this image belongs in `services/` or `rootfs/`.
+
 ## Shared Fonts
 
 Gizlet Sans combines Atkinson Hyperlegible Next, Noto Sans CJK SC, and Phosphor Icons in that order. Han characters shared by more than one language use the default Simplified Chinese form. Bazel pins the source files and FontTools by SHA-256 and builds the two static TrueType faces for the Runtime.
@@ -69,13 +85,13 @@ This command accepts local images and requires a compatible runtime 1 build. Ins
 
 The launcher, raylib apps and programs that load Runtime 1’s libraries directly share the same [Mesa build](../third_party/mesa/README.md) by default. Runtime 1 also bundles the optional [gizlet/g31](../third_party/g31/repositories.bzl) Rust userspace Mali-G31 stack isolated under `drivers/g31/` (with its notice in `share/doc/g31/NOTICE`); on Mali-G31 boards (RK3326/PX30 and Allwinner H700/H616), **Settings → Performance → Graphics Driver** writes `/data/device/settings/gpu-driver.ini`, which `gizlet-run` latches once per boot into `/run/gizlet/gpu-driver` so every process in a boot uses the same driver (`GIZLET_GPU_DRIVER=mesa|g31` overrides for one launch, and `LIBGL_ALWAYS_SOFTWARE=1` forces Mesa software rendering). The DRM backend in raylib 6.0 uses the same ES3 attributes to count and retrieve EGL window configurations, matching the behavior in 6.2. The GLX vendor library in Runtime 1 lets Xwayland clients resolve the matching Gallium backend through the usual runtime-first library search order.
 
-The [GLThread default](00-gizlet-g31.conf) enables a GL command worker and respects Mesa’s application exceptions. Use `mesa_glthread=false` to disable the worker for one launch. A package that puts bundled drivers first may bypass these defaults.
+The [GLThread default](g31/00-gizlet-g31.conf) enables a GL command worker and respects Mesa’s application exceptions. Use `mesa_glthread=false` to disable the worker for one launch. A package that puts bundled drivers first may bypass these defaults.
 
 The card, stable OTA and development OTA all use `//runtime:gizlet-runtime-1`. For manual testing, follow [local activation](#activating-a-new-build) and restart the launcher before testing an app from the menu. Keep the previous known-good runtime available for rollback. A subsequent OTA can select the runtime in its signed manifest.
 
 ## Video sample
 
-[video-sample.h264](video-sample.h264) contains two black 1920×1080 H.264 High 4.0 frames (IDR and P) with SPS and PPS in Annex B format. OpenH264 needs the second frame to emit the first one for this stream. The probe checks the first output frame. Generate the sample with FFmpeg and libx264 from this directory.
+[video-sample.h264](probes/video-sample.h264) contains two black 1920×1080 H.264 High 4.0 frames (IDR and P) with SPS and PPS in Annex B format. OpenH264 needs the second frame to emit the first one for this stream. The probe checks the first output frame. Generate the sample with FFmpeg and libx264 in `probes/`.
 
 ```sh
 ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 2 -c:v libx264 \
@@ -90,7 +106,7 @@ ffmpeg -f lavfi -i color=black:size=1920x1080:rate=30 -frames:v 2 -c:v libx264 \
 /data/device/runtime/1/bin/gizlet-run /data/device/runtime/1/bin/gizlet-vk-info
 ```
 
-`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU (and `LIBGL_ALWAYS_SOFTWARE=1`) reports Lavapipe (`llvmpipe`), while hardware Panfrost/PowerVR boards auto-enable `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` / `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and omit `lvp_icd.json` so Vulkan applications target the hardware GPU instead of falling back to CPU Lavapipe. [Build](build_runtime.sh) · [GL Probe](gl-info.c) · [Vulkan Probe](vk-info.c)
+`gizlet-gl-info` requests an OpenGL ES 3.0 context: the R36S reports `Mali-G31 (Panfrost)` on `/dev/dri/renderD128`, while QEMU reports `llvmpipe` on EGL’s surfaceless platform. `gizlet-vk-info` enumerates Vulkan physical devices via `VK_DRIVER_FILES`: QEMU (and `LIBGL_ALWAYS_SOFTWARE=1`) reports Lavapipe (`llvmpipe`), while hardware Panfrost/PowerVR boards auto-enable `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` / `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and omit `lvp_icd.json` so Vulkan applications target the hardware GPU instead of falling back to CPU Lavapipe. [Build](build_runtime.sh) · [GL Probe](probes/gl-info.c) · [Vulkan Probe](probes/vk-info.c)
 
 ```sh
 bazel build --config=rk3326 //runtime:raylib //runtime:raylib62 //runtime:gizlet-runtime-1
