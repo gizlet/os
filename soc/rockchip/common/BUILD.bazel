@@ -1,10 +1,12 @@
 package(default_visibility = ["//visibility:public"])
 
-# Configuration the RK3326 and RK3566 images both install. A board that routes
-# its speaker like audio-jack-rk817-ext links to it from its own directory.
+# Configuration the RK3326 and RK3566 images both install, and what the tests of
+# both check. A board that routes its speaker like audio-jack-rk817-ext links to
+# it from its own directory.
 exports_files([
     "config/80-gizlet-volume-keys.rules",
     "config/audio-jack-rk817-ext",
     "config/gizlet-boot-guard.conf",
     "config/gizlet-power.conf",
+    "rockchip_rootfs.py",
 ])

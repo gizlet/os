@@ -20,8 +20,11 @@ gizlet_soc_image(
     card = A133_CARD,
     data_uuid = A133_DATA_UUID,
     source_date_epoch = 1704067200,
+    rootfs_checks = [
+        _SOC + "rootfs_checks.py",
+        _COMMON + "allwinner_rootfs.py",
+    ],
     boot_kind = "sunxi",
-    soc_profile = "allwinner-a133",
     extra_executables = {
         _COMMON + "storage/sunxi-mount-disk": "usr/lib/gizlet/sunxi-mount-disk",
         "//soc/allwinner/a133/xr829-bt:xr829-bt-up": "usr/lib/gizlet/xr829-bt-up",

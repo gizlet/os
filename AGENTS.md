@@ -12,16 +12,17 @@ Unrelated things stay apart. When nothing in this table fits, settle the place b
 | What you add | Where it goes |
 | --- | --- |
 | A handheld on a supported SoC | `soc/<vendor>/<soc>/boards/<brand>/<model>/`, registered in `boards/registry.bzl` |
-| Device tree parts that several boards of one SoC include | `soc/<vendor>/<soc>/boards/common/` |
+| Device tree parts and checks that several boards of one SoC share | `soc/<vendor>/<soc>/boards/common/` |
 | Configuration, kernel options or scripts for one SoC | That SoC's `config/`, `kernel/`, `boot/` or `storage/` |
 | A file that two SoCs of one vendor install | One copy in `soc/<vendor>/common/` |
 | Units, scripts and configuration for every device | `rootfs/`, listed once in `rootfs/rootfs.bzl` |
 | A program that runs before the Launcher or without it | Its own directory in `services/` |
 | A library or tool that apps use | Its component's directory in `runtime/` |
 | A patch to upstream code | `third_party/<project>/patches/` |
+| A test of the booted system | The module for its subject in `devops/bazel/soc/tests/qemu/` |
 | Anything else the device does | `launcher/` |
 
 - Write new day-to-day features in Rust, in `launcher/`. Shell is only for starting, mounting and recovering: what has to work while the Launcher does not. Python is for builds, tests and releases; the image does not carry it.
 - The Launcher does not know model names. Boards describe what is different about them in their device trees (`/gizlet-audio`, `/gizlet-freq`, `/gizlet-usb-ports`), and the Launcher reads those and sysfs. `launcher/src/diagnostics/mod.rs` still lists some models; do not add to it.
-- What one SoC needs stays under its `soc/` directory. It does not go in `rootfs/`, `services/` or `runtime/`, nor in the tests all SoCs share (`devops/bazel/soc/tests/`), except as assertions for its `soc_profile` in `rootfs_test.py`. Checks for one board go in its `verify.py`.
+- What one SoC needs stays under its `soc/` directory. It does not go in `rootfs/`, `services/` or `runtime/`, nor in the tests all SoCs share (`devops/bazel/soc/tests/`). What only its root filesystem has is checked in its `rootfs_checks.py`, what only one board has in the board's `verify.py`.
 - Keep one copy of a file. When a second place needs it, move it to the shared directory and use it from both.

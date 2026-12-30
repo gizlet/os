@@ -17,7 +17,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).parent))
-import qemu_test as qemu  # noqa: E402
+import card  # noqa: E402
+from qemu.guest import PROMPT, Console, expect_lines, send  # noqa: E402
+from qemu.packages import gzl, rootfs_image  # noqa: E402
 
 APP = "io.gizlet.xfce"
 UNIT = f"gizlet-app-{APP}.scope"
@@ -38,8 +40,8 @@ def fixture(rootfs, pack=None):
             {"name": "note", "kind": "file", "mount": "manual/note.txt", "required": False, "download": False},
         ])
     script = Path(__file__).with_name("xfce_guard_fixture.sh").read_bytes()
-    return qemu.gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
-                     "bin/probe": (script, 0o755), "desktop.sqfs": (rootfs, 0o644)})
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
+                "bin/probe": (script, 0o755), "desktop.sqfs": (rootfs, 0o644)})
 
 
 @contextmanager
@@ -56,8 +58,8 @@ def boot(image, kernel, root, mib, work):
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as guest, selectors.DefaultSelector() as serial:
         try:
             serial.register(guest.stdout, selectors.EVENT_READ)
-            console = qemu.Console(guest, serial)
-            console.expect(qemu.PROMPT, timeout=300)
+            console = Console(guest, serial)
+            console.expect(PROMPT, timeout=300)
             yield console
             console.stop()
         finally:
@@ -77,54 +79,54 @@ def check(console, mode, notice, *, success=False, launched=True, extra=None):
         # makes the delegated children private to the supervisor. Inspect the
         # actual workload (not the short-lived support probe) from the host.
         console.command(f"{run} </dev/null & app=$!")
-        qemu.expect_lines(console, f"cg={SCOPE}; for i in $(seq 100); do "
-                          "grep -qx detached-ready /run/xfce-test && break; sleep 0.1; done; "
-                          "test $(cat $cg/desktop/memory.low) -gt 0 && "
-                          "test $(cat $cg/work-*/memory.oom.group) -eq 1 && echo protected-children",
-                          b"protected-children")
+        expect_lines(console, f"cg={SCOPE}; for i in $(seq 100); do "
+                     "grep -qx detached-ready /run/xfce-test && break; sleep 0.1; done; "
+                     "test $(cat $cg/desktop/memory.low) -gt 0 && "
+                     "test $(cat $cg/work-*/memory.oom.group) -eq 1 && echo protected-children",
+                     b"protected-children")
         run = "wait $app"
     cmd = (f"{run}; rc=$?; cat /run/xfce-test; "
            f"test $rc {code} 0 && {expected} && grep -qx '\"{notice}\"' {NOTICE} "
            f"&& ! mountpoint -q /run/gizlet-rootfs/{APP} && echo guard-result-ok")
-    qemu.expect_lines(console, cmd, *([extra] if extra else []), b"guard-result-ok")
+    expect_lines(console, cmd, *([extra] if extra else []), b"guard-result-ok")
     if notice != "Busy":
-        qemu.expect_lines(console, f"for i in $(seq 30); do [ ! -d {SCOPE} ] && break; sleep 0.1; done; "
-                          f"test ! -d {SCOPE} && test ! -e /run/gizlet/xfce-owner "
-                          "&& test ! -e /run/gizlet/xfce-pressure && echo empty", b"empty")
+        expect_lines(console, f"for i in $(seq 30); do [ ! -d {SCOPE} ] && break; sleep 0.1; done; "
+                     f"test ! -d {SCOPE} && test ! -e /run/gizlet/xfce-owner "
+                     "&& test ! -e /run/gizlet/xfce-pressure && echo empty", b"empty")
 
 
 def exercise(console, rootfs, low_memory):
-    qemu.send(console, fixture(rootfs), "/run/xfce-test.gzl")
-    qemu.expect_lines(console, "gizlet install /run/xfce-test.gzl && echo fixture-installed", b"fixture-installed")
+    send(console, fixture(rootfs), "/run/xfce-test.gzl")
+    expect_lines(console, "gizlet install /run/xfce-test.gzl && echo fixture-installed", b"fixture-installed")
     if low_memory:
         check(console, "ordinary", "LowMemory", launched=False)
         return
     check(console, "ordinary", "Closed", success=True)
     check(console, "detached", "Forced", success=True, extra=b"detached-ready")
-    qemu.expect_lines(console, f"dir=/run/gizlet/profile/apps/{APP}; read leader child < $dir/detached; "
-                      "test ! -e /proc/$leader && test ! -e /proc/$child && grep -qx received $dir/term "
-                      "&& awk 'NR == 1 {start=$1} NR == 2 {exit ($1-start < 2.9)}' $dir/leaving /proc/uptime "
-                      "&& echo reaped", b"reaped")
+    expect_lines(console, f"dir=/run/gizlet/profile/apps/{APP}; read leader child < $dir/detached; "
+                 "test ! -e /proc/$leader && test ! -e /proc/$child && grep -qx received $dir/term "
+                 "&& awk 'NR == 1 {start=$1} NR == 2 {exit ($1-start < 2.9)}' $dir/leaving /proc/uptime "
+                 "&& echo reaped", b"reaped")
     check(console, "relaunch", "Closed", success=True, extra=b"saved-state-intact")
     check(console, "display-exit", "Critical")
     # A native TF1 payload, a hosted pack and an explicitly bound file must
     # survive removal of the original /media, without exposing their parents.
     art = {"schema": 1, "id": APP, "name": "art", "mount": "art"}
-    pack = qemu.gzl({"asset.json": (json.dumps(art).encode(), 0o644), "paper.txt": (b"hosted\n", 0o644)})
-    qemu.send(console, pack, "/run/art.gzla")
-    qemu.send(console, fixture(rootfs, pack), "/run/with-assets.gzl")
-    qemu.expect_lines(console, "gizlet install /run/with-assets.gzl /run/art.gzla && echo installed-assets",
-                      b"installed-assets")
-    qemu.expect_lines(console, "echo manual >/run/gizlet/tf1-rw/mnt/note.txt && "
-                      f"gizlet assets bind {APP} note /media/tf1/note.txt && echo bound", b"bound")
+    pack = gzl({"asset.json": (json.dumps(art).encode(), 0o644), "paper.txt": (b"hosted\n", 0o644)})
+    send(console, pack, "/run/art.gzla")
+    send(console, fixture(rootfs, pack), "/run/with-assets.gzl")
+    expect_lines(console, "gizlet install /run/with-assets.gzl /run/art.gzla && echo installed-assets",
+                 b"installed-assets")
+    expect_lines(console, "echo manual >/run/gizlet/tf1-rw/mnt/note.txt && "
+                 f"gizlet assets bind {APP} note /media/tf1/note.txt && echo bound", b"bound")
     check(console, "assets", "Closed", success=True, extra=b"assets-isolated")
     # A colliding, short-lived scope is never joined, killed or bypassed.
     console.command(f"systemd-run --scope --quiet --collect --unit={UNIT} -- /usr/bin/sleep 12 "
                     "</dev/null >/dev/null 2>&1 &")
-    qemu.expect_lines(console, f"for i in $(seq 30); do [ -d {SCOPE} ] && break; sleep 0.1; done; "
-                      f"test -d {SCOPE} && echo old-scope", b"old-scope")
+    expect_lines(console, f"for i in $(seq 30); do [ -d {SCOPE} ] && break; sleep 0.1; done; "
+                 f"test -d {SCOPE} && echo old-scope", b"old-scope")
     check(console, "ordinary", "Busy", launched=False)
-    qemu.expect_lines(console, f"systemctl is-active {UNIT}; systemctl is-active gizlet-system-ui", b"active", b"active")
+    expect_lines(console, f"systemctl is-active {UNIT}; systemctl is-active gizlet-system-ui", b"active", b"active")
 
 
 def main():
@@ -132,7 +134,7 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("kernel_name")
     args = parser.parse_args()
-    parts, signature = qemu.card.partitions(args.image)
+    parts, signature = card.partitions(args.image)
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
     with tempfile.TemporaryDirectory(prefix="xfce-guard-") as temp:
         work = Path(temp)
@@ -143,10 +145,10 @@ def main():
         disk = work / "card.img"
         shutil.copyfile(args.image, disk)
         os.truncate(disk, max(disk.stat().st_size, 16 << 30))
-        rootfs = qemu.rootfs_image(work)
+        rootfs = rootfs_image(work)
         for mib in (512, 1024):
             with boot(disk, kernel, root, mib, work) as console:
-                qemu.expect_lines(console, "test -e /run/gizlet-tf1.ready && echo tf1-ready", b"tf1-ready")
+                expect_lines(console, "test -e /run/gizlet-tf1.ready && echo tf1-ready", b"tf1-ready")
                 exercise(console, rootfs, mib == 512)
     print("XFCE guard guest checks passed")
 

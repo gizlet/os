@@ -1,27 +1,8 @@
-import hashlib
-
-
-def _decode_panel_lines(dtb, fdt, node):
-    encoded = fdt(dtb, node, "panel_description", "bx")
-    return bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
-
-
-def _dcs_stream_sha256(init_lines):
-    packets = bytearray()
-    for line in init_lines:
-        assert line.startswith("I seq="), line
-        command, *delay = line.removeprefix("I seq=").split()
-        data = bytes.fromhex(command)
-        assert len(data) >= 1
-        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
-        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
-        packet_type = 0x05 if len(data) == 1 else (0x15 if len(data) == 2 else 0x39)
-        packets.extend((packet_type, wait_ms, len(data)))
-        packets.extend(data)
-    return hashlib.sha256(packets).hexdigest()
+from device_tree import DeviceTree, init_sha256
 
 
 def check(dtb, fdt, check_device_tree):
+    tree = DeviceTree(dtb, fdt, check_device_tree)
     compatible = fdt(dtb, "/", "compatible", "s").split()
     assert "trimui,brick-pro" in compatible, f"unexpected compatible: {compatible}"
     assert "allwinner,sun50i-a133" in compatible, f"unexpected compatible: {compatible}"
@@ -38,7 +19,7 @@ def check(dtb, fdt, check_device_tree):
     panel = "/soc/dsi@6504000/panel@0"
     assert fdt(dtb, panel, "compatible") == "rocknix,generic-dsi"
     assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
-    lines = _decode_panel_lines(dtb, fdt, panel)
+    lines = tree.lines(panel, "panel_description")
     assert lines == [
         "G size=81,61 delays=20,120,120,20,20 format=rgb888 lanes=4 flags=0xa05",
         "M clock=57000 horizontal=1024,120,10,30 vertical=768,21,4,7 default=1",
@@ -80,9 +61,9 @@ def check(dtb, fdt, check_device_tree):
     for vname, (match_id, count, sha) in expected_variants.items():
         vnode = f"{panel}/{vname}"
         assert fdt(dtb, vnode, "gizlet,match-id", "u").split() == match_id, vname
-        vlines = _decode_panel_lines(dtb, fdt, vnode)
+        vlines = tree.lines(vnode, "panel_description")
         assert len(vlines) == count, f"{vname}: unexpected DCS init length {len(vlines)}"
-        assert _dcs_stream_sha256(vlines) == sha, vname
+        assert init_sha256(vlines) == sha, vname
     pwms = fdt(dtb, "/backlight", "pwms", "u").split()
     assert pwms[0] == fdt(dtb, "/soc/pwm@300a000", "phandle", "u"), pwms
     assert pwms[1:] == ["0", "20000", "0"], pwms

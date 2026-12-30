@@ -1,6 +1,7 @@
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "allwinner_rootfs.py",
     "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-power.conf",

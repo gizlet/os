@@ -1,11 +1,12 @@
 """Check the Gizlet OS root and data filesystems of a card image.
 
-Usage: rootfs_test.py IMAGE BOOTER CONFIG_JSON FLASH_SH FLASH_CARD_SH
+Usage: rootfs_test.py IMAGE BOOTER CONFIG_JSON FLASH_SH FLASH_CARD_SH SOC_CHECKS DISK_RULES...
 
 CONFIG_JSON names the data filesystem UUID and the license notices required
 under /usr/share/licenses. FLASH_SH, the card writer, grows the data
 filesystem to fill cards of several sizes, and e2fsck checks each; its update
-keeps a card's data partition.
+keeps a card's data partition. SOC_CHECKS is the rootfs_checks.py in the SoC's
+directory: whatever only one SoC has is checked there.
 """
 
 import hashlib
@@ -22,16 +23,9 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).parent))
 import card  # noqa: E402
+from card import run  # noqa: E402
+from rootfs import Rootfs, output  # noqa: E402
 import usb_storage_test  # noqa: E402
-
-
-def run(*command, **options):
-    print("+", " ".join(map(str, command)), flush=True)
-    return subprocess.run(command, check=True, text=True, **options)
-
-
-def output(*command):
-    return run(*command, capture_output=True).stdout
 
 
 def extract(image, offset, size, path):
@@ -105,7 +99,7 @@ def digest(path, offset, size):
     return sha.hexdigest()
 
 
-def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
+def check_flash_update(flash, flash_card, image, work, soc):
     """flash.sh's update rewrites the system and keeps the data partition; it refuses another card."""
     card_file = work / "update.img"
     output("bash", flash_card, flash, image, card_file, str(1 << 30))
@@ -120,13 +114,7 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
     boot_offset = card.partitions(card_file)[0]["boot"][1]
     boot = f"{card_file}@@{boot_offset}"
     # Preserve user boot files and non-default board-selection force-* overrides across an update.
-    override_by_soc = {
-        "rk3326": "force-r36max-1024",
-        "rockchip-rk3566": "force-rg353p",
-        "allwinner-h700": "force-sun50i-h700-anbernic-rg40xx-h",
-        "allwinner-a133": "force-sun50i-a133-trimui-brick-pro",
-    }
-    override_name = override_by_soc[soc_profile]
+    override_name = soc.FORCED_BOARD
     auth_src = work / "authorized_keys"
     auth_src.write_text("ssh-ed25519 AAAA test@gizlet\n")
     override_src = work / override_name
@@ -145,7 +133,14 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
         target.seek(512)
         target.write(bytes(512))
     log = work / "gizlet.log"
-    refused_models = (None, "Unknown Handheld") if soc_profile == "rk3326" else (None, "Unknown Handheld", "Game Console R36S")
+    with open(image, "rb") as source:
+        source.seek(512)
+        image_models = source.read(512).rstrip(b"\0").decode("ascii").splitlines()[1:]
+    assert image_models, "image lacks update-models entries"
+    accepted_logs = getattr(soc, "LEGACY_LOGS", (f"[    0.000000] Machine model: {image_models[0]}\n",))
+    refused_models = [None, "Unknown Handheld"]
+    if "Game Console R36S" not in "".join(accepted_logs):
+        refused_models.append("Game Console R36S")  # another SoC's
     for model in refused_models:
         if model:
             log.write_text(f"[    0.000000] Machine model: {model}\n")
@@ -154,17 +149,6 @@ def check_flash_update(flash, flash_card, image, work, soc_profile="rk3326"):
         refused = subprocess.run(["bash", flash_card, "--update", flash, image, card_file], capture_output=True, text=True)
         assert refused.returncode != 0 and "board and display" in refused.stderr, refused.stderr
         assert digest(card_file, 0, offset + size) == before, "refused legacy update wrote to the card"
-    if soc_profile == "rk3326":
-        accepted_logs = (
-            "[    0.000000] Machine model: Game Console R36S\n[    1.000000] display ID 38 21 1f matched st7703\n",
-            "[    0.000000] Machine model: R36MAX2 (1024x768)\n",
-        )
-    else:
-        with open(image, "rb") as source:
-            source.seek(512)
-            image_models = source.read(512).rstrip(b"\0").decode("ascii").splitlines()[1:]
-        assert image_models, "image lacks update-models entries"
-        accepted_logs = (f"[    0.000000] Machine model: {image_models[0]}\n",)
     for log_text in accepted_logs:
         with card_file.open("r+b") as target:
             target.seek(512)
@@ -869,7 +853,8 @@ def main():
     parts, _ = card.partitions(image)
     work = Path(tempfile.mkdtemp(prefix="rootfs-test-"))
     check_flash_growth(sys.argv[4], sys.argv[5], image, work)
-    check_flash_update(sys.argv[4], sys.argv[5], image, work, config.get("soc_profile", "rk3326"))
+    soc = card.load(sys.argv[6], Path(sys.argv[6]).parents[1] / "common")
+    check_flash_update(sys.argv[4], sys.argv[5], image, work, soc)
 
     data = work / "data.ext4"
     extract(image, *parts["data"][1:], data)
@@ -993,7 +978,6 @@ def main():
     extract(image, *parts["root"][1:], squashfs)
     root = work / "root"
     run("unsquashfs", "-no-progress", "-d", root, squashfs, stdout=subprocess.DEVNULL)
-    soc_profile = config.get("soc_profile", "rk3326")
     # Debian with systemd as init; links are read, not followed, as they point into the card.
     assert os.readlink(root / "usr/sbin/init").endswith("/systemd"), "/sbin/init is systemd"
     systemd = root / "etc/systemd/system"
@@ -1016,8 +1000,6 @@ def main():
         "reboot.target.wants/gizlet-reboot-flag.service",
         "timers.target.wants/gizlet-late-log.timer",
     ]
-    if soc_profile in ("rk3326", "rockchip-rk3566"):
-        common_wants.append("multi-user.target.wants/gizlet-audio-jack.service")
     for wants in common_wants:
         assert (systemd / wants).is_symlink(), f"{wants} is enabled"
     shutdown_log_unit = (root / "usr/lib/systemd/system/gizlet-shutdown-log.service").read_text()
@@ -1077,8 +1059,7 @@ def main():
         assert setting in migrate_unit, f"gizlet-storage-migrate.service lacks {setting}"
     switch_script = (root / "usr/lib/gizlet/gizlet-switch").read_text()
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
-    for tool in (("gizlet-audio-jack", "gizlet-power") if soc_profile in ("rk3326", "rockchip-rk3566") else ("gizlet-power",)):
-        assert (root / "usr/lib/gizlet" / tool).stat().st_mode & 0o111, f"{tool} is executable"
+    assert (root / "usr/lib/gizlet/gizlet-power").stat().st_mode & 0o111, "gizlet-power is executable"
     units = root / "usr/lib/systemd/system"
     system_ui = (units / "gizlet-system-ui.service").read_text()
     for setting in ("ExecStart=/usr/lib/gizlet/launcher-release start --system-ui", "Restart=always",
@@ -1090,40 +1071,6 @@ def main():
     assert 'SYMLINK+="input/gizlet-volume-keys"' in rule, "volume keys rule lacks symlink"
     assert "SYSTEMD_WANTS" not in rule, "the volume keys start no unit of their own"
     assert not (root / "usr/lib/modprobe.d/gizlet-cast.conf").exists(), "legacy snd-aloop modprobe config must be removed"
-    if soc_profile == "rk3326":
-        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "R36S volume keys lack ATTRS{name}"
-        audio = (units / "gizlet-audio-jack.service.d/r36s.conf").read_text()
-        for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
-            assert setting in audio, f"R36S audio routing lacks {setting}"
-        power = (units / "gizlet-power.service.d/r36s.conf").read_text()
-        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "R36S charger quirk"
-        assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "R36S critical battery voltage failsafe"
-        guard_conf = (units / "gizlet-boot-guard.service.d/r36s.conf").read_text()
-        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in guard_conf, "R36S boot-guard charger quirk"
-        assert "GIZLET_BOOT_LOW_UV=3380000" in guard_conf, "R36S boot-guard low-voltage threshold"
-    elif soc_profile == "rockchip-rk3566":
-        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "RK3566 volume keys lack ATTRS{name}"
-        audio = (units / "gizlet-audio-jack.service.d/rk3566.conf").read_text()
-        for setting in ("GIZLET_AUDIO_CONTROL=Playback Mux", "GIZLET_AUDIO_HEADPHONE=HP", "GIZLET_AUDIO_SPEAKER=SPK"):
-            assert setting in audio, f"RK3566 audio routing lacks {setting}"
-        power = (units / "gizlet-power.service.d/rk3566.conf").read_text()
-        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in power, "RK3566 charger quirk"
-        assert "GIZLET_POWER_CRITICAL_UV=3260000" in power, "RK3566 critical battery voltage failsafe"
-        guard_conf = (units / "gizlet-boot-guard.service.d/rk3566.conf").read_text()
-        assert "GIZLET_POWER_NOT_CHARGING_IS_EXTERNAL=1" in guard_conf, "RK3566 boot-guard charger quirk"
-        assert "GIZLET_BOOT_LOW_UV=3380000" in guard_conf, "RK3566 boot-guard low-voltage threshold"
-    elif soc_profile == "allwinner-h700":
-        assert 'ATTRS{name}=="gpio-keys-volume"' in rule, "H700 volume keys rule must match gpio-keys-volume"
-        power = (units / "gizlet-power.service.d/h700.conf").read_text()
-        assert "GIZLET_POWER_CRITICAL_UV=3350000" in power, "H700 critical battery voltage failsafe"
-        guard_conf = (units / "gizlet-boot-guard.service.d/h700.conf").read_text()
-        assert "GIZLET_BOOT_LOW_UV=3450000" in guard_conf, "H700 boot-guard low-voltage threshold"
-    elif soc_profile == "allwinner-a133":
-        assert 'ATTRS{name}=="gpio-keys-vol"' in rule, "A133 volume keys rule must match gpio-keys-vol"
-        power = (units / "gizlet-power.service.d/a133.conf").read_text()
-        assert "GIZLET_POWER_CRITICAL_UV=3350000" in power, "A133 critical battery voltage failsafe"
-        guard_conf = (units / "gizlet-boot-guard.service.d/a133.conf").read_text()
-        assert "GIZLET_BOOT_LOW_UV=3450000" in guard_conf, "A133 boot-guard low-voltage threshold"
     assert (root / "usr/lib/systemd/logind.conf.d/gizlet.conf").is_file(), "gizlet-power handles the power key"
     rate = (root / "usr/lib/tmpfiles.d/gizlet-cpufreq.conf").read_text()
     assert "w /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us - - - - 10000" in rate, "schedutil rate limit"
@@ -1414,34 +1361,12 @@ def main():
     for removed in ("media/tf2", "usr/lib/gizlet/gizlet-tf2", "usr/lib/udev/rules.d/90-gizlet-tf2.rules",
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
-    if soc_profile == "rk3326":
-        # The two firmware files must match the working DC35V module pair.
-        for filename, digest in (
-            ("rk915_fw.bin", "f2d3a67176eaf06bce02a50ffc292c89c5f02fe33ba66daf18dec3389377e9e4"),
-            ("rk915_patch.bin", "d63f8d62e0ae0d7b21fd7b031a6e8360bcf90b722516c7e1278ed72c2e62c275"),
-        ):
-            assert hashlib.sha256((root / "usr/lib/firmware" / filename).read_bytes()).hexdigest() == digest
-        for installed in ("usr/lib/gizlet/r36-mount-disk", "usr/bin/systemd-mount"):
-            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-        for installed in ("usr/bin/grep", "usr/lib/systemd/system/r36-disk@.service",
-                          "usr/lib/systemd/system/media.mount"):
-            assert (root / installed).is_file(), f"/{installed}"
-    elif soc_profile == "rockchip-rk3566":
-        for installed in ("usr/lib/gizlet/rk3566-mount-disk", "usr/bin/systemd-mount"):
-            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-        for installed in ("usr/bin/grep", "usr/lib/systemd/system/rk3566-disk@.service",
-                          "usr/lib/systemd/system/media.mount"):
-            assert (root / installed).is_file(), f"/{installed}"
-    else:
-        for installed in ("usr/lib/gizlet/sunxi-mount-disk", "usr/bin/systemd-mount"):
-            assert (root / installed).stat().st_mode & 0o111, f"/{installed} is executable"
-        for installed in ("usr/bin/grep", "usr/lib/systemd/system/sunxi-disk@.service",
-                          "usr/lib/systemd/system/media.mount"):
-            assert (root / installed).is_file(), f"/{installed}"
-    for installed, source in zip(config["disk_rules"], sys.argv[6:], strict=True):
+    for installed, source in zip(config["disk_rules"], sys.argv[7:], strict=True):
         assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
     release = loader.parent.parent.name
+    rootfs = Rootfs(root, release)
+    soc.check(rootfs)
     for module in ("kernel/drivers/block/zram/zram.ko", "kernel/mm/zsmalloc.ko"):
         assert (root / "usr/lib/modules" / release / module).is_file(), module
     alias = "usb:vA69Cp88DCd0000dc00dsc00dp00icFFiscFFipFFin00"
@@ -1450,8 +1375,6 @@ def main():
     firmware = root / "usr/lib/firmware/aic8800"
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0
-    if soc_profile == "rk3326":
-        assert "rk915.ko" in output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0296d5348")
     # In-tree USB storage, Wi-Fi, Ethernet and Bluetooth modules resolve cleanly.
     expected_modules = (
         # USB bulk-only and UAS transport, SCSI direct-access disks, NTFS3 on mount.
@@ -1498,7 +1421,7 @@ def main():
             assert resolved_fw.is_relative_to(fw_root), f"{module.name} firmware escapes /usr/lib/firmware: {fw_rel}"
             assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"{module.name} missing firmware {fw_rel}"
     # Staging r8723bs has no MODULE_FIRMWARE macro, and Bluetooth firmware is selected dynamically.
-    for fw_rel in (
+    rootfs.has_firmware(
         "rtlwifi/rtl8723bs_nic.bin",
         "rtl_bt/rtl8723b_fw.bin",
         "rtl_bt/rtl8723b_config.bin",
@@ -1513,121 +1436,7 @@ def main():
         "rtl_bt/rtl8852bu_fw.bin",
         "rtl_bt/rtl8852bu_config.bin",
         "mediatek/BT_RAM_CODE_MT7961_1_2_hdr.bin",
-    ):
-        resolved_fw = (fw_root / fw_rel).resolve()
-        assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
-        assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
-    if soc_profile == "allwinner-h700":
-        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
-        for driver in (
-            "kernel/drivers/power/supply/axp20x_battery.ko",
-            "kernel/drivers/power/supply/axp20x_usb_power.ko",
-            "kernel/drivers/iio/adc/axp20x_adc.ko",
-            "kernel/drivers/input/keyboard/gpio_keys.ko",
-        ):
-            assert driver in builtin, f"H700 kernel missing built-in driver {driver}"
-    if soc_profile == "allwinner-a133":
-        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
-        for driver in (
-            "kernel/drivers/mfd/axp20x.ko",
-            "kernel/drivers/mfd/axp20x-i2c.ko",
-            "kernel/drivers/input/misc/axp20x-pek.ko",
-            "kernel/drivers/power/supply/axp20x_battery.ko",
-            "kernel/drivers/power/supply/axp20x_usb_power.ko",
-            "kernel/drivers/iio/adc/axp20x_adc.ko",
-            "kernel/drivers/input/keyboard/gpio_keys.ko",
-            "kernel/drivers/input/joystick/trimui-i2c-joypad.ko",
-            "kernel/sound/soc/sunxi/sun4i-codec.ko",
-            "kernel/drivers/gpu/drm/panel/panel-generic-dsi.ko",
-            "kernel/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.ko",
-            "kernel/drivers/pwm/pwm-sun50i-a100.ko",
-            "kernel/net/rfkill/rfkill-gpio.ko",
-        ):
-            assert driver in builtin, f"A133 kernel missing built-in driver {driver}"
-        for fw_rel in (
-            "powervr/rogue_22.102.54.38_v1.fw",
-            "powervr/rogue_22.67.54.30_v1.fw",
-            "powervr/rogue_22.68.54.30_v1.fw",
-            "xr829/boot_xr829.bin",
-            "xr829/fw_xr829.bin",
-            "xr829/fw_xr829_bt.bin",
-            "xr829/sdd_xr829.bin",
-        ):
-            resolved_fw = (fw_root / fw_rel).resolve()
-            assert resolved_fw.is_relative_to(fw_root), f"firmware escapes /usr/lib/firmware: {fw_rel}"
-            assert resolved_fw.is_file() and resolved_fw.stat().st_size > 0, f"missing firmware {fw_rel}"
-        xr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "sdio:c00v0A9Ed2282")
-        assert "/xradio_wlan.ko" in xr_deps, f"xradio_wlan.ko missing for XR829 SDIO modalias: {xr_deps}"
-        hci_uart_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "tty-ldisc-15")
-        assert "/hci_uart.ko" in hci_uart_deps, f"hci_uart.ko missing for N_HCI line discipline: {hci_uart_deps}"
-        xr_bt_bin = root / "usr/lib/gizlet/xr829-bt-up"
-        assert os.access(xr_bt_bin, os.X_OK), "xr829-bt-up missing or not executable"
-        assert "AArch64" in output("readelf", "-h", xr_bt_bin), "xr829-bt-up is AArch64"
-        assert "INTERP" not in output("readelf", "-lW", xr_bt_bin), "xr829-bt-up must be static"
-        assert os.access(root / "usr/lib/gizlet/gizlet-xr829-bt", os.X_OK), "gizlet-xr829-bt missing"
-        assert "gizlet-xr829-bt.service" in (root / "usr/lib/udev/rules.d/90-gizlet-xr829-bt.rules").read_text()
-        assert "ExecStart=/usr/lib/gizlet/gizlet-xr829-bt" in (
-            root / "usr/lib/systemd/system/gizlet-xr829-bt.service"
-        ).read_text()
-        pvr_deps = output("modprobe", "-d", root, "-S", release, "--show-depends", "powervr")
-        assert "/powervr.ko" in pvr_deps, f"powervr.ko missing: {pvr_deps}"
-        assert "options powervr exp_hw_support=1" in (root / "etc/modprobe.d/powervr.conf").read_text()
-        pvr_sysconf = (root / "usr/lib/systemd/system.conf.d/60-gizlet-powervr.conf").read_text()
-        assert "[Manager]" in pvr_sysconf and "DefaultEnvironment=PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1" in pvr_sysconf, pvr_sysconf
-        assert not (root / "etc/environment.d/60-gizlet-powervr.conf").exists(), "PowerVR opt-in must configure systemd system services, not user-only environment.d"
-    if soc_profile == "rockchip-rk3566":
-        builtin = (root / "usr/lib/modules" / release / "modules.builtin").read_text()
-        for driver in (
-            "kernel/drivers/firmware/arm_scmi/scmi-core.ko",
-            "kernel/drivers/firmware/arm_scmi/scmi-module.ko",
-            "kernel/drivers/firmware/arm_scmi/transports/scmi_transport_smc.ko",
-            "kernel/drivers/clk/clk-scmi.ko",
-            "kernel/drivers/mfd/rk8xx-core.ko",
-            "kernel/drivers/mfd/rk8xx-i2c.ko",
-            "kernel/drivers/clk/clk-rk808.ko",
-            "kernel/drivers/power/supply/rk817_charger.ko",
-            "kernel/drivers/regulator/fan53555.ko",
-            "kernel/drivers/mmc/core/pwrseq_simple.ko",
-            "kernel/drivers/mmc/host/sdhci-of-dwcmshc.ko",
-            "kernel/drivers/input/joystick/rocknix-singleadc-joypad.ko",
-            "kernel/drivers/input/keyboard/adc-keys.ko",
-            "kernel/drivers/input/touchscreen/hynitron_cstxxx.ko",
-            "kernel/sound/soc/codecs/snd-soc-rk817.ko",
-            "kernel/sound/soc/rockchip/snd-soc-rockchip-i2s-tdm.ko",
-            "kernel/drivers/gpu/drm/panel/panel-newvision-nv3051d.ko",
-            "kernel/drivers/gpu/drm/panel/panel-sitronix-st7703.ko",
-        ):
-            assert driver in builtin, f"RK3566 kernel missing built-in driver {driver}"
-        for installed in (
-            "usr/lib/gizlet/rk3566-route-audio",
-            "usr/lib/gizlet/audio-jack.d/rk817_int",
-            "usr/lib/gizlet/audio-jack.d/rk817_ext",
-        ):
-            assert os.access(root / installed, os.X_OK), installed
-    if soc_profile in ("allwinner-h700", "rockchip-rk3566"):
-        rtw_deps = output(
-            "modprobe",
-            "-d",
-            root,
-            "-S",
-            release,
-            "-C",
-            root / "etc/modprobe.d",
-            "--show-depends",
-            "sdio:c07v024CdC821",
-        )
-        assert "/rtw88_8821cs.ko" in rtw_deps, f"rtw88_8821cs.ko missing for RTL8821CS SDIO modalias: {rtw_deps}"
-        assert "/hci_uart.ko" in rtw_deps, f"hci_uart.ko missing from RTL8821CS softdep: {rtw_deps}"
-        assert rtw_deps.index("/hci_uart.ko") < rtw_deps.index("/rtw88_8821cs.ko"), (
-            f"hci_uart.ko must load before rtw88_8821cs.ko: {rtw_deps}"
-        )
-        assert "disable_lps_deep=y" in rtw_deps, f"disable_lps_deep=y missing from modprobe plan: {rtw_deps}"
-        rtw_conf = (root / "etc/modprobe.d/gizlet-rtw88.conf").read_text()
-        assert "disable_lps_deep=y" in rtw_conf, rtw_conf
-        assert "softdep rtw88_8821cs pre: hci_uart" in rtw_conf, rtw_conf
-    if soc_profile == "rk3326":
-        for installed in ("usr/lib/gizlet/r36-route-audio", "usr/lib/gizlet/audio-jack.d/R36MAX2", "usr/lib/gizlet/audio-jack.d/R36SV12"):
-            assert os.access(root / installed, os.X_OK), installed
+    )
     for tool in ("usr/sbin/blkid", "usr/bin/findmnt", "usr/bin/mountpoint", "usr/bin/bash", "usr/bin/flock"):
         assert (root / tool).exists(), f"/{tool}"
     for notice in config["licenses"]:

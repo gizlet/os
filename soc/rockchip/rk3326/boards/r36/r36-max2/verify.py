@@ -1,117 +1,37 @@
-import hashlib
-import subprocess
+from board_checks import EMMC, GPIO0, GPIO2, GPIO3, PANEL, TF1, TF2, UART5, EeClone
 
 
 def check(dtb, fdt, check_device_tree):
-    card = "/rk817-sound-amplified"
-    assert fdt(dtb, card, "status") == "okay"
-    assert fdt(dtb, "/rk817-sound-simple", "status") == "disabled"
-    assert fdt(dtb, card, "simple-audio-card,name") == "R36MAX2"
-    assert fdt(dtb, card, "simple-audio-card,aux-devs", "u") == fdt(dtb, "/audio-amplifier", "phandle", "u")
-    assert fdt(dtb, card, "simple-audio-card,pin-switches") == "Internal Speakers"
-    assert fdt(dtb, card + "/simple-audio-card,cpu", "sound-dai", "u") == fdt(dtb, "/i2s@ff070000", "phandle", "u")
-    assert fdt(dtb, card + "/simple-audio-card,codec", "sound-dai", "u") == fdt(dtb, "/i2c@ff180000/pmic@20", "phandle", "u")
-    assert fdt(dtb, "/r36-usb-route", "vbus-supply", "u") == fdt(dtb, "/vcc_host", "phandle", "u")
-    assert fdt(dtb, "/usb@ff300000", "dr_mode") == "otg"
-    assert fdt(dtb, "/usb@ff300000", "usb-role-switch") == ""
-    assert fdt(dtb, "/usb@ff300000", "role-switch-default-mode") == "peripheral"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "label") == "otg"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "host", "device"]
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "default-mode") == "disabled"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "internal-role") == "wifi"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "route-device") == "r36-usb-route"
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["ff300000.usb"]
-    try:
-        fdt(dtb, "/vcc_host", "regulator-boot-on")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("regulator-boot-on should be absent on /vcc_host so r36-usb-route controls VBUS")
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-min-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-max-microvolt", "u") == "3300000"
-    try:
-        fdt(dtb, "/i2c@ff180000/pmic@20/regulators/LDO_REG6", "regulator-always-on")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("vcc_sd must stay switchable so mmc_power_cycle can reset TF1 cards on recovery")
-    assert fdt(dtb, "/mmc@ff370000", "disable-wp") == ""
-    for mmc in ("/mmc@ff370000", "/mmc@ff380000"):
-        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
-        assert fdt(dtb, mmc, "no-1-8-v") == ""
-        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
-            try:
-                fdt(dtb, mmc, prop)
-            except subprocess.CalledProcessError:
-                pass
-            else:
-                raise AssertionError(f"{prop} should be removed on {mmc}")
-    panel = "/dsi@ff450000/panel@0"
-    encoded = fdt(dtb, panel, "panel_description", "bx")
-    lines = bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
-    assert lines[:2] == [
+    board = EeClone(dtb, fdt, check_device_tree)
+    board.identity("R36MAX2 (1024x768)", "gameconsole,r36max-1024")
+    board.console(UART5)
+    board.mmc_numbers(EMMC, TF1, TF2)
+    board.card_slots(TF1, TF2)
+    board.card_rails(always_on=False)
+    board.battery(2867000)
+    board.charger_detect(GPIO3, 5)
+    board.otg_port(vbus="/vcc_host", route="r36-usb-route")
+    board.panel([
         "G size=153,85 delays=20,20,20,120,20 format=rgb888 lanes=4 flags=0xa03",
         "M clock=62000 horizontal=1024,90,80,80 vertical=768,16,8,8 default=1",
-    ]
-    packets = bytearray()
-    for line in lines[2:]:
-        assert line.startswith("I seq=")
-        command, *delay = line.removeprefix("I seq=").split()
-        data = bytes.fromhex(command)
-        assert 1 <= len(data) <= 2
-        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
-        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
-        packet_type = {1: 0x05, 2: 0x15}[len(data)]
-        packets.extend((packet_type, wait_ms, len(data)))
-        packets.extend(data)
-    assert hashlib.sha256(packets).hexdigest() == "cdd83d9a745d7804a39316113685d6a239a930e3d7b99bea45bb75f3bde1ca1e"
-    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
-    assert fdt(dtb, "/aliases", "mmc1") == "/mmc@ff370000"
-    serial = fdt(dtb, "/aliases", "serial2")
-    assert serial == "/serial@ff178000"
-    assert fdt(dtb, serial, "pinctrl-0", "u") == fdt(dtb, "/pinctrl/uart5/uart5-xfer", "phandle", "u")
-    assert fdt(dtb, "/backlight", "default-brightness-level", "u") == "200"
-    assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "2867000"
-    for node, prop, controller, pin, polarity in [
-        (panel, "reset-gpios", "gpio@ff270000", 27, 1),
-        ("/vcc18-lcd0", "gpio", "gpio@ff270000", 3, 0),
-        ("/vibrator", "enable-gpios", "gpio@ff040000", 15, 0),
-        ("/vbus-wifi-regulator", "gpio", "gpio@ff040000", 1, 1),
-        ("/r36-usb-route", "select-gpios", "gpio@ff040000", 7, 0),
-        ("/audio-amplifier", "enable-gpios", "gpio@ff270000", 7, 0),
-        (card, "simple-audio-card,hp-det-gpios", "gpio@ff260000", 22, 0),
-        ("/joypad", "amux-en-gpios", "gpio@ff260000", 11, 1),
-        ("/joypad", "amux-a-gpios", "gpio@ff260000", 16, 1),
-        ("/joypad", "amux-b-gpios", "gpio@ff260000", 15, 1),
-        ("/gpio-leds/gamepad-red", "gpios", "gpio@ff260000", 2, 0),
-        ("/gpio-leds/gamepad-green", "gpios", "gpio@ff260000", 1, 0),
-        ("/gpio-leds/gamepad-blue", "gpios", "gpio@ff260000", 0, 0),
-        ("/i2c@ff180000/pmic@20/charger", "dc_det-gpios", "gpio@ff270000", 5, 0),
-    ]:
-        phandle = fdt(dtb, "/pinctrl/" + controller, "phandle", "u")
-        assert fdt(dtb, node, prop, "u") == f"{phandle} {pin} {polarity}", (node, prop)
-    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, "/i2c@ff180000/pmic@20", "pinctrl-0", "u").split()
-    assert fdt(dtb, "/pinctrl/pmic/dc-det", "rockchip,pins", "u").split()[:3] == ["3", "5", "0"]
-    saradc = fdt(dtb, "/saradc@ff288000", "phandle", "u")
-    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-always-on") == ""
-    assert fdt(dtb, "/vbus-wifi-regulator", "regulator-min-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/joypad", "io-channels", "u") == f"{saradc} 1"
-    assert fdt(dtb, "/joypad", "amux-channel-mapping", "u") == "3 2 0 1"
-    for prop in ["invert-absx", "invert-absry"]:
-        assert fdt(dtb, "/joypad", prop) == ""
-    volume = "/gpio-keys-vol"
-    assert fdt(dtb, volume, "compatible") == "adc-keys"
-    assert fdt(dtb, volume, "io-channels", "u") == f"{saradc} 2"
-    assert fdt(dtb, volume, "autorepeat") == ""
-    for child, code, threshold in [("button-vol-up", 115, 15000), ("button-vol-down", 114, 295000), ("button-mute", 113, 800000)]:
-        assert fdt(dtb, f"{volume}/{child}", "linux,code", "u") == str(code)
-        assert fdt(dtb, f"{volume}/{child}", "press-threshold-microvolt", "u") == str(threshold)
-
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "0"
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "0"
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
+    ], init="cdd83d9a745d7804a39316113685d6a239a930e3d7b99bea45bb75f3bde1ca1e", probe=False)
+    board.sound_card("R36MAX2", amplifier=True)
+    board.speaker(headroom=0)
+    board.volume_ladder(mute=800000)
+    board.joypad(enable=11, sticks="3 2 0 1", inverted=["absx", "absry"])
+    board.has([
+        ["/backlight", "default-brightness-level", "200"],
+        ["/rk817-sound-amplified", "simple-audio-card,pin-switches", "Internal Speakers"],
+        ["/vbus-wifi-regulator", "regulator-always-on", ""],
+        ["/vbus-wifi-regulator", "regulator-min-microvolt", "3300000"],
+    ])
+    board.gpios(
+        (PANEL, "reset-gpios", GPIO3, 27, 1),
+        ("/vcc18-lcd0", "gpio", GPIO3, 3, 0),
+        ("/vibrator", "enable-gpios", GPIO0, 15, 0),
+        ("/vbus-wifi-regulator", "gpio", GPIO0, 1, 1),
+        ("/r36-usb-route", "select-gpios", GPIO0, 7, 0),
+        ("/gpio-leds/gamepad-red", "gpios", GPIO2, 2, 0),
+        ("/gpio-leds/gamepad-green", "gpios", GPIO2, 1, 0),
+        ("/gpio-leds/gamepad-blue", "gpios", GPIO2, 0, 0),
+    )

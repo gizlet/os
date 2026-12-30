@@ -27,11 +27,13 @@ platform(
 )
 
 exports_files([
+    "boards/common/board_checks.py",
     "boot/trust.sha256",
     "boot/update-models",
     "config/gizlet-audio-jack.conf",
     "config/route-audio",
     "config/gizlet-cpufreq.conf",
+    "rootfs_checks.py",
     "storage/media.mount",
     "storage/r36-disk@.service",
     "storage/r36-mount-disk",

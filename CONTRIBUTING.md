@@ -59,7 +59,7 @@ Every PR should stay strictly inside the allowlist for its track and limit its d
   - Board device tree (`gizlet-<model>.dts`) and panel init includes (`<model>-panel*.dtsi`), including board DT contracts (`/gizlet-audio`, `/gizlet-usb-ports`, `/gizlet-freq`) where applicable.
   - Board metadata (`board.bzl` on RK3326), localized `hint` labels (`en`, `zh-CN`, `zh-TW`, `ja`), and board `README.md`.
   - Board-scoped disk udev rules (`90-*-disks.rules`) matched strictly against the board's exact `compatible` string (never wildcarded across other boards).
-  - Compiled DTB verification script (`verify.py`) checking critical properties, GPIOs, and panel DCS SHA-256 hashes (executed automatically by `image_test`).
+  - Compiled DTB verification script (`verify.py`) checking critical properties, GPIOs, and panel DCS SHA-256 hashes (executed automatically by `image_test`). On RK3326, what boards have in common is already in [boards/common/board_checks.py](soc/rockchip/rk3326/boards/common/board_checks.py): call it with your board's values.
   - Only when strictly required: a board-scoped built-in kernel driver (e.g. `builtin_sources` in [rg351v/board.bzl](soc/rockchip/rk3326/boards/anbernic/rg351v/board.bzl)) whose entry point checks `of_machine_is_compatible()` so it is a complete no-op on every other board.
 - **Minimal same-SoC registration points (append-only for the target board):**
   - `soc/<vendor>/<soc>/boards/registry.bzl` (e.g. [RK3326 registry](soc/rockchip/rk3326/boards/registry.bzl)): append the new board entry with **`detect = None` (manual selection)** by default. Never replace `BOARDS[0]` (the fallback board) or alter existing boards' detection rules. The build automatically generates `dtbs/boards.json` for desktop pickers and boot scripts — no Launcher or desktop app changes are needed.
@@ -87,14 +87,14 @@ Before writing code for a new SoC family, **open a proposal Issue** confirming:
 
 **Allowed new trees:**
 
-- `soc/<vendor>/<soc>/`: self-contained SoC tree (`BUILD.bazel`, `card.bzl`, `image_templates.bzl`, `sdcard.cfg.in`, `boot/`, `kernel/`, `config/`, `storage/`, `boards/`, `README.md`).
+- `soc/<vendor>/<soc>/`: self-contained SoC tree (`BUILD.bazel`, `card.bzl`, `image_templates.bzl`, `sdcard.cfg.in`, `boot/`, `kernel/`, `config/`, `storage/`, `boards/`, `rootfs_checks.py`, `README.md`).
 - `targets/sd_image/soc/<vendor>/<soc>/BUILD.bazel`: wired into `gizlet_soc_image` in [targets/sd_image/soc/defs.bzl](targets/sd_image/soc/defs.bzl).
 
 **Allowed minimal shared wiring:**
 
 - [`.bazelrc`](.bazelrc): append `build:<soc>` platform flags only.
 - `third_party/` pin files (such as [third_party/rkbin/repositories.bzl](third_party/rkbin/repositories.bzl), [third_party/rocknix/repositories.bzl](third_party/rocknix/repositories.bzl), and [third_party/README.md](third_party/README.md)): append-only SHA-256 pins and license notices for the new SoC without altering existing SoC pins.
-- [devops/bazel/soc/tests/rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py) (and a card test helper under `devops/bazel/soc/tests/` only if a new bootloader format is required): add assertions for the new `soc_profile` without weakening existing profiles.
+- `devops/bazel/soc/tests/`: a card test, only if a new bootloader format is required. What is special about the new SoC's root filesystem is checked in its own `rootfs_checks.py`, as in [RK3566's](soc/rockchip/rk3566/rootfs_checks.py), and not in the shared [rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py).
 - [README.md](README.md) and [README.zh-CN.md](README.zh-CN.md).
 - Strictly bounded hardware-facing changes in `launcher/` per [Section 4.3](#43-launcher-rules-for-track-2-only).
 
