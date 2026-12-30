@@ -354,7 +354,7 @@ fn draw_inline_hints(p: &mut Painter, right: f32, cy: f32, l: Language, hints: (
 
 fn perf_section_tag(p: &Painter, app: &App, label: &str) -> Option<(T, Color)> {
     let pal = p.colors();
-    if label == app.t(T::FreqSection) || label == app.t(T::FreqSectionWithRam) {
+    if (label == app.t(T::FreqSection) || label == app.t(T::FreqSectionWithRam)) && app.perf_freq_supported() {
         if app.perf_freq_dirty() {
             let c = if app.perf_staged_overclock_now() { rgb(RED) } else { pal.primary };
             Some((T::PerfTagUnsaved, c))
@@ -1795,6 +1795,8 @@ mod tests {
                 (T::PerfUnsavedOverclockTitle, T::PerfUnsavedOverclockBody, NoticeTone::Danger),
                 (T::AudioTuningWarnTitle, T::AudioTuningWarnBody, NoticeTone::Danger),
                 (T::ZramToggle, T::ZramNeedsReflash, NoticeTone::Info),
+                (T::FreqRamBootloaderTitle, T::FreqRamBootloaderBody, NoticeTone::Info),
+                (T::FreqBootloaderTitle, T::FreqBootloaderBody, NoticeTone::Info),
             ] {
                 let extra = if tone == NoticeTone::Danger { NOTICE_DANGER_EXTRA_LEFT } else { 0.0 };
                 let wrap_w = (card_w - 2.0 * NOTICE_PAD_X - extra).max(0.0);
@@ -1856,6 +1858,53 @@ mod tests {
                 unwrapped.len()
             );
             assert!(lines.len() <= 5);
+        }
+    }
+
+    #[test]
+    fn ota_failure_notices_fit_without_truncation_on_640x480() {
+        use gizlet_packages::ota;
+
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        let card_w = 640.0 - LEFT_W - 1.0 - RIGHT_PAD_X * 2.0;
+        let inner_w = (card_w - 2.0 * NOTICE_PAD_X).max(0.0);
+        let samples = [
+            ota::Error::LowBattery,
+            ota::Error::NoSpace {
+                partition: Some(ota::SpacePartition::Boot),
+                detail: "need 42 MiB, 18 MiB free".into(),
+            },
+            ota::Error::NoSpace {
+                partition: Some(ota::SpacePartition::System),
+                detail: "need 280 MiB, 112 MiB free".into(),
+            },
+            ota::Error::NoSpace {
+                partition: None,
+                detail: "write failed: no space left (curl 23)".into(),
+            },
+            ota::Error::Network { detail: "connection timed out (curl 28)".into() },
+            ota::Error::Verification {
+                kind: ota::VerificationKind::Checksum,
+                detail: "Update file checksum mismatch".into(),
+            },
+            ota::Error::Busy { detail: "Restart to finish pending storage migration first".into() },
+            ota::Error::Other("The data partition is not mounted".into()),
+        ];
+        for language in [Language::ZhCn, Language::En] {
+            let title = T::OtaInstallFailed.get(language);
+            for err in &samples {
+                let body = crate::app::ota_failure_body(language, err);
+                let unwrapped = p.wrap(&body, inner_w, SMALL, Weight::Regular);
+                let (_h, lines) = notice_layout(&mut p, title, &body, NoticeTone::Warn, card_w);
+                assert_eq!(
+                    lines.len(),
+                    unwrapped.len(),
+                    "OTA notice for {err:?} ({language:?}) truncated at {} lines (wanted {}): {body}",
+                    lines.len(),
+                    unwrapped.len()
+                );
+                assert!(lines.len() <= 5);
+            }
         }
     }
 }

@@ -69,17 +69,23 @@ pub struct FreqDomainState {
     pub stock_max_mhz: u32,
     /// Configured range persisted on `GIZLETBOOT` (applies on next boot).
     pub configured: FreqRange,
-    /// Active range for the current boot, patched into DT by `gizlet_freq`.
-    pub active: FreqRange,
+    /// Active range for the current boot injected into DT by U-Boot's `gizlet_freq`.
+    /// `None` when the active bootloader did not manage this domain (older U-Boot or
+    /// unmanaged custom DTB), in which case editing is disabled and never triggers reboot.
+    pub active: Option<FreqRange>,
 }
 
 impl FreqDomainState {
+    pub fn is_supported(&self) -> bool {
+        self.active.is_some()
+    }
+
     pub fn needs_reboot(&self) -> bool {
-        self.configured != self.active
+        self.active.is_some_and(|active| self.configured != active)
     }
 
     pub fn is_default(&self) -> bool {
-        self.configured == self.default_range
+        !self.is_supported() || self.configured == self.default_range
     }
 
     pub fn is_valid_range(&self, range: FreqRange) -> bool {
@@ -144,6 +150,18 @@ impl FreqState {
         self.cpu.is_some() || self.gpu.is_some() || self.ram.is_some()
     }
 
+    pub fn has_any_supported(&self) -> bool {
+        self.cpu.as_ref().is_some_and(FreqDomainState::is_supported)
+            || self.gpu.as_ref().is_some_and(FreqDomainState::is_supported)
+            || self.ram.as_ref().is_some_and(FreqDomainState::is_supported)
+    }
+
+    pub fn has_any_unsupported(&self) -> bool {
+        self.cpu.as_ref().is_some_and(|d| !d.is_supported())
+            || self.gpu.as_ref().is_some_and(|d| !d.is_supported())
+            || self.ram.as_ref().is_some_and(|d| !d.is_supported())
+    }
+
     pub fn needs_reboot(&self) -> bool {
         self.cpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
             || self.gpu.as_ref().is_some_and(FreqDomainState::needs_reboot)
@@ -156,18 +174,18 @@ impl FreqState {
             && self.ram.as_ref().is_none_or(FreqDomainState::is_default)
     }
 
-    /// True when any configured domain exceeds its board's rated `stock_max_mhz`.
+    /// True when any configured supported domain exceeds its board's rated `stock_max_mhz`.
     pub fn any_configured_overclock(&self) -> bool {
-        self.cpu.as_ref().is_some_and(|d| d.is_overclock(d.configured))
-            || self.gpu.as_ref().is_some_and(|d| d.is_overclock(d.configured))
-            || self.ram.as_ref().is_some_and(|d| d.is_overclock(d.configured))
+        self.cpu.as_ref().is_some_and(|d| d.is_supported() && d.is_overclock(d.configured))
+            || self.gpu.as_ref().is_some_and(|d| d.is_supported() && d.is_overclock(d.configured))
+            || self.ram.as_ref().is_some_and(|d| d.is_supported() && d.is_overclock(d.configured))
     }
 
     /// True when any active (current-boot) domain exceeds its board's rated `stock_max_mhz`.
     pub fn any_active_overclock(&self) -> bool {
-        self.cpu.as_ref().is_some_and(|d| d.is_overclock(d.active))
-            || self.gpu.as_ref().is_some_and(|d| d.is_overclock(d.active))
-            || self.ram.as_ref().is_some_and(|d| d.is_overclock(d.active))
+        self.cpu.as_ref().is_some_and(|d| d.active.is_some_and(|a| d.is_overclock(a)))
+            || self.gpu.as_ref().is_some_and(|d| d.active.is_some_and(|a| d.is_overclock(a)))
+            || self.ram.as_ref().is_some_and(|d| d.active.is_some_and(|a| d.is_overclock(a)))
     }
 
     pub fn domain(&self, domain: FreqDomain) -> Option<&FreqDomainState> {
@@ -185,7 +203,7 @@ impl FreqState {
             FreqDomain::Ram => &mut self.ram,
         };
         if let Some(d) = slot.as_mut() {
-            if !d.is_valid_range(range) {
+            if !d.is_supported() || !d.is_valid_range(range) {
                 return false;
             }
             d.configured = range;
@@ -301,22 +319,23 @@ pub fn parse_freq_cfg(text: &str) -> FreqConfigFile {
     cfg
 }
 
-/// Formats `state`'s configured ranges into `GIZLETBOOT/freq.txt` contents.
+/// Formats `state`'s configured ranges into `GIZLETBOOT/freq.txt` contents,
+/// omitting domains unsupported by the active bootloader.
 pub fn format_freq_cfg(state: &FreqState) -> String {
     let mut out = String::new();
-    if let Some(cpu) = &state.cpu {
+    if let Some(cpu) = state.cpu.as_ref().filter(|d| d.is_supported()) {
         out.push_str(&format!(
             "cpu_min={}\ncpu_max={}\n",
             cpu.configured.min_mhz, cpu.configured.max_mhz
         ));
     }
-    if let Some(gpu) = &state.gpu {
+    if let Some(gpu) = state.gpu.as_ref().filter(|d| d.is_supported()) {
         out.push_str(&format!(
             "gpu_min={}\ngpu_max={}\n",
             gpu.configured.min_mhz, gpu.configured.max_mhz
         ));
     }
-    if let Some(ram) = &state.ram {
+    if let Some(ram) = state.ram.as_ref().filter(|d| d.is_supported()) {
         out.push_str(&format!(
             "ram_min={}\nram_max={}\n",
             ram.configured.min_mhz, ram.configured.max_mhz
@@ -367,15 +386,15 @@ fn read_dt_domain(dir: &Path, prefix: &str) -> Option<FreqDomainState> {
         (Some(min_mhz), Some(max_mhz))
             if min_mhz <= max_mhz && opps_mhz.contains(&min_mhz) && opps_mhz.contains(&max_mhz) =>
         {
-            FreqRange { min_mhz, max_mhz }
+            Some(FreqRange { min_mhz, max_mhz })
         }
-        _ => default_range,
+        _ => None,
     };
     Some(FreqDomainState {
         opps_mhz,
         default_range,
         stock_max_mhz,
-        configured: active,
+        configured: active.unwrap_or(default_range),
         active,
     })
 }
@@ -395,29 +414,39 @@ pub fn read_dt_freq(dt_dir: &Path) -> Option<FreqState> {
 }
 
 /// Updates `configured` ranges from `boot_dir/freq.txt` (falling back to each
-/// domain's board default when the file or domain entry is absent/invalid).
+/// domain's board default when the file or domain entry is absent/invalid, or
+/// when the active bootloader does not manage that domain).
 pub fn apply_boot_config(state: &mut FreqState, boot_dir: &Path) {
     let cfg = fs::read_to_string(boot_dir.join(FREQ_CONFIG_FILE))
         .ok()
         .map(|raw| parse_freq_cfg(&raw))
         .unwrap_or_default();
     if let Some(cpu) = state.cpu.as_mut() {
-        cpu.configured = cfg
-            .cpu_range()
-            .filter(|&r| cpu.is_valid_range(r))
-            .unwrap_or(cpu.default_range);
+        cpu.configured = if cpu.is_supported() {
+            cfg.cpu_range()
+                .filter(|&r| cpu.is_valid_range(r))
+                .unwrap_or(cpu.default_range)
+        } else {
+            cpu.default_range
+        };
     }
     if let Some(gpu) = state.gpu.as_mut() {
-        gpu.configured = cfg
-            .gpu_range()
-            .filter(|&r| gpu.is_valid_range(r))
-            .unwrap_or(gpu.default_range);
+        gpu.configured = if gpu.is_supported() {
+            cfg.gpu_range()
+                .filter(|&r| gpu.is_valid_range(r))
+                .unwrap_or(gpu.default_range)
+        } else {
+            gpu.default_range
+        };
     }
     if let Some(ram) = state.ram.as_mut() {
-        ram.configured = cfg
-            .ram_range()
-            .filter(|&r| ram.is_valid_range(r))
-            .unwrap_or(ram.default_range);
+        ram.configured = if ram.is_supported() {
+            cfg.ram_range()
+                .filter(|&r| ram.is_valid_range(r))
+                .unwrap_or(ram.default_range)
+        } else {
+            ram.default_range
+        };
     }
 }
 
@@ -611,20 +640,23 @@ mod tests {
         assert_eq!(cpu.opps_mhz, vec![600, 816, 1008, 1200, 1296, 1416]);
         assert_eq!(cpu.default_range, FreqRange { min_mhz: 1008, max_mhz: 1008 });
         assert_eq!(cpu.stock_max_mhz, 1296);
-        assert_eq!(cpu.active, FreqRange { min_mhz: 816, max_mhz: 1296 });
+        assert_eq!(cpu.active, Some(FreqRange { min_mhz: 816, max_mhz: 1296 }));
+        assert!(cpu.is_supported());
         let gpu = state.gpu.as_ref().unwrap();
         assert_eq!(gpu.opps_mhz, vec![200, 300, 400, 480, 560, 600]);
         assert_eq!(gpu.stock_max_mhz, 480);
-        assert!(gpu.is_overclock(gpu.active));
+        assert!(gpu.is_overclock(gpu.active.unwrap()));
         let ram = state.ram.as_ref().unwrap();
         assert_eq!(ram.opps_mhz, vec![328, 450, 528, 666, 768]);
         assert_eq!(ram.default_range, FreqRange { min_mhz: 328, max_mhz: 328 });
         assert_eq!(ram.stock_max_mhz, 666);
-        assert_eq!(ram.active, FreqRange { min_mhz: 328, max_mhz: 768 });
-        assert!(ram.is_overclock(ram.active));
+        assert_eq!(ram.active, Some(FreqRange { min_mhz: 328, max_mhz: 768 }));
+        assert!(ram.is_overclock(ram.active.unwrap()));
+        assert!(state.has_any_supported());
+        assert!(!state.has_any_unsupported());
         assert!(!state.needs_reboot());
 
-        // Non-monotonic OPP list is rejected while valid GPU domain remains.
+        // Non-monotonic OPP list is rejected while valid GPU domain remains (unsupported without active-*).
         let partial = temp_dir("partial");
         write_be32_list(&partial, "cpu-opps-mhz", &[1008, 816]);
         write_be32(&partial, "cpu-default-min-mhz", 816);
@@ -635,10 +667,90 @@ mod tests {
         let p_state = read_dt_freq(&partial).expect("gpu-only DT");
         assert_eq!(p_state.cpu, None);
         assert_eq!(p_state.gpu.as_ref().unwrap().stock_max_mhz, 480);
+        assert_eq!(p_state.gpu.as_ref().unwrap().active, None);
+        assert!(!p_state.gpu.as_ref().unwrap().is_supported());
+        assert!(!p_state.has_any_supported());
+        assert!(p_state.has_any_unsupported());
         assert_eq!(p_state.ram, None);
 
         let _ = fs::remove_dir_all(dt);
         let _ = fs::remove_dir_all(partial);
+    }
+
+    #[test]
+    fn detects_old_uboot_missing_active_properties_and_avoids_reboot_loop() {
+        // Case 1: v0.17–v0.31 U-Boot manages CPU and GPU, but lacks RAM (ram-active-* absent).
+        let dt_partial = temp_dir("old-uboot-ram");
+        write_be32_list(&dt_partial, "cpu-opps-mhz", &[600, 816, 1008, 1200, 1296, 1416]);
+        write_be32(&dt_partial, "cpu-default-min-mhz", 1008);
+        write_be32(&dt_partial, "cpu-default-max-mhz", 1008);
+        write_be32(&dt_partial, "cpu-stock-max-mhz", 1296);
+        write_be32(&dt_partial, "cpu-active-min-mhz", 1296);
+        write_be32(&dt_partial, "cpu-active-max-mhz", 1296);
+        write_be32_list(&dt_partial, "gpu-opps-mhz", &[200, 300, 400, 480, 560, 600]);
+        write_be32(&dt_partial, "gpu-default-min-mhz", 480);
+        write_be32(&dt_partial, "gpu-default-max-mhz", 480);
+        write_be32(&dt_partial, "gpu-stock-max-mhz", 480);
+        write_be32(&dt_partial, "gpu-active-min-mhz", 480);
+        write_be32(&dt_partial, "gpu-active-max-mhz", 560);
+        write_be32_list(&dt_partial, "ram-opps-mhz", &[328, 450, 528, 666, 768]);
+        write_be32(&dt_partial, "ram-default-min-mhz", 328);
+        write_be32(&dt_partial, "ram-default-max-mhz", 328);
+        write_be32(&dt_partial, "ram-stock-max-mhz", 666);
+
+        let boot = temp_dir("old-uboot-boot");
+        // Stale freq.txt with RAM overclock saved before update must NOT cause pending reboot.
+        fs::write(
+            boot.join(FREQ_CONFIG_FILE),
+            "cpu_min=1296\ncpu_max=1296\ngpu_min=480\ngpu_max=560\nram_min=328\nram_max=768\n",
+        )
+        .unwrap();
+
+        let mut state = read_dt_freq(&dt_partial).unwrap();
+        apply_boot_config(&mut state, &boot);
+        assert!(state.cpu.as_ref().unwrap().is_supported());
+        assert!(state.gpu.as_ref().unwrap().is_supported());
+        assert!(!state.ram.as_ref().unwrap().is_supported());
+        assert!(state.has_any_supported());
+        assert!(state.has_any_unsupported());
+        assert_eq!(state.ram.as_ref().unwrap().configured, FreqRange { min_mhz: 328, max_mhz: 328 });
+        assert!(!state.needs_reboot(), "stale ram_* on old U-Boot must never trigger pending reboot");
+        assert!(!state.set_configured(FreqDomain::Ram, FreqRange { min_mhz: 328, max_mhz: 666 }));
+        assert!(!state.apply_configured(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 1008, max_mhz: 1296 }),
+            gpu: None,
+            ram: Some(FreqRange { min_mhz: 328, max_mhz: 666 }),
+        }));
+        assert!(state.apply_configured(FreqRanges {
+            cpu: Some(FreqRange { min_mhz: 1008, max_mhz: 1296 }),
+            gpu: Some(FreqRange { min_mhz: 480, max_mhz: 560 }),
+            ram: None,
+        }));
+        let formatted = format_freq_cfg(&state);
+        assert!(formatted.contains("cpu_min=1008\ncpu_max=1296\n"));
+        assert!(formatted.contains("gpu_min=480\ngpu_max=560\n"));
+        assert!(!formatted.contains("ram_min="), "unsupported RAM must be omitted from freq.txt: {formatted}");
+
+        // Case 2: pre-v0.16 U-Boot lacks gizlet_freq completely (no *-active-* properties at all).
+        let dt_ancient = temp_dir("ancient-uboot");
+        write_be32_list(&dt_ancient, "cpu-opps-mhz", &[600, 816, 1008, 1200, 1296, 1416]);
+        write_be32(&dt_ancient, "cpu-default-min-mhz", 1008);
+        write_be32(&dt_ancient, "cpu-default-max-mhz", 1008);
+        write_be32(&dt_ancient, "cpu-stock-max-mhz", 1296);
+        let mut ancient = read_dt_freq(&dt_ancient).unwrap();
+        apply_boot_config(&mut ancient, &boot);
+        assert!(ancient.has_any());
+        assert!(!ancient.has_any_supported());
+        assert!(ancient.has_any_unsupported());
+        assert!(!ancient.needs_reboot());
+        assert!(ancient.is_default());
+        assert!(!ancient.any_configured_overclock());
+        assert!(!ancient.any_active_overclock());
+        assert_eq!(format_freq_cfg(&ancient), "");
+
+        let _ = fs::remove_dir_all(dt_partial);
+        let _ = fs::remove_dir_all(dt_ancient);
+        let _ = fs::remove_dir_all(boot);
     }
 
     #[test]
@@ -648,7 +760,7 @@ mod tests {
             default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
             stock_max_mhz: 1296,
             configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
-            active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+            active: Some(FreqRange { min_mhz: 1008, max_mhz: 1008 }),
         };
         let r0 = FreqRange { min_mhz: 1008, max_mhz: 1008 };
         // Pushing min right when min == max pulls max up together.

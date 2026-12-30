@@ -2211,10 +2211,8 @@ impl Store {
             }
         }
 
-        // Install/upgrade missing or outdated runtimes FIRST, aborting before touching the app.
-        let added_runtimes = self.install_runtime_deps(library, source.runtimes, source.channel, progress)?;
-
-        // Check on-disk asset integrity BEFORE downloading so unchanged `.gzla` packs transfer 0 B.
+        // Check on-disk asset integrity BEFORE downloading runtimes or packages so unchanged
+        // `.gzla` packs transfer 0 B and runtime downloads preserve any resumable main/asset `.part` files.
         // Same-ID replacement can reuse verified assets regardless of which repo installed them.
         let mut download_asset_indices: Vec<usize> = Vec::new();
         for (i, asset) in validated_assets.iter().enumerate() {
@@ -2236,6 +2234,10 @@ impl Store {
             total_download_bytes = total_download_bytes.saturating_add(validated_assets[idx].size);
         }
 
+        // Install/upgrade missing or outdated runtimes FIRST, preserving main/asset `.part` files.
+        let added_runtimes =
+            self.install_runtime_deps(library, source.runtimes, source.channel, &keep_hashes, progress)?;
+
         let mut downloaded_assets: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut completed_bytes = 0u64;
         let code_file = match self.download_file(
@@ -2250,8 +2252,10 @@ impl Store {
         ) {
             Ok(file) => file,
             Err(error) => {
-                for added_id in added_runtimes {
-                    let _ = library.remove(&added_id);
+                if matches!(error, Error::Cancelled) {
+                    for added_id in added_runtimes {
+                        let _ = library.remove(&added_id);
+                    }
                 }
                 return Err(error);
             }
@@ -2280,9 +2284,9 @@ impl Store {
                         for path in downloaded_assets.values() {
                             let _ = fs::remove_file(path);
                         }
-                    }
-                    for added_id in added_runtimes {
-                        let _ = library.remove(&added_id);
+                        for added_id in added_runtimes {
+                            let _ = library.remove(&added_id);
+                        }
                     }
                     return Err(error);
                 }
@@ -2344,8 +2348,14 @@ impl Store {
             other: previous.map(|o| o.other).unwrap_or_default(),
         };
 
+        enum InstallOutcome {
+            Installed(Box<App>),
+            DownloadInterrupted(Error),
+            Abort(Error),
+        }
+
         let mut remaining_fallbacks = validated_assets.len();
-        let installed: Result<App, Error> = loop {
+        let outcome = loop {
             let mut asset_inputs: Vec<apps::AssetInput> = validated_assets
                 .iter()
                 .map(|a| apps::AssetInput {
@@ -2370,11 +2380,11 @@ impl Store {
                 |store_err| apps::InstallError::Message(store_err.to_string()),
             );
             match attempt {
-                Ok(app) => break Ok(app),
+                Ok(app) => break InstallOutcome::Installed(Box::new(app)),
                 Err(apps::InstallError::ReuseInvalid { name, .. }) if remaining_fallbacks > 0 => {
                     remaining_fallbacks -= 1;
                     let Some(spec) = validated_assets.iter().find(|a| a.name == name) else {
-                        break Err(Error::Other(format!("unknown asset {name}")));
+                        break InstallOutcome::Abort(Error::Other(format!("unknown asset {name}")));
                     };
                     if !keep_hashes.contains(&spec.sha256) {
                         keep_hashes.push(spec.sha256.clone());
@@ -2394,41 +2404,50 @@ impl Store {
                             progress(Progress::Installing);
                             continue;
                         }
-                        Err(err) => break Err(err),
+                        Err(err @ Error::Cancelled) => break InstallOutcome::Abort(err),
+                        Err(err) => break InstallOutcome::DownloadInterrupted(err),
                     }
                 }
-                Err(err) => break Err(Error::Other(err.to_string())),
+                Err(err) => break InstallOutcome::Abort(Error::Other(err.to_string())),
             }
         };
 
-        if !matches!(&installed, Err(Error::Offline)) {
-            let _ = fs::remove_file(&code_file);
-            for path in downloaded_assets.values() {
-                let _ = fs::remove_file(path);
+        match outcome {
+            InstallOutcome::Installed(app) => {
+                let app = *app;
+                let _ = fs::remove_file(&code_file);
+                for path in downloaded_assets.values() {
+                    let _ = fs::remove_file(path);
+                }
+                // Immediate post-install L1 -> L3 cache binding (zero disk traversal).
+                // Ensure mounted volumes are detected even when the Store Offer omitted local-only slots.
+                let mounted = if mounted_volumes.volumes.is_empty()
+                    && app.manifest.schema() >= 5
+                    && app.manifest.assets.iter().any(|a| a.is_local_capable())
+                {
+                    crate::local_assets::MountedVolumes::detect()
+                } else {
+                    mounted_volumes
+                };
+                let _ = crate::local_assets::bind_installed_app_from_cache(
+                    &self.prefix,
+                    &app.manifest,
+                    &mounted,
+                );
+                Ok(app)
+            }
+            InstallOutcome::DownloadInterrupted(err) => Err(err),
+            InstallOutcome::Abort(err) => {
+                let _ = fs::remove_file(&code_file);
+                for path in downloaded_assets.values() {
+                    let _ = fs::remove_file(path);
+                }
+                for added_id in added_runtimes {
+                    let _ = library.remove(&added_id);
+                }
+                Err(err)
             }
         }
-        if installed.is_err() {
-            for added_id in added_runtimes {
-                let _ = library.remove(&added_id);
-            }
-        } else if let Ok(app) = &installed {
-            // Immediate post-install L1 -> L3 cache binding (zero disk traversal).
-            // Ensure mounted volumes are detected even when the Store Offer omitted local-only slots.
-            let mounted = if mounted_volumes.volumes.is_empty()
-                && app.manifest.schema() >= 5
-                && app.manifest.assets.iter().any(|a| a.is_local_capable())
-            {
-                crate::local_assets::MountedVolumes::detect()
-            } else {
-                mounted_volumes
-            };
-            let _ = crate::local_assets::bind_installed_app_from_cache(
-                &self.prefix,
-                &app.manifest,
-                &mounted,
-            );
-        }
-        installed
     }
 
     /// Downloads and installs a single hosted (`download = true`) `.gzla` DLC pack for an
@@ -2606,12 +2625,16 @@ impl Store {
 
     /// Downloads, verifies (`sha256`, zip/CHECKSUMS/manifest/rootfs), and atomically installs
     /// missing or outdated runtime dependencies under the Store lock before installing a dependent.
-    /// Returns the IDs of newly added runtimes (for rollback if the main package fails).
+    /// Preserves sibling hashes in `preserve_hashes` (such as a resumable main `.gzl`/`.gzla` `.part`)
+    /// and retains verified Phase 1 runtime `.gzl` files in `store/downloads` on transient download
+    /// failures so retrying a multi-runtime install does not re-download completed runtimes.
+    /// Returns the IDs of newly added runtimes (for rollback on cancel or post-download install failure).
     fn install_runtime_deps(
         &self,
         library: &Library,
         runtimes: &[RuntimePackage],
         default_channel: Channel,
+        preserve_hashes: &[String],
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<String>, Error> {
         if runtimes.is_empty() {
@@ -2623,12 +2646,6 @@ impl Store {
             sha256: String,
             gzl_path: PathBuf,
             existed: bool,
-        }
-        struct CleanDir<'a>(&'a Path);
-        impl Drop for CleanDir<'_> {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(self.0);
-            }
         }
 
         let mut needed: Vec<(&RuntimePackage, String, String, u64, Channel, bool)> = Vec::new();
@@ -2670,27 +2687,51 @@ impl Store {
         }
 
         self.clean_stale_tx_dirs();
-        let tx_dir = self.downloads_dir().join(format!("tx-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tx_dir);
-        fs::create_dir_all(&tx_dir).map_err(other)?;
-        let _clean_tx = CleanDir(&tx_dir);
+
+        let mut rt_keep_hashes: Vec<String> = Vec::with_capacity(preserve_hashes.len() + needed.len());
+        rt_keep_hashes.extend(preserve_hashes.iter().cloned());
+        for (_, _, sha256, _, _, _) in &needed {
+            if !rt_keep_hashes.contains(sha256) {
+                rt_keep_hashes.push(sha256.clone());
+            }
+        }
 
         // Phase 1: Download & verify ALL needed runtimes before swapping any on disk.
-        let mut verified = Vec::with_capacity(needed.len());
+        // Keep verified runtime `.gzl` files in `store/downloads/<sha256>.gzl` until Phase 2 commits
+        // so a transient drop on runtime #2 reuses runtime #1 with 0 B transferred on retry.
+        let mut verified: Vec<StagedRuntime<'_>> = Vec::with_capacity(needed.len());
         for (rt, url, sha256, size, channel, existed) in needed {
-            let dl = self.download(&self.asset_url(&url), &sha256, size, progress)?;
-            let gzl_path = tx_dir.join(format!("{}.gzl", rt.id));
-            if fs::rename(&dl, &gzl_path).is_err() {
-                fs::copy(&dl, &gzl_path).map_err(other)?;
-                let _ = fs::remove_file(&dl);
+            let gzl_path = match self.download_file(
+                &self.asset_url(&url),
+                &sha256,
+                size,
+                "gzl",
+                &rt_keep_hashes,
+                0,
+                size,
+                progress,
+            ) {
+                Ok(path) => path,
+                Err(error) => {
+                    if matches!(error, Error::Cancelled) {
+                        for prev in verified {
+                            let _ = fs::remove_file(prev.gzl_path);
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            if let Err(err) = library.verify_package(&gzl_path, &rt.id, Kind::Runtime) {
+                let _ = fs::remove_file(&gzl_path);
+                return Err(Error::Other(err));
             }
-            library.verify_package(&gzl_path, &rt.id, Kind::Runtime).map_err(Error::Other)?;
             verified.push(StagedRuntime { rt, channel, sha256, gzl_path, existed });
         }
 
         // Phase 2: Commit each verified runtime + origin.json cleanly, rolling back new ones on error.
-        let mut newly_added = Vec::new();
-        for staged in verified {
+        let mut newly_added: Vec<String> = Vec::new();
+        let mut commit_err = None;
+        for staged in &verified {
             let rt = staged.rt;
             let previous = self.runtime_origin(library, &rt.id).filter(|o| o.repo.eq_ignore_ascii_case(&rt.repo));
             let tag = if rt.tag.is_empty() { format!("v{}", rt.version) } else { rt.tag.clone() };
@@ -2703,7 +2744,7 @@ impl Store {
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
                 tag,
-                sha256: staged.sha256,
+                sha256: staged.sha256.clone(),
                 channel: staged.channel,
                 assets: None,
                 other: previous.map(|o| o.other).unwrap_or_default(),
@@ -2718,12 +2759,19 @@ impl Store {
                     }
                 }
                 Err(error) => {
-                    for added_id in newly_added {
+                    for added_id in newly_added.drain(..) {
                         let _ = library.remove(&added_id);
                     }
-                    return Err(error);
+                    commit_err = Some(error);
+                    break;
                 }
             }
+        }
+        for staged in verified {
+            let _ = fs::remove_file(staged.gzl_path);
+        }
+        if let Some(error) = commit_err {
+            return Err(error);
         }
         Ok(newly_added)
     }
@@ -2788,7 +2836,7 @@ impl Store {
             };
             let mut deps = offer.runtimes.clone();
             deps.push(rt_pkg);
-            match self.install_runtime_deps(library, &deps, channel, &mut |_| {}) {
+            match self.install_runtime_deps(library, &deps, channel, &[], &mut |_| {}) {
                 Ok(new_ids) => added.extend(new_ids),
                 Err(error) => {
                     for rollback in added {
@@ -2905,13 +2953,6 @@ impl Store {
             );
         }
         res
-    }
-
-    /// Downloads a single `.gzl` package into `store/downloads`, resuming a partial file
-    /// of the same bytes, and checks its size and sha256.
-    fn download(&self, url: &str, sha256: &str, size: u64, progress: &mut dyn FnMut(Progress)) -> Result<PathBuf, Error> {
-        let keep = [sha256.to_string()];
-        self.download_file(url, sha256, size, "gzl", &keep, 0, size, progress)
     }
 
     /// Downloads one file (`.gzl` or `.gzla`) into `store/downloads`, preserving active sibling

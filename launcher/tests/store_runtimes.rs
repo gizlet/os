@@ -503,3 +503,310 @@ fn store_install_updates_tags_backfill_and_services_catalog_server_order() {
     assert!(!svc_req.contains("platform="), "{svc_req}");
     assert_eq!(page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["github.com/gizlet/svc-b", "github.com/gizlet/svc-a"]);
 }
+
+#[test]
+fn store_install_retry_preserves_installed_runtimes_and_resumes_part_files() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct RangeReq {
+        path: String,
+        range_start: Option<u64>,
+    }
+
+    enum RangeReply {
+        Json(u16, Vec<u8>),
+        Full(Vec<u8>),
+        Truncated { total: usize, prefix: Vec<u8> },
+        Fail500,
+    }
+
+    fn serve_range<F>(handler: F) -> (String, Arc<Mutex<Vec<RangeReq>>>)
+    where
+        F: Fn(&RangeReq) -> RangeReply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(handler);
+        let seen_bg = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen_bg = Arc::clone(&seen_bg);
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut range_start = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                if let Some(rest) = v.trim().strip_prefix("bytes=") {
+                                    if let Some((start, _)) = rest.split_once('-') {
+                                        range_start = start.parse::<u64>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let req = RangeReq { path, range_start };
+                    seen_bg.lock().unwrap().push(RangeReq { path: req.path.clone(), range_start: req.range_start });
+                    match handler(&req) {
+                        RangeReply::Json(status, body) => {
+                            let reason = if status == 200 { "OK" } else { "Not Found" };
+                            let head = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len(),
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        RangeReply::Full(data) => {
+                            if let Some(start) = req.range_start.map(|s| s as usize).filter(|&s| s < data.len()) {
+                                let slice = &data[start..];
+                                let head = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len() - 1,
+                                    data.len(),
+                                    slice.len(),
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len(),
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&data);
+                            }
+                        }
+                        RangeReply::Truncated { total, prefix } => {
+                            // Declare full Content-Length, send prefix bytes, then close abruptly to simulate Wi-Fi drop.
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&prefix);
+                        }
+                        RangeReply::Fail500 => {
+                            let head = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(head.as_bytes());
+                        }
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (origin, seen)
+    }
+
+    let dir = TestDir(std::env::temp_dir().join(format!(
+        "gizlet-store-resume-{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    )));
+    let prefix = dir.0.join("prefix");
+    let target = gizlet_packages::apps::device_target();
+
+    let rt_a = make_gzl(&[
+        ("manifest.json", serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.resume-rt-a", "name": "Resume RT A",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "entry": "bin/run", "rootfs": "rt-a.sqfs"
+        }).to_string().as_bytes(), 0o100644),
+        ("bin/run", b"#!/bin/sh\nexit 0\n", 0o100755),
+        ("rt-a.sqfs", &vec![b'A'; 4096], 0o100644),
+    ]);
+    let rt_b = make_gzl(&[
+        ("manifest.json", serde_json::json!({
+            "schema": 3, "kind": "runtime", "id": "io.gizlet.resume-rt-b", "name": "Resume RT B",
+            "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "rootfs": "rt-b.sqfs"
+        }).to_string().as_bytes(), 0o100644),
+        ("rt-b.sqfs", &vec![b'B'; 4096], 0o100644),
+    ]);
+    let app_gzl = make_gzl(&[
+        ("manifest.json", serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.resume-app", "name": "Resume App",
+            "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "github.com/gizlet/resume-rt-a", "runtimes": ["github.com/gizlet/resume-rt-b"],
+            "payload": "game.sqfs", "entry": "start.sh"
+        }).to_string().as_bytes(), 0o100644),
+        ("game.sqfs", &vec![b'G'; 8192], 0o100644),
+    ]);
+    // Corrupt app archive whose sha256 matches the Store offer but internal CHECKSUMS fails at unpack.
+    let bad_app_gzl = {
+        let m = serde_json::json!({
+            "schema": 3, "kind": "app", "id": "dev.example.bad-unpack", "name": "Bad Unpack",
+            "category": "game", "version": "1.0.0", "runtime": 1, "target": target, "tier": "lite",
+            "runner": "github.com/gizlet/resume-rt-a", "payload": "game.sqfs", "entry": "start.sh"
+        }).to_string();
+        zip(&[
+            ("manifest.json", m.as_bytes(), 0o100644),
+            ("game.sqfs", b"sqsh", 0o100644),
+            ("CHECKSUMS", format!("{}  manifest.json\n{}  game.sqfs\n", sha(m.as_bytes()), "0".repeat(64)).as_bytes(), 0o100644),
+        ])
+    };
+    let app_sha = sha(&app_gzl);
+    let rt_a_sha = sha(&rt_a);
+    let rt_b_sha = sha(&rt_b);
+
+    let fail_rt_b = Arc::new(AtomicBool::new(true));
+    let drop_app_once = Arc::new(AtomicBool::new(true));
+    let app_hits_while_dropping = Arc::new(AtomicUsize::new(0));
+    let split_at = app_gzl.len() / 2;
+
+    let (origin, seen) = serve_range({
+        let rt_a = rt_a.clone();
+        let rt_b = rt_b.clone();
+        let app_gzl = app_gzl.clone();
+        let bad_app_gzl = bad_app_gzl.clone();
+        let target = target.clone();
+        let fail_rt_b = Arc::clone(&fail_rt_b);
+        let drop_app_once = Arc::clone(&drop_app_once);
+        let app_hits_while_dropping = Arc::clone(&app_hits_while_dropping);
+        move |req| {
+            let path = req.path.split('?').next().unwrap_or(&req.path);
+            let pkg = |file: &str, bytes: &[u8]| serde_json::json!({
+                "file": file, "target": target, "tier": "lite",
+                "size": bytes.len(), "sha256": sha(bytes), "url": format!("https://gizlet.io/assets/{file}")
+            });
+            let rt_entry = |repo: &str, id: &str, file: &str, bytes: &[u8]| serde_json::json!({
+                "repo": repo, "repository_id": 400, "id": id, "version": "1.0.0", "tag": "v1.0.0",
+                "url": format!("https://gizlet.io/assets/{file}"), "sha256": sha(bytes), "size": bytes.len(),
+            });
+            match path {
+                "/api/v1/gizlets/github.com/gizlet/resume-app/install" => RangeReply::Json(200, serde_json::json!({
+                    "repo": "github.com/gizlet/resume-app", "repository_id": 401, "id": "dev.example.resume-app",
+                    "name": "Resume App", "kind": "app", "category": "game", "version": "1.0.0", "tag": "v1.0.0",
+                    "package": pkg("resume-app.gzl", &app_gzl),
+                    "runtimes": [
+                        rt_entry("github.com/gizlet/resume-rt-a", "io.gizlet.resume-rt-a", "rt-a.gzl", &rt_a),
+                        rt_entry("github.com/gizlet/resume-rt-b", "io.gizlet.resume-rt-b", "rt-b.gzl", &rt_b),
+                    ]
+                }).to_string().into_bytes()),
+                "/api/v1/gizlets/github.com/gizlet/bad-unpack/install" => RangeReply::Json(200, serde_json::json!({
+                    "repo": "github.com/gizlet/bad-unpack", "repository_id": 402, "id": "dev.example.bad-unpack",
+                    "name": "Bad Unpack", "kind": "app", "category": "game", "version": "1.0.0", "tag": "v1.0.0",
+                    "package": pkg("bad-unpack.gzl", &bad_app_gzl),
+                    "runtimes": [
+                        rt_entry("github.com/gizlet/resume-rt-a", "io.gizlet.resume-rt-a", "rt-a.gzl", &rt_a),
+                    ]
+                }).to_string().into_bytes()),
+                "/assets/rt-a.gzl" => RangeReply::Full(rt_a.clone()),
+                "/assets/rt-b.gzl" => {
+                    if fail_rt_b.load(Ordering::Acquire) {
+                        RangeReply::Fail500
+                    } else {
+                        RangeReply::Full(rt_b.clone())
+                    }
+                }
+                "/assets/resume-app.gzl" => {
+                    if drop_app_once.load(Ordering::Acquire) {
+                        let hit = app_hits_while_dropping.fetch_add(1, Ordering::AcqRel);
+                        if hit == 0 {
+                            RangeReply::Truncated { total: app_gzl.len(), prefix: app_gzl[..split_at].to_vec() }
+                        } else {
+                            RangeReply::Fail500
+                        }
+                    } else {
+                        RangeReply::Full(app_gzl.clone())
+                    }
+                }
+                "/assets/bad-unpack.gzl" => RangeReply::Full(bad_app_gzl.clone()),
+                _ => RangeReply::Json(404, b"{}".to_vec()),
+            }
+        }
+    });
+
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    struct EnvReset;
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var("GIZLET_MIRROR");
+            std::env::remove_var("GIZLET_TIER");
+        }
+    }
+    std::env::set_var("GIZLET_MIRROR", &origin);
+    std::env::set_var("GIZLET_TIER", "lite");
+    let _env_reset = EnvReset;
+
+    let library = gizlet_packages::apps::Library::new(prefix.clone());
+    let store = gizlet_packages::store::Store::new(&library);
+
+    // Pre-seed a partial main `.gzl` to verify runtime dependency downloads preserve sibling `.part` files.
+    fs::create_dir_all(store.downloads_dir()).unwrap();
+    let app_part = store.downloads_dir().join(format!("{app_sha}.part"));
+    fs::write(&app_part, &app_gzl[..64]).unwrap();
+
+    // 1. Multi-runtime drop on rt-b: rt-a stays verified in downloads/, app `.part` survives, zero runtimes installed yet.
+    assert!(store.install(&library, "github.com/gizlet/resume-app", None, &mut |_| {}).is_err());
+    assert!(library.find_runtime("io.gizlet.resume-rt-a").is_err(), "Phase 2 must not commit until all runtimes verify");
+    assert!(store.downloads_dir().join(format!("{rt_a_sha}.gzl")).is_file(), "verified rt-a.gzl must stay cached for retry");
+    assert!(app_part.is_file(), "pre-existing main app .part must not be purged by runtime download");
+
+    // 2. Retry with rt-b healthy and app dropping at 50%: rt-a is reused (0 HTTP requests), both runtimes commit,
+    //    and main app drop preserves BOTH installed runtimes AND `<app_sha>.part` at 50%.
+    fail_rt_b.store(false, Ordering::Release);
+    let _ = fs::remove_file(&app_part);
+    let before_retry_1 = seen.lock().unwrap().len();
+    assert!(store.install(&library, "github.com/gizlet/resume-app", None, &mut |_| {}).is_err());
+    let reqs_retry_1: Vec<_> = seen.lock().unwrap()[before_retry_1..].iter().map(|r| r.path.clone()).collect();
+    assert!(!reqs_retry_1.iter().any(|p| p == "/assets/rt-a.gzl"), "rt-a must be reused with 0 HTTP fetches: {reqs_retry_1:?}");
+    assert!(library.find_runtime("io.gizlet.resume-rt-a").is_ok(), "installed rt-a must stay after main download drop");
+    assert!(library.find_runtime("io.gizlet.resume-rt-b").is_ok(), "installed rt-b must stay after main download drop");
+    assert!(!store.downloads_dir().join(format!("{rt_a_sha}.gzl")).exists(), "committed rt-a.gzl is cleaned");
+    assert!(!store.downloads_dir().join(format!("{rt_b_sha}.gzl")).exists(), "committed rt-b.gzl is cleaned");
+    assert_eq!(fs::metadata(&app_part).unwrap().len() as usize, split_at, "main .part must be kept for resume");
+
+    // 3. Final retry with app healthy: 0 HTTP requests for either runtime, main app resumes with `Range: bytes=<split_at>-`.
+    drop_app_once.store(false, Ordering::Release);
+    let before_retry_2 = seen.lock().unwrap().len();
+    let installed = store.install(&library, "github.com/gizlet/resume-app", None, &mut |_| {}).unwrap();
+    assert_eq!(installed.id(), "dev.example.resume-app");
+    let guard = seen.lock().unwrap();
+    let retry_2_slice = &guard[before_retry_2..];
+    assert!(!retry_2_slice.iter().any(|r| r.path == "/assets/rt-a.gzl" || r.path == "/assets/rt-b.gzl"));
+    assert!(
+        retry_2_slice.iter().any(|r| r.path == "/assets/resume-app.gzl" && r.range_start == Some(split_at as u64)),
+        "main app must resume from byte {split_at}",
+    );
+    drop(guard);
+
+    // 4. Post-download install/unpack failure (corrupt CHECKSUMS in bad-unpack.gzl) still rolls back newly added runtime.
+    let prefix_bad = dir.0.join("prefix-bad");
+    let lib_bad = gizlet_packages::apps::Library::new(prefix_bad);
+    let store_bad = gizlet_packages::store::Store::new(&lib_bad);
+    assert!(store_bad.install(&lib_bad, "github.com/gizlet/bad-unpack", None, &mut |_| {}).is_err());
+    assert!(lib_bad.find_runtime("io.gizlet.resume-rt-a").is_err(), "unpack failure must still roll back newly added runtime");
+
+    // 5. Explicit user cancellation during main download rolls back newly added runtime and removes `.part`.
+    let prefix_cancel = dir.0.join("prefix-cancel");
+    let lib_cancel = gizlet_packages::apps::Library::new(prefix_cancel);
+    let control = gizlet_packages::store::DownloadControl::default();
+    let store_cancel = gizlet_packages::store::Store::new(&lib_cancel).with_control(control.clone());
+    drop_app_once.store(true, Ordering::Release);
+    app_hits_while_dropping.store(0, Ordering::Release);
+    let cancel_trigger = control.clone();
+    let mut downloads_seen = 0usize;
+    let cancel_res = store_cancel.install(&lib_cancel, "github.com/gizlet/resume-app", None, &mut |prog| {
+        if matches!(prog, gizlet_packages::store::Progress::Downloading(_, _)) {
+            downloads_seen += 1;
+            if lib_cancel.find_runtime("io.gizlet.resume-rt-b").is_ok() {
+                cancel_trigger.cancel();
+            }
+        }
+    });
+    assert!(matches!(cancel_res, Err(gizlet_packages::store::Error::Cancelled)), "got {cancel_res:?}, progress events: {downloads_seen}");
+    assert!(lib_cancel.find_runtime("io.gizlet.resume-rt-a").is_err(), "user cancel must roll back added rt-a");
+    assert!(lib_cancel.find_runtime("io.gizlet.resume-rt-b").is_err(), "user cancel must roll back added rt-b");
+    assert!(!store_cancel.downloads_dir().join(format!("{app_sha}.part")).exists(), "user cancel must remove .part");
+}

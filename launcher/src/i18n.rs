@@ -560,7 +560,14 @@ strings! {
     OtaRunningPrevious => "当前运行上一个可用版本。", "Running the previous working version.";
     OtaCheckFailed => "无法检查更新", "Couldn't check for updates";
     OtaInstallFailed => "无法安装更新", "Couldn't install the update";
-    OtaRetry => "请检查网络和存储空间，然后重试。", "Check your connection and free space, then try again.";
+    OtaErrLowBattery => "电量低于 20%，请充电或连接电源后重试。", "Battery is below 20%. Charge or connect power, then try again.";
+    OtaErrNoSpaceBoot => "启动分区空间不足（{}）。请清理 GIZLETBOOT 冗余文件，或用桌面端写卡更新。", "Not enough space on boot partition ({}). Free space on GIZLETBOOT or update with Gizlet Desktop.";
+    OtaErrNoSpaceSystem => "系统存储空间不足（{}），请清理空间后重试。", "Not enough space on system storage ({}). Free some space and try again.";
+    OtaErrNoSpace => "存储空间不足（{}），请清理空间后重试。", "Not enough storage space ({}). Free some space and try again.";
+    OtaErrNetwork => "网络或下载异常（{}），请检查网络或切换镜像站后重试。", "Network or download error ({}). Check your connection or mirror, then try again.";
+    OtaErrVerification => "更新包校验失败（{}），请重新检查并重试。", "Update verification failed ({}). Check for updates and try again.";
+    OtaErrBusy => "当前无法开始更新（{}）。", "Cannot start update right now ({}).";
+    OtaErrOther => "原因：{}。请重试或导出诊断日志排查。", "Reason: {}. Try again or export diagnostics.";
 
     Wifi => "Wi-Fi", "Wi-Fi";
     WifiOffBody => "打开 Wi-Fi 后可以搜索和连接网络。", "Turn on Wi-Fi to find and join networks.";
@@ -807,6 +814,10 @@ strings! {
     FreqRebootWarnBody => "若重启后黑屏、卡死或无法开机，请拔出 TF1 卡插到电脑，删除 GIZLETBOOT 分区中的 freq.txt，或在桌面端「启动日志」点击恢复默认频率。", "If it black-screens, freezes, or won't boot after restarting, insert TF1 into a computer and delete freq.txt on GIZLETBOOT, or click Restore Default Clocks in Gizlet Desktop's Boot Logs.";
     FreqSavedRestart => "频率设置已保存，请重启主机以生效。", "Frequency setting saved. Restart to apply.";
     FreqWait => "正在保存性能设置，请稍候。", "Wait for performance settings to finish saving.";
+    FreqRamBootloaderTitle => "内存频率暂不可调（需升级引导）", "RAM Clocks Need Bootloader Update";
+    FreqRamBootloaderBody => "当前引导版本暂不支持内存调频。请在电脑端 Gizlet 桌面应用执行「TF 卡 → 更新系统」（保留全部数据）升级引导后开启。", "This bootloader doesn't support RAM tuning yet. Use Gizlet Desktop (SD Card → Update System, data kept) to update it.";
+    FreqBootloaderTitle => "频率调节需升级引导", "Clock Tuning Needs Bootloader Update";
+    FreqBootloaderBody => "当前引导暂不支持频率调节。请在电脑端 Gizlet 桌面应用执行「TF 卡 → 更新系统」（保留全部数据）升级引导后开启。", "This bootloader doesn't support clock tuning yet. Use Gizlet Desktop (SD Card → Update System, data kept) to update it.";
     ZramSection => "内存", "Memory";
     ZramToggle => "内存压缩（ZRAM）", "Memory Compression (ZRAM)";
     ZramBody => "适合 512MB 机型或后台听歌，用少量 CPU 换取额外可用内存；部分重度游戏可能略增卡顿。", "For 512MB devices or background audio: trades some CPU for extra memory; heavy games may stutter slightly.";

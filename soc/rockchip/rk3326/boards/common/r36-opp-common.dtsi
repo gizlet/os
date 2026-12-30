@@ -18,9 +18,11 @@
  * - Custom range (GIZLETBOOT/freq.txt with cpu_min/cpu_max/gpu_min/gpu_max/
  *   ram_min/ram_max): gizlet_freq keeps every OPP inside [min, max], ensures
  *   opp-suspend stays on a retained CPU OPP, enables &dmc only on non-PX30S
- *   when ram_min/ram_max differs from default, and patches *-active-{min,max}-mhz
- *   before booti. On PX30S, BL31 v1.34 requires FSP init not performed by
- *   px30_dmc.c, so gizlet_freq strips ram-* metadata and leaves &dmc disabled.
+ *   when ram_min/ram_max differs from default, and injects *-active-{min,max}-mhz
+ *   via fdt_setprop before booti (never pre-populated statically here so
+ *   Launcher can distinguish older bootloaders that lack a domain). On PX30S,
+ *   BL31 v1.34 requires FSP init not performed by px30_dmc.c, so gizlet_freq
+ *   strips ram-* metadata and leaves &dmc disabled.
  */
 
 / {
@@ -29,22 +31,16 @@
 		cpu-default-min-mhz = <1008>;
 		cpu-default-max-mhz = <1008>;
 		cpu-stock-max-mhz = <1296>;
-		cpu-active-min-mhz = <1008>;
-		cpu-active-max-mhz = <1008>;
 
 		gpu-opps-mhz = <200 300 400 480 560 600>;
 		gpu-default-min-mhz = <480>;
 		gpu-default-max-mhz = <480>;
 		gpu-stock-max-mhz = <480>;
-		gpu-active-min-mhz = <480>;
-		gpu-active-max-mhz = <480>;
 
 		ram-opps-mhz = <328 450 528 666 768>;
 		ram-default-min-mhz = <328>;
 		ram-default-max-mhz = <328>;
 		ram-stock-max-mhz = <666>;
-		ram-active-min-mhz = <328>;
-		ram-active-max-mhz = <328>;
 	};
 };
 

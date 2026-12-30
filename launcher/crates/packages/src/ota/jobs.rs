@@ -21,7 +21,7 @@ pub enum State {
     Working { phase: Progress, cancelling: bool },
     Cancelled,
     Staged,
-    Failed(String),
+    Failed(super::Error),
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
@@ -62,7 +62,7 @@ fn send<Response: DeserializeOwned>(request: Request) -> Result<Response, String
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
-pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
+pub fn start(offer: &Offer, host: &str) -> Result<Job, super::Error> {
     if !Path::new(SOCKET).exists() {
         let mut command = std::process::Command::new("/usr/bin/systemd-run");
         command.args([
@@ -78,21 +78,25 @@ pub fn start(offer: &Offer, host: &str) -> Result<Job, String> {
             command.arg(assignment);
         }
         let output = gizlet_base::process::isolate_child(command.args(["/usr/bin/gizlet", "ota-worker"]))
-            .output().map_err(|error| format!("Cannot start update service: {error}"))?;
+            .output().map_err(|error| super::Error::Other(format!("Cannot start update service: {error}")))?;
         if !output.status.success() && !Path::new(SOCKET).exists() {
-            return Err(format!("Cannot start update service: {}", String::from_utf8_lossy(&output.stderr).trim()));
+            return Err(super::Error::Other(format!(
+                "Cannot start update service: {}",
+                String::from_utf8_lossy(&output.stderr).trim(),
+            )));
         }
     }
-    send::<Result<Job, String>>(Request::Start {
+    send::<Result<Job, super::Error>>(Request::Start {
         tag: offer.tag.clone(),
         host: host.into(),
         mirror: gizlet_base::sites::env_override(),
-    })?
+    })
+    .map_err(super::Error::Other)?
 }
 
 #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
-pub fn start(_: &Offer, _: &str) -> Result<Job, String> {
-    Err("OTA requires Gizlet OS".into())
+pub fn start(_: &Offer, _: &str) -> Result<Job, super::Error> {
+    Err(super::Error::Other("OTA requires Gizlet OS".into()))
 }
 
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
@@ -160,16 +164,16 @@ impl Worker {
         }
     }
 
-    fn start(&self, tag: String, host: String, mirror: Option<String>) -> Result<Job, String> {
+    fn start(&self, tag: String, host: String, mirror: Option<String>) -> Result<Job, super::Error> {
         let mut slot = self.job.lock().unwrap();
         if slot.as_ref().is_some_and(|job| matches!(job.state, State::Working { .. })) {
-            return Err("An update is already in progress".into());
+            return Err(super::Error::Busy { detail: "An update is already in progress".into() });
         }
         if super::pointer("pending").is_some() {
-            return Err("Restart to finish the pending update".into());
+            return Err(super::Error::Busy { detail: "Restart to finish the pending update".into() });
         }
         if !super::valid_tag(&tag) || super::origin_for_target_with_override(&host, mirror.as_deref()).is_err() {
-            return Err("Invalid update release or mirror".into());
+            return Err(super::Error::Other("Invalid update release or mirror".into()));
         }
         self.cancel.store(false, std::sync::atomic::Ordering::Release);
         let job = Job { tag, host, state: State::Working { phase: Progress::Runtime(0), cancelling: false } };
@@ -192,7 +196,7 @@ impl Worker {
     fn run(&self, input: &Job, mirror: Option<String>) {
         use std::sync::atomic::Ordering;
 
-        let stage = || {
+        let stage = || -> Result<(), super::Error> {
             let current = super::installed();
             let origin = super::origin_for_target_with_override(&input.host, mirror.as_deref())?;
             let allow_http = origin.starts_with("http://");
@@ -200,9 +204,9 @@ impl Worker {
             let offer = match super::read_offer_with_http(&current, &origin, &input.tag, &work, true, allow_http, super::channel())? {
                 super::CheckOutcome::Available(offer) => offer,
                 super::CheckOutcome::NeedsReflash { tag, required_protocol } => {
-                    return Err(format!("{tag} requires reflashing the card (OTA protocol {required_protocol})"));
+                    return Err(super::Error::NeedsReflash { tag, required_protocol });
                 }
-                super::CheckOutcome::Current => return Err("That release is no longer an update".into()),
+                super::CheckOutcome::Current => return Err(super::Error::Other("That release is no longer an update".into())),
             };
             super::install(&offer, &self.cancel, |progress| {
                 let mut slot = self.job.lock().unwrap();
@@ -216,9 +220,10 @@ impl Worker {
         let state = match result {
             _ if self.cancel.load(Ordering::Acquire) => State::Cancelled,
             Ok(()) => State::Staged,
-            Err(message) => {
-                eprintln!("Gizlet OTA: {message}");
-                State::Failed(message)
+            Err(super::Error::Cancelled) => State::Cancelled,
+            Err(error) => {
+                eprintln!("Gizlet OTA: {error}");
+                State::Failed(error)
             }
         };
         if let Some(job) = slot.as_mut() {

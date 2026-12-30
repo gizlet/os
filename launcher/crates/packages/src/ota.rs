@@ -174,6 +174,69 @@ pub enum CheckOutcome {
     },
 }
 
+/// Which partition ran out of free space during an OTA update.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SpacePartition {
+    Boot,
+    System,
+}
+
+/// Which verification step rejected an OTA release or downloaded file.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum VerificationKind {
+    Signature,
+    Checksum,
+    Package,
+}
+
+/// Structured OTA check or install failure, passed from `gizlet ota-worker` to
+/// Launcher over `/run/gizlet-ota-jobs.sock` so the UI displays actionable causes
+/// instead of collapsing every failure into a generic message.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Error {
+    /// Download cancelled by the user.
+    Cancelled,
+    /// Network, DNS, TLS, timeout, redirect, or HTTP download failure.
+    Network { detail: String },
+    /// Battery below 20% and unplugged before an OS-base update.
+    LowBattery,
+    /// Boot partition (`GIZLETBOOT`), system partition (`/data`), or file write ran out of space.
+    NoSpace { partition: Option<SpacePartition>, detail: String },
+    /// Release signature, SHA-256 checksum, archive, binary magic, or trial verification failed.
+    Verification { kind: VerificationKind, detail: String },
+    /// Another update is running, one is staged for restart, or storage migration is pending.
+    Busy { detail: String },
+    /// Release requires reflashing the card with Gizlet Desktop.
+    NeedsReflash { tag: String, required_protocol: u32 },
+    /// Manifest, compatibility, update service, or system I/O failure.
+    Other(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Cancelled => f.write_str(CANCELLED),
+            Error::Network { detail } => f.write_str(detail),
+            Error::LowBattery => f.write_str("Charge battery to at least 20% or connect power before a system update"),
+            Error::NoSpace { partition: Some(SpacePartition::Boot), detail } => {
+                write!(f, "Not enough space on boot partition ({detail})")
+            }
+            Error::NoSpace { partition: Some(SpacePartition::System), detail } => {
+                write!(f, "Not enough space on system partition ({detail})")
+            }
+            Error::NoSpace { partition: None, detail } => write!(f, "Not enough space ({detail})"),
+            Error::Verification { detail, .. } => f.write_str(detail),
+            Error::Busy { detail } => f.write_str(detail),
+            Error::NeedsReflash { tag, required_protocol } => {
+                write!(f, "{tag} requires reflashing the card (OTA protocol {required_protocol})")
+            }
+            Error::Other(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 #[derive(Clone, Debug)]
 pub struct Installed {
     pub launcher: String,
@@ -494,16 +557,16 @@ pub fn running_runtime_sha256(prefix: &Path) -> Option<String> {
 /// keys and compares against `get_name()` / LFN) always finds and overwrites an
 /// existing root entry without invoking `fill_dir_slot()` / `flush_dir_table()`.
 #[cfg(target_os = "linux")]
-fn write_ota_att_armed(boot: &Path) -> Result<(), String> {
+fn write_ota_att_armed(boot: &Path) -> Result<(), Error> {
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(boot.join("ota_att.flg"))
-        .map_err(error)?;
-    f.write_all(b"0").map_err(error)?;
-    f.sync_all().map_err(error)?;
+        .map_err(io_error)?;
+    f.write_all(b"0").map_err(io_error)?;
+    f.sync_all().map_err(io_error)?;
     Ok(())
 }
 
@@ -588,10 +651,10 @@ pub fn installed() -> Installed {
     info
 }
 
-fn run(command: &mut Command, error: &str) -> Result<(), String> {
+fn run(command: &mut Command, message: &str) -> Result<(), Error> {
     gizlet_base::process::isolate_child(command);
-    if !command.status().map_err(|err| format!("{error}: {err}"))?.success() {
-        return Err(error.into());
+    if !command.status().map_err(|err| Error::Other(format!("{message}: {err}")))?.success() {
+        return Err(Error::Other(message.into()));
     }
     Ok(())
 }
@@ -599,14 +662,18 @@ fn run(command: &mut Command, error: &str) -> Result<(), String> {
 struct Temp(PathBuf);
 
 impl Temp {
-    fn new(template: &Path) -> Result<Self, String> {
+    fn new(template: &Path) -> Result<Self, Error> {
         let mut cmd = Command::new("mktemp");
         cmd.arg("-d").arg(template);
-        let output = gizlet_base::process::isolate_child(&mut cmd).output().map_err(error)?;
+        let output = gizlet_base::process::isolate_child(&mut cmd).output().map_err(io_error)?;
         if !output.status.success() {
-            return Err("Cannot create update staging directory".into());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.to_ascii_lowercase().contains("no space left") {
+                return Err(Error::NoSpace { partition: None, detail: "no space left for update staging directory".into() });
+            }
+            return Err(Error::Other("Cannot create update staging directory".into()));
         }
-        let path = String::from_utf8(output.stdout).map_err(error)?;
+        let path = String::from_utf8(output.stdout).map_err(other_error)?;
         Ok(Self(PathBuf::from(path.trim_end_matches('\n'))))
     }
 }
@@ -619,6 +686,60 @@ impl Drop for Temp {
 
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+fn other_error(err: impl std::fmt::Display) -> Error {
+    Error::Other(err.to_string())
+}
+
+fn io_error(err: io::Error) -> Error {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        return Error::NoSpace { partition: None, detail: err.to_string() };
+    }
+    Error::Other(err.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_mib_budget(needed: u64, available: u64) -> String {
+    format!(
+        "need {} MiB, {} MiB free",
+        needed.div_ceil(1024 * 1024),
+        available / (1024 * 1024),
+    )
+}
+
+fn classify_curl_failure(code: Option<i32>, stderr: &str) -> Error {
+    let redacted = redact_url_queries(stderr.trim());
+    let lower = redacted.to_ascii_lowercase();
+    if code == Some(23) && (lower.contains("no space left") || lower.contains("enospc")) {
+        return Error::NoSpace {
+            partition: None,
+            detail: "write failed: no space left (curl 23)".into(),
+        };
+    }
+    let detail = match code {
+        Some(6) => "DNS lookup failed (curl 6)".into(),
+        Some(7) => "connection failed (curl 7)".into(),
+        Some(28) => "connection timed out (curl 28)".into(),
+        Some(c @ (35 | 51 | 60)) => format!("TLS/clock error (curl {c})"),
+        Some(c @ (18 | 52 | 55 | 56)) => format!("connection interrupted (curl {c})"),
+        Some(22) => {
+            let http_code = redacted
+                .rsplit("error:")
+                .next()
+                .and_then(|tail| tail.split_whitespace().next())
+                .filter(|tok| tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()));
+            match http_code {
+                Some(status) => format!("HTTP {status} (curl 22)"),
+                None => "HTTP error (curl 22)".into(),
+            }
+        }
+        Some(63) => "file exceeds size limit (curl 63)".into(),
+        Some(c) if c > 0 => format!("download failed (curl {c})"),
+        _ => "download failed".into(),
+    };
+    Error::Network { detail }
 }
 
 // The release tag and artifact names are also checked against the signed manifest.
@@ -697,7 +818,7 @@ fn download_with_http(
     mut progress: Option<(&mut dyn FnMut(u8), &AtomicBool)>,
     allow_http: bool,
     device_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let cdn = release_cdn_url(url);
     let mut pending_fallback: Option<String> = None;
     // Unsigned OTA API metadata (cdn == None) uses DualSanVerifier via reqwest so both the IP
@@ -740,7 +861,7 @@ fn download_with_http(
         let status = destination.with_extension("http");
         if cdn.is_some() {
             curl.args(["--write-out", "%{response_code}\n%header{location}"])
-                .stdout(File::create(&status).map_err(error)?);
+                .stdout(File::create(&status).map_err(io_error)?);
         }
         curl.arg("--output").arg(destination).arg("--").arg(&endpoint);
         if let Err(err) = run_download(&mut curl, destination, max_bytes, &mut progress) {
@@ -749,7 +870,7 @@ fn download_with_http(
                 let _ = fs::remove_file(&status);
                 // A signed CDN URL may expire before a retry completes; ask gizlet.cc once
                 // for a fresh redirect instead of looping on the expired token.
-                if redirected && !resigned && err != CANCELLED
+                if redirected && !resigned && err != Error::Cancelled
                     && response.as_deref().is_some_and(|r| r.starts_with(b"403\n"))
                 {
                     let _ = fs::remove_file(destination);
@@ -764,7 +885,7 @@ fn download_with_http(
                     continue;
                 }
             }
-            if !redirected && !fell_back_to_domain && err != CANCELLED {
+            if !redirected && !fell_back_to_domain && err != Error::Cancelled {
                 if let Some(candidate) = ip_candidate.take() {
                     let _ = fs::remove_file(destination);
                     let _ = fs::remove_file(&status);
@@ -782,7 +903,7 @@ fn download_with_http(
             }
             return Ok(());
         };
-        let response = fs::read(&status).map_err(error)?;
+        let response = fs::read(&status).map_err(io_error)?;
         let _ = fs::remove_file(&status);
         if response.starts_with(b"200\n") {
             if let Some(host) = pending_fallback.take() {
@@ -791,7 +912,7 @@ fn download_with_http(
             return Ok(());
         }
         if redirected {
-            return Err("Unexpected release redirect".into());
+            return Err(Error::Network { detail: "Unexpected release redirect".into() });
         }
         if let Some(next) = cdn_redirect_target(&response, target) {
             if let Some(host) = pending_fallback.take() {
@@ -813,7 +934,7 @@ fn download_with_http(
                 continue;
             }
         }
-        return Err("Unexpected release redirect".into());
+        return Err(Error::Network { detail: "Unexpected release redirect".into() });
     }
 }
 
@@ -822,16 +943,16 @@ fn run_download(
     destination: &Path,
     max_bytes: u64,
     progress: &mut Option<(&mut dyn FnMut(u8), &AtomicBool)>,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let output = if let Some((progress, cancel)) = progress {
-        let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(error)?;
+        let mut child = curl.stderr(std::process::Stdio::piped()).spawn().map_err(io_error)?;
         let mut last = 0;
-        while child.try_wait().map_err(error)?.is_none() {
+        while child.try_wait().map_err(io_error)?.is_none() {
             if cancel.load(Ordering::Acquire) {
                 gizlet_base::process::kill_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(CANCELLED.into());
+                return Err(Error::Cancelled);
             }
             let bytes = fs::metadata(destination).map_or(0, |metadata| metadata.len());
             let percent = (bytes.min(max_bytes) * 100 / max_bytes) as u8;
@@ -841,26 +962,28 @@ fn run_download(
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        child.wait_with_output().map_err(error)?
+        child.wait_with_output().map_err(io_error)?
     } else {
-        curl.output().map_err(error)?
+        curl.output().map_err(io_error)?
     };
     if !output.status.success() {
-        eprintln!("Gizlet OTA: {}", redact_url_queries(String::from_utf8_lossy(&output.stderr).trim()));
-        return Err("Download failed".into());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("Gizlet OTA: {}", redact_url_queries(stderr.trim()));
+        return Err(classify_curl_failure(output.status.code(), &stderr));
     }
     Ok(())
 }
 
-fn verify_manifest(manifest: &Path, signature: &Path) -> Result<(), String> {
+fn verify_manifest(manifest: &Path, signature: &Path) -> Result<(), Error> {
     run(
         Command::new("ssh-keygen")
             .args(["-Y", "verify", "-f", SIGNERS, "-I", "launcher", "-n", "gizlet-launcher", "-s"])
             .arg(signature)
-            .stdin(File::open(manifest).map_err(error)?)
+            .stdin(File::open(manifest).map_err(io_error)?)
             .stdout(std::process::Stdio::null()),
         "Release signature verification failed",
     )
+    .map_err(|err| Error::Verification { kind: VerificationKind::Signature, detail: err.to_string() })
 }
 
 fn artifact_valid(artifact: &Artifact, path: &str, limit: u64) -> bool {
@@ -875,9 +998,9 @@ fn future_required_protocol(ota: Option<&serde_json::Value>) -> u32 {
         .unwrap_or(OTA_PROTOCOL + 1)
 }
 
-fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -> Result<CheckOutcome, String> {
+fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -> Result<CheckOutcome, Error> {
     if manifest.schema_version == 0 || manifest.tag != tag || !valid_tag(tag) {
-        return Err("Unexpected release manifest".into());
+        return Err(Error::Other("Unexpected release manifest".into()));
     }
     let installed_version = version(&current.launcher);
     let candidate_version = version(&tag[1..]);
@@ -899,10 +1022,10 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
     }
     // A development release says so, and only one does.
     if dev != (manifest.channel.as_deref() == Some("dev")) || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable") {
-        return Err("Unexpected release manifest".into());
+        return Err(Error::Other("Unexpected release manifest".into()));
     }
     if dev && channel == Channel::Stable {
-        return Err("Release does not match the active system update channel".into());
+        return Err(Error::Other("Release does not match the active system update channel".into()));
     }
     let Some(ota_value) = manifest.ota else { return Ok(CheckOutcome::Current) };
     let launcher_version = &tag[1..];
@@ -916,13 +1039,13 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
     let arch = ota_value.get("arch").and_then(serde_json::Value::as_str);
     if let (Some(protocol), Some(runtime_abi)) = (protocol, runtime_abi) {
         if arch.is_some_and(|a| a != "aarch64") {
-            return Err("Release does not support this device or OTA protocol".into());
+            return Err(Error::Other("Release does not support this device or OTA protocol".into()));
         }
         if protocol < OTA_PROTOCOL || runtime_abi < RUNTIME_ABI {
             if switching_to_stable && candidate_version < installed_version {
                 return Ok(CheckOutcome::Current);
             }
-            return Err("Release does not support this device or OTA protocol".into());
+            return Err(Error::Other("Release does not support this device or OTA protocol".into()));
         }
         if !switching_to_stable && candidate_version < installed_version {
             return Ok(CheckOutcome::Current);
@@ -934,26 +1057,26 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
             });
         }
     }
-    let ota: Metadata = serde_json::from_value(ota_value).map_err(error)?;
+    let ota: Metadata = serde_json::from_value(ota_value).map_err(other_error)?;
     if ota.arch != "aarch64" {
-        return Err("Release does not support this device or OTA protocol".into());
+        return Err(Error::Other("Release does not support this device or OTA protocol".into()));
     }
     if ota.protocol < OTA_PROTOCOL || ota.runtime_abi < RUNTIME_ABI {
         if switching_to_stable && candidate_version < installed_version {
             return Ok(CheckOutcome::Current);
         }
-        return Err("Release does not support this device or OTA protocol".into());
+        return Err(Error::Other("Release does not support this device or OTA protocol".into()));
     }
     if !switching_to_stable && candidate_version < installed_version {
         return Ok(CheckOutcome::Current);
     }
     let (Some(runtime), Some(launcher)) = (ota.runtime, ota.launcher) else {
-        return Err("Release does not support this device or OTA protocol".into());
+        return Err(Error::Other("Release does not support this device or OTA protocol".into()));
     };
     if !artifact_valid(&runtime, "runtime/gizlet-runtime-1.sqfs", RUNTIME_LIMIT) ||
         !artifact_valid(&launcher, &format!("launcher/gizlet-launcher-{launcher_version}.gizlet"), LAUNCHER_LIMIT)
     {
-        return Err("Release does not support this device or OTA protocol".into());
+        return Err(Error::Other("Release does not support this device or OTA protocol".into()));
     }
     let mut os_base_changed = false;
     let mut selected_os_base = None;
@@ -983,7 +1106,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
                     || !artifact_valid(&entry.dtbs, &dtbs_path, DTBS_LIMIT)
                     || !artifact_valid(&entry.rootfs, &rootfs_path, ROOTFS_LIMIT)
                 {
-                    return Err("Release does not support this device or OTA protocol".into());
+                    return Err(Error::Other("Release does not support this device or OTA protocol".into()));
                 }
                 let model_ok = entry.models.is_empty()
                     || current.model.as_deref().is_some_and(|m| entry.models.iter().any(|allowed| allowed == m));
@@ -1028,15 +1151,15 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
     }
 }
 
-pub fn check(current: &Installed) -> Result<CheckOutcome, String> {
+pub fn check(current: &Installed) -> Result<CheckOutcome, Error> {
     check_at(current, &sites::current(&gizlet_base::paths::prefix()).origin(), channel())
 }
 
-pub(crate) fn origin_for_target(target: &str) -> Result<String, String> {
+pub(crate) fn origin_for_target(target: &str) -> Result<String, Error> {
     origin_for_target_with_override(target, sites::env_override().as_deref())
 }
 
-pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Option<&str>) -> Result<String, String> {
+pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Option<&str>) -> Result<String, Error> {
     if let Some(origin) = sites::parse_mirror_origin(target) {
         let effective = mirror_override
             .and_then(sites::parse_mirror_origin)
@@ -1044,17 +1167,17 @@ pub(crate) fn origin_for_target_with_override(target: &str, mirror_override: Opt
         if origin.starts_with("https://") || effective.as_deref() == Some(origin.as_str()) {
             return Ok(origin);
         }
-        return Err("Invalid update mirror origin".into());
+        return Err(Error::Other("Invalid update mirror origin".into()));
     }
     if target.is_empty() || sites::mirror_domain(target).as_deref() != Some(target) {
-        return Err("Invalid update mirror domain".into());
+        return Err(Error::Other("Invalid update mirror domain".into()));
     }
     Ok(format!("https://{target}"))
 }
 
 /// Checks the system update channel for a newer release, from `host`.
 /// Lazily computes & caches the Runtime SquashFS SHA-256 if `current` was read via [`installed_fast`].
-pub fn check_with_host(current: &Installed, host: &str) -> Result<CheckOutcome, String> {
+pub fn check_with_host(current: &Installed, host: &str) -> Result<CheckOutcome, Error> {
     let origin = origin_for_target(host)?;
     let mut resolved;
     let effective = if current.runtime.is_none() {
@@ -1076,7 +1199,7 @@ fn latest_url(origin: &str, channel: Channel) -> String {
     }
 }
 
-fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<CheckOutcome, String> {
+fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<CheckOutcome, Error> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
     let prefix = gizlet_base::paths::prefix();
@@ -1086,7 +1209,7 @@ fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Check
         .flatten();
     let latest = latest_url(origin, channel);
     download_with_http(&latest, &latest_file, 4096, None, sites::allow_plain_http(&latest), device_id.as_deref())?;
-    let release: LatestRelease = serde_json::from_reader(File::open(&latest_file).map_err(error)?).map_err(error)?;
+    let release: LatestRelease = serde_json::from_reader(File::open(&latest_file).map_err(io_error)?).map_err(other_error)?;
     let tag = release.tag.as_str();
     let base = format!("/assets/releases/{tag}");
     let manifest_path = format!("{base}/manifest.json");
@@ -1095,7 +1218,7 @@ fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<Check
     // Stable never offers a development release, whatever the server says.
     let on_channel = tag.strip_prefix('v').and_then(version).is_some_and(|v| channel == Channel::Dev || v.channel() == Channel::Stable);
     if !valid_tag(tag) || !on_channel || !matches(&release.manifest_url, &manifest_path) {
-        return Err("Invalid release URL".into());
+        return Err(Error::Other("Invalid release URL".into()));
     }
     let signature_path = format!("{manifest_path}.sig");
     let has_signature = release.signature_url.as_deref().is_some_and(|url| matches(url, &signature_path));
@@ -1110,18 +1233,18 @@ fn read_offer_with_http(
     has_signature: bool,
     allow_http: bool,
     channel: Channel,
-) -> Result<CheckOutcome, String> {
+) -> Result<CheckOutcome, Error> {
     let on_channel = tag.strip_prefix('v').and_then(version).is_some_and(|v| channel == Channel::Dev || v.channel() == Channel::Stable);
     if !on_channel {
-        return Err("Release does not match the active system update channel".into());
+        return Err(Error::Other("Release does not match the active system update channel".into()));
     }
     let manifest_path = format!("/assets/releases/{tag}/manifest.json");
     let manifest_file = work.0.join("manifest.json");
     download_with_http(&format!("{origin}{manifest_path}"), &manifest_file, 64 * 1024, None, allow_http, None)?;
-    let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(error)?).map_err(error)?;
+    let manifest: Manifest = serde_json::from_reader(File::open(&manifest_file).map_err(io_error)?).map_err(other_error)?;
     if manifest.ota.is_some() || manifest.schema_version > 1 {
         if !has_signature {
-            return Err("Invalid release signature URL".into());
+            return Err(Error::Other("Invalid release signature URL".into()));
         }
         let signature = work.0.join("manifest.json.sig");
         download_with_http(&format!("{origin}{manifest_path}.sig"), &signature, 4096, None, allow_http, None)?;
@@ -1141,29 +1264,33 @@ fn read_offer_with_http(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn verify_file(artifact: &Artifact, path: &Path) -> Result<(), String> {
-    if fs::metadata(path).map_err(error)?.len() != artifact.bytes || hash(path).map_err(error)? != artifact.sha256 {
-        return Err("Update file checksum mismatch".into());
+fn verify_file(artifact: &Artifact, path: &Path) -> Result<(), Error> {
+    if fs::metadata(path).map_err(io_error)?.len() != artifact.bytes || hash(path).map_err(io_error)? != artifact.sha256 {
+        return Err(Error::Verification {
+            kind: VerificationKind::Checksum,
+            detail: "Update file checksum mismatch".into(),
+        });
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn verify_os_base_binaries(kernel: &Path, boot_script: &Path, rootfs: &Path) -> Result<(), String> {
+fn verify_os_base_binaries(kernel: &Path, boot_script: &Path, rootfs: &Path) -> Result<(), Error> {
+    let pkg_err = |msg: &str| Error::Verification { kind: VerificationKind::Package, detail: msg.into() };
     let mut kbuf = [0u8; 64];
-    File::open(kernel).map_err(error)?.read_exact(&mut kbuf).map_err(|_| "Invalid kernel image".to_string())?;
+    File::open(kernel).map_err(io_error)?.read_exact(&mut kbuf).map_err(|_| pkg_err("Invalid kernel image"))?;
     if &kbuf[56..60] != b"ARM\x64" {
-        return Err("Invalid AArch64 kernel image".into());
+        return Err(pkg_err("Invalid AArch64 kernel image"));
     }
     let mut sbuf = [0u8; 64];
-    File::open(boot_script).map_err(error)?.read_exact(&mut sbuf).map_err(|_| "Invalid boot script".to_string())?;
+    File::open(boot_script).map_err(io_error)?.read_exact(&mut sbuf).map_err(|_| pkg_err("Invalid boot script"))?;
     if &sbuf[0..4] != &[0x27, 0x05, 0x19, 0x56] || sbuf[30] != 6 {
-        return Err("Invalid U-Boot boot script".into());
+        return Err(pkg_err("Invalid U-Boot boot script"));
     }
     let mut rbuf = [0u8; 4];
-    File::open(rootfs).map_err(error)?.read_exact(&mut rbuf).map_err(|_| "Invalid system rootfs image".to_string())?;
+    File::open(rootfs).map_err(io_error)?.read_exact(&mut rbuf).map_err(|_| pkg_err("Invalid system rootfs image"))?;
     if &rbuf != b"hsqs" {
-        return Err("Invalid system SquashFS image".into());
+        return Err(pkg_err("Invalid system SquashFS image"));
     }
     Ok(())
 }
@@ -1187,59 +1314,60 @@ fn safe_dtb_entry_path(raw: &str) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn unpack_and_verify_dtbs_tar(tar_path: &Path, dest_dir: &Path) -> Result<u64, String> {
+fn unpack_and_verify_dtbs_tar(tar_path: &Path, dest_dir: &Path) -> Result<u64, Error> {
     use std::io::Write;
 
-    let file = File::open(tar_path).map_err(error)?;
+    let pkg_err = |msg: String| Error::Verification { kind: VerificationKind::Package, detail: msg };
+    let file = File::open(tar_path).map_err(io_error)?;
     let mut archive = tar::Archive::new(file);
     let mut total_bytes = 0u64;
     let mut count = 0usize;
     let mut dtb_count = 0usize;
-    for entry in archive.entries().map_err(|_| "Invalid device tree archive".to_string())? {
-        let mut entry = entry.map_err(|_| "Invalid device tree archive entry".to_string())?;
+    for entry in archive.entries().map_err(|_| pkg_err("Invalid device tree archive".into()))? {
+        let mut entry = entry.map_err(|_| pkg_err("Invalid device tree archive entry".into()))?;
         if !entry.header().entry_type().is_file() {
-            return Err("Unexpected non-file entry in device tree archive".into());
+            return Err(pkg_err("Unexpected non-file entry in device tree archive".into()));
         }
-        let path = entry.path().map_err(|_| "Invalid device tree archive path".to_string())?;
-        let path_str = path.to_str().ok_or("Non-UTF-8 path in device tree archive")?;
+        let path = entry.path().map_err(|_| pkg_err("Invalid device tree archive path".into()))?;
+        let path_str = path.to_str().ok_or_else(|| pkg_err("Non-UTF-8 path in device tree archive".into()))?;
         let Some(rel) = safe_dtb_entry_path(path_str) else {
-            return Err(format!("Unexpected path in device tree archive: {path_str}"));
+            return Err(pkg_err(format!("Unexpected path in device tree archive: {path_str}")));
         };
-        let size = entry.header().size().map_err(|_| "Invalid device tree entry size".to_string())?;
+        let size = entry.header().size().map_err(|_| pkg_err("Invalid device tree entry size".into()))?;
         count += 1;
-        total_bytes = total_bytes.checked_add(size).ok_or("Device tree archive size overflow")?;
+        total_bytes = total_bytes.checked_add(size).ok_or_else(|| pkg_err("Device tree archive size overflow".into()))?;
         if count > 64 || total_bytes > DTBS_LIMIT {
-            return Err("Device tree archive exceeds safety limits".into());
+            return Err(pkg_err("Device tree archive exceeds safety limits".into()));
         }
         if rel.ends_with(".dtb") {
             dtb_count += 1;
         }
         let target = dest_dir.join(rel);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(error)?;
+            fs::create_dir_all(parent).map_err(io_error)?;
         }
-        let mut out = File::create(&target).map_err(error)?;
-        let written = io::copy(&mut entry, &mut out).map_err(error)?;
+        let mut out = File::create(&target).map_err(io_error)?;
+        let written = io::copy(&mut entry, &mut out).map_err(io_error)?;
         if written != size {
-            return Err("Truncated device tree archive entry".into());
+            return Err(pkg_err("Truncated device tree archive entry".into()));
         }
-        out.flush().map_err(error)?;
+        out.flush().map_err(io_error)?;
     }
     if dtb_count == 0 {
-        return Err("Device tree archive contains no .dtb files".into());
+        return Err(pkg_err("Device tree archive contains no .dtb files".into()));
     }
     Ok(total_bytes)
 }
 
 #[cfg(target_os = "linux")]
-fn available_bytes(path: &Path) -> Result<u64, String> {
+fn available_bytes(path: &Path) -> Result<u64, Error> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(error)?;
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(other_error)?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error().to_string());
+        return Err(io_error(io::Error::last_os_error()));
     }
     Ok(u64::from(stat.f_bavail).saturating_mul(u64::from(stat.f_frsize)))
 }
@@ -1263,44 +1391,47 @@ fn path_size_bytes(path: &Path) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn copy_verified_atomic(src: &Path, dst: &Path, expected_sha256: &str) -> Result<(), String> {
+fn copy_verified_atomic(src: &Path, dst: &Path, expected_sha256: &str) -> Result<(), Error> {
     let tmp = dst.with_file_name(format!("{}.new", dst.file_name().unwrap_or_default().to_string_lossy()));
     let _ = fs::remove_file(&tmp);
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
+        fs::create_dir_all(parent).map_err(io_error)?;
     }
     {
-        let mut reader = File::open(src).map_err(error)?;
-        let mut writer = File::create(&tmp).map_err(error)?;
-        io::copy(&mut reader, &mut writer).map_err(error)?;
-        writer.sync_all().map_err(error)?;
+        let mut reader = File::open(src).map_err(io_error)?;
+        let mut writer = File::create(&tmp).map_err(io_error)?;
+        io::copy(&mut reader, &mut writer).map_err(io_error)?;
+        writer.sync_all().map_err(io_error)?;
     }
-    if hash(&tmp).map_err(error)? != expected_sha256 {
+    if hash(&tmp).map_err(io_error)? != expected_sha256 {
         let _ = fs::remove_file(&tmp);
-        return Err("Boot partition write verification failed".into());
+        return Err(Error::Verification {
+            kind: VerificationKind::Checksum,
+            detail: "Boot partition write verification failed".into(),
+        });
     }
     fs::rename(&tmp, dst).map_err(|err| {
         let _ = fs::remove_file(&tmp);
-        error(err)
+        io_error(err)
     })?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn copy_dir_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst_dir).map_err(error)?;
-    for entry in fs::read_dir(src_dir).map_err(error)? {
-        let entry = entry.map_err(error)?;
+fn copy_dir_files(src_dir: &Path, dst_dir: &Path) -> Result<(), Error> {
+    fs::create_dir_all(dst_dir).map_err(io_error)?;
+    for entry in fs::read_dir(src_dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
         let src = entry.path();
         let dst = dst_dir.join(entry.file_name());
-        let kind = entry.file_type().map_err(error)?;
+        let kind = entry.file_type().map_err(io_error)?;
         if kind.is_dir() {
             copy_dir_files(&src, &dst)?;
         } else if kind.is_file() {
-            let mut reader = File::open(&src).map_err(error)?;
-            let mut writer = File::create(&dst).map_err(error)?;
-            io::copy(&mut reader, &mut writer).map_err(error)?;
-            writer.sync_all().map_err(error)?;
+            let mut reader = File::open(&src).map_err(io_error)?;
+            let mut writer = File::create(&dst).map_err(io_error)?;
+            io::copy(&mut reader, &mut writer).map_err(io_error)?;
+            writer.sync_all().map_err(io_error)?;
         }
     }
     Ok(())
@@ -1313,12 +1444,18 @@ fn fetch_artifact(
     path: &Path,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u8),
-) -> Result<(), String> {
+) -> Result<(), Error> {
     // A release on the device is linked into the stage, on the same filesystem, or else copied.
     if let Some(dir) = &offer.local {
         let source = dir.join(&artifact.path);
         if fs::hard_link(&source, path).is_err() {
-            fs::copy(&source, path).map_err(|err| format!("{}: {err}", artifact.path))?;
+            fs::copy(&source, path).map_err(|err| {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ENOSPC) {
+                    return Error::NoSpace { partition: None, detail: format!("{}: {err}", artifact.path) };
+                }
+                Error::Other(format!("{}: {err}", artifact.path))
+            })?;
         }
         progress(100);
         return verify_file(artifact, path);
@@ -1351,47 +1488,47 @@ fn running_legacy_version() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn persist(path: &Path) -> Result<(), String> {
+fn persist(path: &Path) -> Result<(), Error> {
     run(Command::new("sync").arg("-f").arg(path), "Cannot save update to the card")
 }
 
 /// Downloads and stages the offer for the next boot. Setting `cancel` stops
-/// the downloads with [`CANCELLED`]; once verifying begins, it is ignored.
+/// the downloads with [`Error::Cancelled`]; once verifying begins, it is ignored.
 #[cfg(target_os = "linux")]
-pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<(), String> {
+pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<(), Error> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
 
     if cancel.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
+        return Err(Error::Cancelled);
     }
     if !Path::new("/run/gizlet-data.ready").is_file() {
-        return Err("The data partition is not mounted".into());
+        return Err(Error::Other("The data partition is not mounted".into()));
     }
-    let guard = File::create("/run/gizlet-ota.lock").map_err(error)?;
+    let guard = File::create("/run/gizlet-ota.lock").map_err(io_error)?;
     if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("An update is already in progress".into());
+        return Err(Error::Busy { detail: "An update is already in progress".into() });
     }
     if pointer("pending").is_some() {
-        return Err("Restart to finish the pending update".into());
+        return Err(Error::Busy { detail: "Restart to finish the pending update".into() });
     }
     let store_buf = store_dir();
     let store = store_buf.as_path();
-    fs::create_dir_all(store).map_err(error)?;
+    fs::create_dir_all(store).map_err(io_error)?;
     // Apps without root pass through to the Launcher's CLI and the Runtime here.
-    gizlet_base::users::set_mode(store, 0o711).map_err(error)?;
+    gizlet_base::users::set_mode(store, 0o711).map_err(io_error)?;
     let current = pointer("current");
     let previous = pointer("previous");
-    for entry in fs::read_dir(store).map_err(error)? {
-        let entry = entry.map_err(error)?;
+    for entry in fs::read_dir(store).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if (valid_generation(name) || name.starts_with(".stage.")) && entry.file_type().map_err(error)?.is_dir()
+        if (valid_generation(name) || name.starts_with(".stage.")) && entry.file_type().map_err(io_error)?.is_dir()
             && Some(name) != current.as_deref() && Some(name) != previous.as_deref()
             && !gizlet_base::process::isolate_child(Command::new("mountpoint").arg("-q").arg(entry.path().join("root")))
-                .status().map_err(error)?.success()
+                .status().map_err(io_error)?.success()
         {
-            fs::remove_dir_all(entry.path()).map_err(error)?;
+            fs::remove_dir_all(entry.path()).map_err(io_error)?;
         }
     }
     let work = Temp::new(&store.join(".stage.XXXXXX"))?;
@@ -1399,17 +1536,17 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     if let Some(os_base) = offer.os_base.as_ref() {
         if let Some(bat) = gizlet_base::machine::battery_level(Path::new("/sys/class/power_supply")) {
             if !bat.charging && bat.percent < 20 {
-                return Err("Charge battery to at least 20% or connect power before a system update".into());
+                return Err(Error::LowBattery);
             }
         }
         if !gizlet_base::bootfs::should_mount_bootfs() {
-            return Err("Boot partition is not available for system updates".into());
+            return Err(Error::Other("Boot partition is not available for system updates".into()));
         }
         let (target_slot, p1_budget) = {
-            let ro = gizlet_base::bootfs::BootfsMountGuard::mount("ro").map_err(error)?;
+            let ro = gizlet_base::bootfs::BootfsMountGuard::mount("ro").map_err(io_error)?;
             let boot = ro.path();
             if boot.join(crate::storage_v2::MIGRATE_REQ_FILE).exists() {
-                return Err("Restart to finish pending storage migration first".into());
+                return Err(Error::Busy { detail: "Restart to finish pending storage migration first".into() });
             }
             let target_slot = if boot.join("ota_curb.flg").is_file()
                 && running_os_slot().as_deref() == Some("b")
@@ -1430,23 +1567,30 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
             .saturating_add(os_base.dtbs.bytes)
             .saturating_add(4 * 1024 * 1024);
         if p1_budget < p1_needed {
-            return Err("Not enough space on boot partition for system update".into());
+            return Err(Error::NoSpace {
+                partition: Some(SpacePartition::Boot),
+                detail: format_mib_budget(p1_needed, p1_budget),
+            });
         }
         let os_root = os_store_dir();
-        fs::create_dir_all(&os_root).map_err(error)?;
-        for entry in fs::read_dir(&os_root).map_err(error)? {
-            let entry = entry.map_err(error)?;
+        fs::create_dir_all(&os_root).map_err(io_error)?;
+        for entry in fs::read_dir(&os_root).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
             if entry.file_name().to_str().is_some_and(|n| n.starts_with(".stage."))
-                && entry.file_type().map_err(error)?.is_dir()
+                && entry.file_type().map_err(io_error)?.is_dir()
             {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
         let reclaimable_p3 = path_size_bytes(&os_root.join(format!("slot_{target_slot}")));
         let p3_avail = available_bytes(&os_root)?;
+        let p3_budget = p3_avail.saturating_add(reclaimable_p3);
         let p3_needed = offer.bytes().saturating_add(128 * 1024 * 1024);
-        if p3_avail.saturating_add(reclaimable_p3) < p3_needed {
-            return Err("Not enough space on system partition for update".into());
+        if p3_budget < p3_needed {
+            return Err(Error::NoSpace {
+                partition: Some(SpacePartition::System),
+                detail: format_mib_budget(p3_needed, p3_budget),
+            });
         }
 
         let stage = Temp::new(&os_root.join(".stage.XXXXXX"))?;
@@ -1470,7 +1614,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
             (&os_base.rootfs, &stage_rootfs),
         ] {
             if cancel.load(Ordering::Acquire) {
-                return Err(CANCELLED.into());
+                return Err(Error::Cancelled);
             }
             let weight = artifact.bytes;
             fetch_artifact(offer, artifact, dest, cancel, |part_pct| {
@@ -1484,7 +1628,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
             done_os = done_os.saturating_add(weight);
         }
         if cancel.load(Ordering::Acquire) {
-            return Err(CANCELLED.into());
+            return Err(Error::Cancelled);
         }
         verify_os_base_binaries(&stage_kernel, &stage_boot_script, &stage_rootfs)?;
         let extracted_dtbs_bytes = unpack_and_verify_dtbs_tar(&stage_dtbs_tar, &stage_dtbs_dir)?;
@@ -1492,7 +1636,10 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
             .saturating_add(extracted_dtbs_bytes)
             .saturating_add(4 * 1024 * 1024);
         if p1_budget < actual_p1_needed {
-            return Err("Not enough space on boot partition for system update".into());
+            return Err(Error::NoSpace {
+                partition: Some(SpacePartition::Boot),
+                detail: format_mib_budget(actual_p1_needed, p1_budget),
+            });
         }
         os_stage = Some((stage, target_slot, stage_kernel, stage_boot_script, stage_dtbs_dir, stage_rootfs));
     }
@@ -1506,39 +1653,41 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
         fetch_artifact(offer, &offer.runtime, &image, cancel, |percent| progress(Progress::Runtime(percent)))?;
     }
     if cancel.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
+        return Err(Error::Cancelled);
     }
     progress(Progress::Launcher(0));
     fetch_artifact(offer, &offer.launcher, &bundle, cancel, |percent| progress(Progress::Launcher(percent)))?;
     progress(Progress::Verify);
     if cancel.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
+        return Err(Error::Cancelled);
     }
     run(
         Command::new("/usr/lib/gizlet/launcher-release")
             .arg("stage").arg(&bundle).arg(work.0.join("launcher")).arg(&offer.tag[1..]),
         "Launcher bundle verification failed",
-    )?;
-    fs::remove_file(bundle).map_err(error)?;
-    fs::create_dir(work.0.join("root")).map_err(error)?;
+    )
+    .map_err(|err| Error::Verification { kind: VerificationKind::Signature, detail: err.to_string() })?;
+    fs::remove_file(bundle).map_err(io_error)?;
+    fs::create_dir(work.0.join("root")).map_err(io_error)?;
     let legacy_runtime = fs::read_link(gizlet_base::paths::system_device_path("runtime/1-current")).unwrap_or_default();
-    fs::write(work.0.join("legacy-runtime"), legacy_runtime.as_os_str().as_encoded_bytes()).map_err(error)?;
+    fs::write(work.0.join("legacy-runtime"), legacy_runtime.as_os_str().as_encoded_bytes()).map_err(io_error)?;
     if let Some(legacy_ver) = running_legacy_version() {
         if version(&legacy_ver) > version(&offer.tag[1..]) {
-            fs::write(work.0.join("override-legacy"), format!("{legacy_ver}\n")).map_err(error)?;
+            fs::write(work.0.join("override-legacy"), format!("{legacy_ver}\n")).map_err(io_error)?;
         }
     }
     run(
         Command::new("/usr/lib/gizlet/gizlet-runtime").arg("trial").arg(&work.0),
         "Runtime and Launcher compatibility check failed",
-    )?;
+    )
+    .map_err(|err| Error::Verification { kind: VerificationKind::Package, detail: err.to_string() })?;
     run(Command::new("umount").arg(work.0.join("root")), "Cannot unmount the staged Runtime")?;
-    let staging = work.0.file_name().and_then(|name| name.to_str()).ok_or("Invalid staging path")?;
-    let suffix = staging.strip_prefix(".stage.").ok_or("Invalid staging directory")?;
+    let staging = work.0.file_name().and_then(|name| name.to_str()).ok_or_else(|| Error::Other("Invalid staging path".into()))?;
+    let suffix = staging.strip_prefix(".stage.").ok_or_else(|| Error::Other("Invalid staging directory".into()))?;
     let generation = format!("{}.{suffix}", offer.tag);
-    gizlet_base::users::set_mode(&work.0, 0o711).map_err(error)?;
+    gizlet_base::users::set_mode(&work.0, 0o711).map_err(io_error)?;
     persist(&work.0)?;
-    fs::rename(&work.0, store.join(&generation)).map_err(error)?;
+    fs::rename(&work.0, store.join(&generation)).map_err(io_error)?;
 
     // Commit OS-base A/B slot only after Runtime + Launcher also verified cleanly.
     if let (Some(os_base), Some((_stage, target_slot, stage_kernel, stage_boot_script, stage_dtbs_dir, stage_rootfs))) =
@@ -1546,30 +1695,30 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     {
         let os_root = os_store_dir();
         let slot_dir = os_root.join(format!("slot_{target_slot}"));
-        fs::create_dir_all(&slot_dir).map_err(error)?;
+        fs::create_dir_all(&slot_dir).map_err(io_error)?;
         let rootfs_new = slot_dir.join("rootfs.sqfs.new");
         let rootfs_dst = slot_dir.join("rootfs.sqfs");
         let _ = fs::remove_file(&rootfs_new);
-        fs::rename(&stage_rootfs, &rootfs_new).map_err(error)?;
-        gizlet_base::sync_file(&rootfs_new).map_err(error)?;
-        fs::rename(&rootfs_new, &rootfs_dst).map_err(error)?;
-        gizlet_base::write_atomic(&os_root.join("pending-tag"), format!("{}\n", offer.tag).as_bytes()).map_err(error)?;
+        fs::rename(&stage_rootfs, &rootfs_new).map_err(io_error)?;
+        gizlet_base::sync_file(&rootfs_new).map_err(io_error)?;
+        fs::rename(&rootfs_new, &rootfs_dst).map_err(io_error)?;
+        gizlet_base::write_atomic(&os_root.join("pending-tag"), format!("{}\n", offer.tag).as_bytes()).map_err(io_error)?;
         persist(&os_root)?;
 
-        let rw = gizlet_base::bootfs::BootfsMountGuard::mount("rw").map_err(error)?;
+        let rw = gizlet_base::bootfs::BootfsMountGuard::mount("rw").map_err(io_error)?;
         let boot = rw.path();
         let other_slot = if target_slot == "b" { "a" } else { "b" };
         let p1_slot_dir = boot.join(format!("slot_{target_slot}"));
         // Remove the inactive bank before copying so peak FAT16 usage never exceeds 2x Image.
         if p1_slot_dir.exists() {
-            fs::remove_dir_all(&p1_slot_dir).map_err(error)?;
+            fs::remove_dir_all(&p1_slot_dir).map_err(io_error)?;
         }
         let kernel_dst = if target_slot == "b" {
             p1_slot_dir.join("Image")
         } else {
             let root_image = boot.join("Image");
             if root_image.exists() {
-                fs::remove_file(&root_image).map_err(error)?;
+                fs::remove_file(&root_image).map_err(io_error)?;
             }
             root_image
         };
@@ -1589,22 +1738,22 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
         let try_tmp = boot.join(format!("ota_try{target_slot}.new"));
         {
             use std::io::Write;
-            let mut f = File::create(&try_tmp).map_err(error)?;
-            f.write_all(format!("slot={target_slot}\n").as_bytes()).map_err(error)?;
-            f.sync_all().map_err(error)?;
+            let mut f = File::create(&try_tmp).map_err(io_error)?;
+            f.write_all(format!("slot={target_slot}\n").as_bytes()).map_err(io_error)?;
+            f.sync_all().map_err(io_error)?;
         }
-        fs::rename(&try_tmp, &try_flag).map_err(error)?;
+        fs::rename(&try_tmp, &try_flag).map_err(io_error)?;
         persist(boot)?;
     }
 
     let next = store.join("pending.new");
     if let Err(err) = fs::remove_file(&next) {
         if err.kind() != io::ErrorKind::NotFound {
-            return Err(error(err));
+            return Err(io_error(err));
         }
     }
-    symlink(&generation, &next).map_err(error)?;
-    fs::rename(next, store.join("pending")).map_err(error)?;
+    symlink(&generation, &next).map_err(io_error)?;
+    fs::rename(next, store.join("pending")).map_err(io_error)?;
     persist(store)?;
     if offer.os_base.is_none() {
         if let Err(err) = gizlet_device::freq::reset_on_device() {
@@ -1669,7 +1818,7 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     if current.pending.as_deref() == Some(tag) {
         return Ok(LocalStaged::Staged);
     }
-    let mut offer = match offer(manifest, tag, &current, active_channel).map_err(|err| (LocalFailure::Invalid, err))? {
+    let mut offer = match offer(manifest, tag, &current, active_channel).map_err(|err| (LocalFailure::Invalid, err.to_string()))? {
         CheckOutcome::Available(offer) => offer,
         CheckOutcome::Current => {
             let running = current.launcher_tag().unwrap_or(current.launcher);
@@ -1702,14 +1851,14 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     // Staging checks each file against the manifest as it takes it.
     offer.local = Some(dir.to_path_buf());
     install(&offer, &AtomicBool::new(false), |_| {}).map_err(|err| {
-        let kind = match err.as_str() {
-            "An update is already in progress" | "Restart to finish the pending update" => LocalFailure::Busy,
-            "Launcher bundle verification failed" => LocalFailure::Signature,
-            "Update file checksum mismatch" => LocalFailure::Checksum,
-            _ if err.contains("No space left on device") || err.contains("Not enough space") || err.contains("os error 28") => LocalFailure::Space,
+        let kind = match &err {
+            Error::Busy { .. } => LocalFailure::Busy,
+            Error::Verification { kind: VerificationKind::Signature, .. } => LocalFailure::Signature,
+            Error::Verification { kind: VerificationKind::Checksum, .. } => LocalFailure::Checksum,
+            Error::NoSpace { .. } => LocalFailure::Space,
             _ => LocalFailure::Failed,
         };
-        (kind, err)
+        (kind, err.to_string())
     })?;
     Ok(LocalStaged::Staged)
 }
@@ -1724,8 +1873,8 @@ fn runtime_image_path(root: &Path) -> PathBuf {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn install(_: &Offer, _: &AtomicBool, _: impl FnMut(Progress)) -> Result<(), String> {
-    Err("OTA requires Gizlet OS".into())
+pub fn install(_: &Offer, _: &AtomicBool, _: impl FnMut(Progress)) -> Result<(), Error> {
+    Err(Error::Other("OTA requires Gizlet OS".into()))
 }
 
 pub fn command(args: &[String]) -> Result<(), String> {
@@ -1754,7 +1903,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
             println!("System updates follow the {to} channel");
         }
         [action] if action == "check" => {
-            match check(&current)? {
+            match check(&current).map_err(error)? {
                 CheckOutcome::Available(offer) => if offer.os_base_changed {
                     println!("Available: {} (Runtime: {}, Launcher: {}, System: true, {} bytes)", offer.tag, offer.runtime_changed, offer.launcher_changed, offer.bytes());
                 } else {
@@ -1765,7 +1914,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
             }
         }
         [action, tag] if action == "install" => {
-            let offer = match check(&current)? {
+            let offer = match check(&current).map_err(error)? {
                 CheckOutcome::Available(offer) if &offer.tag == tag => offer,
                 CheckOutcome::NeedsReflash { tag: ref needed, required_protocol } if needed == tag => {
                     return Err(format!("{tag} requires reflashing the card (OTA protocol {required_protocol})"));
@@ -1778,7 +1927,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
                 Progress::Launcher(0) => println!("Downloading Launcher"),
                 Progress::Verify => println!("Verifying and staging"),
                 _ => {}
-            })?;
+            }).map_err(error)?;
             println!("Restart to finish installing {tag}");
         }
         _ => return Err("usage: gizlet system ota status|check|install TAG|channel [stable|dev]".into()),
@@ -2454,5 +2603,68 @@ mod tests {
             builder.finish().unwrap();
         }
         assert!(unpack_and_verify_dtbs_tar(&sym_tar, &work.0.join("out3")).is_err());
+    }
+
+    #[test]
+    fn classifies_curl_failures_enospc_and_roundtrips_ota_error_json() {
+        assert_eq!(
+            classify_curl_failure(Some(6), "curl: (6) Could not resolve host: gizlet.cc"),
+            Error::Network { detail: "DNS lookup failed (curl 6)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(Some(7), "curl: (7) Failed to connect"),
+            Error::Network { detail: "connection failed (curl 7)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(Some(28), "curl: (28) Operation timed out"),
+            Error::Network { detail: "connection timed out (curl 28)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(Some(60), "curl: (60) SSL certificate problem: certificate is not yet valid"),
+            Error::Network { detail: "TLS/clock error (curl 60)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(Some(56), "curl: (56) Recv failure: Connection reset by peer"),
+            Error::Network { detail: "connection interrupted (curl 56)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(
+                Some(22),
+                "curl: (22) The requested URL returned error: 502 while fetching https://dl.gizway.com/assets/releases/v0.38.0/a?token=secret",
+            ),
+            Error::Network { detail: "HTTP 502 (curl 22)".into() }
+        );
+        assert_eq!(
+            classify_curl_failure(Some(23), "curl: (23) Failure writing output to destination: No space left on device"),
+            Error::NoSpace { partition: None, detail: "write failed: no space left (curl 23)".into() }
+        );
+        assert_eq!(format_mib_budget(42 * 1024 * 1024 + 1, 18 * 1024 * 1024), "need 43 MiB, 18 MiB free");
+
+        #[cfg(unix)]
+        {
+            let enospc = io_error(io::Error::from_raw_os_error(libc::ENOSPC));
+            assert!(matches!(enospc, Error::NoSpace { partition: None, .. }), "{enospc:?}");
+        }
+
+        for sample in [
+            Error::Cancelled,
+            Error::LowBattery,
+            Error::Network { detail: "HTTP 502 (curl 22)".into() },
+            Error::NoSpace { partition: Some(SpacePartition::Boot), detail: "need 42 MiB, 18 MiB free".into() },
+            Error::NoSpace { partition: Some(SpacePartition::System), detail: "need 280 MiB, 112 MiB free".into() },
+            Error::Verification { kind: VerificationKind::Checksum, detail: "Update file checksum mismatch".into() },
+            Error::Busy { detail: "Restart to finish the pending update".into() },
+            Error::NeedsReflash { tag: "v0.40.0".into(), required_protocol: 4 },
+            Error::Other("The data partition is not mounted".into()),
+        ] {
+            let encoded = serde_json::to_string(&sample).unwrap();
+            let decoded: Error = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+            assert!(!decoded.to_string().is_empty());
+            let job_state = jobs::State::Failed(sample.clone());
+            let job_json = serde_json::to_string(&job_state).unwrap();
+            let job_back: jobs::State = serde_json::from_str(&job_json).unwrap();
+            assert_eq!(job_back, job_state);
+        }
     }
 }
