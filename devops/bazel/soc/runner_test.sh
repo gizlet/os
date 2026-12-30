@@ -36,6 +36,9 @@ printf '%s\n' \
     'olddefconfig:' "${tab}@sed -i /CONFIG_DROPPED/d .config" \
     'Image:' "${tab}@cat version drivers/Makefile > arch/arm64/boot/Image; [ ! -f gizlet-initramfs.cpio ] || cat gizlet-initramfs.cpio >> arch/arm64/boot/Image" \
     'vendor/console.dtb:' "${tab}@cp arch/arm64/boot/dts/vendor/console.dts arch/arm64/boot/dts/vendor/console.dtb" \
+    'kernelrelease:' "${tab}@echo 7.1.2-test" \
+    'modules:' "${tab}"'@test "$$PWD" = /tmp/soc && case "$$KCPPFLAGS" in *-ffile-prefix-map=/tmp/soc/=*) ;; *) exit 1 ;; esac' \
+    'modules_install:' "${tab}"'@mkdir -p "$$INSTALL_MOD_PATH/lib/modules/7.1.2-test/kernel" && echo in-tree > "$$INSTALL_MOD_PATH/lib/modules/7.1.2-test/kernel/base.ko"' \
     > src/upstream/Makefile
 printf 'upstream' > src/upstream/arch/arm64/boot/dts/vendor/console.dts
 printf 'base\n' > src/upstream/version
@@ -62,6 +65,35 @@ params initrd.params "${base[@]}" "config|config" "initramfs|initramfs.cpio" "dt
     "dtb_target|vendor/console.dtb" "builtin|driver.c|drivers/x.c" "output|$root/out/Image-initrd" "output|$root/out/console-initrd.dtb"
 sh "$runner" Kernel initrd.params
 [[ $(cat out/Image-initrd) == $'final\nobj-y += x.o\ninitrd-payload' ]] || fail "Image-initrd: $(cat out/Image-initrd)"
+
+# Kernel with modules and an out-of-tree packager: fixed build root, exported
+# KCPPFLAGS prefix map, and byte-identical outputs across repeated runs.
+printf 'mod-src\n' > fake_mod.txt
+tar -cf fake_mod.tar fake_mod.txt
+cat > fake_packager.sh <<'SH'
+#!/bin/sh
+set -eu
+archive=$1 root=$2 release=$3 jobs=$4
+[ "$PWD" = /tmp/soc ] || { echo "unexpected kernel PWD: $PWD" >&2; exit 1; }
+case "${KCPPFLAGS:-}" in
+    *-ffile-prefix-map=/tmp/soc/=*) ;;
+    *) echo "missing KCPPFLAGS prefix map: ${KCPPFLAGS:-}" >&2; exit 1 ;;
+esac
+mkdir -p "$root/usr/lib/modules/$release/extra"
+printf '%s\n%s\n' "$PWD" "$KCPPFLAGS" > "$root/usr/lib/modules/$release/extra/fake.ko"
+SH
+params mod_a.params "${base[@]}" "config|config" "dts|consumer.dts|vendor/console.dts" \
+    "dtb_target|vendor/console.dtb" "builtin|driver.c|drivers/x.c" \
+    "build_modules|1" "extra_module|fake_packager.sh|fake_mod.tar" \
+    "output|$root/out/Image-a" "output|$root/out/console-a.dtb" "output|$root/out/modules-a.tar"
+sh "$runner" Kernel mod_a.params
+params mod_b.params "${base[@]}" "config|config" "dts|consumer.dts|vendor/console.dts" \
+    "dtb_target|vendor/console.dtb" "builtin|driver.c|drivers/x.c" \
+    "build_modules|1" "extra_module|fake_packager.sh|fake_mod.tar" \
+    "output|$root/out/Image-b" "output|$root/out/console-b.dtb" "output|$root/out/modules-b.tar"
+sh "$runner" Kernel mod_b.params
+cmp -s out/Image-a out/Image-b || fail "Kernel Image is not deterministic"
+cmp -s out/modules-a.tar out/modules-b.tar || fail "Kernel modules.tar is not deterministic"
 
 params dropped.params "${base[@]}" "config|dropped" "dtb_target|vendor/console.dtb" "output|$root/out/a" "output|$root/out/b"
 expect_failure "Unresolved Kconfig settings: CONFIG_DROPPED=y" Kernel dropped.params

@@ -905,6 +905,16 @@ def main():
     assert "squashfs-root/release-tag\n" not in listing, "runtime 1 must not embed a release-tag"
     runtime_id = output("unsquashfs", "-cat", runtime, "runtime-id").strip()
     assert re.fullmatch(r"r1-[0-9a-f]{8}", runtime_id), f"unexpected runtime-id: {runtime_id!r}"
+    copyright_modes = [
+        line.split(None, 5)
+        for line in output("unsquashfs", "-ll", runtime).splitlines()
+        if line.endswith("/copyright") and " squashfs-root/share/doc/" in line
+    ]
+    assert copyright_modes, "runtime 1 has no share/doc/*/copyright files"
+    bad_copyright_modes = [
+        (cols[0], cols[5]) for cols in copyright_modes if cols[0] != "-rw-r--r--"
+    ]
+    assert not bad_copyright_modes, f"runtime 1 copyright files must be 0644: {bad_copyright_modes}"
     assert any("_dri.so" in line and "panfrost" in line for line in listing.splitlines()), "runtime 1 lacks Panfrost"
     for icd, so in (
         ("panfrost_icd.json", "libvulkan_panfrost.so"),
@@ -1372,6 +1382,10 @@ def main():
     alias = "usb:vA69Cp88DCd0000dc00dsc00dp00icFFiscFFipFFin00"
     resolved = output("modprobe", "-d", root, "-S", release, "--show-depends", alias)
     assert resolved.index("aic_load_fw.ko") < resolved.index("aic8800_fdrv.ko")
+    extra_modules = sorted((root / "usr/lib/modules" / release / "extra").glob("*.ko"))
+    assert extra_modules, "no out-of-tree kernel modules installed"
+    leaked_paths = [m.name for m in extra_modules if b"/tmp/" in m.read_bytes()]
+    assert not leaked_paths, f"out-of-tree modules embed build paths: {leaked_paths}"
     firmware = root / "usr/lib/firmware/aic8800"
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").resolve() == (firmware / "aic8800DC/fmacfw_patch_8800dc_u02.bin")
     assert (firmware / "fmacfw_patch_8800dc_u02.bin").stat().st_size > 0

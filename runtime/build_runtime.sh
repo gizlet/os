@@ -31,6 +31,7 @@
 #
 # and written as a read-only SquashFS image, compressed like the base.
 set -eu
+umask 022
 out=$1
 unpack=/tmp/unpack
 runtime=/tmp/runtime
@@ -128,14 +129,12 @@ fi
 
 for doc in "$unpack"/usr/share/doc/* "$standalone"/usr/share/doc/*; do
     if [ -f "$doc/copyright" ]; then
-        mkdir -p "$runtime/share/doc/${doc##*/}"
-        cp "$doc/copyright" "$runtime/share/doc/${doc##*/}/"
+        install -D -m 0644 "$doc/copyright" "$runtime/share/doc/${doc##*/}/copyright"
     fi
 done
 for notice in /in/notices/*; do
     [ -f "$notice" ] || continue
-    mkdir -p "$runtime/share/doc/${notice##*/}"
-    cp "$notice" "$runtime/share/doc/${notice##*/}/copyright"
+    install -D -m 0644 "$notice" "$runtime/share/doc/${notice##*/}/copyright"
 done
 
 # Libraries built or pinned for the runtime (raylib 6.0, raylib 6.2, SDL2, SDL3,

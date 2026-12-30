@@ -111,6 +111,9 @@ configure_make() {
 linux_kernel() {
     unpack
     configure_make arm64
+    # Linux 7.1's Makefile strips $(srcroot) for M=... external modules but
+    # leaves $(srctree) in kernel-header __FILE__ expansions.
+    export KCPPFLAGS="-ffile-prefix-map=$(pwd -P)/="
     if [ -n "$(entries initramfs)" ]; then
         cp "$in/$(param initramfs)" gizlet-initramfs.cpio
     fi
@@ -176,7 +179,7 @@ linux_kernel() {
         entries extra_module | while IFS=$tab read -r packager archive; do
             /bin/sh "$in/$packager" "$in/$archive" "$modroot" "$release" "$jobs"
         done
-        tar --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH" -cf "$PWD/modules.tar" -C "$modroot" usr
+        tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@$SOURCE_DATE_EPOCH" -cf "$PWD/modules.tar" -C "$modroot" usr
         results=$results${nl}modules.tar
     fi
 }
@@ -309,7 +312,8 @@ case "$stage" in
     *) die "unknown stage $stage" ;;
 esac
 outputs=$(entries output)
-work=$(mktemp -d /tmp/soc-XXXXXXXX)
+work=/tmp/soc
+mkdir "$work"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 results=
