@@ -39,7 +39,7 @@ gizlet_soc_image(
         _COMMON + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/rk3566.conf",
         _COMMON + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/rk3566.conf",
         _COMMON + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
-        _SOC + "config/gizlet-rtw88.conf": "etc/modprobe.d/gizlet-rtw88.conf",
+        _SOC + "config/gizlet-rtl8821cs.conf": "usr/lib/modprobe.d/gizlet-rtl8821cs.conf",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
         "//third_party/linux:COPYING": "usr/share/licenses/linux/COPYING",
         "//third_party/linux:GPL-2.0": "usr/share/licenses/linux/LICENSES/preferred/GPL-2.0",

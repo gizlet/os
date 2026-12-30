@@ -57,9 +57,9 @@ class Rootfs:
 
     def has_rtl8821cs(self):
         """Asserts that the RTL8821CS starts its Bluetooth before its Wi-Fi, which probes the shared chip."""
-        plan = self.modprobe("sdio:c07v024CdC821", "-C", self.path / "etc/modprobe.d")
+        plan = self.modprobe("sdio:c07v024CdC821", "-C", self.path / "usr/lib/modprobe.d")
         assert "/rtw88_8821cs.ko" in plan, f"rtw88_8821cs.ko missing for RTL8821CS SDIO modalias: {plan}"
         assert "/hci_uart.ko" in plan, f"hci_uart.ko missing from RTL8821CS softdep: {plan}"
         assert plan.index("/hci_uart.ko") < plan.index("/rtw88_8821cs.ko"), f"hci_uart.ko must load before rtw88_8821cs.ko: {plan}"
         assert "disable_lps_deep=y" in plan, f"disable_lps_deep=y missing from modprobe plan: {plan}"
-        self.contains("etc/modprobe.d/gizlet-rtw88.conf", "disable_lps_deep=y", "softdep rtw88_8821cs pre: hci_uart")
+        self.contains("usr/lib/modprobe.d/gizlet-rtl8821cs.conf", "softdep rtw88_8821cs pre: hci_uart")

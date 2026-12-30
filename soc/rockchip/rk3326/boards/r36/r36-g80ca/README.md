@@ -21,7 +21,7 @@ G80C panels share four-lane MIPI DSI, power on GPIO3_A3, reset on GPIO3_D3, and 
 | --- | --- | --- |
 | `35 52 02`, `40 00 03` and unmatched IDs | Panel 8 (ST7703, default) | 60.02 Hz `adjust` preferred, 58.50 Hz `origin` available |
 | `fe 52 02` | Panel 8 (`st7703-fe5202`) | 58.50 Hz `origin` only |
-| `30 52 01` | Panel 9 (`nv3051d`) | 59.97 Hz preferred, 80.05 Hz available |
+| `30 52 01`, `30 52 02` | Panel 9 (`nv3051d`) | 59.97 Hz preferred, 80.05 Hz available |
 
 A G80CA reporting `fe 52 02` showed vertical bands with the NV3051D profile. Its stock DTB specifies ST7703, the same 24 initialization commands and delays as Panel 8, and a single 58.50 Hz mode. The owner confirmed the display works with that profile. Look for `display ID fe 52 02 matched st7703-fe5202` in the boot log. The [R36S V30](../r36s-v30/README.md) uses NV3051D for the same ID.
 
