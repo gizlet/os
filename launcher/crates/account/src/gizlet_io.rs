@@ -184,7 +184,9 @@ fn is_idempotent_method(method: &reqwest::Method) -> bool {
 }
 
 fn is_canonical_retry_safe(method: &reqwest::Method, err: &reqwest::Error) -> bool {
-    is_idempotent_method(method) || err.is_connect() || err.is_dns()
+    // `err.is_connect()` already covers DNS resolution failures (including `PublicDnsResolver`
+    // loopback rejections), TCP connect failures, and TLS handshake errors before any bytes are sent.
+    is_idempotent_method(method) || err.is_connect()
 }
 
 fn rewrite_header_for_canonical<'a>(
@@ -856,5 +858,38 @@ mod tests {
             base + gizlet_base::mirror_ip::FALLBACK_TTL + Duration::from_secs(1)
         ));
         clear_canonical_fallback("gizlet.cc");
+    }
+
+    #[test]
+    fn dns_loopback_rejection_counts_as_connect_error_for_canonical_retry() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+        struct HijackedDns;
+        impl Resolve for HijackedDns {
+            fn resolve(&self, name: Name) -> Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    let addrs = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)];
+                    let kept = gizlet_base::http::filter_public_addrs(&host, addrs)?;
+                    Ok(Box::new(kept.into_iter()) as reqwest::dns::Addrs)
+                })
+            }
+        }
+
+        gizlet_base::http::install_tls();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            let client = reqwest::Client::builder()
+                .dns_resolver(Arc::new(HijackedDns))
+                .build()
+                .unwrap();
+            client.post("https://gizlet.cc/api/v1/test").send().await.unwrap_err()
+        });
+        assert!(err.is_connect(), "expected connect error for DNS loopback rejection: {err:?}");
+        assert!(is_canonical_retry_safe(&reqwest::Method::POST, &err));
     }
 }
