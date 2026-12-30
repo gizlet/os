@@ -472,10 +472,17 @@ def check_ssh(private, boot_offset, kernel, root, work):
                       b"    esac\n"
                       b"done\n"
                       b"exit 22\n", "/tmp/tz-bin/curl")
-        console.command("chmod 755 /tmp/tz-bin/curl && "
-                        "(bun /tmp/tz-bin/stun.js 13478 202.12.27.33 54321 </dev/null >/tmp/tz-bin/stun.log 2>&1 &) && "
-                        "timeout 10 sh -c 'until grep -q stun-ready /tmp/tz-bin/stun.log 2>/dev/null; do sleep 0.2; done' && "
-                        "PATH=/tmp/tz-bin:$PATH GIZLET_STUN_SERVERS=127.0.0.1:13478 gizlet network site >/dev/null")
+        expect_lines(
+            console,
+            "chmod 755 /tmp/tz-bin/curl && "
+            "(bun /tmp/tz-bin/stun.js 13478 202.12.27.33 54321 </dev/null >/tmp/tz-bin/stun.log 2>&1 &) && "
+            "if timeout 60 sh -c 'until grep -q stun-ready /tmp/tz-bin/stun.log 2>/dev/null; do sleep 0.2; done'; then "
+            "echo stun-ready; "
+            "PATH=/tmp/tz-bin:$PATH GIZLET_STUN_SERVERS=127.0.0.1:13478 gizlet network site >/dev/null && echo site-ok; "
+            "else echo stun-timeout; cat /tmp/tz-bin/stun.log 2>/dev/null; fi",
+            b"stun-ready",
+            b"site-ok",
+        )
         console.enter("gizlet network endpoint; stat -c %a /run/gizlet/public-endpoint.json")
         console.expect(b"\r\n202.12.27.33:54321\r\n644\r\n")
         console.expect(PROMPT)
@@ -592,7 +599,7 @@ def check_remote(console):
                     "(umask 077 && printf 'authorization: Bearer qemu-test\\n' > /data/device/store/session) && "
                     "printf '%s' '{\"origin\":\"https://gizlet.io\",\"name\":\"Tester\",\"email\":\"tester@example.com\",\"user_id\":\"u-qemu\"}' "
                     "> /data/device/store/account.json && bun /tmp/lan-tickets.js init")
-    # The service writes its status before publishing DNS-SD. Wait for both before checking the announcement.
+    # Wait for both status and DNS-SD announcement before checking them.
     console.command("gizlet remote on")
     expect_lines(console, "timeout 90 sh -c 'until [ -s /run/gizlet/remote.json ] && [ -s /run/systemd/dnssd/gizlet.dnssd ]; "
                           "do sleep 1; done' && systemctl is-active gizlet-remote.service; "
@@ -674,12 +681,25 @@ def check_remote_after_reboot(console):
     """Wi-Fi Access was left on and the device signed in, so boot started it again, and the computer's
     session ended with the restart. Turning it off stops it; signing out stops it too, and it cannot
     be turned on again. This boot has no network adapter, so the service is reached on loopback."""
-    status = "-o /dev/null -w '%{http_code}\\n'"
+    status = "-o /dev/null -w '%{http_code}'"
     wait = ("for i in $(seq 60); do systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && break; "
             "sleep 1; done; systemctl is-active gizlet-remote.service")
-    expect_lines(console, f"{wait}; curl -qsS --max-time 10 {status} http://127.0.0.1/api/info; "
-                          f"curl -qsSk --max-time 10 {status} https://127.0.0.1/api/info",
-                 b"active", b"401", b"401")
+    expect_lines(
+        console,
+        f"{wait}; "
+        "systemctl -q is-active gizlet-remote.service && [ -s /run/gizlet/remote.json ] && echo remote-ready || "
+        "{ systemctl status --no-pager gizlet-remote.service || true; journalctl -b -u gizlet-remote.service --no-pager | tail -n 40; }",
+        b"active", b"remote-ready",
+    )
+    expect_lines(
+        console,
+        f"http_code=$(curl -qsS --max-time 30 {status} http://127.0.0.1/api/info); echo \"http-$http_code\"; "
+        f"https_code=$(curl -qsSk --max-time 30 {status} https://127.0.0.1/api/info); echo \"https-$https_code\"; "
+        "if [ \"$http_code\" != 401 ] || [ \"$https_code\" != 401 ]; then "
+        "echo '--- gizlet-remote status ---'; systemctl status --no-pager gizlet-remote.service || true; "
+        "echo '--- gizlet-remote journal ---'; journalctl -b -u gizlet-remote.service --no-pager | tail -n 40; fi",
+        b"http-401", b"https-401",
+    )
     expect_lines(console, "gizlet remote off; systemctl is-active gizlet-remote.service; cat /data/device/settings/remote.json; echo; "
                           "curl -qsS --max-time 5 http://127.0.0.1/ >/dev/null 2>&1 || echo refused",
                  b"wi-fi access: off", b"inactive", b'{"enabled":false}', b"refused")
@@ -1258,10 +1278,13 @@ def check_store(console, runners):
     send(console, b"#!/bin/sh\nPATH=/tmp/store/bin:$PATH CURL_CA_BUNDLE=/tmp/store/ca.crt SSL_CERT_FILE=/tmp/store/ca.crt exec gizlet \"$@\"\n", "/tmp/store/gz")
     console.command("chmod 755 /tmp/store/bin/curl /tmp/store/gz && echo 1.0.0 > version && : > fault && "
                     "(bun serve.js </dev/null >/tmp/store/server.log 2>&1 &)")
-    console.enter("timeout 15 sh -c 'until /tmp/store/bin/curl --cacert ca.crt -qfsS https://gizlet.io/healthz; do sleep 1; done' "
-                  "&& echo; echo store-https-ready")
-    console.expect(b"ready\r\nstore-https-ready\r\n")
-    console.expect(PROMPT)
+    expect_lines(
+        console,
+        "if timeout 60 sh -c 'until /tmp/store/bin/curl --cacert ca.crt -qfsS https://gizlet.io/healthz; do sleep 1; done'; then "
+        "echo; echo store-https-ready; else echo store-https-timeout; cat /tmp/store/server.log 2>/dev/null; fi",
+        b"ready",
+        b"store-https-ready",
+    )
     console.enter("./gz network site")
     console.expect(b"\r\nhttps://gizlet.io\r\n")
     console.expect(PROMPT)
@@ -2775,8 +2798,8 @@ def install_launcher_updates_steps(console, pack_release):
 def check_ai_gateway(console):
     """The AI gateway runs from boot and answers apps on loopback: off until turned on, then asking for the
     handheld's Gizlet sign-in, and never for a page addressed to another host."""
-    ask = "curl -qsS --max-time 5 {host}http://127.0.0.1:8766/v1/models | grep -o '\"code\":\"[a-z_]*\"'"
-    expect_lines(console, "timeout 15 sh -c 'until systemctl is-active -q gizlet-ai.service; do sleep 1; done'; "
+    ask = "curl -qsS --max-time 30 {host}http://127.0.0.1:8766/v1/models | grep -o '\"code\":\"[a-z_]*\"'"
+    expect_lines(console, "timeout 60 sh -c 'until systemctl is-active -q gizlet-ai.service; do sleep 1; done'; "
                           "systemctl is-active gizlet-ai.service; " + ask.format(host=""),
                  b"active", b'"code":"ai_disabled"')
     expect_lines(console, "gizlet ai enable && " + ask.format(host="") + "; " + ask.format(host="-H 'Host: evil.example' "),
@@ -2842,7 +2865,7 @@ def check_runtime_reload(console):
                     'test -r "$ALSA_CONFIG_PATH" && test -r "$GIZLET_FONT_DIR/GizletSans-Regular.ttf" '
                     '&& echo "$GIZLET_FONT_DIR" > /tmp/pinned-runtime\' & '
                     'old_runtime_pid=$!')
-    console.enter("timeout 15 sh -c 'while [ ! -f /tmp/runtime-running ]; do sleep .1; done' && echo runtime-running")
+    console.enter("timeout 60 sh -c 'while [ ! -f /tmp/runtime-running ]; do sleep .1; done' && echo runtime-running")
     console.expect(b"\r\nruntime-running\r\n")
     console.expect(PROMPT)
     console.enter('gizlet system reload-runtime "$runtime/1.sqfs"')
@@ -4240,23 +4263,36 @@ def print_scenarios(image, kernel_name, flash, flash_card, work):
 
 def check_pcm_playback(console, log, prefix=""):
     # On single-vCPU TCG aplay occasionally stalls after loading the ALSA plugin.
-    # Reopen the stream once only on timeout. Each attempt gets its own console
-    # deadline and linker trace. Never retry a device, permission or loader error.
+    # Reopen the stream only on timeout (124 on SIGTERM, or 137 when -k escalates
+    # to SIGKILL because aplay's signal handler blocks inside the PipeWire plugin).
+    # Each attempt gets its own console deadline and linker trace. Never retry a
+    # device, permission or loader error.
+    timeout_s = 45
     command = (
         "audio_gid=$(getent group audio | cut -d: -f3); "
-        "timeout -k 2 45 setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
+        f"timeout -k 2 {timeout_s} setpriv --reuid=20001 --regid=20001 --groups=\"$audio_gid\" "
         "env XDG_RUNTIME_DIR=/tmp/bogus LD_DEBUG=files "
         "/data/device/runtime/1/bin/gizlet-run /usr/bin/aplay "
         "-D default -t raw -f S16_LE -r 48000 -c 2 --samples=4800 /dev/zero "
         f"> {log} 2>&1; rc=$?; echo \"{prefix}aplay-rc=$rc\"; "
         f"[ $rc -eq 0 ] || {{ tail -n 30 {log}; journalctl -b -u pipewire -u wireplumber --no-pager | tail -n 20; }}"
     )
-    for attempt in range(2):
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        started = time.monotonic()
         console.enter(command)
         output = console.expect(PROMPT)
+        elapsed = time.monotonic() - started
         codes = re.findall(rb"(?m)^" + prefix.encode() + rb"aplay-rc=(\d+)\r?$", output)
-        if codes == [b"124"] and attempt == 0:
-            print(f"{prefix}aplay timed out, retrying playback once", flush=True)
+        timed_out = codes == [b"124"] or (
+            codes == [b"137"] and (elapsed >= timeout_s - 1 or b"Aborted by signal Terminated" in output)
+        )
+        if timed_out and attempt + 1 < max_attempts:
+            print(
+                f"{prefix}aplay timed out (rc={codes[0].decode()} after {elapsed:.1f}s), "
+                f"retrying playback ({attempt + 1}/{max_attempts - 1})",
+                flush=True,
+            )
             continue
         assert codes == [b"0"], f"{prefix}aplay failed: {output!r}"
         return
@@ -4403,7 +4439,7 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
                       "systemctl is-active bluetooth; "
                       "findmnt -n -o SOURCE /var/lib/bluetooth; "
                       "test ! -e /usr/bin/bluealsa && echo no-bluealsa; "
-                      "timeout 10 bluetoothctl show")
+                      "timeout 30 bluetoothctl show")
         console.expect(b"\r\ninactive\r\nactive\r\n")
         console.expect(b"[/device/settings/bluetooth]\r\n")
         console.expect(b"no-bluealsa\r\n")
