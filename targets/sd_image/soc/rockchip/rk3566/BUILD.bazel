@@ -18,8 +18,11 @@ gizlet_soc_image(
     card = RK3566_CARD,
     data_uuid = RK3566_DATA_UUID,
     source_date_epoch = 1704067200,
+    rootfs_checks = [
+        _SOC + "rootfs_checks.py",
+        _COMMON + "rockchip_rootfs.py",
+    ],
     boot_kind = "rockchip_mainline",
-    soc_profile = "rockchip-rk3566",
     extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
         _SOC + "config/route-audio": "usr/lib/gizlet/rk3566-route-audio",

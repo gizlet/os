@@ -59,7 +59,7 @@
   - 板级设备树（`gizlet-<model>.dts`）与面板初始化文件（`<model>-panel*.dtsi`），按需声明 `/gizlet-audio`、`/gizlet-usb-ports`、`/gizlet-freq` 等设备树契约。
   - 板级元信息（RK3326 的 `board.bzl`）、四语展示提示 `hint`（`en`、`zh-CN`、`zh-TW`、`ja`）与机型 `README.md`。
   - 板级磁盘挂载规则（`90-*-disks.rules`）：必须严格匹配本板精确的 `compatible` 字符串，严禁通配影响其他机型。
-  - 编译后 DTB 断言脚本（`verify.py`）：校验关键节点、GPIO 与面板 DCS 序列 SHA-256（由 `image_test` 自动执行）。
+  - 编译后 DTB 断言脚本（`verify.py`）：校验关键节点、GPIO 与面板 DCS 序列 SHA-256（由 `image_test` 自动执行）。RK3326 各板共有的检查已经写在 [boards/common/board_checks.py](soc/rockchip/rk3326/boards/common/board_checks.py) 里，填上本板的数值调用即可。
   - 仅在万不得已时的板级专用内置驱动（例如 [rg351v/board.bzl](soc/rockchip/rk3326/boards/anbernic/rg351v/board.bzl) 中的 `builtin_sources`）：入口必须检查 `of_machine_is_compatible()`，保证在其他板子上完全不生效。
 - **同 SoC 内的最小注册点（仅追加目标板，禁止改动他人条目）：**
   - `soc/<vendor>/<soc>/boards/registry.bzl`（例如 [RK3326 注册表](soc/rockchip/rk3326/boards/registry.bzl)）：追加新板条目，**默认必须设 `detect = None`（仅手动选板）**，绝不改动 `BOARDS[0]` 兜底板或已有板型的自动识别条件。构建期会自动生成 `dtbs/boards.json` 供桌面端选板和启动脚本使用，**无需改动启动器或桌面端**。
@@ -87,14 +87,14 @@
 
 **允许新建的独立目录：**
 
-- `soc/<vendor>/<soc>/`：自包含的 SoC 目录（`BUILD.bazel`、`card.bzl`、`image_templates.bzl`、`sdcard.cfg.in`、`boot/`、`kernel/`、`config/`、`storage/`、`boards/`、`README.md`）。
+- `soc/<vendor>/<soc>/`：自包含的 SoC 目录（`BUILD.bazel`、`card.bzl`、`image_templates.bzl`、`sdcard.cfg.in`、`boot/`、`kernel/`、`config/`、`storage/`、`boards/`、`rootfs_checks.py`、`README.md`）。
 - `targets/sd_image/soc/<vendor>/<soc>/BUILD.bazel`：接入 [targets/sd_image/soc/defs.bzl](targets/sd_image/soc/defs.bzl) 的 `gizlet_soc_image`。
 
 **允许的最小共享接线文件：**
 
 - [`.bazelrc`](.bazelrc)：仅追加 `build:<soc>` 平台配置段。
 - `third_party/` 钉死文件（如 [third_party/rkbin/repositories.bzl](third_party/rkbin/repositories.bzl)、[third_party/rocknix/repositories.bzl](third_party/rocknix/repositories.bzl)、[third_party/README.md](third_party/README.md)）：仅追加新 SoC 的 SHA-256 固件/DTS 与许可证声明，不动已有 SoC 条目。
-- [devops/bazel/soc/tests/rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py)（及确需新引导格式时在 `devops/bazel/soc/tests/` 下新增卡片测试辅助）：仅追加新 `soc_profile` 断言，不削弱现有断言。
+- `devops/bazel/soc/tests/`：仅在确需新引导格式时新增一个卡片测试。新 SoC 根文件系统的特有内容写在它自己的 `rootfs_checks.py` 里（参照 [RK3566 的](soc/rockchip/rk3566/rootfs_checks.py)），不写进共用的 [rootfs_test.py](devops/bazel/soc/tests/rootfs_test.py)。
 - [README.md](README.md) 与 [README.zh-CN.md](README.zh-CN.md)。
 - 符合[第 4.3 节](#43-通道-2-涉及-launcher-的专项要求)严格要求的 `launcher/` 最小硬件适配改动。
 

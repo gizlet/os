@@ -1,7 +1,8 @@
-import subprocess
+from device_tree import DeviceTree
 
 
 def check(dtb, fdt, check_device_tree):
+    tree = DeviceTree(dtb, fdt, check_device_tree)
     compatible = fdt(dtb, "/", "compatible", "s").split()
     assert "rockchip,rk3566" in compatible, f"unexpected compatible: {compatible}"
     model = fdt(dtb, "/", "model")
@@ -98,25 +99,14 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/gpu@fde60000", "clocks", "u").split() == [scmi_clk_phandle, "1", cru_phandle, "27"]
     # Both joysticks need Y-axis polarity matching standard evdev (-Y up, +Y down):
     # ABS_X and ABS_Y are inverted relative to ADC wiring, while ABS_RY is not.
-    try:
-        fdt(dtb, "/rocknix-singleadc-joypad", "invert-absry")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("invert-absry must be absent on RG353 joypad")
+    tree.absent("/rocknix-singleadc-joypad", "invert-absry")
     # TF1 (/mmc@fe2b0000) and TF2 (/mmc@fe2c0000) must stay at 3.3 V 50 MHz HS
     # because vcc_3v3 is always-on and cannot power-cycle 1.8 V-latched UHS cards
     # across warm reboots.
     for mmc in ("/mmc@fe2b0000", "/mmc@fe2c0000"):
         assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
         assert fdt(dtb, mmc, "no-1-8-v") == ""
-        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
-            try:
-                fdt(dtb, mmc, prop)
-            except subprocess.CalledProcessError:
-                pass
-            else:
-                raise AssertionError(f"{prop} must be removed on {mmc}")
+        tree.absent(mmc, "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104")
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
     assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
     # LDO_REG8 (vcc1v8_dvp) feeds vccio6-supply (sdmmc2m0 / GPIO3_C6..D3) in
@@ -127,10 +117,4 @@ def check(dtb, fdt, check_device_tree):
     # Wi-Fi SDIO (/mmc@fe000000) runs at 50 MHz on RK3566 either way (no 200 MHz
     # parent in clk_sdmmc_p), so drop sd-uhs-* to skip CMD19 phase tuning while
     # keeping fixed 1.8 V vqmmc-supply (no-1-8-v must stay absent).
-    for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104", "sd-uhs-ddr50", "no-1-8-v"):
-        try:
-            fdt(dtb, "/mmc@fe000000", prop)
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            raise AssertionError(f"{prop} must be absent on /mmc@fe000000")
+    tree.absent("/mmc@fe000000", "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104", "sd-uhs-ddr50", "no-1-8-v")

@@ -1,8 +1,8 @@
-//! Phase 2 integration tests:
-//! - Part A: per-platform sharded asset-rules sync (`/api/v1/asset-rules/summary` + `?platform=&generic=1`),
+//! Integration tests of the ROM catalog:
+//! - Per-platform sharded asset-rules sync (`/api/v1/asset-rules/summary` + `?platform=&generic=1`),
 //!   candidate platform inference from L1 indices, zero-request no-op syncs, legacy `rom-rules.json`
 //!   migration, and 404 fallback.
-//! - Part B: generic platform ROM auto-discovery (`generic = true`), manifest validation,
+//! - Generic platform ROM auto-discovery (`generic = true`), manifest validation,
 //!   exact-over-generic precedence, descriptor tie-breaking, deterministic synthetic IDs,
 //!   and isolated per-ROM direct-launch shell provisioning + manual slot binding.
 
@@ -41,7 +41,7 @@ impl Drop for MockApiGuard {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "gizlet-phase2-{tag}-{}-{}",
+        "gizlet-rom-catalog-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

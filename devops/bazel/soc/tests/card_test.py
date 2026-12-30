@@ -1,6 +1,7 @@
 """Check a Rockchip legacy-boot card image read back as a regular file.
 
 Usage: card_test.py IMAGE BL31_ELF TRUST_SHA256 BOOT_CMD CONFIG_JSON
+       [--diag-test SH --diag-patch PATCH] VALIDATOR...
 
 CONFIG_JSON describes the board's card: MBR disk signature, partitions as
 [boot flag, type, first sector, sectors], total size, the pinned IDB digest
@@ -14,7 +15,6 @@ The BootROM stages sit at the legacy offsets: IDB at sector 64, U-Boot at
 import hashlib
 import json
 from pathlib import Path
-import runpy
 import struct
 import subprocess
 import sys
@@ -22,8 +22,9 @@ import tempfile
 import unittest
 import zlib
 
-MIB = 1024 * 1024
-SECTOR = 512
+sys.path.insert(0, str(Path(__file__).parent))
+import card  # noqa: E402
+from card import MIB, SECTOR, check_script, fdt, run  # noqa: E402
 
 
 def rk_crc32(payload):
@@ -112,33 +113,6 @@ def check_trust(trust, segments, golden):
     assert hashlib.sha256(trust).hexdigest() == golden, "4 MiB trust region differs from the pinned digest"
 
 
-def check_script(script, commands):
-    header, payload = script[:64], script[64:]
-    magic, hcrc, _, size, load, entry, dcrc, os_id, arch, kind, compression = struct.unpack_from(">7I4B", header)
-    assert (magic, size, load, entry) == (0x27051956, len(payload), 0, 0), "U-Boot script header"
-    assert (os_id, arch, kind, compression) == (5, 22, 6, 0), "U-Boot image type"
-    assert zlib.crc32(header[:4] + bytes(4) + header[8:]) == hcrc, "script header CRC"
-    assert zlib.crc32(payload) == dcrc, "script data CRC"
-    assert struct.unpack_from(">II", payload) == (len(commands), 0) and payload[8:] == commands, "boot.cmd contents"
-    # U-Boot defaults to CONFIG_SYS_MAXARGS=16; verify no simple command exceeds it,
-    # and forbid commands missing from shipped SoC U-Boot builds (fatrm, setexpr, ext4load).
-    import shlex
-    for line in commands.decode().splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        for segment in stripped.split("&&"):
-            tokens = shlex.split(segment.strip().rstrip(";"))
-            if tokens and tokens[0] in ("if", "elif"):
-                tokens = tokens[1:]
-            if tokens and tokens[-1] == "then":
-                tokens = tokens[:-1]
-            assert len(tokens) <= 16, f"U-Boot command exceeds CONFIG_SYS_MAXARGS=16 ({len(tokens)} args): {segment!r}"
-            assert not (tokens and tokens[0] in ("fatrm", "setexpr", "ext4load")), (
-                f"Forbidden U-Boot command in boot.cmd: {segment!r}"
-            )
-
-
 def check_regressions(trust, segments, golden, script, commands):
     case = unittest.TestCase()
     # Both old trust copies had correct payload digests even when the load table used VMAs.
@@ -159,39 +133,6 @@ def check_regressions(trust, segments, golden, script, commands):
     with case.assertRaisesRegex(AssertionError, "image type"):
         check_script(wrong, commands)
     print("Rejected incorrect physical addresses, sector counts, signature-only trust and non-script boot image")
-
-
-def run(*command, **options):
-    print("+", " ".join(map(str, command)), flush=True)
-    return subprocess.run(command, check=True, **options)
-
-
-def fdt(dtb, node, prop, kind=None):
-    command = ["fdtget"] + (["-t", kind] if kind else []) + [dtb, node, prop]
-    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def check_mbr(card, config):
-    mbr = card.read(SECTOR)
-    assert mbr[510:] == b"\x55\xaa", "MBR boot signature"
-    assert mbr[440:444] == bytes.fromhex(config["disk_signature"])[::-1], "MBR disk signature"
-    expected = config["partitions"]
-    for index in range(4):
-        entry = mbr[446 + 16 * index:462 + 16 * index]
-        if index < len(expected):
-            assert list(struct.unpack("<B3xB3xII", entry)) == expected[index], f"partition {index + 1}"
-        else:
-            assert entry == bytes(16), f"unexpected partition {index + 1}"
-    assert card.seek(0, 2) == config["size_mib"] * MIB, "truncated or oversized card"
-    return mbr
-
-
-def check_device_tree(dtb, config):
-    for node, prop, value in config.get("properties", []):
-        assert fdt(dtb, node, prop) == value, f"{node} {prop}"
-    for node, prop, target in config.get("links", []):
-        assert fdt(dtb, node, prop, "x") == fdt(dtb, target, "phandle", "x"), f"{node} {prop} -> {target}"
-    print(f"Device tree matches {len(config.get('properties', []))} properties and {len(config.get('links', []))} links")
 
 
 def check_battery_tree(dtb):
@@ -304,84 +245,6 @@ def check_freq_tree(dtb):
         pass
     else:
         raise AssertionError(f"{dtb}: legacy /gizlet-overclock node must be absent")
-
-
-def check_fat16_selection_file(boot_vfat):
-    """Verify dtbs/selection.txt is pre-allocated as a single-cluster file for raw 2-sector patching."""
-    sector_size = struct.unpack_from("<H", boot_vfat, 11)[0]
-    cluster_sectors = boot_vfat[13]
-    reserved = struct.unpack_from("<H", boot_vfat, 14)[0]
-    fat_count = boot_vfat[16]
-    root_entries = struct.unpack_from("<H", boot_vfat, 17)[0]
-    fat_sectors = struct.unpack_from("<H", boot_vfat, 22)[0]
-    assert sector_size == 512, f"unexpected FAT16 sector size {sector_size}"
-    cluster_bytes = cluster_sectors * sector_size
-    assert cluster_bytes >= 512, f"cluster size too small: {cluster_bytes}"
-    fat_start = reserved * sector_size
-    root_start = (reserved + fat_count * fat_sectors) * sector_size
-    root_bytes = ((root_entries * 32 + sector_size - 1) // sector_size) * sector_size
-    data_start = root_start + root_bytes
-
-    def iter_dir(buf):
-        lfn = ""
-        name_offsets = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
-        for off in range(0, len(buf), 32):
-            first = buf[off]
-            if first == 0:
-                break
-            if first == 0xE5:
-                lfn = ""
-                continue
-            attr = buf[off + 11]
-            if attr == 0x0F:
-                if first & 0x40:
-                    lfn = ""
-                chars = []
-                for noff in name_offsets:
-                    code = struct.unpack_from("<H", buf, off + noff)[0]
-                    if code in (0, 0xFFFF):
-                        break
-                    chars.append(chr(code))
-                lfn = "".join(chars) + lfn
-                continue
-            base = buf[off:off + 8].decode("ascii", "replace").rstrip(" ")
-            ext = buf[off + 8:off + 11].decode("ascii", "replace").rstrip(" ")
-            short_name = f"{base}.{ext}" if ext else base
-            name = lfn if lfn else short_name
-            lfn = ""
-            if attr & 0x08:
-                continue
-            cluster = struct.unpack_from("<H", buf, off + 26)[0]
-            size = struct.unpack_from("<I", buf, off + 28)[0]
-            yield name, attr, cluster, size
-
-    dtbs_cluster = None
-    for name, attr, cluster, _ in iter_dir(boot_vfat[root_start:root_start + root_bytes]):
-        if name.lower() == "dtbs" and (attr & 0x10):
-            dtbs_cluster = cluster
-            break
-    assert dtbs_cluster is not None and dtbs_cluster >= 2, "FAT16 missing dtbs/ directory"
-
-    dtbs_dir = bytearray()
-    c = dtbs_cluster
-    while 2 <= c < 0xFFF0:
-        off = data_start + (c - 2) * cluster_bytes
-        dtbs_dir.extend(boot_vfat[off:off + cluster_bytes])
-        c = struct.unpack_from("<H", boot_vfat, fat_start + c * 2)[0]
-
-    sel_entry = None
-    for name, attr, cluster, size in iter_dir(dtbs_dir):
-        if name.lower() == "selection.txt" and not (attr & 0x10):
-            sel_entry = (cluster, size)
-            break
-    assert sel_entry is not None, "FAT16 missing dtbs/selection.txt"
-    cluster, size = sel_entry
-    assert 2 <= cluster < 0xFFF0, f"dtbs/selection.txt invalid cluster {cluster}"
-    assert size == len(b"auto\n") and size <= 512, f"dtbs/selection.txt unexpected size {size}"
-    next_cluster = struct.unpack_from("<H", boot_vfat, fat_start + cluster * 2)[0]
-    assert next_cluster >= 0xFFF8, f"dtbs/selection.txt spans multiple clusters ({next_cluster:#x})"
-    data_off = data_start + (cluster - 2) * cluster_bytes
-    assert boot_vfat[data_off:data_off + size] == b"auto\n", "dtbs/selection.txt raw cluster mismatch"
 
 
 def check_fat16_ota_att_file(boot_vfat):
@@ -662,93 +525,32 @@ def main():
     image, bl31, trust_pin, boot_cmd = map(Path, (image, bl31, trust_pin, boot_cmd))
     config = json.loads(config)
     work = Path(tempfile.mkdtemp(prefix="card-test-"))
-    with image.open("rb") as card:
-        mbr = check_mbr(card, config)
-        card.seek(SECTOR)
-        marker = card.read(SECTOR).rstrip(b"\0").decode("ascii").splitlines()
-        assert marker[0] == "GIZLET-UPDATE-MODELS-1"
-        disk_id, = struct.unpack_from("<I", mbr, 440)
-        # The immutable system and the mutable data filesystem may both use MBR type 0x83.
-        # Identify the actual SquashFS by its on-card superblock at the listed partition offset.
-        roots = []
-        for i in range(4):
-            entry = 446 + 16 * i
-            if mbr[entry + 4] == 0x83:
-                card.seek(struct.unpack_from("<I", mbr, entry + 8)[0] * SECTOR)
-                if card.read(4) == b"hsqs":
-                    roots.append(i + 1)
-        assert len(roots) == 1, "expected one SquashFS root partition"
-        root_option = f"root=PARTUUID={disk_id:08x}-{roots[0]:02x}"
+    with image.open("rb") as file:
+        listed_models, root_option, boot = card.read_layout(file, config)
         idb = config["idbloader"]
-        card.seek(64 * SECTOR)
-        assert hashlib.sha256(card.read(idb["size"])).hexdigest() == idb["sha256"], "IDB, DDR or miniloader differs"
-        card.seek(8 * MIB)
-        check_loader(card.read(4 * MIB), work)
-        trust = card.read(4 * MIB)
-        boot_index = next(i for i, p in enumerate(config["partitions"]) if p[0] == 0x80)
-        start, sectors = config["partitions"][boot_index][2:]
-        card.seek(start * SECTOR)
-        (work / "boot.vfat").write_bytes(card.read(sectors * SECTOR))
-    run("sfdisk", "--dump", image)
-    run("fsck.fat", "-n", work / "boot.vfat")
-    files = config["boot_files"]
-    for name in files.values():
-        dest = work / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        run("mcopy", "-i", work / "boot.vfat", "::" + name, dest)
-    if "selection" in files:
-        assert (work / files["selection"]).read_text("ascii") == "auto\n", "dtbs/selection.txt must default to auto"
-        check_fat16_selection_file((work / "boot.vfat").read_bytes())
+        file.seek(64 * SECTOR)
+        assert hashlib.sha256(file.read(idb["size"])).hexdigest() == idb["sha256"], "IDB, DDR or miniloader differs"
+        file.seek(8 * MIB)
+        check_loader(file.read(4 * MIB), work)
+        trust = file.read(4 * MIB)
+    card.unpack_boot(image, boot, config, work)
+    card.check_boot_files(work, config, supports_auto=True)
     check_fat16_ota_att_file((work / "boot.vfat").read_bytes())
-    if "boards_json" in files:
-        manifest = json.loads((work / files["boards_json"]).read_text("utf-8"))
-        assert manifest["schema_version"] == 1
-        assert manifest["supports_auto"] is True
-        assert manifest["default_dtb"] == config["profiles"][0]["dtb_name"]
-        assert [b["dtb"] for b in manifest["boards"]] == [p["dtb_name"] for p in config["profiles"]]
-        for entry, profile in zip(manifest["boards"], config["profiles"], strict=True):
-            assert entry["id"] == profile["name"]
-            assert entry["name"] == profile["label"]
-            assert entry["root"] == profile["root"]
-            assert entry["hint"] == profile["hint"]
-            assert "overclock" not in entry
-    # Desktop Launchers read the features file from a card in a computer, one name a line.
-    if "boot_features" in config:
-        run("mcopy", "-i", work / "boot.vfat", "::features", work / "features")
-        features = (work / "features").read_text("ascii").splitlines()
-        assert features == config["boot_features"], f"boot partition features {features}"
-        print(f"The boot partition's features: {' '.join(features)}")
+    files = config["boot_files"]
     dtb = (work / files["dtb"]).read_bytes()
     for name in config.get("dtb_copies", []):
-        run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)
+        card.copy_from_boot(work, name)
         assert (work / name).read_bytes() == dtb, f"{name} differs from {files['dtb']}"
     print(f"U-Boot finds the device tree under {len(config.get('dtb_copies', []))} revision names")
-    run("dumpimage", "-l", work / files["script"])
-    kernel = (work / files["kernel"]).read_bytes()
-    assert kernel[56:60] == b"ARM\x64", "AArch64 Linux Image magic"
-    # Ensure dual-bank A/B kernel + DTBs leave ample headroom on 64 MiB FAT16 GIZLETBOOT.
-    assert 2 * len(kernel) <= 56 * MIB, f"Dual-bank kernel ({2 * len(kernel)} B) exceeds 56 MiB p1 budget"
 
     segments = elf_segments(bl31.read_bytes())
     golden = trust_pin.read_text().split()[0]
     check_trust(trust, segments, golden)
     script, commands = (work / files["script"]).read_bytes(), boot_cmd.read_bytes()
     check_script(script, commands)
-    profiles = config["profiles"]
-    models = []
-    for profile, validator in zip(profiles, validators, strict=True):
-        tree = profile["dtb"]
-        if tree != files["dtb"]:
-            dest = work / tree
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            run("mcopy", "-i", work / "boot.vfat", "::" + tree, dest)
-        runpy.run_path(validator)["check"](str(work / tree), fdt, check_device_tree)
-        check_battery_tree(str(work / tree))
-        check_freq_tree(str(work / tree))
-        models.append(fdt(str(work / tree), "/", "model"))
-        models.extend(profile.get("legacy_models", []))
-    assert marker[1:] == models, "card update allowlist differs from the installed device trees"
-    check_boot_selection(commands, work, files, profiles, root_option)
+    models = card.check_boards(work, config, validators, check_battery_tree, check_freq_tree)
+    assert listed_models == models, "card update allowlist differs from the installed device trees"
+    check_boot_selection(commands, work, files, config["profiles"], root_option)
     print(f"Active root {root_option}")
     print(f"BL31 primary and backup match ELF PT_LOAD segments and pinned digest {golden}")
     for i, (_, addr, data) in enumerate(segments):
@@ -768,7 +570,7 @@ def main():
         print(result.stdout.strip())
     for overlay in config.get("overlays", []):
         name = overlay["file"]
-        run("mcopy", "-i", work / "boot.vfat", "::" + name, work / name)
+        card.copy_from_boot(work, name)
         merged = work / (name + ".merged.dtb")
         run("fdtoverlay", "-i", work / files["dtb"], "-o", merged, work / name)
         for node, prop, value in overlay["properties"]:

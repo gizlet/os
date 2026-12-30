@@ -32,6 +32,7 @@ exports_files([
     "config/90-gizlet-xr829-bt.rules",
     "config/60-gizlet-powervr.conf",
     "config/powervr.conf",
+    "rootfs_checks.py",
 ])
 
 sunxi_image_templates(BOARDS, A133_CONSOLE)

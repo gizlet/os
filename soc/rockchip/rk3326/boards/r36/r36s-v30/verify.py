@@ -1,128 +1,38 @@
-import hashlib
-import subprocess
-
-
-def _decode_panel_lines(dtb, fdt, node):
-    encoded = fdt(dtb, node, "panel_description", "bx")
-    return bytes(int(part, 16) for part in encoded.split()).rstrip(b"\0").decode().split("\0")
-
-
-def _dcs_stream_sha256(init_lines):
-    packets = bytearray()
-    for line in init_lines:
-        assert line.startswith("I seq="), line
-        command, *delay = line.removeprefix("I seq=").split()
-        data = bytes.fromhex(command)
-        assert len(data) >= 1
-        assert not delay or (len(delay) == 1 and delay[0].startswith("wait="))
-        wait_ms = int(delay[0].removeprefix("wait="), 16) if delay else 0
-        packet_type = 0x05 if len(data) == 1 else (0x15 if len(data) == 2 else 0x39)
-        packets.extend((packet_type, wait_ms, len(data)))
-        packets.extend(data)
-    return hashlib.sha256(packets).hexdigest()
-
-_PMIC = "/i2c@ff180000/pmic@20"
-
-_OTG = "/usb@ff300000"
-
-_OTG_PHY = "/syscon@ff2c0000/usb2phy@100/otg-port"
-
-_TREE = {
-    "properties": [
-        ["/", "model", "Game Console R36S V30"],
-        ["/dsi@ff450000/panel@0", "compatible", "rocknix,generic-dsi"],
-        ["/aliases", "mmc1", "/mmc@ff370000"],
-        ["/mmc@ff370000", "status", "okay"],
-        ["/aliases", "serial2", "/serial@ff160000"],
-        ["/serial@ff160000", "status", "okay"],
-        [_OTG, "status", "okay"],
-        [_OTG, "dr_mode", "otg"],
-        [_OTG, "usb-role-switch", ""],
-        [_OTG, "role-switch-default-mode", "peripheral"],
-        ["/gizlet-usb-ports/port-otg", "label", "otg"],
-        ["/gizlet-usb-ports/port-otg", "default-mode", "disabled"],
-        ["/gizlet-usb-ports/port-otg", "internal-role", "wifi"],
-        ["/gizlet-usb-ports/port-otg", "route-device", "r36-wifi-power"],
-        ["/gizlet-usb-ports/port-otg", "route-needs-host-probe", ""],
-        ["/gizlet-usb-ports/port-otg", "controllers", "ff300000.usb"],
-        [_PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
-        [_PMIC + "/regulators/LDO_REG9/regulator-state-mem", "regulator-on-in-suspend", ""],
-        ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
-        [_OTG_PHY, "status", "okay"],
-        ["/usb@ff340000", "status", "okay"],
-        ["/usb@ff350000", "status", "okay"],
-    ],
-    "links": [
-        [_OTG, "phys", _OTG_PHY],
-        [_PMIC, "vcc9-supply", _PMIC + "/regulators/BOOST"],
-        ["/r36-wifi-power", "wifi-supply", _PMIC + "/regulators/LDO_REG9"],
-        ["/r36-wifi-power", "vbus-supply", _PMIC + "/regulators/OTG_SWITCH"],
-        ["/r36-wifi-power", "extcon", "/syscon@ff2c0000/usb2phy@100"],
-    ],
-}
+from board_checks import GPIO0, OTG_PORT, PMIC, TF1, TF2, UART2, Board
 
 
 def check(dtb, fdt, check_device_tree):
-    check_device_tree(dtb, _TREE)
-    assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [
-        "disabled",
-        "host",
-        "device",
-    ]
-    try:
-        fdt(dtb, _OTG, "vbus-supply")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("vbus-supply should be removed from usb20_otg so r36-wifi-power owns OTG_SWITCH")
-    try:
-        fdt(dtb, _PMIC + "/regulators/OTG_SWITCH", "regulator-boot-on")
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        raise AssertionError("regulator-boot-on should be absent on OTG_SWITCH so r36-wifi-power controls VBUS")
-    assert fdt(dtb, "/", "compatible", "s").split()[0] == "gameconsole,r36s-v30"
-    for reg in ("LDO_REG5", "LDO_REG6"):
-        node = f"{_PMIC}/regulators/{reg}"
-        assert fdt(dtb, node, "regulator-min-microvolt", "u") == "3300000"
-        assert fdt(dtb, node, "regulator-max-microvolt", "u") == "3300000"
-        assert fdt(dtb, node + "/regulator-state-mem", "regulator-on-in-suspend") == ""
-        assert fdt(dtb, node + "/regulator-state-mem", "regulator-suspend-microvolt", "u") == "3300000"
-    assert fdt(dtb, _PMIC + "/regulators/LDO_REG6", "regulator-always-on") == ""
-    for mmc in ("/mmc@ff370000", "/mmc@ff380000"):
-        assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
-        assert fdt(dtb, mmc, "no-1-8-v") == ""
-        assert fdt(dtb, mmc, "disable-wp") == ""
-        for prop in ("sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104"):
-            try:
-                fdt(dtb, mmc, prop)
-            except subprocess.CalledProcessError:
-                pass
-            else:
-                raise AssertionError(f"{prop} should be removed on {mmc}")
-    assert fdt(dtb, "/battery", "charge-full-design-microamp-hours", "u") == "3400000"
-    gpio0 = fdt(dtb, "/pinctrl/gpio@ff040000", "phandle", "u")
-    assert fdt(dtb, _PMIC + "/charger", "dc_det-gpios", "u") == f"{gpio0} 11 0"
-    assert fdt(dtb, "/pinctrl/pmic/dc-det", "phandle", "u") in fdt(dtb, _PMIC, "pinctrl-0", "u").split()
-    panel = "/dsi@ff450000/panel@0"
-    assert fdt(dtb, panel, "gizlet,r36s-display-probe") == ""
-    assert fdt(dtb, panel, "gizlet,full-panel-init") == ""
-    v30_lines = _decode_panel_lines(dtb, fdt, panel)
-    assert v30_lines[:3] == [
+    board = Board(dtb, fdt, check_device_tree)
+    board.identity("Game Console R36S V30", "gameconsole,r36s-v30")
+    board.console(UART2)
+    board.mmc_numbers(TF2, TF1)
+    board.card_slots(TF1, TF2)
+    board.card_rails(always_on=True)
+    board.has([[TF2, "disable-wp", ""]])
+    board.battery(3400000)
+    board.charger_detect(GPIO0, 11)
+    board.panel([
         "G size=52,70 delays=2,1,20,120,20 format=rgb888 lanes=4 flags=0xe03",
         "M clock=29000 horizontal=640,46,2,44 vertical=480,165,2,14 default=1",
         "M clock=29000 horizontal=640,46,2,44 vertical=480,16,2,14",
-    ]
-    assert _dcs_stream_sha256(v30_lines[3:]) == "29bb3a98cbf8030f31200199be0805ffa9f5aca2629e5c30c80aed66f59a56bf"
-    st7703 = panel + "/panel-profiles/st7703"
-    assert bytes(int(b, 16) for b in fdt(dtb, st7703, "gizlet,display-ids", "bx").split()) == bytes([0x38, 0x21, 0x1F, 0x83, 0x12, 0xF1])
-    st7703_desc = fdt(dtb, st7703, "panel_description", "s")
-    assert "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1" in st7703_desc
-    assert "I seq=b9f11283" in st7703_desc
+    ], init="29bb3a98cbf8030f31200199be0805ffa9f5aca2629e5c30c80aed66f59a56bf", probe=True)
+    board.panel_profile("st7703", "38 21 1f 83 12 f1", [
+        "G size=52,70 delays=10,10,20,0,0 format=rgb888 lanes=4 flags=0xa03",
+        "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1",
+    ], init="5afdd35b33a0798dff165a89b138da75fba804fd7a5d4f89105419c65ee1f884")
+    board.speaker(headroom=2)
 
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "2"
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "2"
-    assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
+    # The built-in Wi-Fi is on the OTG port. r36-wifi-power switches its supply and the port's.
+    board.otg_port(vbus=PMIC + "/regulators/OTG_SWITCH", route="r36-wifi-power")
+    board.has([
+        [OTG_PORT, "route-needs-host-probe", ""],
+        ["/r36-wifi-power", "compatible", "gameconsole,r36s-v30-wifi-power"],
+        [PMIC + "/regulators/LDO_REG9", "regulator-name", "vcc_wifi"],
+        [PMIC + "/regulators/LDO_REG9/regulator-state-mem", "regulator-on-in-suspend", ""],
+        ["/usb@ff340000", "status", "okay"],
+        ["/usb@ff350000", "status", "okay"],
+    ], [
+        [PMIC, "vcc9-supply", PMIC + "/regulators/BOOST"],
+        ["/r36-wifi-power", "wifi-supply", PMIC + "/regulators/LDO_REG9"],
+        ["/r36-wifi-power", "extcon", "/syscon@ff2c0000/usb2phy@100"],
+    ])

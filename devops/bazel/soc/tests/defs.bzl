@@ -2,10 +2,11 @@
 
 load("//devops/bazel/krun:defs.bzl", "vm_test")
 
-def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rules, soc_profile = "rk3326", **kwargs):
+def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rules, soc_checks, **kwargs):
     """Checks the root and data filesystems, the installed Booter and license notices.
 
     `flash` is the card writer whose offline growth of the data filesystem is checked.
+    `soc_checks` is the SoC's rootfs_checks.py, followed by the modules it imports.
     """
     vm_test(
         name = name,
@@ -16,15 +17,17 @@ def gizlet_rootfs_test(name, image, booter, flash, data_uuid, licenses, disk_rul
             flash,
             Label(":card.py"),
             Label(":flash_card.sh"),
+            Label(":rootfs.py"),
             Label(":usb_storage_test.py"),
             Label("//launcher:src/ota/release_vectors.json"),
-        ] + disk_rules.keys(),
+        ] + soc_checks + disk_rules.keys(),
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % booter,
-            json.encode({"data_uuid": data_uuid, "licenses": licenses, "disk_rules": disk_rules.values(), "soc_profile": soc_profile}),
+            json.encode({"data_uuid": data_uuid, "licenses": licenses, "disk_rules": disk_rules.values()}),
             "$(rootpath %s)" % flash,
             "$(rootpath %s)" % Label(":flash_card.sh"),
+            "$(rootpath %s)" % soc_checks[0],
         ] + ["$(rootpath %s)" % src for src in disk_rules],
         **kwargs
     )
@@ -47,6 +50,7 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, os_ota =
             Label("@bun//:bun"),
             Label(":card.py"),
             Label(":flash_card.sh"),
+            Label(":qemu"),
             Label("//launcher:pack_release.sh"),
         ] + ([Label(":ota_fixture.sh")] if ota else []) + ([
             Label(":ipp_printer.py"),
@@ -65,11 +69,13 @@ def gizlet_qemu_test(name, image, flash, kernel = "Image", ota = False, os_ota =
         **kwargs
     )
 
-def soc_card_test(name, image, bl31, trust_checksum, boot_command, card, validators, diag_parser_test = None, diag_patch = None, **kwargs):
+def soc_card_test(name, image, bl31, trust_checksum, boot_command, card, validators, board_checks = [], diag_parser_test = None, diag_patch = None, **kwargs):
     """Checks a legacy-boot Rockchip card image in the build VM.
 
     `card` is a dict with `disk_signature`, `size_mib`, `partitions`,
     `idbloader`, `boot_files`, and board profiles; see card_test.py.
+    `validators` are the boards' verify.py, `board_checks` the modules in
+    boards/common/ that they import.
     """
     extra_data = []
     extra_args = []
@@ -84,7 +90,7 @@ def soc_card_test(name, image, bl31, trust_checksum, boot_command, card, validat
     vm_test(
         name = name,
         src = Label(":card_test.py"),
-        data = [image, bl31, trust_checksum, boot_command] + validators + extra_data,
+        data = [image, bl31, trust_checksum, boot_command, Label(":card_checks")] + validators + board_checks + extra_data,
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % bl31,
@@ -95,13 +101,13 @@ def soc_card_test(name, image, bl31, trust_checksum, boot_command, card, validat
         **kwargs
     )
 
-def sunxi_card_test(name, image, uboot_bin, boot_command, card, validators, **kwargs):
+def sunxi_card_test(name, image, uboot_bin, boot_command, card, validators, board_checks = [], **kwargs):
     """Checks an Allwinner sunxi mainline-boot card image in the build VM."""
     unique_validators = depset(validators).to_list()
     vm_test(
         name = name,
         src = Label(":sunxi_card_test.py"),
-        data = [image, uboot_bin, boot_command] + unique_validators,
+        data = [image, uboot_bin, boot_command, Label(":card_checks")] + unique_validators + board_checks,
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % uboot_bin,
@@ -111,13 +117,13 @@ def sunxi_card_test(name, image, uboot_bin, boot_command, card, validators, **kw
         **kwargs
     )
 
-def rockchip_mainline_card_test(name, image, uboot_bin, boot_command, card, validators, **kwargs):
+def rockchip_mainline_card_test(name, image, uboot_bin, boot_command, card, validators, board_checks = [], **kwargs):
     """Checks a Rockchip mainline-boot (u-boot-rockchip.bin at 32 KiB) card image in the build VM."""
     unique_validators = depset(validators).to_list()
     vm_test(
         name = name,
         src = Label(":rockchip_mainline_card_test.py"),
-        data = [image, uboot_bin, boot_command] + unique_validators,
+        data = [image, uboot_bin, boot_command, Label(":card_checks")] + unique_validators + board_checks,
         guest_args = [
             "$(rootpath %s)" % image,
             "$(rootpath %s)" % uboot_bin,

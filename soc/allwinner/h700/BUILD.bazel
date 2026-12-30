@@ -36,6 +36,7 @@ exports_files([
     "boards/anbernic/h700/verify.py",
     "config/80-gizlet-volume-keys.rules",
     "config/gizlet-rtw88.conf",
+    "rootfs_checks.py",
 ])
 
 sunxi_image_templates(BOARDS, H700_CONSOLE, disk_signature = H700_DISK_SIGNATURE)

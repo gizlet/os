@@ -14,7 +14,24 @@ exports_files([
     "ota_fixture.sh",
     "qemu_test.py",
     "rockchip_mainline_card_test.py",
+    "rootfs.py",
     "rootfs_test.py",
     "sunxi_card_test.py",
     "usb_storage_test.py",
 ])
+
+# What the card tests import, and what a board's verify.py can.
+filegroup(
+    name = "card_checks",
+    srcs = [
+        "card.py",
+        "device_tree.py",
+        "mainline_boot.py",
+    ],
+)
+
+# What qemu_test.py's suites check, one module per subject.
+filegroup(
+    name = "qemu",
+    srcs = glob(["qemu/*.py"]),
+)

@@ -33,13 +33,14 @@ def gizlet_soc_image(
         card,
         data_uuid,
         source_date_epoch,
+        rootfs_checks,
+        board_checks = [],
         extra_enable = [],
         extra_executables = {},
         extra_files = {},
         extra_symlinks = {},
         extra_licenses = [],
         boot_kind = "rockchip",
-        soc_profile = "rk3326",
         boot_inputs = {},
         uboot_dtb_aliases = [],
         uboot_bin = None,
@@ -48,7 +49,11 @@ def gizlet_soc_image(
         trust_checksum = None,
         diag_parser_test = None,
         diag_patch = None):
-    """Defines rootfs, card image, compressed release artifact, and full test suite for one SoC."""
+    """Defines rootfs, card image, compressed release artifact, and full test suite for one SoC.
+
+    `rootfs_checks` is the SoC's rootfs_checks.py, followed by the modules it imports;
+    `board_checks` are the modules in boards/common/ that the boards' verify.py import.
+    """
     # Stage 1: Debian packages, kernel modules, services and board config.
     # Launcher binaries are layered separately so launcher edits reuse this
     # mmdebstrap output directly from Bazel's disk cache.
@@ -178,6 +183,7 @@ def gizlet_soc_image(
             boot_command = boot_command,
             card = card,
             validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            board_checks = board_checks,
             image = ":" + image_name,
             tags = ["manual"],
             target_compatible_with = target_compatible_with,
@@ -189,6 +195,7 @@ def gizlet_soc_image(
             boot_command = boot_command,
             card = card,
             validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            board_checks = board_checks,
             image = ":" + image_name,
             tags = ["manual"],
             target_compatible_with = target_compatible_with,
@@ -202,6 +209,7 @@ def gizlet_soc_image(
             diag_parser_test = diag_parser_test,
             diag_patch = diag_patch,
             validators = [soc_pkg + board_file(p, "verify.py") for p in boards],
+            board_checks = board_checks,
             image = ":" + image_name,
             tags = ["manual"],
             target_compatible_with = target_compatible_with,
@@ -216,7 +224,7 @@ def gizlet_soc_image(
         flash = "//devops/scripts:flash.sh",
         image = ":" + image_name,
         licenses = ROOTFS_LICENSES + FIRMWARE_LICENSE_NAMES + extra_licenses,
-        soc_profile = soc_profile,
+        soc_checks = rootfs_checks,
         tags = ["manual"],
         target_compatible_with = target_compatible_with,
     )

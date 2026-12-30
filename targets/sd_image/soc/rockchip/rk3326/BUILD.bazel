@@ -12,6 +12,7 @@ gizlet_soc_image(
     image_name = "gizlet-os-rk3326",
     soc_pkg = _SOC,
     target_compatible_with = [_SOC + "rk3326"],
+    board_checks = [_SOC + "boards/common/board_checks.py"],
     boards = BOARDS,
     board_file = board_file,
     board_paths = board_paths,
@@ -19,6 +20,10 @@ gizlet_soc_image(
     card = RK3326_CARD,
     data_uuid = RK3326_DATA_UUID,
     source_date_epoch = 1704067200,
+    rootfs_checks = [
+        _SOC + "rootfs_checks.py",
+        _COMMON + "rockchip_rootfs.py",
+    ],
     extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
         _SOC + "config/route-audio": "usr/lib/gizlet/r36-route-audio",
@@ -77,7 +82,7 @@ vm_test(
     data = [
         ":gizlet-os-rk3326",
         "//devops/bazel/soc/tests:card.py",
-        "//devops/bazel/soc/tests:qemu_test.py",
+        "//devops/bazel/soc/tests:qemu",
         "//devops/bazel/soc/tests:xfce_guard_fixture.sh",
     ],
     guest_args = ["$(rootpath :gizlet-os-rk3326)", "Image"],
