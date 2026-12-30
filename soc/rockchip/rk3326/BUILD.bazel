@@ -27,15 +27,11 @@ platform(
 )
 
 exports_files([
-    "boot/features",
     "boot/trust.sha256",
     "boot/update-models",
-    "config/80-gizlet-volume-keys.rules",
     "config/gizlet-audio-jack.conf",
     "config/route-audio",
-    "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
-    "config/gizlet-power.conf",
     "storage/media.mount",
     "storage/r36-disk@.service",
     "storage/r36-mount-disk",
@@ -83,8 +79,8 @@ soc_linux_kernel(
     dtb_target = "rockchip/" + BOARDS[0].dtb,
     dts_dirs = {":rocknix_dts": "rockchip"},
     dts_files = {
-        "boards/r36/r36-battery-common.dtsi": "rockchip/r36-battery-common.dtsi",
-        "boards/r36/r36-opp-common.dtsi": "rockchip/r36-opp-common.dtsi",
+        "boards/common/r36-battery-common.dtsi": "rockchip/r36-battery-common.dtsi",
+        "boards/common/r36-opp-common.dtsi": "rockchip/r36-opp-common.dtsi",
     } | {
         board_file(p, p.dts): "rockchip/" + p.dtb.removesuffix(".dtb") + ".dts"
         for p in BOARDS

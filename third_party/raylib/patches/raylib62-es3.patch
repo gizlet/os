@@ -22,9 +22,9 @@ Connect to Gizlet OS's system UI service (gizlet_app.c, copied beside
 rcore_drm.c): the FN menu's focus, giving the display up while the app plays
 in the background, the media session API of gizlet_app.h, and the player's
 music volume for the app, which multiplies the master volume. The code both
-raylib versions share is in runtime/: gizlet_drm.c and gizlet_app.c are
-included at the end of rcore_drm.c, and gizlet_audio.c in raudio.c, so this
-patch only adds the calls into them.
+raylib versions share is in runtime/raylib/: gizlet_drm.c and gizlet_app.c
+are included at the end of rcore_drm.c, and gizlet_audio.c in raudio.c, so
+this patch only adds the calls into them.
 
 Take EGL down before the GBM device and surface it is made from as the
 window closes: ClosePlatform() first calls GizletDrmClose() (gizlet_drm.c),

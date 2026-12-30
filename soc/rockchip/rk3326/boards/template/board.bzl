@@ -1,7 +1,7 @@
-"""Copy this definition into boards/<series>/<model>/ and fill in its measured values."""
+"""Copy this definition into boards/<brand>/<model>/ and fill in its measured values."""
 
 BOARD = struct(
-    path = "r36/example-model",
+    path = "example-brand/example-model",
     name = "example-model",
     label = "Example Model",
     hint = {

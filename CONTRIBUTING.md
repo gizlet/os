@@ -55,12 +55,12 @@ Every PR should stay strictly inside the allowlist for its track and limit its d
 
 **Allowed paths:**
 
-- **Dedicated board directory (main work lives here):** `soc/<vendor>/<soc>/boards/<series>/<model>/`
+- **Dedicated board directory (main work lives here):** `soc/<vendor>/<soc>/boards/<brand>/<model>/` (unbranded R36 handhelds go under `r36/`)
   - Board device tree (`gizlet-<model>.dts`) and panel init includes (`<model>-panel*.dtsi`), including board DT contracts (`/gizlet-audio`, `/gizlet-usb-ports`, `/gizlet-freq`) where applicable.
   - Board metadata (`board.bzl` on RK3326), localized `hint` labels (`en`, `zh-CN`, `zh-TW`, `ja`), and board `README.md`.
   - Board-scoped disk udev rules (`90-*-disks.rules`) matched strictly against the board's exact `compatible` string (never wildcarded across other boards).
   - Compiled DTB verification script (`verify.py`) checking critical properties, GPIOs, and panel DCS SHA-256 hashes (executed automatically by `image_test`).
-  - Only when strictly required: a board-scoped built-in kernel driver (e.g. `builtin_sources` in [rg351v/board.bzl](soc/rockchip/rk3326/boards/r36/rg351v/board.bzl)) whose entry point checks `of_machine_is_compatible()` so it is a complete no-op on every other board.
+  - Only when strictly required: a board-scoped built-in kernel driver (e.g. `builtin_sources` in [rg351v/board.bzl](soc/rockchip/rk3326/boards/anbernic/rg351v/board.bzl)) whose entry point checks `of_machine_is_compatible()` so it is a complete no-op on every other board.
 - **Minimal same-SoC registration points (append-only for the target board):**
   - `soc/<vendor>/<soc>/boards/registry.bzl` (e.g. [RK3326 registry](soc/rockchip/rk3326/boards/registry.bzl)): append the new board entry with **`detect = None` (manual selection)** by default. Never replace `BOARDS[0]` (the fallback board) or alter existing boards' detection rules. The build automatically generates `dtbs/boards.json` for desktop pickers and boot scripts — no Launcher or desktop app changes are needed.
   - `soc/<vendor>/<soc>/boot/update-models`: append the new DTB's root `model` string in matching order for `--update` safety checks.
@@ -73,7 +73,7 @@ Every PR should stay strictly inside the allowlist for its track and limit its d
 **Forbidden in Track 1:**
 
 - `launcher/`, `rootfs/`, `runtime/`, `services/`, `examples/`
-- Shared same-SoC files: `soc/<vendor>/<soc>/boot/` (U-Boot patches, `boot.cmd.in`, defconfig, `sdcard.cfg.in`), shared `soc/<vendor>/<soc>/kernel/` (`kernel.config` and shared patches), `soc/<vendor>/<soc>/config/`, `soc/<vendor>/<soc>/storage/`, `soc/allwinner/common/`, and any other board's directory
+- Shared same-SoC files: `soc/<vendor>/<soc>/boot/` (U-Boot patches, `boot.cmd.in`, defconfig, `sdcard.cfg.in`), shared `soc/<vendor>/<soc>/kernel/` (`kernel.config` and shared patches), `soc/<vendor>/<soc>/config/`, `soc/<vendor>/<soc>/storage/`, `soc/<vendor>/<soc>/boards/common/`, `soc/<vendor>/common/`, and any other board's directory
 - `devops/`, `.github/`, `.bazelrc`, `MODULE.bazel`, and unrelated `third_party/` packages
 
 If a board truly requires a shared kernel config option or shared SoC patch, open an Issue first to discuss splitting it into a dedicated, reviewed prerequisite PR.

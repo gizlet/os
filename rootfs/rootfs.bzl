@@ -42,7 +42,7 @@ ROOTFS_FILES = {
     "//rootfs:etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf": "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf",
     "//rootfs:usr/lib/gizlet/inputrc": "usr/lib/gizlet/inputrc",
     "//launcher:assets/tf1-apps-README.md": "usr/lib/gizlet/apps-README.md",
-    "//runtime:gizlet-boost-ladspa": "usr/lib/ladspa/libgizlet_boost_ladspa.so",
+    "//services/audio-boost:gizlet-boost-ladspa": "usr/lib/ladspa/libgizlet_boost_ladspa.so",
     # Its presence tells the Launcher that launcher-release and gizlet-ota-boot follow
     # the system update channel, so Settings can offer it.
     "//rootfs:usr/lib/gizlet/features/system-channel": "usr/lib/gizlet/features/system-channel",
@@ -76,6 +76,8 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-lan.service": "usr/lib/systemd/system/gizlet-lan.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.service": "usr/lib/systemd/system/gizlet-late-log.service",
     "//rootfs:usr/lib/systemd/system/gizlet-late-log.timer": "usr/lib/systemd/system/gizlet-late-log.timer",
+    "//services/power:gizlet-logind.conf": "usr/lib/systemd/logind.conf.d/gizlet.conf",
+    "//services/power:gizlet-power.service": "usr/lib/systemd/system/gizlet-power.service",
     "//services/session:gizlet-session.service": "usr/lib/systemd/system/gizlet-session.service",
     "//services/splash:gizlet-boot-guard.service": "usr/lib/systemd/system/gizlet-boot-guard.service",
     "//services/splash:gizlet-splash.service": "usr/lib/systemd/system/gizlet-splash.service",
@@ -85,6 +87,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-storage-migrate.service": "usr/lib/systemd/system/gizlet-storage-migrate.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-system-ui.service": "usr/lib/systemd/system/gizlet-system-ui.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-change@.service": "usr/lib/systemd/system/gizlet-usb-change@.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-mode.service": "usr/lib/systemd/system/gizlet-usb-mode.service",
     "//rootfs:usr/lib/systemd/system/gizlet-usb-relay.service": "usr/lib/systemd/system/gizlet-usb-relay.service",
@@ -128,6 +131,7 @@ ROOTFS_EXECUTABLES = {
     "//rootfs:usr/lib/gizlet/gizlet-zram": "usr/lib/gizlet/gizlet-zram",
     "//rootfs:usr/lib/gizlet/save-boot-log": "usr/lib/gizlet/save-boot-log",
     "//rootfs:usr/lib/gizlet/launcher-release": "usr/lib/gizlet/launcher-release",
+    "//services/power:power": "usr/lib/gizlet/gizlet-power",
     "//services/session:booter": "usr/lib/gizlet/gizlet-booter",
     "//services/splash:splash": "usr/lib/gizlet/gizlet-splash",
     "@gizlet_lan//:gizlet-lan": "usr/lib/gizlet/gizlet-lan",
@@ -164,6 +168,8 @@ ROOTFS_ENABLE = [
     # Unified virtual Xbox 360 gamepad daemon normalizing built-in, BT, and USB pads.
     "gizlet-inputd.service",
     "gizlet-late-log.timer",
+    # Sleep when idle or on the power key, and the shutdown at a critical battery level.
+    "gizlet-power.service",
     # The services installed with `gizlet install` that start at boot.
     "gizlet-reboot-flag.service",
     "gizlet-services.service",
@@ -173,6 +179,9 @@ ROOTFS_ENABLE = [
     "gizlet-splash.service",
     "gizlet-storage-migrate.service",
     "gizlet-switches.service",
+    # The Launcher's --system-ui: the FN system menu, the volume keys and capsule,
+    # media sessions and background audio, for the whole session.
+    "gizlet-system-ui.service",
     "gizlet-usb-mode.service",
     "gizlet-var.service",
     "gizlet-zram.service",

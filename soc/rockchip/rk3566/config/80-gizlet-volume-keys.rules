@@ -1,1 +1,0 @@
-ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys-vol", SYMLINK+="input/gizlet-volume-keys"

@@ -101,5 +101,5 @@ use_repo(libjpeg_turbo, "libjpeg_turbo")
 pdfium = use_extension("//third_party/pdfium:repositories.bzl", "pdfium")
 use_repo(pdfium, "pdfium")
 
-fonts = use_extension("//runtime:font_sources.bzl", "fonts")
+fonts = use_extension("//runtime:fonts/font_sources.bzl", "fonts")
 use_repo(fonts, "gizlet_font_sources")

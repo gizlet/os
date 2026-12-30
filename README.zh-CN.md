@@ -260,7 +260,7 @@ args = ["-Xmx256m"]
 - **Rockchip RK3326**（`gizlet-os-rk3326.img.gz`）：
   - *开机自动探测：* **R36S**（原版双内存含 R36S-V12 Panel 0 ST7703 与 V30 NV3051D）、**R36MAX2**（1024×768）、**R36S V12 Clone**（8 GB eMMC）、**G80C / G80CA**、**R36S V20**。
   - *手动选板（`dtbs/selection.txt`）：* **Kinhank K36**、**Anbernic RG351V**（Panel 1 NV3051D 与 Panel 2 ST7703 自动探测）、**Anbernic RG351MP**、**Powkiddy RGB20S**（NV3051D 与 ST7703 自动探测）、**Powkiddy RGB10X**（NV3051D 与 ST7703 自动探测）。[RK3326 指南](soc/rockchip/rk3326/README.md)
-  - *实验性手动选板：* [XiFan DC35V](soc/rockchip/rk3326/boards/r36/dc35v/README.md)（已完成部分真机验证）。
+  - *实验性手动选板：* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md)（已完成部分真机验证）。
 - **Rockchip RK3566**（`gizlet-os-rk3566.img.gz`，Mali-G52 MP2 / Panfrost，实验性支持 / 手动选板）：**Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS**（自动探测 MIPI DSI v1/v2 屏幕；仅从外置 TF1 卡启动，不改动机身 eMMC）。[RK3566 指南](soc/rockchip/rk3566/README.md)
 - **Allwinner H700**（LPDDR4 用 `gizlet-os-h700.img.gz`，2025/2026 LPDDR3 版本用 `gizlet-os-h700-lpddr3.img.gz`，Mali-G31 MP2 / Panfrost，手动选板）：**Anbernic RG35XX Plus / 2024 / H / SP / Pro**、**RG40XX H / V**、**RG34XX / SP**、**RG28XX**、**RG CubeXX**（支持 DE33 `/dev/gizlet-osd` 硬件叠加层，RG40XX H/V 与 RG CubeXX 支持摇杆 RGB 灯效）。[H700 指南](soc/allwinner/h700/README.md)
 - **Allwinner A133 / A133P**（`gizlet-os-a133.img.gz`，主线 `drm/imagination` + Mesa PowerVR Vulkan / Zink）：**TRIMUI Brick Pro**（`TG4040`，6 款 DSI 屏幕自动探测、板载 XR829 Wi-Fi 与蓝牙、霍尔摇杆；仅从外置 TF 卡启动，不改动机身 eMMC）。[A133 指南](soc/allwinner/a133/README.md)
@@ -271,13 +271,15 @@ args = ["-Xmx256m"]
 
 ## 仓库目录
 
+新文件该放哪，见 [AGENTS.md](AGENTS.md#where-new-code-goes)。
+
 | 路径 | 职责 |
 | --- | --- |
 | `soc/` | 各 SoC 家族 U-Boot、Linux 7.1.2 内核、板级设备树、屏幕探测与分区布局（[RK3326](soc/rockchip/rk3326/README.md) · [RK3566](soc/rockchip/rk3566/README.md) · [H700](soc/allwinner/h700/README.md) · [A133](soc/allwinner/a133/README.md)） |
 | `rootfs/` | 锁定版本的 Debian `trixie` arm64 基础系统、PipeWire/WirePlumber、`gizlet-usb-mode`、存储 v2 脚本与系统配置 |
 | [`runtime/`](runtime/README.md) | 基础运行时 Runtime 1（`1.sqfs`）：Debian `forky` 库、Mesa 26.3.2、raylib 6.0 & 6.2、SDL2、GStreamer、PipeWire ALSA 插件、`gptokeyb2`、PDFium、JPEG 62 & 8、PNG、FreeType、OpenGL、OpenAL Soft、`C.UTF-8` locale、质子字体 |
 | [`launcher/`](launcher/README.md) | Rust + `rayui` 掌机启动器、`gizlet` CLI、商店、离线资源扫描、宿主机代理、AI 网关、Wi-Fi 访问、虚拟局域网 UI、硬件诊断与系统菜单 |
-| `services/` | 开机动画（`splash`）、电源守护（`power`）、耳机检测、会话与系统 UI 单元 |
+| `services/` | 不依赖启动器的程序：开机动画（`splash`）、电源守护（`power`）、耳机检测（`audio-jack`）、扬声器增强（`audio-boost`）、会话（`session`）与 `initramfs` |
 | `examples/` | 示例软件包（如打印测试 `print-worksheet`） |
 | `targets/` | 各 SoC SD 卡镜像装配与 QEMU / 镜像 / OTA / 存储 v2 / 打印 / 收件箱测试套件 |
 | [`third_party/`](third_party/README.md) | 钉死的上游源码（Linux 7.1.2、U-Boot、TF-A、rkbin、Mesa、固件、`gizlet/rocknix`、`gptokeyb2`、`gizlet-lan`）与许可证声明 |

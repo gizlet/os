@@ -5,7 +5,7 @@ load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
 load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/krun:defs.bzl", "vm_test")
-load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "gptokeyb2_runtime", "ladspa_plugin", "pipewire_client_overlay", "raylib_library", "runtime_library")
+load(":defs.bzl", "ffmpeg_libraries", "gizlet_runtime", "gptokeyb2_runtime", "pipewire_client_overlay", "raylib_library", "runtime_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -23,15 +23,15 @@ vm_test(
 cc_library(
     name = "gizlet_app_sources",
     textual_hdrs = [
-        "gizlet_app.c",
-        "gizlet_app.h",
+        "raylib/gizlet_app.c",
+        "raylib/gizlet_app.h",
     ],
 )
 
 # gizlet_app.c against a fake system UI service, on the computer running Bazel.
 cc_test(
     name = "gizlet_app_test",
-    srcs = ["gizlet_app_test.c"],
+    srcs = ["raylib/gizlet_app_test.c"],
     copts = [
         "-std=c11",
         "-D_DEFAULT_SOURCE",
@@ -42,38 +42,6 @@ cc_test(
     ],
     deps = [":gizlet_app_sources"],
     target_compatible_with = HOST_CONSTRAINTS,
-)
-
-# Gizlet Boost dynamics peak-limiter DSP and LADSPA v1.1 plugin tests, on the
-# computer running Bazel.
-cc_test(
-    name = "gizlet_boost_test",
-    size = "small",
-    srcs = [
-        "gizlet_boost_dsp.h",
-        "gizlet_boost_ladspa.c",
-        "gizlet_boost_test.c",
-        "ladspa_abi.h",
-    ],
-    copts = [
-        "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-    ],
-    target_compatible_with = HOST_CONSTRAINTS,
-)
-
-# LADSPA v1.1 stereo dynamics-limited speaker boost (-12..+12 dB) loaded by the
-# PipeWire filter-chain on the base trixie rootfs.
-ladspa_plugin(
-    name = "gizlet-boost-ladspa",
-    srcs = [
-        "gizlet_boost_dsp.h",
-        "gizlet_boost_ladspa.c",
-        "ladspa_abi.h",
-    ],
-    out = "libgizlet_boost_ladspa.so",
 )
 
 # Extract the pre-patched miniaudio.h from both raylib 6.0 and 6.2 (already
@@ -111,8 +79,8 @@ cc_library(
 cc_library(
     name = "macos_eventfd_stub",
     testonly = True,
-    hdrs = ["test_stubs/sys/eventfd.h"],
-    strip_include_prefix = "test_stubs",
+    hdrs = ["raylib/test_stubs/sys/eventfd.h"],
+    strip_include_prefix = "raylib/test_stubs",
 )
 
 # Patched miniaudio ALSA backend (-ESTRPIPE, dmix POLLERR, -EPIPE, -EINTR,
@@ -120,7 +88,7 @@ cc_library(
 cc_test(
     name = "miniaudio_alsa_resume_test",
     size = "small",
-    srcs = ["miniaudio_alsa_resume_test.c"],
+    srcs = ["raylib/miniaudio_alsa_resume_test.c"],
     copts = [
         "-std=c11",
         "-D_DEFAULT_SOURCE",
@@ -179,11 +147,11 @@ filegroup(
 
 # Both ES3 patches apply to their raylib with --fuzz=0 and make the same
 # changes, apart from backports of what the other raylib has upstream. The code
-# they share is in gizlet_drm.c, gizlet_audio.c and gizlet_app.c.
+# they share is in gizlet_drm.c, gizlet_audio.c and gizlet_app.c in raylib/.
 sh_test(
     name = "raylib_es3_patches_test",
     size = "small",
-    srcs = ["raylib_es3_patches_test.sh"],
+    srcs = ["raylib/raylib_es3_patches_test.sh"],
     args = [
         "$(rootpath @raylib//:raylib-6.0.tar.gz)",
         "$(rootpath //third_party/raylib:patches/raylib-es3.patch)",
@@ -216,7 +184,7 @@ runtime_library(
     copyright_out = "sdl2/sdl2.copyright",
     mnemonic = "SDL2",
     out = "sdl2/libSDL2-2.0.so.0",
-    script = "build_sdl2.sh",
+    script = "sdl/build_sdl2.sh",
 )
 
 filegroup(
@@ -233,7 +201,7 @@ runtime_library(
     copyright_out = "sdl3/sdl3.copyright",
     mnemonic = "SDL3",
     out = "sdl3/libSDL3.so.0",
-    script = "build_sdl3.sh",
+    script = "sdl/build_sdl3.sh",
 )
 
 filegroup(
@@ -248,7 +216,7 @@ runtime_library(
     copyright_out = "jpeg8/libjpeg-turbo.copyright",
     mnemonic = "Jpeg8",
     out = "jpeg8/libjpeg.so.8",
-    script = "build_jpeg8.sh",
+    script = "media/build_jpeg8.sh",
 )
 
 filegroup(
@@ -335,7 +303,7 @@ pipewire_client_overlay(
 
 vm_test(
     name = "g31_image_test",
-    src = "g31_image_test.sh",
+    src = "g31/g31_image_test.sh",
     data = [":gizlet-runtime-1"],
     guest_args = ["$(rootpath :gizlet-runtime-1)"],
     tags = ["manual"],
@@ -344,16 +312,16 @@ vm_test(
 # Verify the libraries shipped on both the card and OTA.
 vm_test(
     name = "g31_runtime_test",
-    src = "g31_runtime_test.sh",
+    src = "g31/g31_runtime_test.sh",
     data = [
-        "g31_driver_probe.c",
+        "g31/g31_driver_probe.c",
         "//third_party/mesa:g31",
         ":gizlet-runtime-1",
     ],
     guest_args = [
         "$(rootpath //third_party/mesa:g31)",
         "$(rootpath :gizlet-runtime-1)",
-        "$(rootpath :g31_driver_probe.c)",
+        "$(rootpath :g31/g31_driver_probe.c)",
     ],
     tags = ["manual"],
 )

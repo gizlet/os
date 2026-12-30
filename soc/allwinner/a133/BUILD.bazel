@@ -25,15 +25,12 @@ platform(
 )
 
 exports_files([
-    "boot/features",
     "boot/update-models",
     "boards/trimui/brick-pro/90-a133-disks.rules",
     "boards/trimui/brick-pro/verify.py",
     "config/80-gizlet-volume-keys.rules",
     "config/90-gizlet-xr829-bt.rules",
     "config/60-gizlet-powervr.conf",
-    "config/gizlet-boot-guard.conf",
-    "config/gizlet-power.conf",
     "config/powervr.conf",
 ])
 

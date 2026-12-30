@@ -76,12 +76,12 @@ raylib_library = rule(
         "source_date_epoch": attr.int(default = 1704067200),
         "upstream_url": attr.string(default = "", doc = "Upstream archive URL recorded in the copyright notice."),
         "version": attr.string(default = "", doc = "Upstream raylib version recorded in the copyright notice."),
-        "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
-        "_app_source": attr.label(default = Label(":gizlet_app.c"), allow_single_file = True),
-        "_audio_source": attr.label(default = Label(":gizlet_audio.c"), allow_single_file = True),
-        "_drm_source": attr.label(default = Label(":gizlet_drm.c"), allow_single_file = True),
+        "_app_header": attr.label(default = Label(":raylib/gizlet_app.h"), allow_single_file = True),
+        "_app_source": attr.label(default = Label(":raylib/gizlet_app.c"), allow_single_file = True),
+        "_audio_source": attr.label(default = Label(":raylib/gizlet_audio.c"), allow_single_file = True),
+        "_drm_source": attr.label(default = Label(":raylib/gizlet_drm.c"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-        "_script": attr.label(default = Label(":build_raylib.sh"), allow_single_file = True),
+        "_script": attr.label(default = Label(":raylib/build_raylib.sh"), allow_single_file = True),
     },
 )
 
@@ -119,7 +119,7 @@ ffmpeg_libraries = rule(
         "source_date_epoch": attr.int(default = 1704067200),
         "_archive": attr.label(default = Label("@ffmpeg//:ffmpeg-9.0.2.tar.xz"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-        "_script": attr.label(default = Label(":build_ffmpeg.sh"), allow_single_file = True),
+        "_script": attr.label(default = Label(":media/build_ffmpeg.sh"), allow_single_file = True),
     },
 )
 
@@ -174,54 +174,6 @@ runtime_library = rule(
         "patches": attr.label_list(allow_files = [".patch"], doc = "Ordered patches applied with patch --batch --fuzz=0 -p1."),
         "script": attr.label(mandatory = True, allow_single_file = True),
         "source_date_epoch": attr.int(default = 1704067200),
-        "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-    },
-)
-
-def _ladspa_plugin_impl(ctx):
-    out = ctx.outputs.out
-    sources = [f for f in ctx.files.srcs if f.extension == "c"]
-    if not sources:
-        fail("srcs must contain at least one C file")
-    krun_action(
-        ctx,
-        root_disk = ctx.file._rootfs,
-        inputs = {f: f.basename for f in ctx.files.srcs},
-        outputs = [out],
-        command = [
-            "gcc",
-            "-std=c11",
-            "-shared",
-            "-fPIC",
-            "-DPIC",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fvisibility=hidden",
-            "-ffile-prefix-map=/in/=",
-            "-Wl,-soname," + out.basename,
-            "-Wl,--as-needed",
-            "-static-libgcc",
-            "-s",
-            "-o",
-            "/out/" + _package_path(ctx, out),
-        ] + ["/in/" + f.basename for f in sources],
-        env = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": str(ctx.attr.source_date_epoch), "TZ": "UTC"},
-        cpus = 2,
-        mem = 1024,
-        mnemonic = "LadspaPlugin",
-        progress_message = "Building LADSPA plugin %{output} in the build VM",
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-ladspa_plugin = rule(
-    implementation = _ladspa_plugin_impl,
-    doc = "Compiles an AArch64 Linux LADSPA v1.1 plugin shared library in the build VM.",
-    attrs = KRUN_ATTRS | {
-        "out": attr.output(mandatory = True),
-        "source_date_epoch": attr.int(default = 1704067200),
-        "srcs": attr.label_list(mandatory = True, allow_files = [".c", ".h"]),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
     },
 )
@@ -289,7 +241,7 @@ gptokeyb2_runtime = rule(
         "sdl2_library": attr.label(mandatory = True, allow_single_file = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
-        "_script": attr.label(default = Label(":build_gptokeyb2.sh"), allow_single_file = True),
+        "_script": attr.label(default = Label(":gptokeyb2/build_gptokeyb2.sh"), allow_single_file = True),
     },
 )
 
@@ -377,10 +329,10 @@ pipewire_client_overlay = rule(
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
         "standalone_debs": attr.label(mandatory = True, allow_files = [".deb"]),
-        "_pw_client_conf": attr.label(default = Label(":10-gizlet-client.conf"), allow_single_file = True),
+        "_pw_client_conf": attr.label(default = Label(":media/10-gizlet-client.conf"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_run": attr.label(default = Label(":gizlet-run.c"), allow_single_file = True),
-        "_script": attr.label(default = Label(":build_pipewire_compat.sh"), allow_single_file = True),
+        "_script": attr.label(default = Label(":media/build_pipewire_compat.sh"), allow_single_file = True),
     },
 )
 
@@ -399,14 +351,14 @@ gizlet_runtime = rule(
         "notices": attr.label_keyed_string_dict(allow_files = True, doc = "Copyright notices of the built libraries -> name of their share/doc directory."),
         "out": attr.output(mandatory = True),
         "source_date_epoch": attr.int(default = 1704067200),
-        "_app_header": attr.label(default = Label(":gizlet_app.h"), allow_single_file = True),
-        "_g31_defaults": attr.label(default = Label(":00-gizlet-g31.conf"), allow_single_file = True),
-        "_pw_client_conf": attr.label(default = Label(":10-gizlet-client.conf"), allow_single_file = True),
-        "_gl_info": attr.label(default = Label(":gl-info.c"), allow_single_file = True),
-        "_vk_info": attr.label(default = Label(":vk-info.c"), allow_single_file = True),
-        "_video_info": attr.label(default = Label(":video-info.c"), allow_single_file = True),
-        "_video_sample": attr.label(default = Label(":video-sample.h264"), allow_single_file = True),
-        "_font_builder": attr.label(default = Label(":build_fonts.py"), allow_single_file = True),
+        "_app_header": attr.label(default = Label(":raylib/gizlet_app.h"), allow_single_file = True),
+        "_g31_defaults": attr.label(default = Label(":g31/00-gizlet-g31.conf"), allow_single_file = True),
+        "_pw_client_conf": attr.label(default = Label(":media/10-gizlet-client.conf"), allow_single_file = True),
+        "_gl_info": attr.label(default = Label(":probes/gl-info.c"), allow_single_file = True),
+        "_vk_info": attr.label(default = Label(":probes/vk-info.c"), allow_single_file = True),
+        "_video_info": attr.label(default = Label(":probes/video-info.c"), allow_single_file = True),
+        "_video_sample": attr.label(default = Label(":probes/video-sample.h264"), allow_single_file = True),
+        "_font_builder": attr.label(default = Label(":fonts/build_fonts.py"), allow_single_file = True),
         "_rootfs": attr.label(default = Label("//devops/bazel/debian:rootfs"), allow_single_file = True, cfg = "exec"),
         "_run": attr.label(default = Label(":gizlet-run.c"), allow_single_file = True),
         "_script": attr.label(default = Label(":build_runtime.sh"), allow_single_file = True),

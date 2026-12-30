@@ -4,8 +4,8 @@ Every relative link in a tracked Markdown file names a tracked file or folder,
 and a #fragment in a link to a Markdown file names one of its headings, as
 GitHub writes their anchors, or an HTML id. Every rootfs/usr/... path in a
 comment of a BUILD or .bzl file names a tracked file or folder. The render
-batch runtime/README.md states, `N × M`, is the one runtime/build_raylib.sh
-builds raylib with.
+batch runtime/README.md states, `N × M`, is the one
+runtime/raylib/build_raylib.sh builds raylib with.
 
 Usage: doc_links.py FILE_IN_THE_REPOSITORY
 
@@ -130,11 +130,11 @@ def check_build_comments(root, tracked, folders):
 
 def check_raylib_batch(root):
     """runtime/README.md's `N × M` render batch against build_raylib.sh's -D values."""
-    script = (root / "runtime/build_raylib.sh").read_text(encoding="utf-8")
+    script = (root / "runtime/raylib/build_raylib.sh").read_text(encoding="utf-8")
     buffers = re.findall(r"-DRL_DEFAULT_BATCH_BUFFERS=(\d+)", script)
     elements = re.findall(r"-DRL_DEFAULT_BATCH_BUFFER_ELEMENTS=(\d+)", script)
     if len(buffers) != 1 or len(elements) != 1:
-        return [f"runtime/build_raylib.sh: expected one RL_DEFAULT_BATCH_BUFFERS and one RL_DEFAULT_BATCH_BUFFER_ELEMENTS, "
+        return [f"runtime/raylib/build_raylib.sh: expected one RL_DEFAULT_BATCH_BUFFERS and one RL_DEFAULT_BATCH_BUFFER_ELEMENTS, "
                 f"found {buffers} and {elements}"]
     built = f"{buffers[0]} × {elements[0]}"
     readme = (root / "runtime/README.md").read_text(encoding="utf-8").split("\n")

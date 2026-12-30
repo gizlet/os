@@ -25,17 +25,12 @@ platform(
 )
 
 exports_files([
-    "boot/features",
     "boot/update-models",
     "boards/anbernic/rg353/90-rk3566-disks.rules",
     "boards/anbernic/rg353/verify.py",
-    "config/80-gizlet-volume-keys.rules",
-    "config/audio-jack-rk817-ext",
     "config/audio-jack-rk817-int",
     "config/gizlet-audio-jack.conf",
-    "config/gizlet-boot-guard.conf",
     "config/gizlet-cpufreq.conf",
-    "config/gizlet-power.conf",
     "config/gizlet-rtw88.conf",
     "config/route-audio",
     "storage/media.mount",
