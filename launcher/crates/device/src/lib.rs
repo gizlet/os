@@ -18,6 +18,7 @@ pub mod input_resolve;
 pub mod lan;
 pub mod mixer;
 pub mod osd;
+pub mod osd_mirror;
 pub mod pipewire;
 pub mod rgb_leds;
 #[cfg(target_os = "linux")]

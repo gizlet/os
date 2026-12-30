@@ -235,6 +235,7 @@ pub fn run(prefix: PathBuf) -> Result<(), String> {
         let _ = listener.set_nonblocking(true);
 
         let daemon = Daemon::new(prefix.clone());
+        gizlet_device::osd_mirror::remove_stale(&prefix);
         gizlet_device::wifi_power_save::reconcile_at(
             &prefix,
             &daemon.wifi_ps_run_dir,
@@ -658,6 +659,19 @@ fn stream_supervisor(
     desired_audio_mode: Arc<AtomicU8>,
     daemon: Arc<Daemon>,
 ) {
+    #[cfg(unix)]
+    let osd_mirror = if mode == CastMode::Screen {
+        match gizlet_device::osd_mirror::OsdMirrorHost::create(&prefix) {
+            Ok(host) => Some(Arc::new(host)),
+            Err(e) => {
+                eprintln!("gizlet-castd: OSD mirror unavailable ({e}), continuing without OSD overlay");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut current = Some((initial_session, initial_capture));
     let mut attempt = 0usize;
 
@@ -769,6 +783,8 @@ fn stream_supervisor(
             quality,
             stop.clone(),
             desired_audio_mode.clone(),
+            #[cfg(unix)]
+            osd_mirror.clone(),
         );
         if stop.load(Ordering::Relaxed) {
             break;
@@ -821,6 +837,7 @@ fn run_one_session(
     quality: CastQuality,
     outer_stop: Arc<AtomicBool>,
     desired_audio_mode: Arc<AtomicU8>,
+    #[cfg(unix)] osd_mirror: Option<Arc<gizlet_device::osd_mirror::OsdMirrorHost>>,
 ) -> Result<(), String> {
     let mode = session.mode();
     let supports_remote_volume = mode == CastMode::Audio && session.supports_remote_volume();
@@ -966,6 +983,7 @@ fn run_one_session(
                     fps,
                     kbps,
                     session_stop.clone(),
+                    osd_mirror,
                     move |au| {
                         let res = vs.lock().unwrap().send_video_au(au);
                         if let Err(e) = res {
@@ -979,6 +997,8 @@ fn run_one_session(
             }
             #[cfg(not(target_os = "linux"))]
             {
+                #[cfg(unix)]
+                let _ = &osd_mirror;
                 let _ = (w, h, fps, kbps);
                 while !session_stop.load(Ordering::Relaxed) && !outer_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(50));
@@ -987,6 +1007,8 @@ fn run_one_session(
             }
         }
         CastMode::Audio => {
+            #[cfg(unix)]
+            let _ = &osd_mirror;
             // Audio-only mode skips DRM capture & H.264 encoding completely.
             while !session_stop.load(Ordering::Relaxed) && !outer_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
