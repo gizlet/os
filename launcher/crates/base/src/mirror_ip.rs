@@ -377,6 +377,9 @@ fn classify_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> ResolveV4 {
     let mut v4 = Vec::new();
     let mut saw_v6 = false;
     for addr in addrs {
+        if crate::http::is_blocked_public_ip(addr.ip()) {
+            continue;
+        }
         match addr {
             SocketAddr::V4(addr4) => {
                 let ip = *addr4.ip();
@@ -622,6 +625,24 @@ mod tests {
         assert!(!is_safe_unauthenticated("HEAD", true));
         assert!(!is_safe_unauthenticated("POST", false));
         assert!(!is_safe_unauthenticated("PUT", false));
+    }
+
+    #[test]
+    fn classify_addrs_drops_loopback_and_unspecified() {
+        assert_eq!(
+            classify_addrs([
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 443),
+            ]),
+            ResolveV4::Failed
+        );
+        assert_eq!(
+            classify_addrs([
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(144, 34, 144, 189)), 443),
+            ]),
+            ResolveV4::Ipv4(vec![Ipv4Addr::new(144, 34, 144, 189)])
+        );
     }
 
     #[test]

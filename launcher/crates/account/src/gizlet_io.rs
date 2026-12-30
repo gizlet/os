@@ -5,9 +5,11 @@
 //! device's credentials. Requests without credentials may go to a mirror's address directly
 //! ([`gizlet_base::mirror_ip`]).
 
+use gizlet_base::network::BootInstant;
 use gizlet_base::sites;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const JSON_LIMIT: u64 = 4 * 1024 * 1024;
@@ -97,8 +99,143 @@ fn build_store_default_client() -> Result<reqwest::Client, reqwest::Error> {
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(gizlet_base::mirror_ip::POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(6)
+        .dns_resolver(Arc::new(gizlet_base::http::PublicDnsResolver))
         .user_agent(gizlet_base::http::user_agent())
         .build()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanonicalFallbackEntry {
+    epoch: u64,
+    until: BootInstant,
+}
+
+static CANONICAL_FALLBACK: OnceLock<Mutex<HashMap<String, CanonicalFallbackEntry>>> = OnceLock::new();
+
+fn canonical_fallback_cache() -> &'static Mutex<HashMap<String, CanonicalFallbackEntry>> {
+    CANONICAL_FALLBACK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_canonical_fallen_back_at(host: &str, epoch: u64, now: BootInstant) -> bool {
+    let key = host.to_ascii_lowercase();
+    let Ok(mut map) = canonical_fallback_cache().lock() else {
+        return false;
+    };
+    if let Some(&entry) = map.get(&key) {
+        if entry.epoch == epoch && now < entry.until {
+            return true;
+        }
+        map.remove(&key);
+    }
+    false
+}
+
+fn record_canonical_fallback_at(host: &str, epoch: u64, now: BootInstant) {
+    let key = host.to_ascii_lowercase();
+    if let Ok(mut map) = canonical_fallback_cache().lock() {
+        map.insert(
+            key,
+            CanonicalFallbackEntry {
+                epoch,
+                until: now + gizlet_base::mirror_ip::FALLBACK_TTL,
+            },
+        );
+    }
+}
+
+fn clear_canonical_fallback(host: &str) {
+    let key = host.to_ascii_lowercase();
+    if let Ok(mut map) = canonical_fallback_cache().lock() {
+        map.remove(&key);
+    }
+}
+
+/// Returns `(mirror_host, https://gizlet.io/...)` when `url` targets an official mirror
+/// (such as `gizlet.cc`) over default-port HTTPS with no `GIZLET_MIRROR` override active.
+fn canonical_fallback_url(url: &reqwest::Url) -> Option<(String, reqwest::Url)> {
+    if sites::env_override().is_some() {
+        return None;
+    }
+    if url.scheme() != "https"
+        || url.port().is_some_and(|port| port != 443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !gizlet_base::mirror_ip::is_official_mirror_host(&host, None) {
+        return None;
+    }
+    let mut canonical = url.clone();
+    canonical.set_host(Some(sites::DEFAULT_HOST)).ok()?;
+    let _ = canonical.set_port(None);
+    Some((host, canonical))
+}
+
+fn is_idempotent_method(method: &reqwest::Method) -> bool {
+    matches!(
+        *method,
+        reqwest::Method::GET
+            | reqwest::Method::HEAD
+            | reqwest::Method::PUT
+            | reqwest::Method::DELETE
+    )
+}
+
+fn is_canonical_retry_safe(method: &reqwest::Method, err: &reqwest::Error) -> bool {
+    is_idempotent_method(method) || err.is_connect() || err.is_dns()
+}
+
+fn rewrite_header_for_canonical<'a>(
+    name: &str,
+    value: &'a str,
+    mirror_host: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    if let Some(host) = mirror_host {
+        if name.eq_ignore_ascii_case("origin")
+            && value.eq_ignore_ascii_case(&format!("https://{host}"))
+        {
+            return std::borrow::Cow::Borrowed(sites::CANONICAL);
+        }
+    }
+    std::borrow::Cow::Borrowed(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_http_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    target_url: reqwest::Url,
+    job: &HttpSpec,
+    has_accept_enc: bool,
+    same_origin: bool,
+    body: Option<&String>,
+    canonical_from_mirror: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client.request(method, target_url);
+    if let Some(accept) = job.accept {
+        req = req.header(reqwest::header::ACCEPT, accept);
+    }
+    if !has_accept_enc && job.accept == Some("application/json") {
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "gzip");
+    }
+    for (name, value) in &job.headers {
+        if !same_origin
+            && (name.eq_ignore_ascii_case("x-gizlet-device")
+                || name.eq_ignore_ascii_case("authorization"))
+        {
+            continue;
+        }
+        let rewritten = rewrite_header_for_canonical(name, value, canonical_from_mirror);
+        req = req.header(name.as_str(), rewritten.as_ref());
+    }
+    if let Some(payload) = body {
+        req = req
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(payload.clone());
+    }
+    req
 }
 
 struct StoreHttpPool {
@@ -267,109 +404,195 @@ async fn run_http_job(
         for hop in 0..=max_hops {
             let (mut req_epoch, mut default_client) =
                 pool.lock().unwrap_or_else(|e| e.into_inner()).default_client(false);
-            let mut ip_candidate = if redirect_fallback.is_none()
-                && job.timeout > Duration::from_secs(2)
-                && gizlet_base::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth)
-            {
-                gizlet_base::mirror_ip::candidate_ip_url_async(current.as_str(), None).await
-            } else {
-                None
-            };
-            let ip_send_timeout = (job.timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(10));
+            let canonical_alt = canonical_fallback_url(&current);
             let has_accept_enc = job
                 .headers
                 .iter()
                 .any(|(n, _)| n.eq_ignore_ascii_case("accept-encoding"));
-            let mut pending_fallback: Option<(String, Option<u16>)> = redirect_fallback.take();
-            let mut epoch_retried = false;
-            let mut response = loop {
-                let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
-                    let dual = pool
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .dual_san_client(&candidate.logical_host);
-                    if let (Some(dual_client), Ok(ip_url)) = (dual, reqwest::Url::parse(&candidate.url)) {
-                        (dual_client, ip_url)
-                    } else {
-                        ip_candidate = None;
-                        (default_client.clone(), current.clone())
+            let mut sticky_response = None;
+            let mut tried_canonical = false;
+            if let Some((mirror_host, canonical_url)) = &canonical_alt {
+                if is_canonical_fallen_back_at(mirror_host, req_epoch, BootInstant::now()) {
+                    tried_canonical = true;
+                    let req = build_http_request(
+                        &default_client,
+                        method.clone(),
+                        canonical_url.clone(),
+                        job,
+                        has_accept_enc,
+                        same_origin,
+                        body.as_ref(),
+                        Some(mirror_host.as_str()),
+                    );
+                    match req.send().await {
+                        Ok(resp)
+                            if !(is_idempotent_method(&method)
+                                && matches!(resp.status().as_u16(), 502..=504)) =>
+                        {
+                            current = canonical_url.clone();
+                            sticky_response = Some(resp);
+                        }
+                        Ok(_) => {
+                            clear_canonical_fallback(mirror_host);
+                        }
+                        Err(err) => {
+                            clear_canonical_fallback(mirror_host);
+                            if !is_canonical_retry_safe(&method, &err) {
+                                return Err(map_reqwest_error(err));
+                            }
+                        }
                     }
+                }
+            }
+            let (mut response, mut used_ip_candidate) = if let Some(resp) = sticky_response {
+                (resp, None)
+            } else {
+                let mut ip_candidate = if redirect_fallback.is_none()
+                    && job.timeout > Duration::from_secs(2)
+                    && gizlet_base::mirror_ip::is_safe_unauthenticated(method.as_str(), has_auth)
+                {
+                    gizlet_base::mirror_ip::candidate_ip_url_async(current.as_str(), None).await
                 } else {
-                    (default_client.clone(), current.clone())
+                    None
                 };
-                let mut req = active_client.request(method.clone(), target_url);
-                if let Some(accept) = job.accept {
-                    req = req.header(reqwest::header::ACCEPT, accept);
-                }
-                if !has_accept_enc && job.accept == Some("application/json") {
-                    req = req.header(reqwest::header::ACCEPT_ENCODING, "gzip");
-                }
-                for (name, value) in &job.headers {
-                    if !same_origin
-                        && (name.eq_ignore_ascii_case("x-gizlet-device")
-                            || name.eq_ignore_ascii_case("authorization"))
-                    {
-                        continue;
-                    }
-                    req = req.header(name.as_str(), value.as_str());
-                }
-                if let Some(payload) = &body {
-                    req = req
-                        .header(reqwest::header::CONTENT_TYPE, "application/json")
-                        .body(payload.clone());
-                }
-                let sent = if ip_candidate.is_some() {
-                    match tokio::time::timeout(ip_send_timeout, req.send()).await {
-                        Ok(res) => res,
-                        Err(_elapsed) => {
+                let ip_send_timeout = (job.timeout / 2).clamp(Duration::from_secs(2), Duration::from_secs(10));
+                let mut pending_fallback: Option<(String, Option<u16>)> = redirect_fallback.take();
+                let mut epoch_retried = false;
+                loop {
+                    let (active_client, target_url) = if let Some(candidate) = &ip_candidate {
+                        let dual = pool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .dual_san_client(&candidate.logical_host);
+                        if let (Some(dual_client), Ok(ip_url)) = (dual, reqwest::Url::parse(&candidate.url)) {
+                            (dual_client, ip_url)
+                        } else {
+                            ip_candidate = None;
+                            (default_client.clone(), current.clone())
+                        }
+                    } else {
+                        (default_client.clone(), current.clone())
+                    };
+                    let req = build_http_request(
+                        &active_client,
+                        method.clone(),
+                        target_url,
+                        job,
+                        has_accept_enc,
+                        same_origin,
+                        body.as_ref(),
+                        None,
+                    );
+                    let sent = if ip_candidate.is_some() {
+                        match tokio::time::timeout(ip_send_timeout, req.send()).await {
+                            Ok(res) => res,
+                            Err(_elapsed) => {
+                                if let Some(candidate) = ip_candidate.take() {
+                                    pending_fallback = Some((candidate.logical_host, None));
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        req.send().await
+                    };
+                    match sent {
+                        Ok(resp) if ip_candidate.is_some() && gizlet_base::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
+                            let status_code = resp.status().as_u16();
+                            if let Some(candidate) = ip_candidate.take() {
+                                pending_fallback = Some((candidate.logical_host, Some(status_code)));
+                            }
+                            continue;
+                        }
+                        Ok(resp) => {
+                            if ip_candidate.is_none() {
+                                if let Some((host, ip_status)) = pending_fallback.take() {
+                                    gizlet_base::mirror_ip::confirm_fallback(&host, ip_status, resp.status().as_u16());
+                                }
+                                if !tried_canonical
+                                    && is_idempotent_method(&method)
+                                    && matches!(resp.status().as_u16(), 502..=504)
+                                {
+                                    if let Some((mirror_host, canonical_url)) = &canonical_alt {
+                                        let fb_req = build_http_request(
+                                            &default_client,
+                                            method.clone(),
+                                            canonical_url.clone(),
+                                            job,
+                                            has_accept_enc,
+                                            same_origin,
+                                            body.as_ref(),
+                                            Some(mirror_host.as_str()),
+                                        );
+                                        if let Ok(fb_resp) = fb_req.send().await {
+                                            if fb_resp.status().as_u16() < 500 {
+                                                record_canonical_fallback_at(
+                                                    mirror_host,
+                                                    req_epoch,
+                                                    BootInstant::now(),
+                                                );
+                                            }
+                                            current = canonical_url.clone();
+                                            break (fb_resp, None);
+                                        }
+                                    }
+                                }
+                            }
+                            break (resp, ip_candidate);
+                        }
+                        Err(_err) if ip_candidate.is_some() => {
                             if let Some(candidate) = ip_candidate.take() {
                                 pending_fallback = Some((candidate.logical_host, None));
                             }
                             continue;
                         }
-                    }
-                } else {
-                    req.send().await
-                };
-                match sent {
-                    Ok(resp) if ip_candidate.is_some() && gizlet_base::mirror_ip::should_fallback_status(resp.status().as_u16()) => {
-                        let status_code = resp.status().as_u16();
-                        if let Some(candidate) = ip_candidate.take() {
-                            pending_fallback = Some((candidate.logical_host, Some(status_code)));
-                        }
-                        continue;
-                    }
-                    Ok(resp) => {
-                        if ip_candidate.is_none() {
-                            if let Some((host, ip_status)) = pending_fallback.take() {
-                                gizlet_base::mirror_ip::confirm_fallback(&host, ip_status, resp.status().as_u16());
+                        Err(err) => {
+                            if !epoch_retried
+                                && matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+                            {
+                                let (next_epoch, fresh_client) =
+                                    pool.lock().unwrap_or_else(|e| e.into_inner()).default_client(true);
+                                if next_epoch != req_epoch {
+                                    epoch_retried = true;
+                                    req_epoch = next_epoch;
+                                    default_client = fresh_client;
+                                    continue;
+                                }
                             }
-                        }
-                        break resp;
-                    }
-                    Err(_err) if ip_candidate.is_some() => {
-                        if let Some(candidate) = ip_candidate.take() {
-                            pending_fallback = Some((candidate.logical_host, None));
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        if !epoch_retried
-                            && matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
-                        {
-                            let (next_epoch, fresh_client) =
-                                pool.lock().unwrap_or_else(|e| e.into_inner()).default_client(true);
-                            if next_epoch != req_epoch {
-                                epoch_retried = true;
-                                req_epoch = next_epoch;
-                                default_client = fresh_client;
-                                continue;
+                            if !tried_canonical && is_canonical_retry_safe(&method, &err) {
+                                if let Some((mirror_host, canonical_url)) = &canonical_alt {
+                                    let fb_req = build_http_request(
+                                        &default_client,
+                                        method.clone(),
+                                        canonical_url.clone(),
+                                        job,
+                                        has_accept_enc,
+                                        same_origin,
+                                        body.as_ref(),
+                                        Some(mirror_host.as_str()),
+                                    );
+                                    match fb_req.send().await {
+                                        Ok(fb_resp) => {
+                                            if fb_resp.status().as_u16() < 500 {
+                                                record_canonical_fallback_at(
+                                                    mirror_host,
+                                                    req_epoch,
+                                                    BootInstant::now(),
+                                                );
+                                            }
+                                            current = canonical_url.clone();
+                                            break (fb_resp, None);
+                                        }
+                                        Err(fb_err) => return Err(map_reqwest_error(fb_err)),
+                                    }
+                                }
                             }
+                            return Err(map_reqwest_error(err));
                         }
-                        return Err(map_reqwest_error(err));
                     }
                 }
             };
+            let active_origin = current.origin();
             let status = response.status();
             if status.is_redirection() {
                 if !job.follow_redirects {
@@ -385,7 +608,7 @@ async fn run_http_job(
                     }
                     let next = current.join(location).map_err(|e| Error::Other(format!("bad redirect: {e}")))?;
                     check_http_scheme(&next, sites::allow_plain_http(next.as_str()))?;
-                    if let Some(candidate) = ip_candidate.take() {
+                    if let Some(candidate) = used_ip_candidate.take() {
                         if next.origin() == current.origin() {
                             redirect_fallback = Some((candidate.logical_host, Some(status.as_u16())));
                         }
@@ -395,7 +618,7 @@ async fn run_http_job(
                         body = None;
                     }
                     current = next;
-                    same_origin = same_origin && current.origin() == initial_origin;
+                    same_origin = same_origin && (current.origin() == initial_origin || current.origin() == active_origin);
                     continue;
                 }
             }
@@ -592,5 +815,46 @@ mod tests {
         assert_eq!(decoded, raw);
         let err = decode_gzip_limited(&compressed, 16).expect_err("must reject oversized decoded body");
         assert!(err.to_string().contains("exceeds size limit"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn canonical_fallback_matches_only_official_mirrors_and_respects_epoch_ttl() {
+        let u = reqwest::Url::parse("https://gizlet.cc/api/v1/me/gateways?x=1").unwrap();
+        let (host, canonical) = canonical_fallback_url(&u).expect("gizlet.cc should fall back");
+        assert_eq!(host, "gizlet.cc");
+        assert_eq!(canonical.as_str(), "https://gizlet.io/api/v1/me/gateways?x=1");
+
+        for ineligible in [
+            "https://gizlet.io/api/v1/me/gateways",
+            "https://dl.gizway.com/assets/releases/v1/a.img.gz",
+            "https://staging.gizlet.io/api/v1/me/gateways",
+            "https://gizlet.cc:8443/api/v1/me/gateways",
+            "http://gizlet.cc/api/v1/me/gateways",
+            "http://127.0.0.1:8787/api/v1/me/gateways",
+        ] {
+            let parsed = reqwest::Url::parse(ineligible).unwrap();
+            assert!(canonical_fallback_url(&parsed).is_none(), "{ineligible}");
+        }
+
+        assert_eq!(
+            rewrite_header_for_canonical("Origin", "https://gizlet.cc", Some("gizlet.cc")),
+            "https://gizlet.io"
+        );
+        assert_eq!(
+            rewrite_header_for_canonical("Authorization", "Bearer secret", Some("gizlet.cc")),
+            "Bearer secret"
+        );
+
+        clear_canonical_fallback("gizlet.cc");
+        let base = BootInstant::from_millis(10_000);
+        record_canonical_fallback_at("gizlet.cc", 1, base);
+        assert!(is_canonical_fallen_back_at("gizlet.cc", 1, base + Duration::from_secs(60)));
+        assert!(!is_canonical_fallen_back_at("gizlet.cc", 2, base + Duration::from_secs(60)));
+        assert!(!is_canonical_fallen_back_at(
+            "gizlet.cc",
+            1,
+            base + gizlet_base::mirror_ip::FALLBACK_TTL + Duration::from_secs(1)
+        ));
+        clear_canonical_fallback("gizlet.cc");
     }
 }
