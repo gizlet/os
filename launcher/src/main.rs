@@ -372,16 +372,18 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             };
             app.toast(message.get(app.lang()));
         }
-        let saved = std::fs::read(apps::LAUNCH_RETURN);
-        let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
-        if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
-            if let Some(id) = saved.page.launched.as_deref() {
-                if let Err(error) = gizlet_diagnostics::compatibility::mark_handoff_return(&paths::prefix(), id) {
-                    eprintln!("gizlet compatibility test: handoff return record failed: {error}");
+        if builtin.open.is_none() {
+            let saved = std::fs::read(apps::LAUNCH_RETURN);
+            let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
+            if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
+                if let Some(id) = saved.page.launched.as_deref() {
+                    if let Err(error) = gizlet_diagnostics::compatibility::mark_handoff_return(&paths::prefix(), id) {
+                        eprintln!("gizlet compatibility test: handoff return record failed: {error}");
+                    }
                 }
-            }
-            if builtin.open.is_none() && app.restore_page(saved.page) {
-                ui.restore_scroll(&app, saved.scroll);
+                if app.restore_page(saved.page) {
+                    ui.restore_scroll(&app, saved.scroll);
+                }
             }
         }
     }
@@ -1115,7 +1117,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         compatibility.flush_boot_log();
     }
     app.flush_writes();
-    if KMS && (handoff.is_some() || std::path::Path::new(apps::LAUNCH_REQUEST).is_file()) {
+    if KMS && builtin.open.is_none() && (handoff.is_some() || std::path::Path::new(apps::LAUNCH_REQUEST).is_file()) {
         let mut page = app.return_page();
         // From Home or from `gizlet start`: if it plays in the background
         // when the Launcher is back, the focus goes to Now Playing.

@@ -428,7 +428,8 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     let host_broker = match (&run_as, host_ctx) {
         (Some(user), Some(ctx)) => {
             let paths = crate::handoff::Paths::system();
-            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone());
+            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone())
+                .with_caller_args(args.to_vec());
             #[cfg(target_os = "linux")]
             let backend = {
                 let mut backend = backend;

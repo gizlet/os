@@ -582,6 +582,28 @@ def check_store(console, runners):
                           f"rm -r /run/gizlet/confirm /run/gizlet/confirm-locked && gizlet uninstall {ASKER} >/dev/null && "
                           "rm /tmp/store/asker.gzl && echo asked",
                  b"0", b"asked")
+    # Host proxy `store.install` without /dev/gizlet-osd defers the full batch to /run/gizlet/confirm
+    # and writes a `--open confirm` handoff returning to the calling app.
+    send(console, host_store_asker(HOST_ASKER), "/tmp/store/host-asker.gzl")
+    expect_lines(
+        console,
+        "gizlet install /tmp/store/host-asker.gzl >/dev/null && "
+        "mkdir -p /run/gizlet/profile/launcher && "
+        f"printf '{{\"schema\":1,\"apps\":{{\"{HOST_ASKER}\":{{\"granted\":[\"store.install\"],\"reviewed_version\":\"0.1.0\"}}}}}}\\n' "
+        "> /run/gizlet/profile/launcher/permissions.json && chmod 600 /run/gizlet/profile/launcher/permissions.json && "
+        f"./gz run {HOST_ASKER} 'gizlet host store install --json github.com/fixture/static github.com/fixture/runner-a; echo host-$?' 2>&1; "
+        "bun -e 'const c = await Bun.file(\"/run/gizlet/confirm/1.json\").json(); "
+        "const h = await Bun.file(\"/run/gizlet-handoff.json\").json(); "
+        "console.log(\"confirm\", c.schema, c.requester_id, c.items.length, c.items.map(i => i.repo).join(\",\")); "
+        "console.log(\"handoff\", h.next.kind, h.next.target, h.return_to.kind, h.return_to.id)'; "
+        f"rm -rf /run/gizlet/confirm /run/gizlet-handoff.json /tmp/store/host-asker.gzl && gizlet uninstall {HOST_ASKER} >/dev/null && echo host-asked",
+        b'"deferred":true',
+        b'"handoff":"exit_to_system"',
+        b"host-0",
+        f"confirm 1 {HOST_ASKER} 2 github.com/fixture/static,github.com/fixture/runner-a".encode(),
+        f"handoff system confirm app {HOST_ASKER}".encode(),
+        b"host-asked",
+    )
     # Uninstalling forgets where it came from.
     console.enter("gizlet uninstall dev.gizlet.test-store && grep -c test-store /data/device/store/origins.json")
     console.expect(b"\r\n0\r\n")
@@ -644,3 +666,24 @@ def check_store(console, runners):
 
 
 ASKER = "dev.gizlet.test-asker"
+HOST_ASKER = "dev.gizlet.test-host-asker"
+
+
+def host_store_asker(app_id):
+    """An app declaring `store.install` that runs its first argument as a shell command."""
+    manifest = {
+        "schema": 2,
+        "kind": "app",
+        "id": app_id,
+        "name": "Host Store Test",
+        "version": "0.1.0",
+        "runtime": 1,
+        "target": "aarch64-unknown-linux-gnu",
+        "tier": "lite",
+        "entry": "bin/run",
+        "permissions": ["store.install"],
+    }
+    return gzl({
+        "manifest.json": (json.dumps(manifest).encode(), 0o644),
+        "bin/run": (b'#!/bin/sh\neval "$1"\n', 0o755),
+    })

@@ -3922,12 +3922,23 @@ impl App {
         }
     }
 
+    /// True while an accepted confirmation is still being offered or submitted to `gizlet-store-jobs`.
+    pub(super) fn confirm_in_flight(&self) -> bool {
+        !self.confirm.asked.is_empty() || self.store.has_pending_submissions()
+    }
+
     /// Asks about the installs apps left for the Launcher where there was no overlay to ask on,
     /// one dialog at a time; in kids mode, which installs nothing, they are refused.
     fn update_confirm(&mut self) {
         if self.time - self.confirm.read < CONFIRM_REFRESH {
             return;
         }
+        self.show_next_confirm();
+    }
+
+    /// Shows the oldest pending confirmation request immediately if no dialog is open.
+    /// Returns true if a confirmation dialog was opened.
+    pub(super) fn show_next_confirm(&mut self) -> bool {
         self.confirm.read = self.time;
         let pending = confirm::pending(&self.confirm.dir);
         self.confirm.asked.retain(|path| pending.iter().any(|p| &p.path == path));
@@ -3935,10 +3946,10 @@ impl App {
             for request in &pending {
                 let _ = confirm::forget(&request.path);
             }
-            return;
+            return false;
         }
         if self.dialog.is_some() || self.keyboard.is_some() || self.launching.is_some() {
-            return;
+            return false;
         }
         // An app that answered wrongly this boot is not asked for.
         for request in pending.iter().filter(|p| confirm::locked_out(&self.confirm.dir, &p.request.requester_id)) {
@@ -3948,25 +3959,48 @@ impl App {
             .into_iter()
             .find(|p| !self.confirm.asked.contains(&p.path) && !confirm::locked_out(&self.confirm.dir, &p.request.requester_id))
         else {
-            return;
+            return false;
         };
         // Drawn for this request alone: an app can inject presses but cannot see the screen.
         let sequence = match confirm::Sequence::draw() {
             Ok(sequence) => sequence,
             Err(error) => {
                 eprintln!("Gizlet launcher: no random sequence to confirm an install: {error}");
-                return;
+                return false;
             }
         };
         self.confirm.asked.insert(next.path.clone());
         let r = &next.request;
-        let version = if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) };
         let size = human_size(r.size_bytes);
-        let title = format!(
-            "{} {}",
-            T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size]),
-            T::ConfirmInstallPrompt.fmt(self.lang(), &[&sequence.arrows()])
-        );
+        let heading = if r.version.is_empty() {
+            T::ConfirmInstallBatchTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &size])
+        } else {
+            let version = if r.version.starts_with('v') { r.version.clone() } else { format!("v{}", r.version) };
+            T::ConfirmInstallTitle.fmt(self.lang(), &[&r.requester_name, &r.target_name, &version, &size])
+        };
+        let title = format!("{} {}", heading, T::ConfirmInstallPrompt.fmt(self.lang(), &[&sequence.arrows()]));
+        let mut details = Vec::new();
+        if next.items.len() > 1 {
+            const MAX_PREVIEW_ITEMS: usize = 4;
+            for item in next.items.iter().take(MAX_PREVIEW_ITEMS) {
+                let text = if item.version.is_empty() {
+                    item.name.clone()
+                } else {
+                    format!("{} v{}", item.name, item.version.trim_start_matches('v'))
+                };
+                details.push(DialogDetail { text, danger: false });
+            }
+            if next.items.len() > MAX_PREVIEW_ITEMS {
+                let extra = (next.items.len() - MAX_PREVIEW_ITEMS).to_string();
+                details.push(DialogDetail {
+                    text: T::ConfirmInstallMoreItems.fmt(self.lang(), &[&extra]),
+                    danger: false,
+                });
+            }
+        }
+        if let Some(detail) = r.detail.as_deref().filter(|s| !s.is_empty()) {
+            details.push(DialogDetail { text: detail.to_string(), danger: false });
+        }
         self.confirm.challenge = Some(Challenge {
             path: next.path.clone(),
             requester_id: r.requester_id.clone(),
@@ -3979,8 +4013,9 @@ impl App {
             (self.t(T::Cancel).into(), DialogAction::ConfirmDecline(next.path)),
         ];
         // The sequence, then A, installs and B cancels, as on the bar above an app.
-        self.dialog = Some(Dialog { title, details: Vec::new(), warning: None, buttons, focus: 0, opened: self.time });
+        self.dialog = Some(Dialog { title, details, warning: None, buttons, focus: 0, opened: self.time });
         self.ui_sound(Sfx::Confirm);
+        true
     }
 
     /// Reads the presses for an app's install request while its dialog shows; true when it does.
@@ -4026,7 +4061,17 @@ impl App {
                     eprintln!("Gizlet launcher: cannot keep {} from asking again: {error}", challenge.requester_id);
                 }
                 self.forget_request(&challenge.path);
-                self.toast(T::ConfirmInstallWrong.fmt(self.lang(), &[&challenge.requester_name]));
+                let msg = T::ConfirmInstallWrong.fmt(self.lang(), &[&challenge.requester_name]);
+                if self.opened_for.is_some() {
+                    self.dialog = Some(Dialog::new(
+                        msg,
+                        vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                        0,
+                        self.time,
+                    ));
+                } else {
+                    self.toast(msg);
+                }
             }
             _ => self.dialog_action(DialogAction::ConfirmDecline(challenge.path)),
         }
@@ -7856,7 +7901,17 @@ impl App {
                 }
                 Note::RequestFailed { file, error } => {
                     self.forget_request(&file);
-                    self.toast(self.store_error_text(&error));
+                    let msg = self.store_error_text(&error);
+                    if self.opened_for.is_some() {
+                        self.dialog = Some(Dialog::new(
+                            msg,
+                            vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                            0,
+                            self.time,
+                        ));
+                    } else {
+                        self.toast(msg);
+                    }
                 }
                 // A link opens its page from where it was entered: the Store or its search.
                 Note::Open(repo) if matches!(self.page(), Page::Store | Page::StoreSearch) => {
@@ -10746,6 +10801,30 @@ impl App {
                         DialogAction::ConfirmInstall(path) => {
                             // Read again: it is installed as it is now, and only while it still waits.
                             match confirm::pending(&self.confirm.dir).into_iter().find(|p| p.path == path) {
+                                Some(request) if !self.kids && !request.items.is_empty() => {
+                                    let name = request.request.target_name.clone();
+                                    match self.store.install_requested_batch(path.clone(), name.clone(), request.items) {
+                                        Ok(true) => {
+                                            self.forget_request(&path);
+                                            self.toast(T::ConfirmInstallQueued.fmt(self.lang(), &[&name]));
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            self.forget_request(&path);
+                                            let msg = self.store_error_text(&error);
+                                            if self.opened_for.is_some() {
+                                                self.dialog = Some(Dialog::new(
+                                                    msg,
+                                                    vec![(self.t(T::Ok).into(), DialogAction::Close)],
+                                                    0,
+                                                    self.time,
+                                                ));
+                                            } else {
+                                                self.toast(msg);
+                                            }
+                                        }
+                                    }
+                                }
                                 Some(request) if !self.kids => self.store.install_requested(path, &request.request, request.channel),
                                 _ => self.forget_request(&path),
                             }
@@ -17196,6 +17275,88 @@ mod tests {
         let dialog = app.dialog.as_ref().expect("the broker's request is asked about");
         assert!(dialog.title.starts_with(&T::ConfirmInstallTitle.fmt(app.lang(), &["Emulation Center", "RetroArch", "v1.20.0", "52.0 MB"])));
         assert!(matches!(&dialog.buttons[0].1, DialogAction::ConfirmInstall(path) if *path == waiting[0].path));
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn open_confirm_shows_batch_details_and_hands_back_on_decline_wrong_or_accept() {
+        let prefix = test_prefix("confirm-open-page");
+        let queue = confirm::queue_dir(&prefix);
+        let caller = gizlet_session::handoff::Target::App {
+            id: "io.gizlet.installer-port".into(),
+            args: Vec::new(),
+        };
+        let batch_items: Vec<confirm::InstallItem> = (1..=6)
+            .map(|i| confirm::InstallItem {
+                repo: format!("gizlet.io/idy/port-game-{i}"),
+                id: format!("io.gizlet.port.game{i}"),
+                name: format!("Port Game {i}"),
+                version: "1.0.0".into(),
+                channel: Some("stable".into()),
+            })
+            .collect();
+        let batch_req = confirm::InstallRequest {
+            action: confirm::Action::Install,
+            requester_id: "io.gizlet.installer-port".into(),
+            requester_name: "Port Installer".into(),
+            target_key: batch_items[0].repo.clone(),
+            target_name: "6 apps".into(),
+            version: String::new(),
+            size_bytes: 12 << 20,
+            detail: Some("Requires: io.gizlet.runtime-portmaster".into()),
+        };
+
+        // 1. Batch dialog has no stray "v", lists up to 4 items + "+2 more" + runtime detail, and decline hands back.
+        let file = confirm::defer_batch(&queue, &batch_req, &batch_items).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_for_launcher("confirm", Some(caller.clone()));
+        let dialog = app.dialog.as_ref().expect("--open confirm opens dialog immediately");
+        assert!(
+            dialog.title.starts_with(&T::ConfirmInstallBatchTitle.fmt(app.lang(), &["Port Installer", "6 apps", "12.0 MB"])),
+            "{}",
+            dialog.title
+        );
+        assert!(!dialog.title.contains(" v "), "empty batch version must not render stray v: {}", dialog.title);
+        assert_eq!(dialog.details.len(), 6, "4 items + more-items line + runtime detail");
+        assert_eq!(dialog.details[0].text, "Port Game 1 v1.0.0");
+        assert_eq!(dialog.details[4].text, T::ConfirmInstallMoreItems.fmt(app.lang(), &["2"]));
+        assert_eq!(dialog.details[5].text, "Requires: io.gizlet.runtime-portmaster");
+
+        app.update(&press(Action::B), 0.02);
+        assert!(!file.exists(), "declined confirm file is deleted");
+        assert_eq!(app.take_handoff(), Some(caller.clone()), "B hands back to caller");
+
+        // 2. Wrong sequence in --open confirm shows a lockout notice dialog before returning to caller.
+        let file2 = confirm::defer_batch(&queue, &batch_req, &batch_items[..2]).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_for_launcher("confirm", Some(caller.clone()));
+        app.update(&press(Action::A), 0.02);
+        assert!(!file2.exists());
+        assert!(confirm::locked_out(&queue, "io.gizlet.installer-port"));
+        assert_eq!(app.take_handoff(), None, "lockout notice stays on screen until dismissed");
+        let notice = app.dialog.as_ref().expect("lockout notice dialog");
+        assert_eq!(notice.title, T::ConfirmInstallWrong.fmt(app.lang(), &["Port Installer"]));
+        assert!(matches!(&notice.buttons[..], [(_, DialogAction::Close)]));
+        app.update(&press(Action::A), 0.02);
+        assert_eq!(app.take_handoff(), Some(caller.clone()));
+
+        // 3. Clearing lockout and accepting batch enqueues every item and hands back once done.
+        let _ = std::fs::remove_dir_all(confirm::lockout_dir(&queue));
+        let file3 = confirm::defer_batch(&queue, &batch_req, &batch_items[..2]).unwrap();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_for_launcher("confirm", Some(caller.clone()));
+        enter_sequence(&mut app);
+        app.update(&press(Action::A), 0.02);
+        assert!(!file3.exists(), "accepted local batch cleans up confirm file");
+        assert_eq!(app.take_handoff(), Some(caller.clone()), "returns to caller after submission completes");
+        assert!(app.store.job_for_id("io.gizlet.port.game1").is_some());
+        assert!(app.store.job_for_id("io.gizlet.port.game2").is_some());
+
+        // 4. Empty queue on --open confirm hands back immediately without stranding the user.
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_for_launcher("confirm", Some(caller.clone()));
+        assert_eq!(app.take_handoff(), Some(caller));
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 

@@ -16,8 +16,10 @@ pub struct OpenedFor {
     depth: usize,
     /// A category of Settings: going back to the list of categories does too.
     settings_content: bool,
-    /// The power menu, a dialog over home: closing it does too.
+    /// The power menu or confirmation prompt, a dialog over home: closing it does too.
     dialog: bool,
+    /// A `--open confirm` session: wait until every accepted submission finishes before returning.
+    confirm: bool,
     return_to: Target,
     /// The profile's launcher when it opened: one chosen anew meanwhile gets the screen instead.
     launcher: Option<String>,
@@ -161,7 +163,7 @@ impl App {
     }
 
     fn open_page_for_launcher(&mut self, page: &SystemTarget, return_to: Option<Target>) {
-        let (mut settings_content, mut dialog) = (false, false);
+        let (mut settings_content, mut dialog, mut confirm) = (false, false, false);
         match page {
             SystemTarget::Home => return,
             SystemTarget::Services => self.open_services(),
@@ -205,11 +207,15 @@ impl App {
                     settings_content = true;
                 }
             }
+            SystemTarget::Confirm => {
+                dialog = self.show_next_confirm();
+                confirm = dialog;
+            }
         }
         let Some(return_to) = return_to else { return };
         if dialog || self.pages.len() > 1 {
             let launcher = self.settings.launcher.clone();
-            self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, return_to, launcher });
+            self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, confirm, return_to, launcher });
         } else {
             // Nothing opened: the launcher has the screen back, not the person left on this home.
             self.hand_off(return_to);
@@ -238,15 +244,21 @@ impl App {
         if self.leave {
             return;
         }
-        if let Some(opened) = &self.opened_for {
-            let left = if opened.dialog {
+        if let Some(opened) = self.opened_for.clone() {
+            let left = if opened.confirm {
+                if self.dialog.is_some() || self.confirm_in_flight() {
+                    false
+                } else {
+                    !self.show_next_confirm()
+                }
+            } else if opened.dialog {
                 self.dialog.is_none()
             } else {
                 self.pages.len() < opened.depth
                     || (opened.settings_content && self.pages.len() == opened.depth && self.page() == Page::Settings && !self.focus.in_content)
             };
             if left {
-                let back = opened.return_to.clone();
+                let back = opened.return_to;
                 let chosen_anew = opened.launcher != self.settings.launcher;
                 self.opened_for = None;
                 if chosen_anew && matches!(back, Target::Launcher { mode: LauncherMode::Launcher, .. }) {

@@ -510,9 +510,9 @@ pub fn store_install(ctx: &Ctx, backend: &dyn Backend, params: &Map<String, Valu
     } else {
         let count = to_install.len();
         let name = if is_zh {
-            format!("批量安装 {count} 款应用")
+            format!("{count} 款应用")
         } else {
-            format!("Install {count} apps")
+            format!("{count} apps")
         };
         (to_install[0].repo.clone(), name, String::new())
     };
@@ -527,7 +527,31 @@ pub fn store_install(ctx: &Ctx, backend: &dyn Backend, params: &Map<String, Valu
         size_bytes: total_bytes,
         detail,
     };
-    files::confirmed(ctx, backend.confirm(ctx, ask))?;
+    let items: Vec<crate::confirm::InstallItem> = to_install
+        .iter()
+        .map(|item| crate::confirm::InstallItem {
+            repo: item.repo.clone(),
+            id: item.id.clone(),
+            name: item.name.clone(),
+            version: item.version.clone(),
+            channel: Some(item.channel.as_str().to_string()),
+        })
+        .collect();
+    match backend.confirm_store_install(ctx, ask, &items) {
+        crate::confirm::HostAnswer::Accepted => {}
+        crate::confirm::HostAnswer::Deferred => {
+            backend.handoff_confirm(ctx)?;
+            return Ok(json!({
+                "accepted": false,
+                "deferred": true,
+                "handoff": "exit_to_system",
+                "queued": Vec::<String>::new(),
+                "already_installed": already_installed,
+                "rejected": rejected,
+            }));
+        }
+        other => files::confirmed(ctx, other)?,
+    }
 
     let queued = backend.enqueue_store_installs(&to_install)?;
     let queued_set: BTreeSet<&str> = queued.iter().map(String::as_str).collect();

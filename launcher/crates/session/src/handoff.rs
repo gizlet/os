@@ -140,6 +140,10 @@ pub struct State {
     pub next: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_to: Option<Target>,
+    /// Outer return targets preserved across nested temporary handoffs (for example
+    /// custom launcher -> installer app -> built-in confirmation dialog -> installer app -> custom launcher).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_stack: Vec<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_context: Option<ReturnContext>,
 }
@@ -244,6 +248,18 @@ impl Paths {
         self.write_state(&state)
     }
 
+    /// Asks for `next` and pushes any existing `return_to` onto `return_stack` before replacing
+    /// it with `return_to`, so temporary detours return to the caller and then unwind outward.
+    pub fn push_handoff(&self, next: Target, return_to: Target) -> std::io::Result<()> {
+        let mut state = self.read_state();
+        if let Some(prev) = state.return_to.replace(return_to) {
+            state.return_stack.push(prev);
+        }
+        state.next = Some(next);
+        state.return_context = None;
+        self.write_state(&state)
+    }
+
     pub fn staying_home(&self) -> bool {
         self.stay_home.exists()
     }
@@ -294,6 +310,8 @@ pub enum SystemTarget {
     StoreDetail(String),
     /// Settings, or one of [`SETTINGS_CATEGORIES`].
     Settings(Option<&'static str>),
+    /// Pending app-requested Store install confirmations (`/run/gizlet/confirm`).
+    Confirm,
 }
 
 impl SystemTarget {
@@ -322,6 +340,7 @@ impl SystemTarget {
             }
             ("settings", None) => SystemTarget::Settings(None),
             ("settings", Some(cat)) => SystemTarget::Settings(Some(SETTINGS_CATEGORIES.into_iter().find(|c| *c == cat)?)),
+            ("confirm", None) => SystemTarget::Confirm,
             _ => return None,
         })
     }
@@ -342,12 +361,19 @@ impl SystemTarget {
             SystemTarget::StoreDetail(key) => format!("store/detail/{key}"),
             SystemTarget::Settings(None) => "settings".into(),
             SystemTarget::Settings(Some(cat)) => format!("settings/{cat}"),
+            SystemTarget::Confirm => "confirm".into(),
         }
     }
 
     /// What kids mode lets a launcher open: home, profiles (behind the parent PIN) and power.
     pub fn kids_allowed(&self) -> bool {
         matches!(self, SystemTarget::Home | SystemTarget::Profiles | SystemTarget::Power)
+    }
+
+    /// Whether an app may open this page directly via `system.open`.
+    /// `Confirm` is reserved for root-side host-proxy confirmation handoffs.
+    pub fn app_openable(&self) -> bool {
+        !matches!(self, SystemTarget::Confirm)
     }
 }
 
@@ -439,9 +465,9 @@ impl BuiltinArgs {
 /// What the session starts next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Turn {
-    Builtin(BuiltinArgs, Option<Target>),
+    Builtin(BuiltinArgs, Option<Target>, Vec<Target>),
     Launcher(String, LauncherMode),
-    App { id: String, args: Vec<String>, return_to: Option<Target> },
+    App { id: String, args: Vec<String>, return_to: Option<Target>, return_stack: Vec<Target> },
 }
 
 /// What the session runs its programs with: the real ones on the device, stand-ins in tests.
@@ -466,20 +492,39 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
     // A request left by an earlier session is not this one's.
     let _ = remove(&paths.state);
     let _ = remove(&paths.active);
-    let mut turn = Turn::Builtin(BuiltinArgs::default(), None);
+    let mut turn = Turn::Builtin(BuiltinArgs::default(), None, Vec::new());
     loop {
         turn = match turn {
-            Turn::Builtin(args, return_to) => {
+            Turn::Builtin(args, return_to, mut return_stack) => {
                 let _ = remove(&paths.request);
-                let state = State { return_to: return_to.clone().filter(|_| args.open.is_some()), ..State::default() };
+                let state = if args.open.is_some() {
+                    State { return_to: return_to.clone(), return_stack: return_stack.clone(), ..State::default() }
+                } else {
+                    State::default()
+                };
                 let _ = paths.write_state(&state);
                 let status = runner.builtin(&args.to_args());
                 let state = paths.take_state();
                 match state.next {
-                    Some(next) => after_request(paths, next, state.return_to.or(return_to)),
+                    Some(next) if args.open.is_some() && return_to.as_ref() == Some(&next) => {
+                        let outer = return_stack.pop();
+                        after_request(paths, next, outer, return_stack)
+                    }
+                    Some(next) => {
+                        let (next_return, next_stack) = match state.return_to {
+                            Some(r) => (Some(r), state.return_stack),
+                            None => (return_to, if state.return_stack.is_empty() { return_stack } else { state.return_stack }),
+                        };
+                        after_request(paths, next, next_return, next_stack)
+                    }
                     None => match take_request(paths) {
                         // An app the built-in Launcher started; a page opened for a launcher goes back to it after.
-                        Some(id) => Turn::App { id, args: Vec::new(), return_to: return_to.filter(|_| args.open.is_some()) },
+                        Some(id) => Turn::App {
+                            id,
+                            args: Vec::new(),
+                            return_to: return_to.filter(|_| args.open.is_some()),
+                            return_stack: if args.open.is_some() { return_stack } else { Vec::new() },
+                        },
                         None => {
                             println!("Gizlet launcher: the Launcher ended with status {status}");
                             return status;
@@ -488,8 +533,8 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                 }
             }
             Turn::Launcher(id, mode) => launcher_turn(paths, runner, id, mode, None),
-            Turn::App { id, args, return_to } => {
-                let _ = paths.write_state(&State { return_to: return_to.clone(), ..State::default() });
+            Turn::App { id, args, return_to, mut return_stack } => {
+                let _ = paths.write_state(&State { return_to: return_to.clone(), return_stack: return_stack.clone(), ..State::default() });
                 println!("Gizlet launcher: starting {id}");
                 let started = runner.now();
                 let mut cli = vec!["run".to_string(), id.clone()];
@@ -507,13 +552,17 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                 println!("Gizlet launcher: {id} finished with status {status}");
                 let state = paths.take_state();
                 if let Some(next) = state.next {
-                    after_request(paths, next, state.return_to.or(return_to))
+                    let (next_return, next_stack) = match state.return_to {
+                        Some(r) => (Some(r), state.return_stack),
+                        None => (return_to, if state.return_stack.is_empty() { return_stack } else { state.return_stack }),
+                    };
+                    after_request(paths, next, next_return, next_stack)
                 } else {
                     match return_to {
                         // A custom launcher cannot show the host's recovery message.
                         // On failure stay on the built-in home for this turn.
                         Some(Target::Launcher { .. }) if id == XFCE_ID && paths.pending_xfce_notice().is_some_and(|n| n != XfceNotice::Closed) => {
-                            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None)
+                            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new())
                         }
                         Some(Target::Launcher { id: launcher, mode }) => {
                             if id == XFCE_ID {
@@ -529,7 +578,8 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                             };
                             launcher_turn(paths, runner, launcher, mode, Some(context))
                         }
-                        _ => Turn::Builtin(BuiltinArgs::default(), None),
+                        Some(Target::App { id, args }) => Turn::App { id, args, return_to: return_stack.pop(), return_stack },
+                        _ => Turn::Builtin(BuiltinArgs::default(), None, Vec::new()),
                     }
                 }
             }
@@ -542,7 +592,7 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
     if id == XFCE_ID {
         // This ID can never run in launcher mode or enter its restart loop.
         paths.record_xfce_notice(XfceNotice::Unavailable);
-        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new());
     }
     // The profile's launcher is home now. A page the built-in Launcher saved before, as it opened
     // one for this launcher or started a game from it, is not where the person comes back to when
@@ -554,7 +604,7 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
     if let Err(error) = runner.launchable(&id) {
         println!("Gizlet launcher: {id} cannot start as the launcher ({error}); staying on the built-in one");
         paths.stay_home(true);
-        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new());
     }
     let _ = remove(&paths.request);
     let _ = paths.write_state(&State { return_context: context, ..State::default() });
@@ -564,7 +614,7 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
     let state = paths.take_state();
     if let Some(next) = state.next {
         let return_to = state.return_to.or(Some(Target::Launcher { id, mode }));
-        return after_request(paths, next, return_to);
+        return after_request(paths, next, return_to, state.return_stack);
     }
     let preview = mode == LauncherMode::Preview;
     // Quit from the FN menu or kept from starting by SELECT held (`gizlet run` marks both), or it
@@ -573,10 +623,10 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
         if !preview {
             paths.stay_home(true);
         }
-        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new());
     }
     if preview {
-        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None);
+        return Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new());
     }
     // It failed: started again in a moment, for as long as it fails, unless the person holds
     // SELECT as it starts.
@@ -585,9 +635,9 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
 }
 
 /// What to start for a request for `next`, with `return_to` coming back after it.
-fn after_request(paths: &Paths, next: Target, return_to: Option<Target>) -> Turn {
+fn after_request(paths: &Paths, next: Target, return_to: Option<Target>, return_stack: Vec<Target>) -> Turn {
     match next {
-        Target::App { id, args } => Turn::App { id, args, return_to },
+        Target::App { id, args } => Turn::App { id, args, return_to, return_stack },
         Target::Launcher { id, mode } => {
             if mode == LauncherMode::Launcher {
                 paths.stay_home(false);
@@ -599,9 +649,9 @@ fn after_request(paths: &Paths, next: Target, return_to: Option<Target>) -> Turn
                 // The home itself, not the page the built-in Launcher last handed the screen over from.
                 paths.forget_return_page();
                 paths.stay_home(true);
-                Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None)
+                Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new())
             }
-            Some(page) => Turn::Builtin(BuiltinArgs { open: Some(page.as_string()), ..BuiltinArgs::default() }, return_to),
+            Some(page) => Turn::Builtin(BuiltinArgs { open: Some(page.as_string()), ..BuiltinArgs::default() }, return_to, return_stack),
         },
     }
 }
@@ -1023,6 +1073,7 @@ mod tests {
         let state = State {
             next: Some(app(GAME)),
             return_to: Some(launcher()),
+            return_stack: Vec::new(),
             return_context: Some(ReturnContext {
                 reason: "app_exit".into(),
                 app_id: Some(GAME.into()),
@@ -1059,19 +1110,20 @@ mod tests {
             "home", "services", "service_detail/io.gizlet.tailscale", "app_detail/io.gizlet.overeaten", "now_playing", "profiles", "power",
             "store", "store/search", "store/updates", "store/detail/github.com/gizlet/overeaten", "store/detail/gizlet.io/idy/rocket",
             "store/detail/rocket", "settings", "settings/wifi", "settings/performance", "settings/profiles", "settings/printers",
-            "settings/downloads", "settings/runtimes",
+            "settings/downloads", "settings/runtimes", "confirm",
         ] {
             let target = SystemTarget::parse(ok).unwrap_or_else(|| panic!("{ok}"));
             assert_eq!(target.as_string(), ok);
+            assert_eq!(target.app_openable(), ok != "confirm");
         }
         for bad in [
             "", "home/x", "settings/root", "settings/assets", "settings/", "store/detail/", "store/detail/evil.com/a/b", "store/detail/github.com/../x",
-            "store/other", "app_detail/../../etc", "shell", "power/off", "store/detail/a/b",
+            "store/other", "app_detail/../../etc", "shell", "power/off", "store/detail/a/b", "confirm/1",
         ] {
             assert_eq!(SystemTarget::parse(bad), None, "{bad}");
         }
         assert_eq!(SETTINGS_CATEGORIES.len(), 22);
-        let kids: Vec<String> = ["home", "profiles", "power", "store", "settings", "settings/wifi", "now_playing"]
+        let kids: Vec<String> = ["home", "profiles", "power", "store", "settings", "settings/wifi", "now_playing", "confirm"]
             .into_iter()
             .filter(|t| SystemTarget::parse(t).unwrap().kids_allowed())
             .map(String::from)
@@ -1299,7 +1351,7 @@ mod tests {
         let p = paths("xfce-launcher");
         let mut s = Script::new(p.clone());
         assert_eq!(launcher_turn(&p, &mut s, XFCE_ID.into(), LauncherMode::Launcher, None),
-            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None));
+            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new()));
         assert_eq!(p.take_xfce_notice(), Some(XfceNotice::Unavailable));
         assert!(s.ran.is_empty() && s.pauses.is_empty());
     }
@@ -1530,5 +1582,93 @@ mod tests {
         let status = child.wait().expect("wait PTY test helper");
         let output = reader.join().unwrap_or_default();
         assert!(status.success(), "PTY supervision test failed ({status}):\n{output}");
+    }
+
+    #[test]
+    fn confirm_detour_from_builtin_app_returns_to_app_then_builtin() {
+        const INSTALLER: &str = "io.gizlet.installer-port";
+        let p = paths("confirm-builtin");
+        let installer_target = Target::App { id: INSTALLER.into(), args: vec!["--tab=all".into()] };
+        let mut s = Script::new(p.clone())
+            // Built-in Launcher starts installer with an arg.
+            .step("", 0, 0, {
+                let target = installer_target.clone();
+                move |p| p.request(target.clone(), None).unwrap()
+            })
+            // Installer defers store.install and pushes --open confirm, returning to itself.
+            .step(&format!("run {INSTALLER} --tab=all"), 10, 0, {
+                let back = installer_target.clone();
+                move |p| {
+                    assert_eq!(p.read_state().return_to, None);
+                    p.push_handoff(Target::System { target: "confirm".into() }, back.clone()).unwrap();
+                }
+            })
+            // Built-in Launcher confirms and hands back to installer.
+            .step("--open confirm", 4, 0, {
+                let back = installer_target.clone();
+                move |p| {
+                    assert_eq!(p.read_state().return_to, Some(back.clone()));
+                    assert!(p.read_state().return_stack.is_empty());
+                    p.request(back.clone(), None).unwrap();
+                }
+            })
+            // Installer resumes with its args and exits cleanly back to built-in home (no self-loop).
+            .step(&format!("run {INSTALLER} --tab=all"), 15, 0, |p| {
+                assert_eq!(p.read_state().return_to, None, "return_to must not point back to installer itself");
+                assert!(p.read_state().return_stack.is_empty());
+            })
+            .step("", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn confirm_detour_from_custom_launcher_app_preserves_outer_launcher_return_stack() {
+        const INSTALLER: &str = "io.gizlet.installer-port";
+        let p = paths("confirm-custom");
+        let installer_target = app(INSTALLER);
+        let mut s = Script::new(p.clone())
+            // Boot into custom launcher.
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            // Custom launcher opens installer.
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, {
+                let target = installer_target.clone();
+                move |p| p.request(target.clone(), Some(launcher())).unwrap()
+            })
+            // Installer pushes --open confirm, preserving custom launcher on return_stack.
+            .step(&format!("run {INSTALLER}"), 12, 0, {
+                let back = installer_target.clone();
+                move |p| {
+                    assert_eq!(p.read_state().return_to, Some(launcher()));
+                    p.push_handoff(Target::System { target: "confirm".into() }, back.clone()).unwrap();
+                }
+            })
+            // Built-in Launcher shows confirm dialog and returns to installer.
+            .step("--open confirm", 3, 0, {
+                let back = installer_target.clone();
+                move |p| {
+                    let state = p.read_state();
+                    assert_eq!(state.return_to, Some(back.clone()));
+                    assert_eq!(state.return_stack, vec![launcher()]);
+                    p.request(back.clone(), None).unwrap();
+                }
+            })
+            // Installer resumes knowing it still returns to custom launcher when exited.
+            .step(&format!("run {INSTALLER}"), 20, 0, |p| {
+                let state = p.read_state();
+                assert_eq!(state.return_to, Some(launcher()));
+                assert!(state.return_stack.is_empty());
+            })
+            // Custom launcher receives app_exit for installer, then quits to built-in home.
+            .step(&format!("run --launcher-mode {HALL}"), 2, 0, |p| {
+                let ctx = p.read_state().return_context.expect("custom launcher gets return_context");
+                assert_eq!(ctx.reason, "app_exit");
+                assert_eq!(ctx.app_id.as_deref(), Some(INSTALLER));
+                assert_eq!(ctx.duration_secs, 20);
+                p.stay_home(true);
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
     }
 }

@@ -12,25 +12,36 @@ enum Command {
     Snapshot,
 }
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const SUBMIT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn write_message(stream: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
     stream.write_all(&serde_json::to_vec(message)?)?;
     stream.shutdown(Shutdown::Write)
 }
 
-fn deadlines(stream: &UnixStream) -> io::Result<()> {
-    let timeout = Some(Duration::from_millis(750));
-    stream.set_read_timeout(timeout)?;
-    stream.set_write_timeout(timeout)
+fn read_timeout(command: &Command) -> Duration {
+    match command {
+        // Cold-starting the socket-activated worker from SquashFS under Nice=10
+        // and IOSchedulingClass=idle can take several seconds before it reads
+        // the first Submit command.
+        Command::Submit(_) => SUBMIT_READ_TIMEOUT,
+        Command::Cancel(_) | Command::Snapshot => IPC_READ_TIMEOUT,
+    }
 }
 
 fn exchange<Response: DeserializeOwned>(mut stream: UnixStream, command: Command) -> io::Result<Response> {
-    deadlines(&stream)?;
+    stream.set_read_timeout(Some(read_timeout(&command)))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     write_message(&mut stream, &command)?;
     Ok(serde_json::from_reader(io::BufReader::new(stream))?)
 }
 
 fn receive(queue: &Queue, mut stream: UnixStream) -> io::Result<()> {
-    deadlines(&stream)?;
+    stream.set_read_timeout(Some(RECEIVE_TIMEOUT))?;
+    stream.set_write_timeout(Some(RECEIVE_TIMEOUT))?;
     let command = serde_json::from_reader(io::BufReader::new(&stream))?;
     match command {
         Command::Submit(requests) => write_message(&mut stream, &queue.submit(requests)),
@@ -50,7 +61,11 @@ mod systemd {
     use crate::store_jobs::Job;
     use std::os::fd::FromRawFd;
     use std::os::unix::net::UnixListener;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    const CONNECT_RETRY_LIMIT: Duration = Duration::from_millis(500);
+    const CONNECT_RETRY_STEP: Duration = Duration::from_millis(25);
 
     pub struct Remote {
         prefix: PathBuf,
@@ -76,12 +91,30 @@ mod systemd {
             Self { prefix, unit, socket }
         }
 
-        fn send<Response: DeserializeOwned>(&self, command: Command) -> Result<Response, Error> {
-            UnixStream::connect(&self.socket).and_then(|stream| exchange(stream, command))
+        fn connect(&self, retry: bool) -> io::Result<UnixStream> {
+            let deadline = retry.then(|| Instant::now() + CONNECT_RETRY_LIMIT);
+            loop {
+                match UnixStream::connect(&self.socket) {
+                    Ok(stream) => return Ok(stream),
+                    Err(error)
+                        if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+                            && deadline.is_some_and(|limit| Instant::now() < limit) =>
+                    {
+                        std::thread::sleep(CONNECT_RETRY_STEP);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        fn send<Response: DeserializeOwned>(&self, command: Command, retry_connect: bool) -> Result<Response, Error> {
+            self.connect(retry_connect)
+                .and_then(|stream| exchange(stream, command))
                 .map_err(|error| Error::Other(format!("Store service: {error}")))
         }
 
         pub fn submit(&self, requests: Vec<Request>) -> Result<Vec<Job>, Error> {
+            let mut started = false;
             if !self.socket.exists() {
                 let mut start = std::process::Command::new("/usr/bin/systemd-run");
                 start.args([
@@ -108,19 +141,20 @@ mod systemd {
                 if !output.status.success() && !self.socket.exists() {
                     return Err(Error::Other(format!("cannot start Store service: {}", String::from_utf8_lossy(&output.stderr).trim())));
                 }
+                started = true;
             }
-            self.send(Command::Submit(requests))
+            self.send(Command::Submit(requests), started)
         }
 
         pub fn cancel(&self, id: &str) -> Result<(), Error> {
-            self.send(Command::Cancel(id.into()))
+            self.send(Command::Cancel(id.into()), false)
         }
 
         pub fn snapshot(&self) -> Result<Snapshot, Error> {
             if !self.socket.exists() {
                 return Ok(Snapshot::default());
             }
-            self.send(Command::Snapshot)
+            self.send(Command::Snapshot, false)
         }
     }
 
@@ -203,5 +237,43 @@ mod tests {
         assert_eq!(finished[0].job.id, "dev.test.next");
         assert!(matches!(finished[0].result, Err(Error::Other(_))));
         fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn submit_tolerates_cold_start_delay_beyond_old_750ms_timeout() {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let prefix = std::env::temp_dir().join(format!("gizlet-store-jobs-cold-{}-{now}", std::process::id()));
+        let library = Library::new(prefix.clone());
+        let lock_path: PathBuf = library.device_dir().join("store/.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let lock = File::create(lock_path).unwrap();
+        lock.lock().unwrap();
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        let queue = Queue::new(prefix.clone(), Some(store));
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_queue = queue.clone();
+        let worker = std::thread::spawn(move || {
+            // Simulate cold-loading /usr/bin/gizlet from SquashFS under Nice=10 + idle IO.
+            std::thread::sleep(Duration::from_millis(900));
+            receive(&server_queue, server).unwrap();
+        });
+        let req = Request {
+            repo: "github.com/test/cold".into(),
+            id: "dev.test.cold".into(),
+            name: "Cold".into(),
+            operation: Operation::Install(Kind::App),
+            channel: None,
+        };
+        let accepted: Vec<crate::store_jobs::Job> = exchange(client, Command::Submit(vec![req])).unwrap();
+        worker.join().unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].id, "dev.test.cold");
+        queue.cancel("dev.test.cold");
+        drop(lock);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while queue.snapshot().finished.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_dir_all(prefix);
     }
 }

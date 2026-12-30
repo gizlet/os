@@ -665,7 +665,8 @@ pub(super) fn confirmed(ctx: &Ctx, answer: HostAnswer) -> Result<(), Error> {
         HostAnswer::Accepted => Ok(()),
         HostAnswer::Declined => Err(Error::new(code::USER_CANCELLED, "cancelled on the hardware overlay")),
         HostAnswer::LockedOut => Err(Error::new(code::PERMISSION_DENIED, crate::confirm::host_lockout_message(&ctx.app_id))),
-        HostAnswer::Unavailable => Err(Error::new(code::USER_CANCELLED, "there is no hardware overlay here to confirm it on")),
+        HostAnswer::Deferred => Err(Error::new(code::INTERNAL, "deferred confirmation is only supported for store.install")),
+        HostAnswer::Unavailable => Err(Error::io("there is no hardware overlay here to confirm it on")),
     }
 }
 
