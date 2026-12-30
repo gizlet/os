@@ -730,6 +730,22 @@ fn draw_glyph(canvas: &mut Canvas, ch: char, gx: f32, gy: f32, gw: f32, gh: f32,
     }
 }
 
+/// Scales all 4 channels of a premultiplied ARGB8888 pixel (`0xAARRGGBB`) by `alpha` (`0..=255`).
+#[inline]
+pub(crate) fn scale_premul_pixel(px: u32, alpha: u32) -> u32 {
+    if px == 0 || alpha == 0 {
+        return 0;
+    }
+    if alpha >= 255 {
+        return px;
+    }
+    let pa = (((px >> 24) & 0xff) * alpha + 127) / 255;
+    let pr = (((px >> 16) & 0xff) * alpha + 127) / 255;
+    let pg = (((px >> 8) & 0xff) * alpha + 127) / 255;
+    let pb = ((px & 0xff) * alpha + 127) / 255;
+    (pa << 24) | (pr << 16) | (pg << 8) | pb
+}
+
 /// Copies `base` into a strided premultiplied ARGB8888 destination slice,
 /// shifting vertically by `dy` pixels and scaling all 4 channels by `alpha` (`0..=255`).
 pub fn blit_scaled_shifted(base: &Canvas, dst: &mut [u8], stride_bytes: usize, alpha: u8, dy: i32) {
@@ -764,16 +780,8 @@ pub fn blit_scaled_shifted(base: &Canvas, dst: &mut [u8], stride_bytes: usize, a
             }
         } else {
             for (i, &px) in src_row.iter().enumerate() {
-                if px == 0 {
-                    dst_row[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let pa = (((px >> 24) & 0xff) * a + 127) / 255;
-                    let pr = (((px >> 16) & 0xff) * a + 127) / 255;
-                    let pg = (((px >> 8) & 0xff) * a + 127) / 255;
-                    let pb = ((px & 0xff) * a + 127) / 255;
-                    let scaled = (pa << 24) | (pr << 16) | (pg << 8) | pb;
-                    dst_row[i * 4..i * 4 + 4].copy_from_slice(&scaled.to_le_bytes());
-                }
+                let scaled = scale_premul_pixel(px, a);
+                dst_row[i * 4..i * 4 + 4].copy_from_slice(&scaled.to_le_bytes());
             }
         }
     }
@@ -840,6 +848,7 @@ pub mod linux {
         map_len: usize,
         info: OsdInfo,
         next_buf: u32,
+        mirror: crate::osd_mirror::OsdMirrorWriter,
     }
 
     // Owned file descriptor and mmap region used solely by the OSD animation thread.
@@ -893,6 +902,7 @@ pub mod linux {
                 map_len,
                 info,
                 next_buf: 0,
+                mirror: crate::osd_mirror::OsdMirrorWriter::new(crate::osd_mirror::default_path()),
             }))
         }
 
@@ -934,13 +944,18 @@ pub mod linux {
                 return Err(io::Error::last_os_error());
             }
             self.next_buf = (buf_idx + 1) % self.info.buf_count;
+            let crtc_w = if layout.crtc_w > 0 { layout.crtc_w } else { self.info.crtc_w };
+            let crtc_h = if layout.crtc_h > 0 { layout.crtc_h } else { self.info.crtc_h };
+            self.mirror.publish(crtc_w, crtc_h, layout.win_x, layout.win_y, base, alpha, dy);
             Ok(())
         }
 
         /// Turns off `WIN1` cleanly.
         pub fn hide(&mut self) -> io::Result<()> {
             let req = OsdCommit { visible: 0, ..Default::default() };
-            if unsafe { libc::ioctl(self.fd, GIZLET_OSD_IOC_COMMIT, &req) } < 0 {
+            let rc = unsafe { libc::ioctl(self.fd, GIZLET_OSD_IOC_COMMIT, &req) };
+            self.mirror.hide();
+            if rc < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

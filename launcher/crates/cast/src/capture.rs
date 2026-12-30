@@ -153,6 +153,470 @@ pub fn find_rockchip_rga_device() -> Option<String> {
 }
 
 // ============================================================================
+// Premultiplied ARGB8888 Hardware OSD -> Planar I420 Compositor
+// ============================================================================
+//
+// Because BT.601 studio-swing RGB -> YUV is an affine transform `y(c) = o + M*c`,
+// Porter-Duff source-over of a premultiplied foreground `p_s = a*c_s` over an
+// opaque background `c_d` distributes identically in YUV space:
+//
+//   y(p_s + (1 - a)*c_d) = (M*p_s + a*o) + (1 - a)*y(c_d)
+//
+// Precomputing `(M*p_s + a*o)` and `(1 - a)` into a cached `PreparedOsd`
+// whenever the mirrored OSD token changes keeps Rockchip RGA zero-copy active
+// on the primary game plane and reduces per-frame overlay compositing to a
+// single linear multiply-add over the active OSD rectangle (~0.3 ms on ARM64).
+
+/// Fills an I420 frame (`dw x dh`) with BT.601 studio-swing black (`Y=16, U=128, V=128`).
+pub fn fill_i420_black(dw: usize, dh: usize, dst: &mut [u8]) {
+    let y_len = dw * dh;
+    let uv_len = y_len / 4;
+    if dst.len() < y_len + uv_len * 2 {
+        return;
+    }
+    dst[..y_len].fill(16);
+    dst[y_len..y_len + uv_len * 2].fill(128);
+}
+
+#[inline]
+fn blend_plane_row_scalar(dst: &mut [u8], premul: &[u8], inv_a: &[u8]) {
+    let len = dst.len().min(premul.len()).min(inv_a.len());
+    for i in 0..len {
+        let t = u32::from(dst[i]) * u32::from(inv_a[i]) + 128;
+        let scaled = ((t + (t >> 8)) >> 8) as u8;
+        dst[i] = premul[i].saturating_add(scaled);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn blend_plane_row_neon(dst: &mut [u8], premul: &[u8], inv_a: &[u8]) {
+    use std::arch::aarch64::*;
+    let len = dst.len().min(premul.len()).min(inv_a.len());
+    let mut i = 0usize;
+    let c128 = vdupq_n_u16(128);
+    let d_ptr = dst.as_mut_ptr();
+    let p_ptr = premul.as_ptr();
+    let ia_ptr = inv_a.as_ptr();
+    while i + 16 <= len {
+        let dv = vld1q_u8(d_ptr.add(i));
+        let pv = vld1q_u8(p_ptr.add(i));
+        let iav = vld1q_u8(ia_ptr.add(i));
+
+        let lo = vaddq_u16(vmull_u8(vget_low_u8(dv), vget_low_u8(iav)), c128);
+        let hi = vaddq_u16(vmull_u8(vget_high_u8(dv), vget_high_u8(iav)), c128);
+        let lo_s = vshrn_n_u16(vsraq_n_u16(lo, lo, 8), 8);
+        let hi_s = vshrn_n_u16(vsraq_n_u16(hi, hi, 8), 8);
+        let out = vqaddq_u8(pv, vcombine_u8(lo_s, hi_s));
+        vst1q_u8(d_ptr.add(i), out);
+        i += 16;
+    }
+    if i < len {
+        blend_plane_row_scalar(&mut dst[i..len], &premul[i..len], &inv_a[i..len]);
+    }
+}
+
+#[inline]
+fn blend_plane_row(dst: &mut [u8], premul: &[u8], inv_a: &[u8]) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        blend_plane_row_neon(dst, premul, inv_a);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        blend_plane_row_scalar(dst, premul, inv_a);
+    }
+}
+
+#[inline]
+fn sample_osd_exact(frame: &gizlet_device::osd_mirror::OsdFrame, crtc_x: i32, crtc_y: i32) -> [u32; 4] {
+    let lx = crtc_x - frame.x;
+    let ly = crtc_y - frame.y;
+    if lx < 0 || ly < 0 || lx >= frame.w as i32 || ly >= frame.h as i32 {
+        return [0, 0, 0, 0];
+    }
+    let px = frame.pixels[(ly as usize) * (frame.w as usize) + (lx as usize)];
+    [(px >> 24) & 0xff, (px >> 16) & 0xff, (px >> 8) & 0xff, px & 0xff]
+}
+
+#[inline]
+fn sample_osd_clamped(frame: &gizlet_device::osd_mirror::OsdFrame, crtc_x: i32, crtc_y: i32) -> [u32; 4] {
+    let cx = crtc_x.clamp(0, frame.crtc_w as i32 - 1);
+    let cy = crtc_y.clamp(0, frame.crtc_h as i32 - 1);
+    sample_osd_exact(frame, cx, cy)
+}
+
+#[inline]
+fn premul_y(a: u32, pr: u32, pg: u32, pb: u32) -> u8 {
+    let y_rgb = (66 * pr + 129 * pg + 25 * pb + 128) >> 8;
+    let y_off = (16 * a + 127) / 255;
+    (y_rgb + y_off).min(255) as u8
+}
+
+#[inline]
+fn premul_uv(a: i32, pr: i32, pg: i32, pb: i32) -> (u8, u8) {
+    let u_rgb = (-38 * pr - 74 * pg + 112 * pb + 128) >> 8;
+    let v_rgb = (112 * pr - 94 * pg - 18 * pb + 128) >> 8;
+    let off = (128 * a + 127) / 255;
+    ((u_rgb + off).clamp(0, 255) as u8, (v_rgb + off).clamp(0, 255) as u8)
+}
+
+/// Pre-scaled and YUV-converted OSD overlay ready for fast per-frame I420 compositing.
+#[derive(Clone, Debug)]
+pub struct PreparedOsd {
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
+    all_opaque: bool,
+    y_premul: Vec<u8>,
+    y_inv_a: Vec<u8>,
+    u_premul: Vec<u8>,
+    v_premul: Vec<u8>,
+    uv_inv_a: Vec<u8>,
+}
+
+impl PreparedOsd {
+    /// Scales `frame` from `(frame.crtc_w, frame.crtc_h)` into an even-aligned
+    /// rectangle inside `(dw, dh)` and precomputes premultiplied BT.601 YUV + inverse alpha.
+    /// Returns `None` when the geometry is invalid or every pixel is fully transparent.
+    pub fn build(frame: &gizlet_device::osd_mirror::OsdFrame, dw: usize, dh: usize) -> Option<Self> {
+        let crtc_w = frame.crtc_w as usize;
+        let crtc_h = frame.crtc_h as usize;
+        let fw = frame.w as usize;
+        let fh = frame.h as usize;
+        if dw < 2
+            || dh < 2
+            || dw > 4096
+            || dh > 4096
+            || (dw & 1) != 0
+            || (dh & 1) != 0
+            || crtc_w == 0
+            || crtc_h == 0
+            || crtc_w > 4096
+            || crtc_h > 4096
+            || fw == 0
+            || fh == 0
+        {
+            return None;
+        }
+        if frame.x < 0 || frame.y < 0 || frame.pixels.len() < fw.checked_mul(fh)? {
+            return None;
+        }
+        let fx = frame.x as usize;
+        let fy = frame.y as usize;
+        if fx.checked_add(fw)? > crtc_w || fy.checked_add(fh)? > crtc_h {
+            return None;
+        }
+
+        // Map OSD rectangle proportionally onto `(dw, dh)` and snap outward to even
+        // coordinates for clean 4:2:0 chroma block alignment.
+        let raw_x0 = (fx * dw) / crtc_w;
+        let raw_y0 = (fy * dh) / crtc_h;
+        let raw_x1 = ((fx + fw) * dw).div_ceil(crtc_w);
+        let raw_y1 = ((fy + fh) * dh).div_ceil(crtc_h);
+
+        let x0 = (raw_x0 & !1).min(dw);
+        let y0 = (raw_y0 & !1).min(dh);
+        let x1 = ((raw_x1 + 1) & !1).min(dw);
+        let y1 = ((raw_y1 + 1) & !1).min(dh);
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        if rw == 0 || rh == 0 {
+            return None;
+        }
+
+        let uv_w = rw / 2;
+        let uv_h = rh / 2;
+        let mut y_premul = vec![0u8; rw * rh];
+        let mut y_inv_a = vec![255u8; rw * rh];
+        let mut u_premul = vec![0u8; uv_w * uv_h];
+        let mut v_premul = vec![0u8; uv_w * uv_h];
+        let mut uv_inv_a = vec![255u8; uv_w * uv_h];
+
+        let exact_1x = crtc_w == dw && crtc_h == dh;
+        let exact_2x = crtc_w == dw * 2 && crtc_h == dh * 2;
+
+        // Precompute bilinear LUTs only for arbitrary aspect/scale ratios.
+        let x_lut: Vec<(i32, u32)> = if !exact_1x && !exact_2x {
+            let denom = (2 * dw) as i64;
+            (0..rw)
+                .map(|rx| {
+                    let dx = (x0 + rx) as i64;
+                    let num = ((2 * dx + 1) * (crtc_w as i64) - (dw as i64)) * 256;
+                    let fp = (num + dw as i64).div_euclid(denom);
+                    ((fp >> 8) as i32, (fp & 0xff) as u32)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let y_lut: Vec<(i32, u32)> = if !exact_1x && !exact_2x {
+            let denom = (2 * dh) as i64;
+            (0..rh)
+                .map(|ry| {
+                    let dy = (y0 + ry) as i64;
+                    let num = ((2 * dy + 1) * (crtc_h as i64) - (dh as i64)) * 256;
+                    let fp = (num + dh as i64).div_euclid(denom);
+                    ((fp >> 8) as i32, (fp & 0xff) as u32)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut row_pair = vec![[0u32; 4]; rw * 2];
+        let mut any_visible = false;
+        let mut all_opaque = true;
+
+        for by in 0..uv_h {
+            for sub_y in 0..2 {
+                let ry = by * 2 + sub_y;
+                let dy = y0 + ry;
+                let dst_y_row = &mut y_premul[ry * rw..(ry + 1) * rw];
+                let dst_ia_row = &mut y_inv_a[ry * rw..(ry + 1) * rw];
+                let pair_row = &mut row_pair[sub_y * rw..(sub_y + 1) * rw];
+
+                for rx in 0..rw {
+                    let dx = x0 + rx;
+                    let [a, pr, pg, pb] = if exact_1x {
+                        sample_osd_exact(frame, dx as i32, dy as i32)
+                    } else if exact_2x {
+                        let sx = (dx * 2) as i32;
+                        let sy = (dy * 2) as i32;
+                        let p00 = sample_osd_exact(frame, sx, sy);
+                        let p10 = sample_osd_exact(frame, sx + 1, sy);
+                        let p01 = sample_osd_exact(frame, sx, sy + 1);
+                        let p11 = sample_osd_exact(frame, sx + 1, sy + 1);
+                        [
+                            (p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2,
+                            (p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2,
+                            (p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2,
+                            (p00[3] + p10[3] + p01[3] + p11[3] + 2) >> 2,
+                        ]
+                    } else {
+                        let (ix, wx) = x_lut[rx];
+                        let (iy, wy) = y_lut[ry];
+                        let p00 = sample_osd_clamped(frame, ix, iy);
+                        let p10 = sample_osd_clamped(frame, ix + 1, iy);
+                        let p01 = sample_osd_clamped(frame, ix, iy + 1);
+                        let p11 = sample_osd_clamped(frame, ix + 1, iy + 1);
+                        let ixw = 256 - wx;
+                        let iyw = 256 - wy;
+                        let w00 = ixw * iyw;
+                        let w10 = wx * iyw;
+                        let w01 = ixw * wy;
+                        let w11 = wx * wy;
+                        [
+                            (w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0] + 32768) >> 16,
+                            (w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1] + 32768) >> 16,
+                            (w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2] + 32768) >> 16,
+                            (w00 * p00[3] + w10 * p10[3] + w01 * p01[3] + w11 * p11[3] + 32768) >> 16,
+                        ]
+                    };
+
+                    // Enforce premultiplied invariant `pr, pg, pb <= a <= 255`.
+                    let a = a.min(255);
+                    let pr = pr.min(a);
+                    let pg = pg.min(a);
+                    let pb = pb.min(a);
+
+                    pair_row[rx] = [a, pr, pg, pb];
+                    if a > 0 {
+                        any_visible = true;
+                        dst_y_row[rx] = premul_y(a, pr, pg, pb);
+                        dst_ia_row[rx] = (255 - a) as u8;
+                    }
+                    if a < 255 {
+                        all_opaque = false;
+                    }
+                }
+            }
+
+            // 2x2 premultiplied box average for clean 4:2:0 chroma blending.
+            let uv_off = by * uv_w;
+            for bx in 0..uv_w {
+                let x = bx * 2;
+                let p00 = row_pair[x];
+                let p10 = row_pair[x + 1];
+                let p01 = row_pair[rw + x];
+                let p11 = row_pair[rw + x + 1];
+                let a = ((p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2).min(255);
+                if a > 0 {
+                    let pr = ((p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2).min(a);
+                    let pg = ((p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2).min(a);
+                    let pb = ((p00[3] + p10[3] + p01[3] + p11[3] + 2) >> 2).min(a);
+                    let (u, v) = premul_uv(a as i32, pr as i32, pg as i32, pb as i32);
+                    u_premul[uv_off + bx] = u;
+                    v_premul[uv_off + bx] = v;
+                    uv_inv_a[uv_off + bx] = (255 - a) as u8;
+                }
+            }
+        }
+
+        if !any_visible {
+            return None;
+        }
+        Some(Self {
+            x0,
+            y0,
+            w: rw,
+            h: rh,
+            all_opaque,
+            y_premul,
+            y_inv_a,
+            u_premul,
+            v_premul,
+            uv_inv_a,
+        })
+    }
+
+    pub fn is_fullscreen_opaque(&self, dw: usize, dh: usize) -> bool {
+        self.all_opaque && self.x0 == 0 && self.y0 == 0 && self.w == dw && self.h == dh
+    }
+
+    /// Composites this prepared OSD onto a planar I420 frame (`dw x dh`).
+    pub fn composite_into(&self, dw: usize, dh: usize, dst: &mut [u8]) {
+        let y_len = dw * dh;
+        let uv_len = y_len / 4;
+        if dst.len() < y_len + uv_len * 2 || self.x0 + self.w > dw || self.y0 + self.h > dh {
+            return;
+        }
+        let (y_dst, uv_dst) = dst.split_at_mut(y_len);
+        let (u_dst, v_dst) = uv_dst.split_at_mut(uv_len);
+
+        let uv_stride = dw / 2;
+        let uv_x0 = self.x0 / 2;
+        let uv_y0 = self.y0 / 2;
+        let uv_w = self.w / 2;
+        let uv_h = self.h / 2;
+
+        if self.all_opaque {
+            for ry in 0..self.h {
+                let d_off = (self.y0 + ry) * dw + self.x0;
+                let s_off = ry * self.w;
+                y_dst[d_off..d_off + self.w].copy_from_slice(&self.y_premul[s_off..s_off + self.w]);
+            }
+            for by in 0..uv_h {
+                let d_off = (uv_y0 + by) * uv_stride + uv_x0;
+                let s_off = by * uv_w;
+                u_dst[d_off..d_off + uv_w].copy_from_slice(&self.u_premul[s_off..s_off + uv_w]);
+                v_dst[d_off..d_off + uv_w].copy_from_slice(&self.v_premul[s_off..s_off + uv_w]);
+            }
+            return;
+        }
+
+        for ry in 0..self.h {
+            let d_off = (self.y0 + ry) * dw + self.x0;
+            let s_off = ry * self.w;
+            blend_plane_row(
+                &mut y_dst[d_off..d_off + self.w],
+                &self.y_premul[s_off..s_off + self.w],
+                &self.y_inv_a[s_off..s_off + self.w],
+            );
+        }
+        for by in 0..uv_h {
+            let d_off = (uv_y0 + by) * uv_stride + uv_x0;
+            let s_off = by * uv_w;
+            let ia = &self.uv_inv_a[s_off..s_off + uv_w];
+            blend_plane_row(&mut u_dst[d_off..d_off + uv_w], &self.u_premul[s_off..s_off + uv_w], ia);
+            blend_plane_row(&mut v_dst[d_off..d_off + uv_w], &self.v_premul[s_off..s_off + uv_w], ia);
+        }
+    }
+}
+
+/// Per-grabber cache tying [`gizlet_device::osd_mirror::OsdMirrorHost`] polling to [`PreparedOsd`].
+#[cfg(unix)]
+pub struct OsdOverlayCache {
+    cached_token: Option<u64>,
+    cached_owner_pid: Option<u32>,
+    cached_dims: (usize, usize),
+    last_pid_check: std::time::Instant,
+    scratch: gizlet_device::osd_mirror::OsdFrame,
+    prepared: Option<PreparedOsd>,
+}
+
+#[cfg(unix)]
+impl OsdOverlayCache {
+    const PID_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+    pub fn new() -> Self {
+        Self {
+            cached_token: None,
+            cached_owner_pid: None,
+            cached_dims: (0, 0),
+            last_pid_check: std::time::Instant::now(),
+            scratch: gizlet_device::osd_mirror::OsdFrame::default(),
+            prepared: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cached_token = None;
+        self.cached_owner_pid = None;
+        self.prepared = None;
+    }
+
+    /// Polls `host` and updates the cached [`PreparedOsd`] for `(dw, dh)`.
+    /// Returns `true` when an OSD overlay is ready to composite.
+    pub fn refresh(
+        &mut self,
+        host: &gizlet_device::osd_mirror::OsdMirrorHost,
+        dw: usize,
+        dh: usize,
+    ) -> bool {
+        let token = if self.cached_dims == (dw, dh) { self.cached_token } else { None };
+        match host.poll_into(token, &mut self.scratch) {
+            gizlet_device::osd_mirror::PollResult::Hidden => {
+                self.clear();
+                false
+            }
+            gizlet_device::osd_mirror::PollResult::Unchanged => {
+                if let Some(pid) = self.cached_owner_pid {
+                    if self.last_pid_check.elapsed() >= Self::PID_CHECK_INTERVAL {
+                        self.last_pid_check = std::time::Instant::now();
+                        if !gizlet_base::process::alive(pid) {
+                            self.clear();
+                            return false;
+                        }
+                    }
+                }
+                self.prepared.is_some()
+            }
+            gizlet_device::osd_mirror::PollResult::Updated { token, owner_pid } => {
+                self.cached_token = Some(token);
+                self.cached_owner_pid = Some(owner_pid);
+                self.cached_dims = (dw, dh);
+                self.last_pid_check = std::time::Instant::now();
+                self.prepared = PreparedOsd::build(&self.scratch, dw, dh);
+                self.prepared.is_some()
+            }
+        }
+    }
+
+    pub fn prepared(&self) -> Option<&PreparedOsd> {
+        self.prepared.as_ref()
+    }
+
+    /// Polls `host` and returns the cached [`PreparedOsd`] for `(dw, dh)` when an OSD is visible.
+    pub fn poll(
+        &mut self,
+        host: &gizlet_device::osd_mirror::OsdMirrorHost,
+        dw: usize,
+        dh: usize,
+    ) -> Option<&PreparedOsd> {
+        self.refresh(host, dw, dh).then_some(self.prepared.as_ref()).flatten()
+    }
+}
+
+#[cfg(unix)]
+impl Default for OsdOverlayCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
 // Linux DRM/KMS + RGA / NEON Capture + Runtime 1 GStreamer OpenH264 Encoder
 // ============================================================================
 
@@ -187,10 +651,15 @@ pub mod linux {
     const DRM_IOCTL_DROP_MASTER: libc::c_ulong = io_none(b'd', 0x1f);
     const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = iow::<DrmGemClose>(b'd', 0x09);
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = iowr::<DrmPrimeHandle>(b'd', 0x2d);
+    const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = iowr::<DrmModeGetProperty>(b'd', 0xaa);
     const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = iowr::<DrmModeGetPlaneRes>(b'd', 0xb5);
     const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = iowr::<DrmModeGetPlane>(b'd', 0xb6);
+    const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = iowr::<DrmModeObjGetProperties>(b'd', 0xb9);
     const DRM_IOCTL_MODE_GETFB2: libc::c_ulong = iowr::<DrmModeFbCmd2>(b'd', 0xce);
     const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+    const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+    const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+    const DRM_PROP_NAME_LEN: usize = 32;
     const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
 
     // DMA-BUF sync ioctl (`'b' = 0x62`)
@@ -239,6 +708,42 @@ pub mod linux {
         gamma_size: u32,
         count_format_types: u32,
         format_type_ptr: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct DrmModeObjGetProperties {
+        props_ptr: u64,
+        prop_values_ptr: u64,
+        count_props: u32,
+        obj_id: u32,
+        obj_type: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    struct DrmModeGetProperty {
+        values_ptr: u64,
+        enum_blob_ptr: u64,
+        prop_id: u32,
+        flags: u32,
+        name: [u8; DRM_PROP_NAME_LEN],
+        count_values: u32,
+        count_enum_blobs: u32,
+    }
+
+    impl Default for DrmModeGetProperty {
+        fn default() -> Self {
+            Self {
+                values_ptr: 0,
+                enum_blob_ptr: 0,
+                prop_id: 0,
+                flags: 0,
+                name: [0; DRM_PROP_NAME_LEN],
+                count_values: 0,
+                count_enum_blobs: 0,
+            }
+        }
     }
 
     #[repr(C)]
@@ -641,6 +1146,73 @@ pub mod linux {
 
     const MAX_SLOTS: usize = 8;
 
+    /// Moves `DRM_PLANE_TYPE_PRIMARY` planes ahead of overlay/cursor planes so
+    /// SoCs that enumerate an overlay plane first (e.g. Allwinner DE33 VI ch 0
+    /// before primary UI ch 6) still sample the primary scanout framebuffer first.
+    fn order_planes_primary_first(drm_fd: RawFd, plane_ids: Vec<u32>) -> Vec<u32> {
+        let mut type_prop_id: Option<u32> = None;
+        let mut primary = Vec::with_capacity(plane_ids.len());
+        let mut others = Vec::with_capacity(plane_ids.len());
+        for pid in plane_ids {
+            let mut query = DrmModeObjGetProperties {
+                obj_id: pid,
+                obj_type: DRM_MODE_OBJECT_PLANE,
+                ..Default::default()
+            };
+            let is_primary = if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut query) } == 0
+                && query.count_props > 0
+            {
+                let count = (query.count_props as usize).min(256);
+                let mut props = vec![0u32; count];
+                let mut values = vec![0u64; count];
+                let mut fetch = DrmModeObjGetProperties {
+                    props_ptr: props.as_mut_ptr() as u64,
+                    prop_values_ptr: values.as_mut_ptr() as u64,
+                    count_props: count as u32,
+                    obj_id: pid,
+                    obj_type: DRM_MODE_OBJECT_PLANE,
+                    _pad: 0,
+                };
+                if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut fetch) } == 0 {
+                    let n = (fetch.count_props as usize).min(count);
+                    let mut found = false;
+                    if let Some(known) = type_prop_id {
+                        for i in 0..n {
+                            if props[i] == known {
+                                found = values[i] == DRM_PLANE_TYPE_PRIMARY;
+                                break;
+                            }
+                        }
+                    } else {
+                        for i in 0..n {
+                            let mut prop = DrmModeGetProperty { prop_id: props[i], ..Default::default() };
+                            if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop) } == 0 {
+                                let name_len = prop.name.iter().position(|&b| b == 0).unwrap_or(prop.name.len());
+                                if &prop.name[..name_len] == b"type" {
+                                    type_prop_id = Some(props[i]);
+                                    found = values[i] == DRM_PLANE_TYPE_PRIMARY;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_primary {
+                primary.push(pid);
+            } else {
+                others.push(pid);
+            }
+        }
+        primary.extend(others);
+        primary
+    }
+
     pub struct DrmGrabber {
         drm_fd: RawFd,
         plane_ids: Vec<u32>,
@@ -650,10 +1222,18 @@ pub mod linux {
         rga_path: Option<String>,
         rga: Option<RgaConverter>,
         rga_failed: bool,
+        osd_mirror: Option<Arc<gizlet_device::osd_mirror::OsdMirrorHost>>,
+        osd_cache: OsdOverlayCache,
     }
 
     impl DrmGrabber {
         pub fn open() -> Result<Self, String> {
+            Self::open_with_osd_mirror(None)
+        }
+
+        pub fn open_with_osd_mirror(
+            osd_mirror: Option<Arc<gizlet_device::osd_mirror::OsdMirrorHost>>,
+        ) -> Result<Self, String> {
             let path = CString::new("/dev/dri/card0").unwrap();
             let drm_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
             if drm_fd < 0 {
@@ -673,12 +1253,16 @@ pub mod linux {
                 unsafe { libc::close(drm_fd) };
                 return Err("cannot read DRM plane resources".into());
             }
-            let mut plane_ids = vec![0u32; pres.count_planes as usize];
+            let count_planes = (pres.count_planes as usize).min(128);
+            let mut plane_ids = vec![0u32; count_planes];
+            pres.count_planes = count_planes as u32;
             pres.plane_id_ptr = plane_ids.as_mut_ptr() as u64;
             if unsafe { libc::ioctl(drm_fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres) } < 0 {
                 unsafe { libc::close(drm_fd) };
                 return Err("cannot list DRM planes".into());
             }
+            plane_ids.truncate((pres.count_planes as usize).min(count_planes));
+            let plane_ids = order_planes_primary_first(drm_fd, plane_ids);
 
             Ok(DrmGrabber {
                 drm_fd,
@@ -689,6 +1273,8 @@ pub mod linux {
                 rga_path: find_rockchip_rga_device(),
                 rga: None,
                 rga_failed: false,
+                osd_mirror,
+                osd_cache: OsdOverlayCache::new(),
             })
         }
 
@@ -697,18 +1283,20 @@ pub mod linux {
         }
 
         fn active_slot(&mut self) -> Option<usize> {
-            let mut fb_id = 0u32;
-            for &pid in &self.plane_ids {
+            let count = self.plane_ids.len();
+            for i in 0..count {
+                let pid = self.plane_ids[i];
                 let mut pl = DrmModeGetPlane { plane_id: pid, ..Default::default() };
                 if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETPLANE, &mut pl) } == 0 && pl.fb_id != 0 {
-                    fb_id = pl.fb_id;
-                    break;
+                    if let Some(slot) = self.map_fb_slot(pl.fb_id) {
+                        return Some(slot);
+                    }
                 }
             }
-            if fb_id == 0 {
-                return None;
-            }
+            None
+        }
 
+        fn map_fb_slot(&mut self, fb_id: u32) -> Option<usize> {
             let mut fb2 = DrmModeFbCmd2 { fb_id, ..Default::default() };
             if unsafe { libc::ioctl(self.drm_fd, DRM_IOCTL_MODE_GETFB2, &mut fb2) } < 0 {
                 return None;
@@ -804,12 +1392,39 @@ pub mod linux {
             Some(victim)
         }
 
-        /// Grabs the currently displayed DRM framebuffer and writes planar I420
-        /// (`dw x dh`) into `dst`.
+        /// Grabs the currently displayed DRM framebuffer, composites any active
+        /// mirrored `/dev/gizlet-osd` overlay, and writes planar I420 (`dw x dh`) into `dst`.
         pub fn grab_i420(&mut self, dw: usize, dh: usize, dst: &mut [u8]) -> bool {
-            let Some(idx) = self.active_slot() else {
-                return false;
+            let has_osd = self
+                .osd_mirror
+                .as_deref()
+                .is_some_and(|host| self.osd_cache.refresh(host, dw, dh));
+            if has_osd {
+                if let Some(prepared) = self.osd_cache.prepared() {
+                    if prepared.is_fullscreen_opaque(dw, dh) {
+                        prepared.composite_into(dw, dh, dst);
+                        return true;
+                    }
+                }
+            }
+            let grabbed = if let Some(idx) = self.active_slot() {
+                self.grab_slot_i420(idx, dw, dh, dst)
+            } else {
+                false
             };
+            if has_osd {
+                if let Some(prepared) = self.osd_cache.prepared() {
+                    if !grabbed {
+                        fill_i420_black(dw, dh, dst);
+                    }
+                    prepared.composite_into(dw, dh, dst);
+                    return true;
+                }
+            }
+            grabbed
+        }
+
+        fn grab_slot_i420(&mut self, idx: usize, dw: usize, dh: usize, dst: &mut [u8]) -> bool {
             let sw = self.slots[idx].w;
             let sh = self.slots[idx].h;
             let stride = self.slots[idx].stride;
@@ -1102,13 +1717,14 @@ pub mod linux {
         fps: u32,
         kbps: u32,
         stop: Arc<AtomicBool>,
+        osd_mirror: Option<Arc<gizlet_device::osd_mirror::OsdMirrorHost>>,
         mut on_au: F,
     ) -> Result<(), String>
     where
         F: FnMut(&[u8]) -> bool + Send + 'static,
     {
         let api = GstApi::load()?;
-        let mut grabber = DrmGrabber::open()?;
+        let mut grabber = DrmGrabber::open_with_osd_mirror(osd_mirror)?;
         let frame_bytes = width * height * 3 / 2;
 
         // Low-CPU tuned OpenH264 pipeline verified on RK3326 (19.5% idle, 24.2% in 3D game).
@@ -1434,5 +2050,203 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("stalled consumer error must flush pipeline and unblock producer");
         assert!(stop.load(Ordering::Relaxed));
+    }
+
+    fn make_solid_i420(dw: usize, dh: usize, r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut xrgb = vec![0u8; dw * dh * 4];
+        for px in xrgb.chunks_exact_mut(4) {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+        let mut i420 = vec![0u8; dw * dh * 3 / 2];
+        xrgb_to_i420_scalar(&xrgb, dw, dh, dw * 4, dw, dh, &mut i420);
+        i420
+    }
+
+    fn pack_premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
+        let a32 = u32::from(a);
+        let pr = (u32::from(r) * a32 + 127) / 255;
+        let pg = (u32::from(g) * a32 + 127) / 255;
+        let pb = (u32::from(b) * a32 + 127) / 255;
+        (a32 << 24) | (pr << 16) | (pg << 8) | pb
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_plane_blend_is_bit_exact_with_scalar_for_all_byte_pairs() {
+        let mut dst_scalar = Vec::with_capacity(256);
+        let mut dst_neon = Vec::with_capacity(256);
+        let mut premul = Vec::with_capacity(256);
+        let mut inv_a = Vec::with_capacity(256);
+
+        for ia in 0u8..=255 {
+            dst_scalar.clear();
+            dst_neon.clear();
+            premul.clear();
+            inv_a.clear();
+            for d in 0u8..=255 {
+                dst_scalar.push(d);
+                dst_neon.push(d);
+                // Keep premul realistic (<= 255 - ia) plus some edge saturation tests.
+                premul.push((255 - ia).saturating_add(d & 3));
+                inv_a.push(ia);
+            }
+            blend_plane_row_scalar(&mut dst_scalar, &premul, &inv_a);
+            unsafe { blend_plane_row_neon(&mut dst_neon, &premul, &inv_a) };
+            assert_eq!(dst_neon, dst_scalar, "NEON mismatch at inv_a={ia}");
+        }
+
+        // Also test non-16-multiple tail lengths (1..=33).
+        for len in 1usize..=33 {
+            let mut s: Vec<u8> = (0..len).map(|i| ((i * 37) & 0xff) as u8).collect();
+            let mut n = s.clone();
+            let p: Vec<u8> = (0..len).map(|i| ((i * 13) & 0x7f) as u8).collect();
+            let ia: Vec<u8> = (0..len).map(|i| ((i * 53) & 0xff) as u8).collect();
+            blend_plane_row_scalar(&mut s, &p, &ia);
+            unsafe { blend_plane_row_neon(&mut n, &p, &ia) };
+            assert_eq!(n, s, "NEON tail mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn premultiplied_i420_blend_matches_rgb_composite_reference() {
+        let cases = [
+            // (bg_rgb, fg_rgb, fg_alpha)
+            ((255u8, 255, 255), (0u8, 0, 0), 0u8),       // transparent: no-op
+            ((255, 255, 255), (0, 0, 0), 255),           // opaque black over white
+            ((0, 0, 0), (255, 255, 255), 255),           // opaque white over black
+            ((20, 180, 240), (0x1e, 0x22, 0x2a), 0xf7),  // FN dark sheet over cyan game
+            ((240, 200, 40), (0x06, 0x08, 0x0c), 0x5c),  // FN dark scrim_far over bright yellow
+            ((40, 80, 220), (0x34, 0xb6, 0xff), 0x80),   // 50% accent highlight over blue
+            ((220, 60, 50), (0xf8, 0xf9, 0xfc), 0xa3),   // light theme sheet over red
+        ];
+
+        for ((br, bg, bb), (fr, fg, fb), fa) in cases {
+            let mut i420 = make_solid_i420(8, 8, br, bg, bb);
+            let px = pack_premul(fr, fg, fb, fa);
+            let osd = gizlet_device::osd_mirror::OsdFrame {
+                crtc_w: 8,
+                crtc_h: 8,
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+                pixels: vec![px; 64],
+            };
+            if let Some(prep) = PreparedOsd::build(&osd, 8, 8) {
+                prep.composite_into(8, 8, &mut i420);
+            }
+
+            // Reference: blend in RGB, then convert to I420.
+            let a = f32::from(fa) / 255.0;
+            let rr = (f32::from(fr) * a + f32::from(br) * (1.0 - a)).round() as u8;
+            let rg = (f32::from(fg) * a + f32::from(bg) * (1.0 - a)).round() as u8;
+            let rb = (f32::from(fb) * a + f32::from(bb) * (1.0 - a)).round() as u8;
+            let expected = make_solid_i420(8, 8, rr, rg, rb);
+
+            for (idx, (&got, &exp)) in i420.iter().zip(expected.iter()).enumerate() {
+                let diff = got.abs_diff(exp);
+                assert!(
+                    diff <= 2,
+                    "color mismatch at byte {idx} for bg=({br},{bg},{bb}) fg=({fr},{fg},{fb},a={fa}): got {got}, expected {exp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_osd_leaves_surrounding_pixels_untouched_across_scale_modes() {
+        // Test 1:1 (640x480 -> 640x480), exact 2x (1024x768 -> 512x384), and fractional (640x480 -> 512x384).
+        let modes = [
+            (640u32, 480u32, 640usize, 480usize, 192i32, 16i32, 256u32, 68u32),
+            (1024, 768, 512, 384, 304, 24, 416, 108),
+            (640, 480, 512, 384, 192, 16, 256, 68),
+            (1024, 768, 640, 480, 304, 24, 416, 108),
+        ];
+
+        for (cw, ch, dw, dh, wx, wy, ww, wh) in modes {
+            let bg = make_solid_i420(dw, dh, 20, 200, 40);
+            let mut out = bg.clone();
+            let osd = gizlet_device::osd_mirror::OsdFrame {
+                crtc_w: cw,
+                crtc_h: ch,
+                x: wx,
+                y: wy,
+                w: ww,
+                h: wh,
+                pixels: vec![pack_premul(240, 40, 40, 255); (ww * wh) as usize],
+            };
+            let prep = PreparedOsd::build(&osd, dw, dh).expect("non-empty OSD must build");
+            assert!(!prep.is_fullscreen_opaque(dw, dh));
+            prep.composite_into(dw, dh, &mut out);
+
+            // Bottom-left pixel far from the top-centered pill must be byte-for-byte unchanged.
+            let y_len = dw * dh;
+            let bottom_left_y = (dh - 1) * dw;
+            assert_eq!(out[bottom_left_y], bg[bottom_left_y]);
+            let bottom_left_u = y_len + (dh / 2 - 1) * (dw / 2);
+            assert_eq!(out[bottom_left_u], bg[bottom_left_u]);
+
+            // Center of the pill must reflect the bright red OSD (high V > bg V).
+            let cx = ((wx as usize + ww as usize / 2) * dw) / cw as usize;
+            let cy = ((wy as usize + wh as usize / 2) * dh) / ch as usize;
+            let uv_len = y_len / 4;
+            let v_idx = y_len + uv_len + (cy / 2) * (dw / 2) + (cx / 2);
+            assert!(
+                out[v_idx] > 200 && bg[v_idx] < 100,
+                "expected red OSD at pill center ({cx},{cy}) for {cw}x{ch}->{dw}x{dh}: got V={}, bg V={}",
+                out[v_idx],
+                bg[v_idx]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn osd_overlay_cache_tracks_mirror_publish_update_hide_and_black_fallback() {
+        use gizlet_device::osd::Canvas;
+        use gizlet_device::osd_mirror::{OsdMirrorHost, OsdMirrorWriter};
+
+        let dir = std::env::temp_dir().join(format!("gizlet-cast-osd-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("osd-mirror.shm");
+        let host = OsdMirrorHost::create_at(path.clone()).unwrap();
+        let mut writer = OsdMirrorWriter::new(path);
+        let mut cache = OsdOverlayCache::new();
+
+        // Initially hidden.
+        assert!(cache.poll(&host, 32, 24).is_none());
+
+        // Publish a full-screen opaque white launch overlay -> black fallback + composite = white.
+        let mut canvas = Canvas::new(64, 48);
+        canvas.px.fill(0xffff_ffff);
+        writer.publish(64, 48, 0, 0, &canvas, 255, 0);
+
+        let mut i420 = vec![0u8; 32 * 24 * 3 / 2];
+        fill_i420_black(32, 24, &mut i420);
+        assert_eq!(i420[0], 16);
+        assert_eq!(i420[32 * 24], 128);
+
+        let prep = cache.poll(&host, 32, 24).expect("visible OSD must return PreparedOsd");
+        assert!(prep.is_fullscreen_opaque(32, 24));
+        prep.composite_into(32, 24, &mut i420);
+        assert!(i420[..32 * 24].iter().all(|&y| y == 235));
+        assert!(i420[32 * 24..].iter().all(|&uv| uv == 128));
+
+        // Second poll without updates hits the cached PreparedOsd cleanly.
+        assert!(cache.poll(&host, 32, 24).is_some());
+
+        // Resolution change invalidates the cached dimensions and rebuilds cleanly.
+        let prep_resized = cache.poll(&host, 64, 48).expect("resized poll must rebuild");
+        assert_eq!((prep_resized.w, prep_resized.h), (64, 48));
+
+        // Hide clears the cache immediately.
+        writer.hide();
+        assert!(cache.poll(&host, 64, 48).is_none());
+
+        drop(host);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
