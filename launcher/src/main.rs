@@ -144,7 +144,7 @@ fn main() {
     let release = version::launcher_release_tag();
     println!("Gizlet launcher {}", release.as_deref().unwrap_or("development"));
     if KMS && !has_display() {
-        println!("Gizlet launcher: no display (/dev/dri/card0 is missing)");
+        println!("Gizlet launcher: no display (no /dev/dri/card* found)");
         std::process::exit(1);
     }
     // At boot the splash still holds the LCD. Connecting before the pid file
@@ -243,9 +243,7 @@ fn landscape_zoom(zoom: f32) -> f32 {
 }
 
 fn has_display() -> bool {
-    std::fs::read_dir("/dev/dri")
-        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("card")))
-        .unwrap_or(false)
+    !gizlet_device::drm::discover_cards(std::path::Path::new("/dev/dri")).is_empty()
 }
 
 /// Prints one line per device, for tests and for looking at a device over ssh.

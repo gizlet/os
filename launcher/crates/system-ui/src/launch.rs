@@ -2028,25 +2028,9 @@ impl ReadyDetector {
 
 #[cfg(target_os = "linux")]
 pub mod drm {
-    use std::ffi::CString;
-    use std::os::unix::io::RawFd;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    pub(crate) struct DrmModeCardRes {
-        fb_id_ptr: u64,
-        crtc_id_ptr: u64,
-        connector_id_ptr: u64,
-        encoder_id_ptr: u64,
-        count_fbs: u32,
-        count_crtcs: u32,
-        count_connectors: u32,
-        count_encoders: u32,
-        min_width: u32,
-        max_width: u32,
-        min_height: u32,
-        max_height: u32,
-    }
+    use gizlet_device::drm::{discover_cards, ioctl_ptr, iowr, list_crtcs, open_non_master};
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::path::Path;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -2104,55 +2088,49 @@ pub mod drm {
         mode: DrmModeModeInfo,
     }
 
-    const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-        (((dir) << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
-    }
-    const DRM_IOCTL_DROP_MASTER: libc::c_ulong = ioc(0, b'd', 0x1f, 0);
-    const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = ioc(3, b'd', 0xA0, std::mem::size_of::<DrmModeCardRes>());
-    const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = ioc(3, b'd', 0xA1, std::mem::size_of::<DrmModeCrtc>());
+    const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = iowr::<DrmModeCrtc>(b'd', 0xA1);
 
     /// Non-master observer for reading the active DRM CRTC's current `fb_id`.
     /// Immediately invokes `DRM_IOCTL_DROP_MASTER` on open so it can never
     /// steal `DRM_MASTER` from the Launcher or any app.
     pub struct DrmProbe {
-        fd: RawFd,
+        fd: OwnedFd,
         crtc_id: u32,
     }
 
     impl DrmProbe {
         pub fn open() -> Option<Self> {
-            for path in ["/dev/dri/card0", "/dev/dri/card1", "/dev/dri/card2"] {
-                let cpath = CString::new(path).ok()?;
-                let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                if fd < 0 {
+            let mut fallback: Option<Self> = None;
+            for path in discover_cards(Path::new("/dev/dri")) {
+                let Ok(fd) = open_non_master(&path) else {
                     continue;
-                }
-                // Drop master immediately if we happened to open while no client held it.
-                unsafe {
-                    libc::ioctl(fd, DRM_IOCTL_DROP_MASTER, 0);
-                }
-                if let Some(crtc_id) = find_active_crtc(fd) {
-                    return Some(Self { fd, crtc_id });
-                }
-                unsafe {
-                    libc::close(fd);
+                };
+                if let Some((crtc_id, has_fb)) = find_active_crtc(fd.as_raw_fd()) {
+                    let probe = Self { fd, crtc_id };
+                    if has_fb {
+                        return Some(probe);
+                    }
+                    fallback.get_or_insert(probe);
                 }
             }
-            None
+            fallback
         }
 
         /// Reads the active CRTC's current primary framebuffer ID without touching DRM master.
         pub fn active_fb_id(&mut self) -> Option<u32> {
             let mut crtc = DrmModeCrtc { crtc_id: self.crtc_id, ..Default::default() };
-            let rc = unsafe { libc::ioctl(self.fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) };
-            if rc == 0 && crtc.mode_valid != 0 {
+            if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_GETCRTC, &mut crtc) }.is_ok()
+                && crtc.mode_valid != 0
+            {
                 return Some(crtc.fb_id);
             }
             // Re-scan CRTCs once in case the active CRTC changed.
-            if let Some(next_id) = find_active_crtc(self.fd) {
+            if let Some((next_id, _)) = find_active_crtc(self.fd.as_raw_fd()) {
                 self.crtc_id = next_id;
                 let mut retry = DrmModeCrtc { crtc_id: next_id, ..Default::default() };
-                if unsafe { libc::ioctl(self.fd, DRM_IOCTL_MODE_GETCRTC, &mut retry) } == 0 && retry.mode_valid != 0 {
+                if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_GETCRTC, &mut retry) }.is_ok()
+                    && retry.mode_valid != 0
+                {
                     return Some(retry.fb_id);
                 }
             }
@@ -2160,41 +2138,18 @@ pub mod drm {
         }
     }
 
-    impl Drop for DrmProbe {
-        fn drop(&mut self) {
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
-    }
-
-    fn find_active_crtc(fd: RawFd) -> Option<u32> {
-        let mut res = DrmModeCardRes::default();
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) } != 0
-            || res.count_crtcs == 0
-            || res.count_crtcs > 16
-        {
-            return None;
-        }
-        let count = res.count_crtcs;
-        let mut crtcs = [0u32; 16];
-        let mut fetch = DrmModeCardRes {
-            count_crtcs: count,
-            crtc_id_ptr: crtcs.as_mut_ptr() as u64,
-            ..Default::default()
-        };
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut fetch) } != 0 {
-            return None;
-        }
-        let n = (fetch.count_crtcs.min(count) as usize).min(crtcs.len());
+    fn find_active_crtc(fd: RawFd) -> Option<(u32, bool)> {
+        let crtcs = list_crtcs(fd);
         let mut fallback = None;
-        for &crtc_id in &crtcs[..n] {
+        for crtc_id in crtcs {
             let mut crtc = DrmModeCrtc { crtc_id, ..Default::default() };
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) } == 0 && crtc.mode_valid != 0 {
+            if unsafe { ioctl_ptr(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) }.is_ok()
+                && crtc.mode_valid != 0
+            {
                 if crtc.fb_id != 0 {
-                    return Some(crtc_id);
+                    return Some((crtc_id, true));
                 }
-                fallback.get_or_insert(crtc_id);
+                fallback.get_or_insert((crtc_id, false));
             }
         }
         fallback
@@ -2432,7 +2387,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn drm_uapi_struct_sizes_match_linux_kernel_abi() {
-        assert_eq!(std::mem::size_of::<drm::DrmModeCardRes>(), 64);
+        assert_eq!(std::mem::size_of::<gizlet_device::drm::DrmModeCardRes>(), 64);
         assert_eq!(std::mem::size_of::<drm::DrmModeModeInfo>(), 68);
         assert_eq!(std::mem::size_of::<drm::DrmModeCrtc>(), 104);
     }

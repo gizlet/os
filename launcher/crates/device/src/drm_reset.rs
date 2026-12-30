@@ -18,30 +18,10 @@
 //! overlays without touching `DRM_PLANE_TYPE_PRIMARY` (no black flash) or the
 //! kernel-private `/dev/gizlet-osd` overlay plane.
 
-use std::path::{Path, PathBuf};
+pub use crate::drm::{discover_cards, PlaneType};
 
-/// Linux UAPI `enum drm_plane_type` values from the DRM plane `"type"` property.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaneType {
-    Overlay,
-    Primary,
-    Cursor,
-    Unknown(u64),
-}
-
-impl PlaneType {
-    pub fn from_uapi(value: u64) -> Self {
-        match value {
-            0 => Self::Overlay,
-            1 => Self::Primary,
-            2 => Self::Cursor,
-            other => Self::Unknown(other),
-        }
-    }
-
-    fn is_auxiliary(self) -> bool {
-        matches!(self, Self::Cursor | Self::Overlay)
-    }
+fn is_auxiliary(plane_type: PlaneType) -> bool {
+    matches!(plane_type, PlaneType::Cursor | PlaneType::Overlay)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +71,7 @@ pub fn plan_reset(crtcs: &[u32], planes: &[PlaneInfo]) -> ResetPlan {
         if plane.plane_type == PlaneType::Cursor {
             universal_cursor_crtcs |= plane.possible_crtcs;
         }
-        if plane.plane_type.is_auxiliary() && plane.is_active() {
+        if is_auxiliary(plane.plane_type) && plane.is_active() {
             planes_to_disable.push(plane);
         }
     }
@@ -150,35 +130,6 @@ pub fn reset_card(ops: &mut impl DrmOps) -> ResetStats {
     stats
 }
 
-/// Returns `/dev/dri/cardN` entries under `dri_dir`, sorted numerically by `N`.
-pub fn discover_cards(dri_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dri_dir) else {
-        return Vec::new();
-    };
-    let mut cards: Vec<(u32, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let text = name.to_str()?;
-            let suffix = text.strip_prefix("card")?;
-            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let idx = suffix.parse::<u32>().ok()?;
-            Some((idx, entry.path()))
-        })
-        .collect();
-    cards.sort_by_key(|(idx, _)| *idx);
-    cards.into_iter().map(|(_, path)| path).collect()
-}
-
-/// Extracts the NUL-terminated ASCII name from a fixed-size DRM property buffer.
-#[cfg(any(test, target_os = "linux"))]
-fn cstr_bytes(buf: &[u8]) -> &[u8] {
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    &buf[..len]
-}
-
 /// Clears any leftover hardware cursor or user overlay planes across DRM cards.
 ///
 /// Best-effort: silently skips cards without display CRTCs or cards whose
@@ -191,97 +142,23 @@ pub fn clear_non_primary_planes() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::RawFd;
+    use crate::drm::{
+        ioctl_none, ioctl_ptr, iowr, list_crtcs, list_plane_ids, open_non_master,
+        query_plane_type, DrmModeGetPlane, DrmSetClientCap, DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+        DRM_IOCTL_DROP_MASTER, DRM_IOCTL_MODE_GETPLANE, DRM_IOCTL_SET_CLIENT_CAP,
+        DRM_IOCTL_SET_MASTER,
+    };
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::path::Path;
     use std::time::Duration;
 
-    const IOC_NONE: u32 = 0;
-    const IOC_WRITE: u32 = 1;
-    const IOC_READ: u32 = 2;
-
-    const fn ioc(dir: u32, ty: u8, nr: u8, size: usize) -> libc::c_ulong {
-        (((dir) << 30) | ((size as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
-    }
-    const fn io_none(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_NONE, ty, nr, 0)
-    }
-    const fn iow<T>(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_WRITE, ty, nr, std::mem::size_of::<T>())
-    }
-    const fn iowr<T>(ty: u8, nr: u8) -> libc::c_ulong {
-        ioc(IOC_READ | IOC_WRITE, ty, nr, std::mem::size_of::<T>())
-    }
-
-    const DRM_IOCTL_SET_CLIENT_CAP: libc::c_ulong = iow::<DrmSetClientCap>(b'd', 0x0d);
-    const DRM_IOCTL_SET_MASTER: libc::c_ulong = io_none(b'd', 0x1e);
-    const DRM_IOCTL_DROP_MASTER: libc::c_ulong = io_none(b'd', 0x1f);
-    const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = iowr::<DrmModeCardRes>(b'd', 0xA0);
     const DRM_IOCTL_MODE_CURSOR: libc::c_ulong = iowr::<DrmModeCursor>(b'd', 0xA3);
-    const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = iowr::<DrmModeGetProperty>(b'd', 0xAA);
-    const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = iowr::<DrmModeGetPlaneRes>(b'd', 0xB5);
-    const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = iowr::<DrmModeGetPlane>(b'd', 0xB6);
     const DRM_IOCTL_MODE_SETPLANE: libc::c_ulong = iowr::<DrmModeSetPlane>(b'd', 0xB7);
-    const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: libc::c_ulong = iowr::<DrmModeObjGetProperties>(b'd', 0xB9);
 
-    const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
-    const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
     const DRM_MODE_CURSOR_BO: u32 = 0x01;
-    const DRM_PROP_NAME_LEN: usize = 32;
 
-    const MAX_CRTCS: usize = 32;
-    const MAX_PLANES: usize = 128;
-    const MAX_PROPS: usize = 256;
     const MASTER_RETRY_ATTEMPTS: usize = 5;
     const MASTER_RETRY_DELAY: Duration = Duration::from_millis(10);
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
-    pub(super) struct DrmSetClientCap {
-        capability: u64,
-        value: u64,
-    }
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
-    pub(super) struct DrmModeCardRes {
-        fb_id_ptr: u64,
-        crtc_id_ptr: u64,
-        connector_id_ptr: u64,
-        encoder_id_ptr: u64,
-        count_fbs: u32,
-        count_crtcs: u32,
-        count_connectors: u32,
-        count_encoders: u32,
-        min_width: u32,
-        max_width: u32,
-        min_height: u32,
-        max_height: u32,
-    }
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
-    pub(super) struct DrmModeGetPlaneRes {
-        plane_id_ptr: u64,
-        count_planes: u32,
-        _pad: u32,
-    }
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
-    pub(super) struct DrmModeGetPlane {
-        plane_id: u32,
-        crtc_id: u32,
-        fb_id: u32,
-        possible_crtcs: u32,
-        gamma_size: u32,
-        count_format_types: u32,
-        format_type_ptr: u64,
-    }
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -304,44 +181,6 @@ mod linux {
     #[allow(dead_code)]
     #[repr(C)]
     #[derive(Default)]
-    pub(super) struct DrmModeObjGetProperties {
-        props_ptr: u64,
-        prop_values_ptr: u64,
-        count_props: u32,
-        obj_id: u32,
-        obj_type: u32,
-        _pad: u32,
-    }
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    pub(super) struct DrmModeGetProperty {
-        values_ptr: u64,
-        enum_blob_ptr: u64,
-        prop_id: u32,
-        flags: u32,
-        name: [u8; DRM_PROP_NAME_LEN],
-        count_values: u32,
-        count_enum_blobs: u32,
-    }
-
-    impl Default for DrmModeGetProperty {
-        fn default() -> Self {
-            Self {
-                values_ptr: 0,
-                enum_blob_ptr: 0,
-                prop_id: 0,
-                flags: 0,
-                name: [0; DRM_PROP_NAME_LEN],
-                count_values: 0,
-                count_enum_blobs: 0,
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
     pub(super) struct DrmModeCursor {
         flags: u32,
         crtc_id: u32,
@@ -352,116 +191,30 @@ mod linux {
         handle: u32,
     }
 
-    unsafe fn ioctl_ptr<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> Result<(), i32> {
-        loop {
-            if libc::ioctl(fd, req, arg) == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
-            if err != libc::EINTR {
-                return Err(err);
-            }
-        }
-    }
-
-    unsafe fn ioctl_none(fd: RawFd, req: libc::c_ulong) -> Result<(), i32> {
-        loop {
-            if libc::ioctl(fd, req, 0 as libc::c_ulong) == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
-            if err != libc::EINTR {
-                return Err(err);
-            }
-        }
-    }
-
     struct DrmCard {
-        fd: RawFd,
+        fd: OwnedFd,
         type_prop_id: Option<u32>,
     }
 
     impl DrmCard {
         fn open(path: &Path) -> Option<Self> {
-            let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            (fd >= 0).then_some(Self { fd, type_prop_id: None })
-        }
-
-        fn plane_type(&mut self, plane_id: u32) -> Option<PlaneType> {
-            let mut query = DrmModeObjGetProperties {
-                obj_id: plane_id,
-                obj_type: DRM_MODE_OBJECT_PLANE,
-                ..Default::default()
-            };
-            unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut query) }.ok()?;
-            let count = (query.count_props as usize).min(MAX_PROPS);
-            if count == 0 {
-                return None;
-            }
-            let mut props = vec![0u32; count];
-            let mut values = vec![0u64; count];
-            let mut fetch = DrmModeObjGetProperties {
-                props_ptr: props.as_mut_ptr() as u64,
-                prop_values_ptr: values.as_mut_ptr() as u64,
-                count_props: count as u32,
-                obj_id: plane_id,
-                obj_type: DRM_MODE_OBJECT_PLANE,
-                _pad: 0,
-            };
-            unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &mut fetch) }.ok()?;
-            let n = (fetch.count_props as usize).min(count);
-
-            if let Some(known_id) = self.type_prop_id {
-                for i in 0..n {
-                    if props[i] == known_id {
-                        return Some(PlaneType::from_uapi(values[i]));
-                    }
-                }
-            }
-            for i in 0..n {
-                let mut prop = DrmModeGetProperty { prop_id: props[i], ..Default::default() };
-                if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop) }.is_ok()
-                    && cstr_bytes(&prop.name) == b"type"
-                {
-                    self.type_prop_id = Some(props[i]);
-                    return Some(PlaneType::from_uapi(values[i]));
-                }
-            }
-            None
+            open_non_master(path)
+                .ok()
+                .map(|fd| Self { fd, type_prop_id: None })
         }
     }
 
     impl Drop for DrmCard {
         fn drop(&mut self) {
             unsafe {
-                let _ = ioctl_none(self.fd, DRM_IOCTL_DROP_MASTER);
-                libc::close(self.fd);
+                let _ = ioctl_none(self.fd.as_raw_fd(), DRM_IOCTL_DROP_MASTER);
             }
         }
     }
 
     impl DrmOps for DrmCard {
         fn list_crtcs(&mut self) -> Vec<u32> {
-            let mut res = DrmModeCardRes::default();
-            if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) }.is_err() {
-                return Vec::new();
-            }
-            let count = (res.count_crtcs as usize).min(MAX_CRTCS);
-            if count == 0 {
-                return Vec::new();
-            }
-            let mut crtcs = vec![0u32; count];
-            let mut fetch = DrmModeCardRes {
-                crtc_id_ptr: crtcs.as_mut_ptr() as u64,
-                count_crtcs: count as u32,
-                ..Default::default()
-            };
-            if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETRESOURCES, &mut fetch) }.is_err() {
-                return Vec::new();
-            }
-            crtcs.truncate((fetch.count_crtcs as usize).min(count));
-            crtcs
+            list_crtcs(self.fd.as_raw_fd())
         }
 
         fn list_planes(&mut self) -> Vec<PlaneInfo> {
@@ -469,35 +222,21 @@ mod linux {
                 capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
                 value: 1,
             };
-            if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_SET_CLIENT_CAP, &mut cap) }.is_err() {
+            if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_SET_CLIENT_CAP, &mut cap) }.is_err() {
                 return Vec::new();
             }
-            let mut pres = DrmModeGetPlaneRes::default();
-            if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres) }.is_err() {
+            let Ok(plane_ids) = list_plane_ids(self.fd.as_raw_fd()) else {
                 return Vec::new();
-            }
-            let count = (pres.count_planes as usize).min(MAX_PLANES);
-            if count == 0 {
-                return Vec::new();
-            }
-            let mut plane_ids = vec![0u32; count];
-            let mut fetch = DrmModeGetPlaneRes {
-                plane_id_ptr: plane_ids.as_mut_ptr() as u64,
-                count_planes: count as u32,
-                _pad: 0,
             };
-            if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut fetch) }.is_err() {
-                return Vec::new();
-            }
-            plane_ids.truncate((fetch.count_planes as usize).min(count));
 
             let mut out = Vec::with_capacity(plane_ids.len());
             for plane_id in plane_ids {
                 let mut pl = DrmModeGetPlane { plane_id, ..Default::default() };
-                if unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_GETPLANE, &mut pl) }.is_err() {
+                if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_GETPLANE, &mut pl) }.is_err() {
                     continue;
                 }
-                let plane_type = self.plane_type(plane_id).unwrap_or(PlaneType::Unknown(u64::MAX));
+                let plane_type = query_plane_type(self.fd.as_raw_fd(), plane_id, &mut self.type_prop_id)
+                    .unwrap_or(PlaneType::Unknown(u64::MAX));
                 out.push(PlaneInfo {
                     plane_id,
                     crtc_id: pl.crtc_id,
@@ -511,7 +250,7 @@ mod linux {
 
         fn acquire_master(&mut self) -> Result<(), i32> {
             for attempt in 0..=MASTER_RETRY_ATTEMPTS {
-                match unsafe { ioctl_none(self.fd, DRM_IOCTL_SET_MASTER) } {
+                match unsafe { ioctl_none(self.fd.as_raw_fd(), DRM_IOCTL_SET_MASTER) } {
                     Ok(()) => return Ok(()),
                     Err(libc::EBUSY) if attempt < MASTER_RETRY_ATTEMPTS => {
                         std::thread::sleep(MASTER_RETRY_DELAY);
@@ -524,7 +263,7 @@ mod linux {
 
         fn disable_plane(&mut self, plane_id: u32) -> Result<(), i32> {
             let mut req = DrmModeSetPlane { plane_id, ..Default::default() };
-            unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_SETPLANE, &mut req) }
+            unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_SETPLANE, &mut req) }
         }
 
         fn clear_legacy_cursor(&mut self, crtc_id: u32) -> Result<(), i32> {
@@ -534,7 +273,7 @@ mod linux {
                 handle: 0,
                 ..Default::default()
             };
-            unsafe { ioctl_ptr(self.fd, DRM_IOCTL_MODE_CURSOR, &mut req) }
+            unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_CURSOR, &mut req) }
         }
     }
 
@@ -717,40 +456,11 @@ mod tests {
         assert_eq!(stats.planes_disabled, 1);
     }
 
-    #[test]
-    fn discover_cards_filters_and_sorts_numerically() {
-        let dir = std::env::temp_dir().join(format!("gizlet-drm-cards-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for name in ["card10", "card2", "card0", "renderD128", "card", "card0a", "by-path"] {
-            std::fs::write(dir.join(name), b"").unwrap();
-        }
-        let found: Vec<String> = discover_cards(&dir)
-            .into_iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(found, vec!["card0", "card2", "card10"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cstr_bytes_stops_at_first_nul() {
-        let mut buf = [b'x'; 32];
-        buf[..5].copy_from_slice(b"type\0");
-        assert_eq!(cstr_bytes(&buf), b"type");
-    }
-
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn linux_uapi_struct_sizes_match_kernel_abi() {
         use linux::*;
-        assert_eq!(std::mem::size_of::<DrmSetClientCap>(), 16);
-        assert_eq!(std::mem::size_of::<DrmModeCardRes>(), 64);
-        assert_eq!(std::mem::size_of::<DrmModeGetPlaneRes>(), 16);
-        assert_eq!(std::mem::size_of::<DrmModeGetPlane>(), 32);
         assert_eq!(std::mem::size_of::<DrmModeSetPlane>(), 48);
-        assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
-        assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeCursor>(), 28);
     }
 }
