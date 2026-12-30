@@ -12,9 +12,17 @@
 
 - **为什么不直接合并外部 PR：** Gizlet 仓库的 Bazel 构建、QEMU 测试与代码审查运行在**本地 / 自建 Runner** 上。出于安全与流程一致性考虑，来自 fork 的外部 PR 不会自动触发 CI，也不会被直接合并。
 - **PR 可能会处于 Pending 状态：** 所有外部 PR **都可能会处于 pending 状态**，**不会及时地直接合并**。
-- **AI 筛选 → 内部重审修复并重提内部 PR：** 维护者会使用内部 AI 工作流对收到的 PR 和 Issue 进行筛选与重新审查。如果 PR 中包含有用的板级适配、问题修复或改进思路，我们会在内部修复相关问题，并**由我们在仓库内部分支重新发起一个新的内部 PR**，完整走一遍内部审核流程（包括 `Codex Code Review`、自建 Bazel CI 与维护者审查等）。
-- **`Co-authored-by` 署名致谢：** 内部 PR 合并时，我们会在提交信息中加上 **`Co-authored-by`** 保留原作者署名，并在关闭原外部 PR 时附上对应的内部 PR / 合入链接。
+- **AI 筛选 → 内部重审修复并重提内部 PR：** 维护者会使用内部 AI 工作流对收到的 PR 和 Issue 进行筛选与重新审查。如果 PR 或 Issue 中包含有用的板级适配、问题修复或改进思路，我们会在内部修复、完善相关实现，并**由我们在仓库内部分支重新发起一个新的内部 PR**，完整走一遍内部审核流程（包括 `Codex Code Review`、自建 Bazel CI 与维护者审查等）。
+- **`Co-authored-by` 署名致谢：** 只要你的 **PR 或 Issue** 被采纳，内部 PR 合并时，我们都会在提交信息中加上 **`Co-authored-by`** 将你署名为共同作者（Co-Author），并在关闭原 PR 或 Issue 时附上对应的内部 PR / 合入链接。
 - **无用 PR 直接关闭：** 如果 PR 中没有任何有用的内容（例如未经真机验证的猜测性修改、破坏性或低价值改动等），我们会**直接关闭**。
+
+### 为什么我们要采用这种 PR 和 Issue 的处理方式？
+
+很多贡献者可能会有疑问：既然外部 PR 不会被直接合并，为什么还要采用这种同时接受 PR 和 Issue、再由内部重提 PR 的处理方式？
+
+- **PR 能更精确地表达你想做什么，写清楚的 Issue 同样可以：** 提交 PR 时，用具体的代码、设备树和 diff 往往比纯文字更能精确表达你想做什么、想改哪里以及预期效果；当然，通过 Issue 把需求、思路或硬件信息写明白也完全可以。
+- **维护者与 AI 都会理解你的 PR 或 Issue，并由内部重新发起 PR：** 收到你的 PR 或 Issue 后，维护者和我们的内部 AI 都会去理解你的 PR 或 Issue 想做什么、要解决什么问题；随后我们会在内部整理、修复并重新发起一个新的内部 PR，让改动安全、完整地走完自建 CI 与审查流程。
+- **只要采纳你的 Issue 或 PR，你都会成为 Co-Author：** 无论是你的 **Issue** 还是 **PR**，只要被采纳，在对应的内部 PR 合入时，我们都会在 git 提交记录中通过 **`Co-authored-by`** 把你署名为 **Co-Author（共同作者）**。所以**并不一定你的代码被直接合并了，你才是这个项目的协作者**——无论是用 PR 精确表达实现，还是用清晰的 Issue 提出被采纳的方案或硬件依据，你都会以协作者身份记入提交历史与 GitHub 贡献记录中。
 
 ---
 
@@ -235,8 +243,8 @@ Windows 管理员 PowerShell 下使用 [devops/scripts/flash.ps1](devops/scripts
 
 - 基于 `main` 提交 Pull Request 并完整填写 [`.github/pull_request_template.md`](.github/pull_request_template.md)（或直接提 Issue 附上硬件信息、DTB 与实测日志）。
 - **外部 PR 会处于 Pending 状态、不会直接合并：** 由于本仓库使用本地 / 自建 Runner 运行 Bazel CI 与审查，来自 fork 的外部 PR 不会自动触发 `/codex-review` 或 `/ci`，且可能长期处于 pending 状态等待筛选排期。
-- **内部 AI 筛选、修复并重新发起内部 PR：** 维护者会使用内部 AI 工作流对你的 PR 进行筛选和重新审查。若包含有用的适配或修复，我们会在内部修复相关问题，并**由我们在仓库内部分支重新发起一个新的内部 PR**，走完 `Codex Code Review`、自建 Bazel CI（[`.github/ci/build_scope.py`](.github/ci/build_scope.py)）与维护者审查等完整内部流程。
-- **`Co-authored-by` 署名致谢：** 内部 PR 合并时会通过 `Co-authored-by` 将你署名为共同作者，并在关闭原外部 PR 时附上对应的内部 PR 链接。
+- **内部 AI 筛选、修复并重新发起内部 PR：** 维护者会使用内部 AI 工作流理解、筛选并重新审查你的 PR 或 Issue。若包含有用的适配、修复或方案，我们会在内部修复并完善实现，并**由我们在仓库内部分支重新发起一个新的内部 PR**，走完 `Codex Code Review`、自建 Bazel CI（[`.github/ci/build_scope.py`](.github/ci/build_scope.py)）与维护者审查等完整内部流程。
+- **`Co-authored-by` 署名致谢：** 只要你的 PR 或 Issue 被采纳，内部 PR 合并时都会通过 `Co-authored-by` 将你署名为共同作者（Co-Author），并在关闭原 PR 或 Issue 时附上对应的内部 PR 链接。
 - **无用 PR 直接关闭：** 若 PR 没有任何有用内容（如未经验证的猜测性修改或缺少真机证据），将被直接关闭。
 
 ---

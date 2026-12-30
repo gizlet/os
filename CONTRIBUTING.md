@@ -12,9 +12,17 @@ Like all open-source repositories under [`github.com/gizlet`](https://github.com
 
 - **Why external PRs are not merged directly:** Gizlet repositories run Bazel builds, QEMU tests, and code reviews on **local / self-hosted runners**. For security and workflow consistency, fork PRs do not automatically trigger CI and are never merged directly.
 - **Expect PRs to stay pending:** All external PRs **may remain pending** and will **not** be merged promptly or directly.
-- **AI screening → internal re-review & new internal PR:** Maintainers use our internal AI workflow to screen and re-review incoming PRs and Issues. When a PR contains useful hardware bring-up work, fixes, or ideas, we fix any remaining issues internally and **open a new internal PR** from a repository branch to go through our full internal review pipeline (including `Codex Code Review`, self-hosted Bazel CI, and maintainer checks).
-- **`Co-authored-by` credit:** When our internal PR lands, we credit the original contributor via a git **`Co-authored-by`** trailer and close the original external PR with a link to the merged internal PR.
+- **AI screening → internal re-review & new internal PR:** Maintainers use our internal AI workflow to screen and re-review incoming PRs and Issues. When a PR or Issue contains useful hardware bring-up work, fixes, or ideas, we refine and fix any remaining issues internally and **open a new internal PR** from a repository branch to go through our full internal review pipeline (including `Codex Code Review`, self-hosted Bazel CI, and maintainer checks).
+- **`Co-authored-by` credit:** Whenever your **PR or Issue** is adopted, we credit you as a **Co-Author** via a git **`Co-authored-by`** trailer when our internal PR lands, and close the original PR or Issue with a link to the merged internal PR.
 - **Direct closure when not useful:** If a PR contains nothing useful (for example, unverified guesswork, broken or low-value changes, or edits without verifiable hardware value), it will be **closed directly**.
+
+### Why Do We Handle PRs and Issues This Way?
+
+Contributors reasonably ask: if external PRs are not merged directly, why accept both PRs and Issues in this workflow?
+
+- **A PR expresses your intent more precisely — and a clear Issue works too:** Opening a PR lets you express what you want to do with concrete code, device trees, and diffs, which is often far more precise than prose alone. Of course, explaining the problem, idea, or hardware details clearly in an Issue works just as well.
+- **Both maintainers and our AI understand your PR or Issue, then re-open it internally:** Whether you submit a PR or an Issue, maintainers — together with our AI workflow — read and understand what you are trying to accomplish. We then refine or re-implement the change on an internal branch and **open a new internal PR** so it can safely go through our self-hosted CI and full review pipeline.
+- **Adopting either your Issue or your PR makes you a Co-Author — direct merge is not what makes you a collaborator:** Whenever we adopt your **Issue or PR**, we add you as a **Co-Author** via git's **`Co-authored-by`** trailer when the internal PR lands. That means **your code does not have to be directly merged for you to become a collaborator on Gizlet OS** — both an adopted PR and a clear, adopted Issue earn you Co-Author attribution in git history and on GitHub.
 
 ---
 
@@ -235,8 +243,8 @@ On the handheld, complete **both**:
 
 - Open a pull request targeting `main` using [`.github/pull_request_template.md`](.github/pull_request_template.md) (or open an Issue with hardware facts, DTBs, and logs).
 - **Expect pending status — external PRs are not merged directly:** Because our Bazel CI and review jobs run on local / self-hosted runners, fork PRs do not automatically trigger `/codex-review` or `/ci` and may stay pending while awaiting triage.
-- **Internal AI screening, fixes, and new internal PR:** Maintainers use our internal AI workflow to screen and re-review your PR. If it contains useful changes or verified hardware bring-up work, we fix any remaining issues internally and **open a new internal PR** from a repository branch to run through our full internal review pipeline — including `Codex Code Review`, self-hosted Bazel CI ([`.github/ci/build_scope.py`](.github/ci/build_scope.py)), and maintainer checks.
-- **`Co-authored-by` attribution:** When our internal PR lands, we add a `Co-authored-by` trailer crediting your contribution and close the original PR with a link to the merged internal PR.
+- **Internal AI screening, fixes, and new internal PR:** Maintainers use our internal AI workflow to understand, screen, and re-review your PR or Issue. If it contains useful changes, ideas, or verified hardware bring-up work, we refine and fix any remaining issues internally and **open a new internal PR** from a repository branch to run through our full internal review pipeline — including `Codex Code Review`, self-hosted Bazel CI ([`.github/ci/build_scope.py`](.github/ci/build_scope.py)), and maintainer checks.
+- **`Co-authored-by` attribution:** Whenever your PR or Issue is adopted, we add a `Co-authored-by` trailer crediting you as a Co-Author when our internal PR lands, and close the original PR or Issue with a link to the merged internal PR.
 - **Closed directly if not useful:** PRs that contain nothing useful (such as unverified speculative changes or missing real-hardware evidence) are closed directly.
 
 ---
