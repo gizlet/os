@@ -3102,7 +3102,7 @@ mod tests {
     fn make_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
-            let mut zw = crate::remote::zip::ZipWriter::new(&mut cursor);
+            let mut zw = crate::zip::ZipWriter::new(&mut cursor);
             for (name, data) in entries {
                 let mut reader = std::io::Cursor::new(*data);
                 zw.add_file(

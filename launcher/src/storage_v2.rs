@@ -11,11 +11,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Canonical FHS system state root on Gizlet OS (p3 ext4, label `GIZLETVAR`).
-pub const SYSTEM_DATA_ROOT: &str = "/var/lib/gizlet";
-/// Legacy symlink path (`/data -> /var/lib/gizlet`) kept in read-only rootfs.
-pub const LEGACY_DATA_ROOT: &str = "/data";
-
 /// Marker created by `gizlet-mount-data` once TF1 p4 exFAT is dual-mounted.
 pub const TF1_READY_MARKER: &str = "/run/gizlet-tf1.ready";
 /// Root-private read-write mountpoint for TF1 p4 (inside `0700 root:root` `/run/gizlet/tf1-rw`).
@@ -24,7 +19,6 @@ pub const TF1_RW_ROOT: &str = "/run/gizlet/tf1-rw/mnt";
 pub const TF1_PUBLIC_ROOT: &str = "/media/tf1";
 /// Canonical lowercase top-level directories inside TF1 p4 (`GIZLETDATA`).
 pub const TF1_APPS_DIR: &str = "apps";
-pub const TF1_SHARED_DIR: &str = "shared";
 
 /// Marker written by `gizlet-mount-data` after Stage 4 succeeds so Stage 5 runs once.
 pub const STAGE5_MARKER: &str = "/run/gizlet-migrate-v2.stage5";
@@ -49,7 +43,6 @@ pub const MIN_BATTERY_PERCENT: u8 = 50;
 
 /// Only two canonical top-level directories on TF1 exFAT `GIZLETDATA`.
 pub const TF1_APPS_DIR_NAME: &str = "apps";
-pub const TF1_SHARED_DIR_NAME: &str = "shared";
 /// Guide file seeded inside TF1 `apps/README.md` explaining manual `.gzl` & ROM placement.
 pub const TF1_APPS_README_NAME: &str = "README.md";
 pub const TF1_APPS_README_CONTENT: &str = include_str!("../assets/tf1-apps-README.md");
@@ -166,11 +159,11 @@ impl Tf1Volume {
     }
 
     pub fn shared_public_dir(&self) -> PathBuf {
-        self.public_root.join(TF1_SHARED_DIR_NAME)
+        self.public_root.join(crate::paths::TF1_SHARED_DIR)
     }
 
     pub fn shared_rw_dir(&self) -> PathBuf {
-        self.rw_root.join(TF1_SHARED_DIR_NAME)
+        self.rw_root.join(crate::paths::TF1_SHARED_DIR)
     }
 
     /// Protected, root-only writable staging root on TF1 `p4` (`apps/.gizlet-staging/`).
@@ -191,11 +184,6 @@ impl Tf1Volume {
         let rel = rw_path.strip_prefix(&self.rw_root).ok()?;
         Some(self.public_root.join(rel))
     }
-}
-
-/// True when `prefix` is the Gizlet OS system data root (`/var/lib/gizlet` or legacy `/data`).
-pub fn is_system_data_root(prefix: &Path) -> bool {
-    prefix == Path::new(SYSTEM_DATA_ROOT) || prefix == Path::new(LEGACY_DATA_ROOT)
 }
 
 /// Returns the deterministic 16-hex-char SHA-256 prefix for `volume_key`, used in
@@ -235,7 +223,7 @@ pub fn detect_tf1(prefix: &Path) -> Option<Tf1Volume> {
         }
     }
 
-    if !is_system_data_root(prefix) {
+    if !crate::paths::is_system_data_root(prefix) {
         return None;
     }
 
@@ -304,7 +292,7 @@ pub fn is_tf1_volume_root(path: &Path) -> bool {
 /// skipped by `local_assets` full-volume file indexing because it is a canonical TF1
 /// system-managed directory (`apps/` or `shared/`).
 pub fn is_tf1_excluded_asset_dir(vol_root: &Path, vol_label: &str, top_dir_lower: &str) -> bool {
-    if !matches!(top_dir_lower, TF1_APPS_DIR_NAME | TF1_SHARED_DIR_NAME) {
+    if !matches!(top_dir_lower, TF1_APPS_DIR_NAME | crate::paths::TF1_SHARED_DIR) {
         return false;
     }
     is_tf1_volume_root(vol_root) || vol_label.eq_ignore_ascii_case(P4_LABEL_V2)
@@ -1261,9 +1249,9 @@ pub fn has_storage_v2_base() -> bool {
     }
     // Check `p1/features` if bootfs is accessible, or check `mkfs.exfat` + `/data` symlink to `/var/lib/gizlet`.
     let has_mkfs_exfat = Path::new("/usr/sbin/mkfs.exfat").is_file() || Path::new("/sbin/mkfs.exfat").is_file();
-    let data_is_symlink = fs::read_link(LEGACY_DATA_ROOT)
+    let data_is_symlink = fs::read_link(crate::paths::LEGACY_DATA_ROOT)
         .ok()
-        .is_some_and(|t| t == Path::new(SYSTEM_DATA_ROOT));
+        .is_some_and(|t| t == Path::new(crate::paths::DATA_ROOT));
     if has_mkfs_exfat && data_is_symlink {
         return true;
     }
@@ -1314,7 +1302,7 @@ pub fn detect_tf1_block_devices(prefix: &Path) -> Option<(PathBuf, PathBuf)> {
             let (left, right) = line.split_once(" - ")?;
             let mp = left.split_whitespace().nth(4)?;
             let src = right.split_whitespace().nth(1)?;
-            if (mp == target_str || mp == SYSTEM_DATA_ROOT || mp == LEGACY_DATA_ROOT) && src.starts_with("/dev/") {
+            if (mp == target_str || mp == crate::paths::DATA_ROOT || mp == crate::paths::LEGACY_DATA_ROOT) && src.starts_with("/dev/") {
                 return Some(fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src)));
             }
         }
@@ -1822,7 +1810,7 @@ pub fn finish_migrate_v2(
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 !name.starts_with('.')
-                    && apps::is_valid_id(&name)
+                    && crate::names::is_valid_id(&name)
                     && e.file_type().is_ok_and(|t| t.is_dir())
             })
             .map(|e| e.path())
@@ -1899,7 +1887,7 @@ pub fn finish_migrate_v2(
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 !name.starts_with('.')
-                    && apps::is_valid_id(&name)
+                    && crate::names::is_valid_id(&name)
                     && e.file_type().is_ok_and(|t| t.is_dir())
             })
             .map(|e| e.path())
@@ -1953,7 +1941,7 @@ pub fn finish_migrate_v2(
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 !name.starts_with('.')
-                    && apps::is_valid_id(&name)
+                    && crate::names::is_valid_id(&name)
                     && e.file_type().is_ok_and(|t| t.is_dir())
             })
             .map(|e| e.path())
@@ -2192,9 +2180,51 @@ pub fn take_migrate_done_summary(prefix: &Path) -> Option<MigrateSummary> {
     Some(summary)
 }
 
+/// Where the TF2 card is mounted unless the disk settings say otherwise.
+const TF2: &str = "/media/tf2";
+
+/// Where the TF2 card is mounted: `/media/tf2`, or where the disk settings
+/// put it; None when the settings mount nothing there.
+pub fn tf2_mount(prefix: &Path) -> Option<PathBuf> {
+    let settings = prefix.join("device/settings");
+    let config = ["r36-disks.conf", "r36s-disks.conf"].iter().map(|name| settings.join(name)).find(|path| path.exists());
+    let Some(config) = config else { return Some(PathBuf::from(TF2)) };
+    let Ok(text) = std::fs::read_to_string(&config) else { return Some(PathBuf::from(TF2)) };
+    let (mut tf2, mut emmc) = (TF2.to_string(), "/media/emmc".to_string());
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key != "tf2" && key != "emmc" {
+            continue;
+        }
+        let name = value.strip_prefix("/media/")?;
+        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return None;
+        }
+        if key == "tf2" { tf2 = value.to_string() } else { emmc = value.to_string() }
+    }
+    (tf2 != emmc).then(|| PathBuf::from(tf2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tf2_card_is_where_the_disk_settings_mount_it() {
+        let prefix = crate::testing::temp("tf2");
+        let settings = prefix.join("device/settings");
+        std::fs::create_dir_all(&settings).unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/tf2")));
+        std::fs::write(settings.join("r36s-disks.conf"), "tf2=/media/games\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/games")), "the older name");
+        std::fs::write(settings.join("r36-disks.conf"), "# cards\nemmc=/media/inside\ntf2=/media/roms_2\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/roms_2")), "the newer name wins");
+        std::fs::write(settings.join("r36-disks.conf"), "emmc=/media/tf2\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), None, "the internal card took its place");
+        std::fs::write(settings.join("r36-disks.conf"), "tf2=/etc\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), None);
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
 
     #[test]
     fn target_p3_mib_matches_contract_thresholds() {

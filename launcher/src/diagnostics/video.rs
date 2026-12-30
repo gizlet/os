@@ -365,7 +365,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_actual_video_nodes_including_those_without_driver_links() {
-        let dir = crate::apps::tests::temp("diag-video-nodes");
+        let dir = crate::testing::temp("diag-video-nodes");
         std::fs::create_dir_all(dir.join("video3/device")).unwrap();
         std::fs::write(dir.join("video3/name"), "rockchip,px30-vpu-dec\n").unwrap();
         std::os::unix::fs::symlink("../../drivers/hantro-vpu", dir.join("video3/device/driver")).unwrap();

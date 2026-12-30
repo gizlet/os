@@ -7,10 +7,11 @@
 //! FairPlay/MFi-only classic RAOP targets).
 
 use crate::cast::{
-    CastDevice, CastProtocol, RAOP_CODEC_ALAC, RAOP_CODEC_PCM, RAOP_ENC_FAIRPLAY, RAOP_ENC_FAIRPLAY_V25,
-    RAOP_ENC_MFI, RAOP_ENC_NONE, RAOP_ENC_RSA,
+    RAOP_CODEC_ALAC, RAOP_CODEC_PCM, RAOP_ENC_FAIRPLAY, RAOP_ENC_FAIRPLAY_V25, RAOP_ENC_MFI,
+    RAOP_ENC_NONE, RAOP_ENC_RSA,
 };
-use crate::print::mdns::{self, ServiceInstance};
+use crate::cast_status::{CastDevice, CastProtocol};
+use crate::mdns::{self, ServiceInstance};
 use std::time::Duration;
 
 const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";

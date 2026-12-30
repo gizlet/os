@@ -199,7 +199,7 @@ impl Table {
         let ids = read
             .ids
             .into_iter()
-            .filter(|(id, uid)| crate::apps::is_valid_id(id) && (FIRST_UID..=LAST_UID).contains(uid) && taken.insert(*uid))
+            .filter(|(id, uid)| crate::names::is_valid_id(id) && (FIRST_UID..=LAST_UID).contains(uid) && taken.insert(*uid))
             .collect();
         Table { schema: SCHEMA, ids }
     }
@@ -219,7 +219,7 @@ impl Table {
         if let Some(uid) = self.get(id) {
             return Ok(uid);
         }
-        if !crate::apps::is_valid_id(id) {
+        if !crate::names::is_valid_id(id) {
             return Err(format!("{id:?} is not a package ID"));
         }
         let next = match self.ids.values().max() {
@@ -300,7 +300,7 @@ pub fn groups_from(group_file: &str) -> Vec<u32> {
     groups
 }
 
-/// The number of each capability a service may declare ([`crate::apps::CAPABILITIES`]).
+/// The number of each capability a service may declare (`CAPABILITIES` in `apps`).
 pub fn capability_number(name: &str) -> Option<u32> {
     match name {
         "CAP_NET_BIND_SERVICE" => Some(10),
@@ -510,14 +510,14 @@ pub fn resolve_tf1_shared_bind(
     tf1_public: &Path,
     tf1_rw: &Path,
 ) -> Option<(PathBuf, PathBuf)> {
-    if !crate::apps::is_valid_id(app_id) {
+    if !crate::names::is_valid_id(app_id) {
         return None;
     }
-    let expected_public = tf1_public.join(crate::storage_v2::TF1_SHARED_DIR).join(app_id);
+    let expected_public = tf1_public.join(crate::paths::TF1_SHARED_DIR).join(app_id);
     if shared_dir != expected_public {
         return None;
     }
-    let expected_rw = tf1_rw.join(crate::storage_v2::TF1_SHARED_DIR).join(app_id);
+    let expected_rw = tf1_rw.join(crate::paths::TF1_SHARED_DIR).join(app_id);
     Some((expected_public, expected_rw))
 }
 
@@ -624,7 +624,7 @@ fn remount_dir_ro_noexec(path: &Path) -> Result<(), String> {
     {
         return Err(format!("bind mount {}: {}", path.display(), io::Error::last_os_error()));
     }
-    let flags = crate::local_assets::preserved_mount_flags(&target)
+    let flags = preserved_mount_flags(&target)
         | libc::MS_BIND
         | libc::MS_REMOUNT
         | libc::MS_RDONLY
@@ -693,6 +693,56 @@ pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
         let _ = (path, mode);
         Ok(())
     }
+}
+
+/// The user of the process at the other end of `stream` (`SO_PEERCRED`).
+#[cfg(unix)]
+pub fn peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        if ok != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
+/// The flags of the mount at `target` that remounting it must keep.
+#[cfg(target_os = "linux")]
+pub fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
+        return 0;
+    }
+    let mut flags: libc::c_ulong = 0;
+    if st.f_flag & (libc::ST_NOEXEC as libc::c_ulong) != 0 {
+        flags |= libc::MS_NOEXEC;
+    }
+    if st.f_flag & (libc::ST_NOATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NOATIME;
+    }
+    if st.f_flag & (libc::ST_NODIRATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_NODIRATIME;
+    }
+    if st.f_flag & (libc::ST_RELATIME as libc::c_ulong) != 0 {
+        flags |= libc::MS_RELATIME;
+    }
+    if st.f_flag & (libc::ST_SYNCHRONOUS as libc::c_ulong) != 0 {
+        flags |= libc::MS_SYNCHRONOUS;
+    }
+    flags
 }
 
 #[cfg(test)]
@@ -846,9 +896,6 @@ mod tests {
         assert_eq!(Credentials::service(20005, &[]).capabilities.as_deref(), Some(&[][..]));
         let app = Credentials::app(20006);
         assert_eq!((app.capabilities, app.umask, app.groups[0]), (None, Some(0o077), HOME_GID));
-        for name in crate::apps::CAPABILITIES {
-            assert!(capability_number(name).is_some(), "{name}");
-        }
     }
 
     /// As root only, as on Gizlet OS (`sudo cargo test` on Linux): a service

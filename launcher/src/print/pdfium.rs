@@ -10,8 +10,8 @@ pub fn path() -> PathBuf {
     if let Some(path) = std::env::var_os("GIZLET_PDFIUM") {
         return PathBuf::from(path);
     }
-    let current = crate::profiles::system_device_path("runtime/1-current");
-    let base = crate::profiles::system_device_path("runtime/1");
+    let current = crate::paths::system_device_path("runtime/1-current");
+    let base = crate::paths::system_device_path("runtime/1");
     [
         PathBuf::from("/run/gizlet-ota-runtime"),
         current,

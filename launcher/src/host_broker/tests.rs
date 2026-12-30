@@ -667,7 +667,7 @@ fn a_backup_with_entries_outside_its_folder_is_refused() {
     let root = temp("evil-zip");
     let backend = mock(&root);
     fs::create_dir_all(root.join("profile/apps").join(GAME)).unwrap();
-    let mut zip = crate::remote::zip::ZipWriter::new(fs::File::create(root.join("home/evil.zip")).unwrap());
+    let mut zip = crate::zip::ZipWriter::new(fs::File::create(root.join("home/evil.zip")).unwrap());
     zip.add_file("../../escape", std::time::SystemTime::now(), 2, &mut &b"hi"[..], &mut |_| {}).unwrap();
     zip.finish().unwrap();
     let manager = ctx(&root, Mode::App, false, &[Permission::SavesManage]);
@@ -1228,7 +1228,7 @@ fn assets_scan_security_stateless_matching_and_zero_l2_mutation() {
     {
         let rom_bytes = b"NES\x1a\x02\x01CONTRA_RPC_TEST";
         let f = fs::File::create(card1.join("nes/Contra (U).zip")).unwrap();
-        let mut zw = crate::remote::zip::ZipWriter::new(f);
+        let mut zw = crate::zip::ZipWriter::new(f);
         zw.add_file(
             "Contra.nes",
             std::time::SystemTime::UNIX_EPOCH,
@@ -1604,5 +1604,39 @@ fn store_install_validates_dedupes_confirms_once_and_enqueues_sequentially() {
     assert_eq!(code_of(call(&installer, &locked, "store.install", &json!({ "repos": ["gizlet.io/idy/contra"] }))), code::PERMISSION_DENIED);
     assert!(locked.queued_store_installs().is_empty());
 
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
+    use crate::apps::home;
+    let root = temp("home-clear");
+    let apps = root.join("apps");
+    let legacy = root.join("home");
+    let id = "dev.example.game";
+    let saves = apps.join(id);
+    fs::create_dir_all(&saves).unwrap();
+    fs::create_dir_all(legacy.join(".local/share/Example/Game")).unwrap();
+    let slot = ".local/share/Example/Game/slot.sav";
+    fs::write(legacy.join(slot), b"level 8").unwrap();
+    let game = crate::accounts::Credentials::app(20113);
+    let home = home::prepare(&saves, &game, true, "Game").unwrap();
+    assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+    let manager = Ctx {
+        app_id: "dev.example.manager".into(), mode: Mode::App, kids: false,
+        profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
+        effective: [Permission::SavesManage].into(), without_kids: Default::default(),
+    };
+    let backend = || Mock::new(Vec::new(), Vec::new(), legacy.clone(), apps.clone());
+    let params = serde_json::json!({"app_id": id});
+    assert!(call(&manager, &backend().declining(), "saves.clear", &params).is_err());
+    assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
+    for _ in 0..2 {
+        call(&manager, &backend(), "saves.clear", &params).unwrap();
+        assert!(fs::read_dir(&saves).unwrap().next().is_none());
+        let fresh = home::prepare(&saves, &game, true, "Game").unwrap();
+        assert!(fs::read_dir(fresh).unwrap().next().is_none());
+        assert_eq!(fs::read(legacy.join(slot)).unwrap(), b"level 8");
+    }
     let _ = fs::remove_dir_all(root);
 }

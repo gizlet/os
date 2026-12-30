@@ -35,14 +35,13 @@
 //! built-in home is asked for, the session forgets that page, so the built-in Launcher starts on its
 //! home whatever it last handed over from.
 
+use crate::names::XFCE_ID;
 use crate::permissions::Mode;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Only the ordinary XFCE app uses the foreground memory guard.
-pub const XFCE_ID: &str = "io.gizlet.xfce";
 pub const XFCE_PRESSURE: &str = "/run/gizlet/xfce-pressure";
 
 /// Only host-defined reasons cross the handoff. No app-supplied text is
@@ -306,8 +305,8 @@ impl SystemTarget {
         Some(match (head, rest) {
             ("home", None) => SystemTarget::Home,
             ("services", None) => SystemTarget::Services,
-            ("service_detail", Some(id)) if crate::apps::is_valid_id(id) => SystemTarget::ServiceDetail(id.into()),
-            ("app_detail", Some(id)) if crate::apps::is_valid_id(id) => SystemTarget::AppDetail(id.into()),
+            ("service_detail", Some(id)) if crate::names::is_valid_id(id) => SystemTarget::ServiceDetail(id.into()),
+            ("app_detail", Some(id)) if crate::names::is_valid_id(id) => SystemTarget::AppDetail(id.into()),
             ("now_playing", None) => SystemTarget::NowPlaying,
             ("profiles", None) => SystemTarget::Profiles,
             ("power", None) => SystemTarget::Power,
@@ -367,7 +366,7 @@ fn store_key_ok(key: &str) -> bool {
 /// Whether `id` can start as the profile's launcher now: an installed app the current profile may
 /// open (in kids mode, one a parent allowed).
 pub fn launchable(prefix: &Path, id: &str) -> Result<(), String> {
-    if !crate::apps::is_valid_id(id) {
+    if !crate::names::is_valid_id(id) {
         return Err(format!("{id:?} is not an app ID"));
     }
     let app = crate::apps::Library::new(prefix.to_path_buf())
@@ -627,13 +626,13 @@ impl System {
     fn runtime_runner() -> PathBuf {
         for candidate in [
             PathBuf::from("/run/gizlet-ota-runtime/bin/gizlet-run"),
-            crate::profiles::system_device_path("runtime/1-current/bin/gizlet-run"),
+            crate::paths::system_device_path("runtime/1-current/bin/gizlet-run"),
         ] {
             if let Ok(real) = fs::canonicalize(&candidate) {
                 return real;
             }
         }
-        crate::profiles::system_device_path("runtime/1/bin/gizlet-run")
+        crate::paths::system_device_path("runtime/1/bin/gizlet-run")
     }
 
     fn running_runtime(runner: &Path) -> PathBuf {
@@ -926,7 +925,7 @@ pub fn command(args: &[String]) -> i32 {
             return 1;
         }
     };
-    run(&Paths::system(), &mut System { launcher, cli, prefix: crate::apps::prefix() })
+    run(&Paths::system(), &mut System { launcher, cli, prefix: crate::paths::prefix() })
 }
 
 #[cfg(test)]

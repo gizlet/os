@@ -7,7 +7,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use crate::{accounts, apps, broker, profiles};
+use crate::{accounts, apps, profiles};
 use queue::{Queue, Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -90,9 +90,9 @@ pub fn command(library: &apps::Library, command: &str, args: &[String]) -> Resul
     if args.last() == Some(&"--json") {
         args.pop();
     }
-    let owner = std::env::var(broker::FOR_ENV).ok();
+    let owner = std::env::var(crate::names::FOR_ENV).ok();
     let admin = owner.is_none();
-    if owner.as_ref().is_some_and(|id| !apps::is_valid_id(id)) {
+    if owner.as_ref().is_some_and(|id| !crate::names::is_valid_id(id)) {
         return Err("invalid caller".into());
     }
     let prefix = library.prefix();
@@ -107,7 +107,7 @@ pub fn command(library: &apps::Library, command: &str, args: &[String]) -> Resul
             return Err("missing application ID".into());
         }
         let id = args.remove(index + 1);
-        if !apps::is_valid_id(id) {
+        if !crate::names::is_valid_id(id) {
             return Err("invalid application".into());
         }
         args.remove(index);
@@ -115,7 +115,7 @@ pub fn command(library: &apps::Library, command: &str, args: &[String]) -> Resul
     }
     let response = match (command, args.as_slice()) {
         ("shared", ["usage"]) => json!(usage(library, actor.app.as_deref()).map_err(err)?),
-        ("shared", ["usage", id]) if admin && apps::is_valid_id(id) => json!(usage(library, Some(id)).map_err(err)?),
+        ("shared", ["usage", id]) if admin && crate::names::is_valid_id(id) => json!(usage(library, Some(id)).map_err(err)?),
         ("shared", ["clear", id, "--yes"]) if admin => clear(library, id)?,
         ("shared", ["migrate", path]) => {
             let id = actor.app.as_deref().ok_or("app required")?;
@@ -147,7 +147,7 @@ pub fn command(library: &apps::Library, command: &str, args: &[String]) -> Resul
 }
 
 pub fn clear(library: &apps::Library, id: &str) -> Result<Value> {
-    if !apps::is_valid_id(id) {
+    if !crate::names::is_valid_id(id) {
         return Err("invalid application".into());
     }
     if accounts::on_device() {

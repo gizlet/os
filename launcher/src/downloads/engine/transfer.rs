@@ -41,7 +41,7 @@ pub(super) struct Network {
 
 impl Network {
     pub fn new() -> io::Result<Self> {
-        crate::ai::gateway::install_tls();
+        crate::http::install_tls();
         let client = build_transfer_client()?;
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         Ok(Self {

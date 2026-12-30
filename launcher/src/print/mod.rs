@@ -10,7 +10,6 @@
 pub mod cli;
 pub mod device;
 pub mod ipp;
-pub mod mdns;
 pub mod media;
 pub mod pdf;
 pub mod pdfium;
@@ -211,7 +210,7 @@ pub fn add_uri(prefix: &Path, uri: &str, name: Option<&str>) -> Result<Printer, 
 }
 
 /// Adds a printer found on the network: its first address that answers.
-pub fn add_found(prefix: &Path, found: &mdns::Found) -> Result<Printer, String> {
+pub fn add_found(prefix: &Path, found: &crate::mdns::Found) -> Result<Printer, String> {
     let spool = Spool::new(prefix);
     if let Some(existing) = spool.printers().into_iter().find(|p| found.matches(&p.uri) || (!found.uuid.is_empty() && p.device.uuid == found.uuid)) {
         return Ok(existing);

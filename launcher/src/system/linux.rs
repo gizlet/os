@@ -956,7 +956,7 @@ impl Bluez {
         if !on_path("bluetoothctl") {
             return Err(Missing::NoService("bluez"));
         }
-        let device_dir = gizlet_launcher::apps::Library::new(gizlet_launcher::apps::prefix()).device_dir().to_path_buf();
+        let device_dir = gizlet_launcher::apps::Library::new(gizlet_launcher::paths::prefix()).device_dir().to_path_buf();
         Ok(Bluez { device_dir, br_edr_cache: None })
     }
 
@@ -1074,7 +1074,7 @@ impl Bluez {
         let cfg = gizlet_launcher::bt_remote::config::RemoteConfig::load(&self.device_dir);
         let info = Self::device_info(&cfg, address, "", true);
         if info.kind == DeviceKind::Remote || info.has_voice_mic {
-            let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::apps::prefix());
+            let _ = gizlet_launcher::bt_remote::ensure_running(&gizlet_launcher::paths::prefix());
             gizlet_launcher::bt_remote::send_one_shot(&gizlet_launcher::bt_remote::DaemonCommand::Reload);
         }
         if !gizlet_launcher::pipewire::current_audio_ready(&self.device_dir) {
@@ -1504,14 +1504,14 @@ impl Sshd {
 
 impl Ssh for Sshd {
     fn state(&mut self) -> Result<SshState, String> {
-        let on = gizlet_launcher::profiles::system_device_path("settings/switches/ssh").exists();
+        let on = gizlet_launcher::paths::system_device_path("settings/switches/ssh").exists();
         let running = active("ssh");
         let keys = running.then(|| {
             fs::read_to_string(SSH_KEYS)
                 .map(|t| t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count())
                 .unwrap_or(0)
         });
-        let password = fs::read_to_string(gizlet_launcher::profiles::system_device_path("settings/ssh/password"))
+        let password = fs::read_to_string(gizlet_launcher::paths::system_device_path("settings/ssh/password"))
             .ok()
             .filter(|p| !p.is_empty());
         Ok(SshState { on, running, keys, password })
@@ -1603,7 +1603,7 @@ impl GizletUsbPorts {
     fn parse_ports(raw: &str) -> Result<Vec<UsbPortState>, String> {
         let parsed: UsbModeStatusJson =
             serde_json::from_str(raw.trim()).map_err(|e| e.to_string())?;
-        let relay = gizlet_launcher::usb_relay::read_status().filter(|r| r.connected);
+        let relay = gizlet_launcher::relay_status::read().filter(|r| r.connected);
         Ok(parsed
             .ports
             .into_iter()
@@ -1653,7 +1653,7 @@ impl GizletUsbPorts {
         let awaiting_unplug = parsed.mode == "awaiting_unplug";
         let is_dev = parsed.mode == "device" || awaiting_unplug;
         let mode = if is_dev { UsbPortMode::Device } else { UsbPortMode::Host };
-        let relay = gizlet_launcher::usb_relay::read_status().filter(|r| r.connected);
+        let relay = gizlet_launcher::relay_status::read().filter(|r| r.connected);
         Ok(vec![UsbPortState {
             id: "port-otg".into(),
             label: "otg".into(),
@@ -1850,7 +1850,7 @@ impl GizletClock {
         if !Path::new(SWITCH).exists() {
             return Err(Missing::ManagedBySystem);
         }
-        let prefix = PathBuf::from(gizlet_launcher::profiles::system_data_root());
+        let prefix = PathBuf::from(gizlet_launcher::paths::system_data_root());
         Ok(GizletClock {
             auto: AutoZone::new(prefix.join("device/settings")),
             prefix,
@@ -1860,11 +1860,11 @@ impl GizletClock {
     fn apply_automatic(&self, network: &[Link], stored: &str) -> AutoTimeZone {
         use gizlet_launcher::{network, sites};
 
-        let usb_online = gizlet_launcher::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+        let usb_online = gizlet_launcher::relay_status::read().is_some_and(|r| r.connected && r.sharing);
         if network.is_empty() && !usb_online {
             return AutoTimeZone::Unavailable;
         }
-        let Some(selection) = sites::cached_on(&gizlet_launcher::apps::prefix(), network::key(network)) else {
+        let Some(selection) = sites::cached_on(&gizlet_launcher::paths::prefix(), network::key(network)) else {
             return AutoTimeZone::Detecting;
         };
         let directory = Path::new(ZONE_INFO);
@@ -2032,7 +2032,7 @@ impl Power for LinuxPower {
     /// reaches no app.
     fn run(&mut self, action: PowerAction) -> Result<(), String> {
         if matches!(action, PowerAction::Sleep | PowerAction::Reboot | PowerAction::PowerOff) {
-            let prefix = PathBuf::from(gizlet_launcher::profiles::system_data_root());
+            let prefix = PathBuf::from(gizlet_launcher::paths::system_data_root());
             gizlet_launcher::manual_time::save_current_if_manual(&prefix);
         }
         let args: &[&str] = match action {

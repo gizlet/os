@@ -16,8 +16,8 @@
 #[cfg(test)]
 use super::message_language;
 use super::{message, message_language_in, AiSettings, HOST};
-use crate::apps::Library;
-use crate::store::Store;
+use crate::account::Device;
+use crate::profiles::Profiles;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, BodyStream, Full, StreamBody};
@@ -117,7 +117,7 @@ impl Route {
 
 /// Runs the gateway until SIGTERM or Ctrl-C.
 pub fn serve(config: Config) -> Result<(), String> {
-    install_tls();
+    crate::http::install_tls();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("cannot start: {e}"))?;
     runtime.block_on(async move {
         let listener = TcpListener::bind(&config.host).await.map_err(|e| format!("cannot listen on {}: {e}", config.host))?;
@@ -125,13 +125,6 @@ pub fn serve(config: Config) -> Result<(), String> {
         run(listener, gateway, stopped()).await;
         Ok(())
     })
-}
-
-/// TLS through ring, which builds in the build VM with no CMake, unlike
-/// aws-lc. rustls deprecates it only for lacking post-quantum key exchange.
-#[allow(deprecated)]
-pub fn install_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Resolves on SIGTERM, as systemd stops the unit, or Ctrl-C.
@@ -187,7 +180,7 @@ pub async fn run(listener: TcpListener, gateway: Arc<Gateway>, shutdown: impl Fu
 /// The gateway's state: its settings, the client for the site and the calls running.
 pub struct Gateway {
     config: Config,
-    store: Store,
+    device: Device,
     profile: PathBuf,
     client: std::sync::Mutex<(u64, reqwest::Client)>,
     calls: Arc<Semaphore>,
@@ -209,11 +202,10 @@ impl Gateway {
     }
 
     pub fn new(config: Config) -> Result<Gateway, String> {
-        let library = Library::new(config.prefix.clone());
         let client = Self::build_client(&config)?;
         Ok(Gateway {
-            store: Store::new(&library),
-            profile: library.profile().to_path_buf(),
+            device: Device::new(&config.prefix),
+            profile: Profiles::new(config.prefix.clone()).current_dir_or_mount(),
             calls: Arc::new(Semaphore::new(config.max_calls.max(1))),
             config,
             client: std::sync::Mutex::new((crate::network::epoch(), client)),
@@ -296,7 +288,7 @@ impl Gateway {
         let path = &request.uri().path()["/v1".len()..];
         let query = request.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
         let mut upstream = self.http_client().request(route.method(), format!("{site}/api/v1{path}{query}")).bearer_auth(&token);
-        if let Ok(id) = self.store.device_id() {
+        if let Ok(id) = self.device.id() {
             upstream = upstream.header("x-gizlet-device", id);
         }
         for name in [header::CONTENT_TYPE, header::ACCEPT, header::CONTENT_LENGTH] {
@@ -339,7 +331,7 @@ impl Gateway {
         if !AiSettings::load(&self.config.prefix).enabled {
             return Err(self.fail(StatusCode::FORBIDDEN, "ai_disabled", "", 0));
         }
-        self.store.session_token().ok_or_else(|| self.fail(StatusCode::UNAUTHORIZED, "account_required", "", 0))
+        self.device.session_token().ok_or_else(|| self.fail(StatusCode::UNAUTHORIZED, "account_required", "", 0))
     }
 
     /// An answer from the site that is not a success, as the app gets it.

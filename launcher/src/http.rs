@@ -1,6 +1,6 @@
-//! Standardized HTTP `User-Agent` construction for Gizlet OS clients.
+//! What every HTTP client of Gizlet OS has in common: its `User-Agent` and its TLS.
 //!
-//! Format: `GizletOS/<ver> (<sanitized_model>; <arch>)`, e.g.
+//! `User-Agent`: `GizletOS/<ver> (<sanitized_model>; <arch>)`, e.g.
 //! `GizletOS/0.12.9 (R36MAX2 1024x768; aarch64)`.
 
 use std::sync::OnceLock;
@@ -10,7 +10,7 @@ static USER_AGENT: OnceLock<String> = OnceLock::new();
 /// Returns the cached `User-Agent` string for this Gizlet OS process.
 pub fn user_agent() -> &'static str {
     USER_AGENT.get_or_init(|| {
-        let release = crate::ota::launcher_release_tag();
+        let release = crate::version::launcher_release_tag();
         let model = crate::machine::model();
         format_user_agent(release.as_deref(), model.as_deref(), std::env::consts::ARCH)
     })
@@ -89,6 +89,13 @@ fn sanitize_token(raw: &str, fallback: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// TLS through ring, which builds in the build VM with no CMake, unlike
+/// aws-lc. rustls deprecates it only for lacking post-quantum key exchange.
+#[allow(deprecated)]
+pub fn install_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 #[cfg(test)]

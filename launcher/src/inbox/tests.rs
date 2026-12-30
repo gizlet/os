@@ -1,6 +1,7 @@
 use super::*;
-use crate::apps::tests::{manifest_v, package, temp};
+use crate::apps::tests::{manifest_v, package};
 use crate::services::tests::{library, Units};
+use crate::testing::temp;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 

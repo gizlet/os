@@ -266,7 +266,7 @@ fn guarded_app(id: Option<&str>, cmd: &Command) -> bool {
     // Service settings have a distinct launch path and no GIZLET_APP_ID.
     // A missing identity on an ordinary app must go through (and fail) the
     // guard, rather than allowing an unwrapped launch.
-    id == Some(crate::handoff::XFCE_ID)
+    id == Some(crate::names::XFCE_ID)
         && (cmd.get_envs().any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some())
             || !cmd.get_envs().any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some()))
 }
@@ -328,7 +328,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
     started(running.id(), None);
     let compat_deadline = id
         .filter(|_| !launcher)
-        .and_then(|app_id| crate::compatibility::auto_launch_window(&crate::apps::prefix(), app_id))
+        .and_then(|app_id| crate::compatibility::auto_launch_window(&crate::paths::prefix(), app_id))
         .map(|window| Instant::now() + window);
     let mut compat_auto_ended = false;
     let mut force_killed = false;
@@ -412,7 +412,7 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
             let (code, clean_stop) =
                 classify_compat_outcome(&outcome, compat_auto_ended || quit, force_killed);
             let _ = crate::compatibility::record_handoff_outcome(
-                &crate::apps::prefix(),
+                &crate::paths::prefix(),
                 app_id,
                 code,
                 clean_stop,
@@ -703,7 +703,7 @@ enum Signal {
 
 /// Starts `cmd` as the leader of a new process group.
 fn spawn(cmd: &mut Command) -> io::Result<Child> {
-    // Note: do not set FD_CLOEXEC across all FDs >= 3 here — `cli::run` clears
+    // Note: do not set FD_CLOEXEC across all FDs >= 3 here — `launch::run` clears
     // FD_CLOEXEC on the exclusive app lock file so the app (and any background
     // children it leaves behind) keeps holding the lock across exec.
     #[cfg(unix)]
@@ -893,7 +893,7 @@ mod pad {
                     continue;
                 }
                 if let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path) {
-                    if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd()) {
+                    if crate::virtual_input::is_broker_device_fd(file.as_raw_fd()) {
                         self.ignored.insert(path);
                         continue;
                     }
@@ -1011,7 +1011,7 @@ mod tests {
     #[test]
     fn guard_only_the_exact_foreground_desktop_and_never_run_an_unwrapped_entry() {
         let mut cmd = Command::new("not-an-entry");
-        let id = crate::handoff::XFCE_ID;
+        let id = crate::names::XFCE_ID;
         assert!(!guarded_app(None, &cmd));
         assert!(!guarded_app(Some("io.gizlet.xfce.test"), &cmd));
         assert!(guarded_app(Some(id), &cmd));

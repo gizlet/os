@@ -975,7 +975,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
     let atvv = atvv::spawn(device_dir.clone(), cfg, Arc::clone(&emit));
     let mut uhid = UhidLifecycle::<UhidGamepad>::default();
     let mut power = PowerLease::default();
-    let mut screen_watch = crate::remote::awake::ScreenWatch::connect_default();
+    let mut screen_watch = crate::awake::ScreenWatch::connect_default();
     let mut atvv_screen_off = power.screen_off || screen_watch.screen_off;
     if atvv_screen_off {
         atvv.send(AtvvCmd::SetScreenOff(true));
@@ -1024,7 +1024,7 @@ fn run_linux_daemon(device_dir: PathBuf) -> std::io::Result<()> {
             if clients.len() >= MAX_IPC_CLIENTS {
                 continue;
             }
-            if !matches!(crate::broker::peer_uid(&stream), Ok(0)) || stream.set_nonblocking(true).is_err() {
+            if !matches!(crate::accounts::peer_uid(&stream), Ok(0)) || stream.set_nonblocking(true).is_err() {
                 continue;
             }
             let id = next_client_id;

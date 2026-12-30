@@ -59,7 +59,7 @@ pub fn select_transcription_model(body: &[u8]) -> Result<String, DictationError>
         .data
         .iter()
         .filter(|m| {
-            m.id != crate::ai::TEST_MODEL
+            m.id != crate::names::TEST_MODEL
                 && m.types.iter().any(|t| t == "transcription")
         })
         .collect();
@@ -124,7 +124,7 @@ pub fn parse_transcription_response(status: u16, body: &[u8]) -> Result<String, 
 /// Synchronously discovers an available transcription model via `GET {base_url}/models`
 /// and posts mono 16 kHz PCM samples to `{base_url}/audio/transcriptions`.
 pub fn transcribe_samples(base_url: &str, samples: &[i16]) -> Result<String, DictationError> {
-    crate::ai::gateway::install_tls();
+    crate::http::install_tls();
     let wav = encode_wav_mono(samples, TARGET_SAMPLE_RATE);
     let boundary = format!("----gizlet-atvv-{}", std::process::id());
     let models_endpoint = models_url(base_url);

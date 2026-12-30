@@ -8,7 +8,8 @@
 //! elsewhere the device follows stable.
 
 use crate::sites;
-pub use crate::store::Channel;
+pub use crate::version::Channel;
+use crate::version::{factory_version, launcher_bundle_version, number, tag_from_version, version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -20,11 +21,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub mod jobs;
 
 fn store_dir() -> PathBuf {
-    crate::profiles::system_device_path("ota")
+    crate::paths::system_device_path("ota")
 }
 #[cfg(target_os = "linux")]
 fn os_store_dir() -> PathBuf {
-    crate::profiles::system_device_path("os")
+    crate::paths::system_device_path("os")
 }
 const SIGNERS: &str = "/usr/lib/gizlet/launcher/allowed_signers";
 const KERNEL_LIMIT: u64 = 48 * 1024 * 1024;
@@ -48,10 +49,6 @@ const CHANNEL_FEATURE: &str = "/usr/lib/gizlet/features/system-channel";
 const OS_AB_FEATURE: &str = "/usr/lib/gizlet/features/os-ota-ab";
 const OS_BASE_ID_PATH: &str = "/usr/lib/gizlet/os-base-id";
 const OS_SLOT_PATH: &str = "/run/gizlet-os-slot";
-
-fn factory_version() -> Option<&'static str> {
-    option_env!("GIZLET_RELEASE_VERSION").filter(|text| version(text).is_some())
-}
 
 #[derive(Clone, Debug, Deserialize)]
 struct Artifact {
@@ -204,59 +201,6 @@ pub enum Progress {
     Verify,
 }
 
-/// A Gizlet OS release: `MAJOR.MINOR.PATCH`, or `MAJOR.MINOR.PATCH-dev.N` from the dev
-/// channel, which ranks below the release it leads to and above the one before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Version {
-    core: [u32; 3],
-    dev: Option<u32>,
-}
-
-impl Version {
-    pub fn channel(self) -> Channel {
-        if self.dev.is_some() { Channel::Dev } else { Channel::Stable }
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // A release ranks above its development builds: None above every Some.
-        self.core.cmp(&other.core).then_with(|| match (self.dev, other.dev) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(&b),
-        })
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// A number as release versions write it: 1 to 9 digits, no leading zero.
-fn number(field: &str) -> Option<u32> {
-    if field.is_empty() || field.len() > 9 || (field.len() > 1 && field.starts_with('0')) || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    field.parse().ok()
-}
-
-pub fn version(text: &str) -> Option<Version> {
-    let (core, dev) = match text.split_once('-') {
-        Some((core, build)) => (core, Some(number(build.strip_prefix("dev.")?)?)),
-        None => (text, None),
-    };
-    let mut fields = core.split('.');
-    let mut parts = [0; 3];
-    for part in &mut parts {
-        *part = number(fields.next()?)?;
-    }
-    fields.next().is_none().then_some(Version { core: parts, dev })
-}
-
 fn valid_tag(tag: &str) -> bool {
     tag.strip_prefix('v').and_then(version).is_some()
 }
@@ -278,7 +222,7 @@ fn channel_path(prefix: &Path) -> PathBuf {
 
 /// The system update channel this device follows: stable unless set to dev on a card that supports it.
 pub fn channel() -> Channel {
-    channel_in(&crate::apps::prefix())
+    channel_in(&crate::paths::prefix())
 }
 
 /// The system update channel of the data root `prefix`, as [`channel`] reads it.
@@ -300,7 +244,7 @@ pub fn set_channel(channel: Channel) -> Result<(), String> {
     if !channel_supported() {
         return Err("This card does not support system update channels; update the card first".into());
     }
-    follow_channel(&crate::apps::prefix(), channel)
+    follow_channel(&crate::paths::prefix(), channel)
 }
 
 /// Writes the system update channel of the data root `prefix`, then `device/info.json`, which
@@ -317,32 +261,6 @@ fn write_channel(prefix: &Path, channel: Channel) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(error)?;
     }
     crate::write_atomic(&path, format!("{channel}\n").as_bytes()).map_err(error)
-}
-
-fn tag_from_version(release: &str) -> Option<String> {
-    version(release).map(|_| format!("v{release}"))
-}
-
-fn launcher_bundle_version(root: &Path) -> Option<String> {
-    let manifest = fs::read_to_string(root.join("manifest")).ok()?;
-    let mut fields = manifest.split_whitespace();
-    if fields.next()? != "gizlet-launcher-2" {
-        return None;
-    }
-    let release = fields.next()?;
-    version(release).map(|_| release.to_owned())
-}
-
-pub fn launcher_release_tag() -> Option<String> {
-    let bundle_version = |exe: &Path| {
-        let exe = exe.canonicalize().ok()?;
-        launcher_bundle_version(exe.parent()?.parent()?)
-    };
-    std::env::args_os().next()
-        .and_then(|exe| bundle_version(Path::new(&exe)))
-        .or_else(|| std::env::current_exe().ok().and_then(|exe| bundle_version(&exe)))
-        .and_then(|release| tag_from_version(&release))
-        .or_else(|| factory_version().and_then(tag_from_version))
 }
 
 fn valid_runtime_id(id: &str) -> bool {
@@ -466,8 +384,8 @@ fn runtime_root() -> PathBuf {
     if let Some(path) = std::env::var_os("GIZLET_RUNNING_RUNTIME") {
         return PathBuf::from(path);
     }
-    let current = crate::profiles::system_device_path("runtime/1-current");
-    let base = crate::profiles::system_device_path("runtime/1");
+    let current = crate::paths::system_device_path("runtime/1-current");
+    let base = crate::paths::system_device_path("runtime/1");
     [
         PathBuf::from("/run/gizlet-ota-runtime"),
         current,
@@ -666,7 +584,7 @@ pub fn installed_fast() -> Installed {
 pub fn installed() -> Installed {
     let mut info = installed_fast();
     let root = runtime_root();
-    info.runtime = runtime_hash_cached(&crate::apps::prefix(), &runtime_image_path(&root));
+    info.runtime = runtime_hash_cached(&crate::paths::prefix(), &runtime_image_path(&root));
     info
 }
 
@@ -1111,7 +1029,7 @@ fn offer(manifest: Manifest, tag: &str, current: &Installed, channel: Channel) -
 }
 
 pub fn check(current: &Installed) -> Result<CheckOutcome, String> {
-    check_at(current, &sites::current(&crate::apps::prefix()).origin(), channel())
+    check_at(current, &sites::current(&crate::paths::prefix()).origin(), channel())
 }
 
 pub(crate) fn origin_for_target(target: &str) -> Result<String, String> {
@@ -1142,7 +1060,7 @@ pub fn check_with_host(current: &Installed, host: &str) -> Result<CheckOutcome, 
     let effective = if current.runtime.is_none() {
         resolved = current.clone();
         let root = runtime_root();
-        resolved.runtime = runtime_hash_cached(&crate::apps::prefix(), &runtime_image_path(&root));
+        resolved.runtime = runtime_hash_cached(&crate::paths::prefix(), &runtime_image_path(&root));
         &resolved
     } else {
         current
@@ -1161,10 +1079,10 @@ fn latest_url(origin: &str, channel: Channel) -> String {
 fn check_at(current: &Installed, origin: &str, channel: Channel) -> Result<CheckOutcome, String> {
     let work = Temp::new(Path::new("/tmp/gizlet-ota.XXXXXX"))?;
     let latest_file = work.0.join("latest.json");
-    let prefix = crate::apps::prefix();
+    let prefix = crate::paths::prefix();
     let device_id = sites::current(&prefix)
         .is_official_origin(origin)
-        .then(|| crate::store::Store::new(&crate::apps::Library::new(prefix)).device_id().ok())
+        .then(|| crate::account::Device::new(&prefix).id().ok())
         .flatten();
     let latest = latest_url(origin, channel);
     download_with_http(&latest, &latest_file, 4096, None, sites::allow_plain_http(&latest), device_id.as_deref())?;
@@ -1603,7 +1521,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
     )?;
     fs::remove_file(bundle).map_err(error)?;
     fs::create_dir(work.0.join("root")).map_err(error)?;
-    let legacy_runtime = fs::read_link(crate::profiles::system_device_path("runtime/1-current")).unwrap_or_default();
+    let legacy_runtime = fs::read_link(crate::paths::system_device_path("runtime/1-current")).unwrap_or_default();
     fs::write(work.0.join("legacy-runtime"), legacy_runtime.as_os_str().as_encoded_bytes()).map_err(error)?;
     if let Some(legacy_ver) = running_legacy_version() {
         if version(&legacy_ver) > version(&offer.tag[1..]) {
@@ -1693,7 +1611,7 @@ pub fn install(offer: &Offer, cancel: &AtomicBool, mut progress: impl FnMut(Prog
             eprintln!("Gizlet OTA: failed to reset boot clock flags: {err}");
         }
     }
-    crate::inbox::describe_device(&crate::apps::prefix());
+    crate::inbox::describe_device(&crate::paths::prefix());
     Ok(())
 }
 
@@ -1871,6 +1789,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::Version;
 
     fn manifest() -> Manifest {
         Manifest {

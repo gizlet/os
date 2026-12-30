@@ -1,6 +1,6 @@
 //! Only the broker knows the physical profile path. Hold directory descriptors
 //! through each move so a writable component cannot redirect a privileged write.
-use crate::{accounts, apps, profiles, remote::fs as at};
+use crate::{accounts, apps, files as at, profiles};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -481,7 +481,7 @@ pub fn usage(library: &apps::Library, only: Option<&str>) -> io::Result<Vec<(Str
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let id = entry.file_name().to_string_lossy().into_owned();
-        if only.is_none_or(|v| v == id) && apps::is_valid_id(&id) && entry.file_type()?.is_dir() {
+        if only.is_none_or(|v| v == id) && crate::names::is_valid_id(&id) && entry.file_type()?.is_dir() {
             out.push((id, apps::disk_size(&entry.path())));
         }
     }

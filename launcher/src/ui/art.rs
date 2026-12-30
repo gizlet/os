@@ -702,7 +702,7 @@ pub(super) struct ArtCache {
 
 impl Default for ArtCache {
     fn default() -> Self {
-        let dir = apps::prefix().join("device/cache/launcher/art-v1");
+        let dir = gizlet_launcher::paths::prefix().join("device/cache/launcher/art-v1");
         Self::with_cache_dir(Some(dir))
     }
 }

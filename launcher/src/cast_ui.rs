@@ -6,9 +6,11 @@
 //! responsive at 60 fps.
 
 use gizlet_launcher::cast::{
-    self, discovery, CastAudioMode, CastConfig, CastDevice, CastMode, CastPhase, CastProtocol,
-    CastQuality, CastRequest, CastResponse, CastStatus, PairingStore, RAOP_CODEC_ALAC,
+    self, discovery, CastConfig, CastRequest, CastResponse, PairingStore, RAOP_CODEC_ALAC,
     RAOP_CODEC_PCM, RAOP_ENC_NONE,
+};
+use gizlet_launcher::cast_status::{
+    read_status, CastAudioMode, CastDevice, CastMode, CastPhase, CastProtocol, CastQuality, CastStatus,
 };
 use gizlet_launcher::BgWriter;
 use std::collections::HashSet;
@@ -109,7 +111,7 @@ impl CastUi {
         let status = if simulated {
             default_status
         } else {
-            cast::read_status(&prefix).unwrap_or(default_status)
+            read_status(&prefix).unwrap_or(default_status)
         };
         let last_audio_route = status
             .active_audio_name()
@@ -368,7 +370,7 @@ impl CastUi {
                         }
                     }
                     Ok(CastResponse::Error(message)) => {
-                        let retryable = cast::read_status(&prefix)
+                        let retryable = read_status(&prefix)
                             .is_some_and(|s| s.phase == CastPhase::PinRequired);
                         if retryable {
                             OpResult::PinFailed(message)
@@ -446,7 +448,7 @@ impl CastUi {
         if self.busy {
             let entry = self.pending_options.get_or_insert((None, None));
             entry.0 = Some(quality);
-        } else if self.is_casting() || cast::read_status(&self.prefix).is_some() {
+        } else if self.is_casting() || read_status(&self.prefix).is_some() {
             self.send_options(Some(quality), None);
         }
     }
@@ -468,7 +470,7 @@ impl CastUi {
         if self.busy {
             let entry = self.pending_options.get_or_insert((None, None));
             entry.1 = Some(audio_mode);
-        } else if self.is_casting() || cast::read_status(&self.prefix).is_some() {
+        } else if self.is_casting() || read_status(&self.prefix).is_some() {
             self.send_options(None, Some(audio_mode));
         }
     }
@@ -551,7 +553,7 @@ impl CastUi {
                         OpResult::Failed(msg) => {
                             self.connecting_id = None;
                             self.connecting_mode = None;
-                            if let Some(live) = (!self.simulated).then(|| cast::read_status(&self.prefix)).flatten() {
+                            if let Some(live) = (!self.simulated).then(|| read_status(&self.prefix)).flatten() {
                                 self.status = live;
                             } else if self.status.is_active() {
                                 self.status.phase = CastPhase::Idle;
@@ -578,7 +580,7 @@ impl CastUi {
         // Flush any option updates queued while an IPC request was in flight.
         if !self.busy && !self.simulated {
             if let Some((q, m)) = self.pending_options.take() {
-                if (q.is_some() || m.is_some()) && (self.is_casting() || cast::read_status(&self.prefix).is_some()) {
+                if (q.is_some() || m.is_some()) && (self.is_casting() || read_status(&self.prefix).is_some()) {
                     self.send_options(q, m);
                 }
             }
@@ -597,7 +599,7 @@ impl CastUi {
             if display_open {
                 self.refresh_paired_if_changed(false);
             }
-            let live = cast::read_status(&self.prefix).unwrap_or_else(|| CastStatus {
+            let live = read_status(&self.prefix).unwrap_or_else(|| CastStatus {
                 quality: self.config.quality,
                 audio_mode: self.config.audio_mode,
                 ..CastStatus::default()

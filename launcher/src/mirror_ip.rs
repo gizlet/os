@@ -171,7 +171,7 @@ fn base_verifier() -> Option<Arc<WebPkiServerVerifier>> {
 /// drives it (never shared across destroyed runtimes). Returns `None` if system CA roots
 /// cannot be loaded, in which case callers stay on domain HTTPS.
 pub fn build_dual_san_client(logical_host: &str, profile: ClientProfile) -> Option<reqwest::Client> {
-    crate::ai::gateway::install_tls();
+    crate::http::install_tls();
     let host = logical_host.to_ascii_lowercase();
     let base = base_verifier()?;
     let verifier = Arc::new(DualSanVerifier::from_verifier(base, &host)?);
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn dual_san_verifier_builds_for_dns_hosts_and_rejects_ips() {
-        crate::ai::gateway::install_tls();
+        crate::http::install_tls();
         let Some(roots) = load_system_roots() else {
             return;
         };

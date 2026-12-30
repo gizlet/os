@@ -331,7 +331,7 @@ fn sync_manual_marker(prefix: &Path, auto_sync: bool) -> io::Result<()> {
 /// Per-boot stamp path: `/run/gizlet-clock.restored` on real Gizlet OS (`/data`),
 /// and `<prefix>/device/settings/.clock.restored` for isolated `GIZLET_PREFIX` test runs.
 pub fn clock_stamp_path(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(prefix) {
+    if cfg!(feature = "gizlet-os") && crate::paths::is_system_data_root(prefix) {
         PathBuf::from(CLOCK_RESTORED_STAMP)
     } else {
         prefix.join("device/settings/.clock.restored")

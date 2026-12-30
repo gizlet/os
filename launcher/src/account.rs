@@ -17,8 +17,9 @@
 //! and a request that carries them follows no redirect. A download the site
 //! sends elsewhere goes on there without them.
 
-use super::{http_exchange_with, json_status, other, unexplained, Error, Store, JSON_LIMIT};
-use crate::sites;
+use crate::gizlet_io::{http_exchange_with, json_status, other, unexplained, Error, JSON_LIMIT};
+use crate::sites::{self, origin_of};
+use crate::wifi_access::{self, Identity, LanReport};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
@@ -40,7 +41,7 @@ pub struct Account {
     #[serde(default)]
     pub email: String,
     /// The account's id on the site: whom tickets for Wi-Fi Access must name
-    /// (`crate::remote::lan`). Empty until the site was asked since a
+    /// (`gizlet remote serve`). Empty until the site was asked since a
     /// Launcher that knows it.
     #[serde(default)]
     pub user_id: String,
@@ -67,7 +68,7 @@ pub struct DeviceInfo {
     pub name: Option<String>,
     pub model: Option<String>,
     pub os_version: Option<String>,
-    pub lan: Option<crate::remote::LanReport>,
+    pub lan: Option<LanReport>,
 }
 
 impl DeviceInfo {
@@ -78,7 +79,7 @@ impl DeviceInfo {
         DeviceInfo {
             name: (!name.is_empty()).then(|| name.to_string()),
             model: crate::machine::model(),
-            os_version: crate::ota::launcher_release_tag().map(|tag| tag.trim_start_matches('v').to_string()),
+            os_version: crate::version::launcher_release_tag().map(|tag| tag.trim_start_matches('v').to_string()),
             lan: None,
         }
     }
@@ -127,13 +128,6 @@ pub fn is_device_id(id: &str) -> bool {
     (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The scheme, host and port of a URL: `https://gizlet.io` of `https://gizlet.io/api`.
-pub(super) fn origin_of(url: &str) -> &str {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
-    &url[..end]
-}
-
 /// What the site said when asked whether the code was approved.
 enum Answer {
     Pending,
@@ -174,8 +168,27 @@ fn session_aside(dir: &Path, what: &str) -> PathBuf {
     dir.join(format!("session.{}-{nanos}.{what}", std::process::id()))
 }
 
-impl Store {
-    fn device_id_path(&self) -> PathBuf {
+/// Whether the handheld whose data root is `prefix` is signed in to a Gizlet account.
+pub fn signed_in(prefix: &Path) -> bool {
+    Device::new(prefix).account().is_some()
+}
+
+/// The device as gizlet.io knows it: its id, and the account it is signed in to. Both are kept
+/// in the Store's folder, `<prefix>/device/store`.
+#[derive(Clone)]
+pub struct Device {
+    prefix: PathBuf,
+    dir: PathBuf,
+}
+
+impl Device {
+    /// The device whose data root is `prefix`.
+    pub fn new(prefix: &Path) -> Device {
+        let prefix = std::path::absolute(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+        Device { dir: prefix.join("device/store"), prefix }
+    }
+
+    fn id_path(&self) -> PathBuf {
         self.dir.join("device-id")
     }
 
@@ -187,27 +200,27 @@ impl Store {
         self.dir.join("session")
     }
 
-    fn saved_device_id(&self) -> Option<String> {
-        let id = fs::read_to_string(self.device_id_path()).ok()?;
+    fn saved_id(&self) -> Option<String> {
+        let id = fs::read_to_string(self.id_path()).ok()?;
         is_device_id(id.trim()).then(|| id.trim().into())
     }
 
     /// This device's id, made the first time it is asked for: under a lock, so
     /// a download and a sign-in asking at once get the same one.
-    pub fn device_id(&self) -> Result<String, Error> {
-        if let Some(id) = self.saved_device_id() {
+    pub fn id(&self) -> Result<String, Error> {
+        if let Some(id) = self.saved_id() {
             return Ok(id);
         }
         fs::create_dir_all(&self.dir).map_err(other)?;
         let lock = fs::File::options().create(true).truncate(false).write(true).open(self.dir.join(".device-id.lock")).map_err(other)?;
         lock.lock().map_err(other)?;
-        if let Some(id) = self.saved_device_id() {
+        if let Some(id) = self.saved_id() {
             return Ok(id);
         }
         let mut bytes = [0u8; 16];
         fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes)).map_err(other)?;
         let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        crate::write_atomic(&self.device_id_path(), id.as_bytes()).map_err(other)?;
+        crate::write_atomic(&self.id_path(), id.as_bytes()).map_err(other)?;
         Ok(id)
     }
 
@@ -247,19 +260,19 @@ impl Store {
     }
 
     /// The official site's origin, which alone gets the device's credentials.
-    pub(super) fn official(&self) -> String {
+    pub fn official(&self) -> String {
         sites::current(&self.prefix).origin()
     }
 
     /// Names the device on a download from `url`, and its account when it is
     /// signed in, if `url` is on the `official` site; such a request follows
     /// no redirect. Whether it carries them.
-    pub(super) fn identify(&self, curl: &mut Command, url: &str, official: &str) -> bool {
+    pub fn identify(&self, curl: &mut Command, url: &str, official: &str) -> bool {
         if origin_of(url) != official {
             return false;
         }
         curl.args(["--max-redirs", "0"]);
-        if let Ok(id) = self.device_id() {
+        if let Ok(id) = self.id() {
             curl.args(["-H", &format!("x-gizlet-device: {id}")]);
         }
         if self.account().is_some() {
@@ -269,7 +282,7 @@ impl Store {
     }
 
     /// Sends a JSON request to the official site via the shared `reqwest` pool without following redirects.
-    fn official_request(
+    pub fn official_request(
         method: reqwest::Method,
         url: &str,
         headers: Vec<(String, String)>,
@@ -355,11 +368,11 @@ impl Store {
         };
         // A new LAN key for the new account: tickets for the one before name another.
         crate::lan::reset_account(&self.prefix);
-        if let Err(error) = crate::remote::lan::Identity::renew(&self.prefix, crate::machine::hostname().trim()) {
+        if let Err(error) = Identity::renew(&self.prefix, crate::machine::hostname().trim()) {
             eprintln!("gizlet store: {error}");
         }
         // The account lists the device by what it says it is; saying it is not part of signing in.
-        self.report_device_with(&origin, &pending);
+        self.report_with(&origin, &pending);
         let account = Account { expires_at: account.expires_at.or(session.1.map(|s| unix_now() + s)), ..account };
         let _lock = self.account_lock()?;
         if cancelled() {
@@ -396,7 +409,7 @@ impl Store {
                 }
             }
             if good {
-                self.report_device_with(&origin, &session);
+                self.report_with(&origin, &session);
             }
         }
         self.end_detached_sessions();
@@ -406,20 +419,20 @@ impl Store {
     /// Tells the account what the device is now, as after its hostname
     /// changed: only while it is signed in, and only the official site.
     /// Returns the LAN addresses reported when the request succeeded.
-    pub fn report_device(&self) -> Option<Vec<String>> {
+    pub fn report(&self) -> Option<Vec<String>> {
         self.account()?;
-        self.report_device_with(&self.official(), &self.session_path())
+        self.report_with(&self.official(), &self.session_path())
     }
 
     /// Tells `origin` what this device is, with the session in `header_file`.
     /// The site lists the device by it; a failure only waits for the next
     /// time, so it is noted on stderr and nothing more.
-    fn report_device_with(&self, origin: &str, header_file: &Path) -> Option<Vec<String>> {
-        let lan = crate::remote::lan_report(&self.prefix);
+    fn report_with(&self, origin: &str, header_file: &Path) -> Option<Vec<String>> {
+        let lan = wifi_access::lan_report(&self.prefix);
         let reported = lan.as_ref().map(|r| r.addresses.clone());
         let info = DeviceInfo { lan, ..DeviceInfo::detect() };
         match self.put_device(origin, header_file, &info) {
-            Ok(()) => Some(reported.unwrap_or_else(crate::remote::lan_addresses)),
+            Ok(()) => Some(reported.unwrap_or_else(wifi_access::lan_addresses)),
             Err(error) => {
                 if !matches!(error, Error::Offline) {
                     eprintln!("gizlet store: telling {origin} what this device is: {error}");
@@ -454,7 +467,7 @@ impl Store {
         let url = format!("{origin}/api/v1/auth/device/token");
         let body = serde_json::json!({ "grant_type": DEVICE_GRANT, "device_code": code.device_code, "client_id": CLIENT_ID }).to_string();
         let mut headers = Vec::new();
-        if let Ok(id) = self.device_id() {
+        if let Ok(id) = self.id() {
             headers.push(("x-gizlet-device".into(), id));
         }
         let (status, body) = http_exchange_with(
@@ -540,19 +553,6 @@ impl Store {
         Ok(connection.connected_at.is_some())
     }
 
-    /// Reads the keys the official site signs Wi-Fi Access tickets with
-    /// (`GET /api/v1/lan/keys`) into `lan-keys.json`. A site that lists
-    /// none, or cannot be reached, leaves the ones kept before.
-    pub fn refresh_lan_keys(&self) -> Result<(), Error> {
-        use crate::remote::lan::TrustedKeys;
-        let url = format!("{}/api/v1/lan/keys", self.official());
-        let bytes = Self::official_request(reqwest::Method::GET, &url, Vec::new(), None)?;
-        if TrustedKeys::parse(&bytes).is_empty() {
-            return Err(Error::Other(format!("{url} lists no Ed25519 key")));
-        }
-        crate::write_atomic(&TrustedKeys::site_path(&self.prefix), &bytes).map_err(other)
-    }
-
     /// Keeps a session aside to end it on the site (`session.*.ending`).
     fn set_aside(&self, session: &Path) {
         let _ = fs::rename(session, session_aside(&self.dir, "ending"));
@@ -572,7 +572,7 @@ impl Store {
         let _lock = self.account_lock();
         self.set_aside(&self.session_path());
         let _ = fs::remove_file(self.account_path());
-        crate::remote::lan::Identity::remove(&self.prefix);
+        Identity::remove(&self.prefix);
         crate::lan::reset_account(&self.prefix);
     }
 
@@ -614,7 +614,7 @@ impl Store {
     fn forget(&self) {
         let _ = fs::remove_file(self.session_path());
         let _ = fs::remove_file(self.account_path());
-        crate::remote::lan::Identity::remove(&self.prefix);
+        Identity::remove(&self.prefix);
         crate::lan::reset_account(&self.prefix);
     }
 }
@@ -679,7 +679,7 @@ struct GatewaysReply {
     gateways: Vec<LanGateway>,
 }
 
-impl Store {
+impl Device {
     fn bearer_headers(&self) -> Result<Vec<(String, String)>, Error> {
         let token = self
             .session_token()
@@ -735,58 +735,57 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::apps::Library;
 
     #[test]
     fn the_device_id_is_made_once_and_kept() {
-        let dir = crate::apps::tests::temp("store-device-id");
-        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
-        let id = store.device_id().unwrap();
+        let dir = crate::testing::temp("store-device-id");
+        let device = Device::new(&dir);
+        let id = device.id().unwrap();
         assert!(is_device_id(&id), "{id}");
-        assert_eq!(store.device_id().unwrap(), id);
-        assert_eq!(Store::new(&Library::new(dir.clone())).device_id().unwrap(), id);
-        fs::write(store.device_id_path(), "short").unwrap();
-        let made = store.device_id().unwrap();
+        assert_eq!(device.id().unwrap(), id);
+        assert_eq!(Device::new(&dir).id().unwrap(), id);
+        fs::write(device.id_path(), "short").unwrap();
+        let made = device.id().unwrap();
         assert!(is_device_id(&made) && made != id);
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_device_id_asked_for_at_once_is_one_id() {
-        let dir = crate::apps::tests::temp("store-device-id-race");
-        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
+        let dir = crate::testing::temp("store-device-id-race");
+        let device = Device::new(&dir);
         let ids: Vec<String> = (0..8)
             .map(|_| {
-                let store = store.clone();
-                std::thread::spawn(move || store.device_id().unwrap())
+                let device = device.clone();
+                std::thread::spawn(move || device.id().unwrap())
             })
             .collect::<Vec<_>>()
             .into_iter()
             .map(|t| t.join().unwrap())
             .collect();
         assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
-        assert_eq!(store.device_id().unwrap(), ids[0]);
+        assert_eq!(device.id().unwrap(), ids[0]);
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn signing_out_forgets_the_session_at_once_and_spares_a_newer_one() {
-        let dir = crate::apps::tests::temp("store-detach");
-        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
+        let dir = crate::testing::temp("store-detach");
+        let device = Device::new(&dir);
         let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: None };
-        store.keep_session("old.session").unwrap();
-        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
-        crate::remote::lan::Identity::ensure(&dir, "gizlet-a1b2").unwrap();
-        store.detach_session();
-        assert_eq!(store.account(), None);
-        assert!(crate::remote::lan::Identity::load(&dir).is_none(), "no ticket names the handheld any more");
-        assert!(!store.session_path().exists());
-        let ending: Vec<_> = fs::read_dir(&store.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".ending")).collect();
+        device.keep_session("old.session").unwrap();
+        crate::write_atomic(&device.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        Identity::ensure(&dir, "gizlet-a1b2").unwrap();
+        device.detach_session();
+        assert_eq!(device.account(), None);
+        assert!(Identity::load(&dir).is_none(), "no ticket names the handheld any more");
+        assert!(!device.session_path().exists());
+        let ending: Vec<_> = fs::read_dir(&device.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".ending")).collect();
         assert_eq!(ending.len(), 1, "{ending:?}");
-        assert_eq!(fs::read_to_string(store.dir.join(&ending[0])).unwrap(), "authorization: Bearer old.session\n");
+        assert_eq!(fs::read_to_string(device.dir.join(&ending[0])).unwrap(), "authorization: Bearer old.session\n");
         // A sign-in while the old session ends keeps its own.
-        store.keep_session("new.session").unwrap();
-        assert_eq!(fs::read_to_string(store.session_path()).unwrap(), "authorization: Bearer new.session\n");
+        device.keep_session("new.session").unwrap();
+        assert_eq!(fs::read_to_string(device.session_path()).unwrap(), "authorization: Bearer new.session\n");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -801,18 +800,18 @@ mod tests {
 
     #[test]
     fn a_session_past_its_end_is_not_used() {
-        let dir = crate::apps::tests::temp("store-expired");
-        let store = Store::with_api(&Library::new(dir.clone()), "https://gizlet.io/api");
-        store.keep_session("old.session").unwrap();
+        let dir = crate::testing::temp("store-expired");
+        let device = Device::new(&dir);
+        device.keep_session("old.session").unwrap();
         let mut account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: Some(unix_now() - 1) };
-        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
-        assert_eq!(store.account(), None);
+        crate::write_atomic(&device.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        assert_eq!(device.account(), None);
         let mut c = Command::new("curl");
-        store.identify(&mut c, "https://gizlet.io/assets/a.gzl", "https://gizlet.io");
+        device.identify(&mut c, "https://gizlet.io/assets/a.gzl", "https://gizlet.io");
         assert!(!c.get_args().any(|a| a.to_string_lossy().starts_with('@')), "no session on downloads");
         account.expires_at = Some(unix_now() + 3600);
-        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
-        assert_eq!(store.account(), Some(account));
+        crate::write_atomic(&device.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        assert_eq!(device.account(), Some(account));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -826,44 +825,36 @@ mod tests {
     }
 
     #[test]
-    fn origins() {
-        assert_eq!(origin_of("https://gizlet.io/api"), "https://gizlet.io");
-        assert_eq!(origin_of("https://gizlet.io/assets/github.com/a/b/v1/x.gzl"), "https://gizlet.io");
-        assert_eq!(origin_of("http://127.0.0.1:8787?x=1"), "http://127.0.0.1:8787");
-        assert_ne!(origin_of("https://gizlet.io.example/api"), origin_of("https://gizlet.io/api"));
-    }
-
-    #[test]
     fn credentials_go_only_to_the_current_site_and_follow_no_redirect() {
-        let dir = crate::apps::tests::temp("store-identify");
-        let store = Store::new(&Library::new(dir.clone()));
+        let dir = crate::testing::temp("store-identify");
+        let device = Device::new(&dir);
         let args = |url: &str| {
             let mut c = Command::new("curl");
-            let carried = store.identify(&mut c, url, "https://gizlet.io");
+            let carried = device.identify(&mut c, url, "https://gizlet.io");
             assert_eq!(carried, c.get_args().len() > 0);
             c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
-        let id = store.device_id().unwrap();
+        let id = device.id().unwrap();
         let named = vec!["--max-redirs".to_string(), "0".into(), "-H".into(), format!("x-gizlet-device: {id}")];
         assert_eq!(args("https://gizlet.io/assets/a.gzl"), named);
 
-        store.keep_session("abc.def").unwrap();
+        device.keep_session("abc.def").unwrap();
         let account = Account { origin: "https://gizlet.io".into(), name: "Mae".into(), email: "mae@example.com".into(), user_id: "u-mae".into(), expires_at: None };
-        crate::write_atomic(&store.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
-        assert_eq!(store.account(), Some(account));
-        let session = format!("@{}", store.session_path().display());
+        crate::write_atomic(&device.account_path(), &serde_json::to_vec(&account).unwrap()).unwrap();
+        assert_eq!(device.account(), Some(account));
+        let session = format!("@{}", device.session_path().display());
         assert_eq!(args("https://gizlet.io/assets/a.gzl"), [named.clone(), vec!["-H".into(), session]].concat());
         assert!(args("https://github.com/a/b/releases/download/v1/a.gzl").is_empty());
         assert!(args("https://gizlet.io.example/assets/a.gzl").is_empty());
         assert!(args("http://gizlet.io/assets/a.gzl").is_empty());
-        assert_eq!(fs::read_to_string(store.session_path()).unwrap(), "authorization: Bearer abc.def\n");
+        assert_eq!(fs::read_to_string(device.session_path()).unwrap(), "authorization: Bearer abc.def\n");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(store.session_path()).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(device.session_path()).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        assert!(store.keep_session("a b").is_err());
-        assert!(store.keep_session("a\nx-other: 1").is_err());
+        assert!(device.keep_session("a b").is_err());
+        assert!(device.keep_session("a\nx-other: 1").is_err());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -882,7 +873,7 @@ mod tests {
     fn the_device_says_how_computers_reach_it() {
         let info = DeviceInfo { name: Some("gizlet-a1b2".into()), model: Some("R36S".into()), os_version: Some("0.6.0".into()), lan: None };
         assert_eq!(serde_json::to_string(&info).unwrap(), r#"{"name":"gizlet-a1b2","model":"R36S","os_version":"0.6.0","lan":null}"#);
-        let lan = crate::remote::LanReport { key: "ab".repeat(32), host: "gizlet-a1b2".into(), addresses: vec!["10.0.8.23".into()], access: true };
+        let lan = LanReport { key: "ab".repeat(32), host: "gizlet-a1b2".into(), addresses: vec!["10.0.8.23".into()], access: true };
         let info = DeviceInfo { lan: Some(lan), ..info };
         let json: serde_json::Value = serde_json::to_value(&info).unwrap();
         assert_eq!(json["lan"], serde_json::json!({ "key": "ab".repeat(32), "host": "gizlet-a1b2", "addresses": ["10.0.8.23"], "access": true }));

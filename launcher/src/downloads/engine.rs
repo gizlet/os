@@ -156,7 +156,7 @@ impl Job<'_> {
         }
         self.progress.poll()?;
         let dir = File::open(self.stage)?;
-        check_space(crate::remote::fs::space_of(dir.as_raw_fd())?.free, need)?;
+        check_space(crate::files::space_of(dir.as_raw_fd())?.free, need)?;
         let network = Network::new()?;
         let plan = self.plan;
         if let Some(pack) = &plan.pack {

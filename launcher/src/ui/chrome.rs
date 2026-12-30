@@ -452,7 +452,7 @@ pub fn status(p: &mut Painter, app: &App) -> f32 {
     // Active AirPlay screen mirroring or audio-only streaming indicator.
     if app.cast.is_casting() {
         x -= 28.0;
-        let color = if app.cast.status.phase == gizlet_launcher::cast::CastPhase::Reconnecting {
+        let color = if app.cast.status.phase == gizlet_launcher::cast_status::CastPhase::Reconnecting {
             pal.warning
         } else {
             pal.primary
@@ -1291,7 +1291,7 @@ pub(super) fn draw_top_bar(
             put_ch(p, &mut icx, Glyph::Bluetooth.phosphor(), pal.primary);
         }
         if has_cast {
-            let color = if app.cast.status.phase == gizlet_launcher::cast::CastPhase::Reconnecting {
+            let color = if app.cast.status.phase == gizlet_launcher::cast_status::CastPhase::Reconnecting {
                 pal.warning
             } else {
                 pal.primary

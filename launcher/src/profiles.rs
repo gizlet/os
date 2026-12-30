@@ -19,78 +19,8 @@
 
 use std::fs::{self, File};
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 
-/// Where Gizlet OS mounts the system state partition (p3 ext4; `/data` symlinks here).
-pub const DATA_ROOT: &str = "/var/lib/gizlet";
-/// Legacy mountpoint on pre-storage-v2 Gizlet OS base images.
-pub const LEGACY_DATA_ROOT: &str = "/data";
-
-/// Returns true when `path` is either `/var/lib/gizlet` or the legacy `/data` root.
-pub fn is_system_data_root(path: &Path) -> bool {
-    path == Path::new(DATA_ROOT) || path == Path::new(LEGACY_DATA_ROOT)
-}
-
-/// Resolves the active Gizlet OS persistent state root (`/var/lib/gizlet` on storage-v2 bases,
-/// falling back to `/data` when this Launcher runs via OTA on an older base image that still
-/// mounts the persistent partition directly at `/data`).
-pub fn system_data_root() -> &'static str {
-    static ROOT: OnceLock<&'static str> = OnceLock::new();
-    *ROOT.get_or_init(|| {
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok();
-        resolve_system_data_root(
-            Path::new(DATA_ROOT),
-            Path::new(LEGACY_DATA_ROOT),
-            mountinfo.as_deref(),
-        )
-    })
-}
-
-/// Resolves `<system_data_root>/device/<rel>`.
-pub fn system_device_path(rel: &str) -> PathBuf {
-    Path::new(system_data_root()).join("device").join(rel)
-}
-
-/// Deterministic resolver for [`system_data_root`], factored out for unit tests.
-pub(crate) fn resolve_system_data_root(
-    new_root: &Path,
-    legacy_root: &Path,
-    mountinfo: Option<&str>,
-) -> &'static str {
-    // Storage-v2 rootfs always ships a static `/data -> /var/lib/gizlet` symlink.
-    if fs::symlink_metadata(legacy_root).is_ok_and(|m| m.file_type().is_symlink()) {
-        return DATA_ROOT;
-    }
-    if let Some(text) = mountinfo {
-        let new_str = new_root.to_string_lossy();
-        let legacy_str = legacy_root.to_string_lossy();
-        let mut has_new = false;
-        let mut has_legacy = false;
-        for line in text.lines() {
-            if let Some(mp) = line.split_whitespace().nth(4) {
-                if mp == new_str {
-                    has_new = true;
-                } else if mp == legacy_str {
-                    has_legacy = true;
-                }
-            }
-        }
-        if has_new {
-            return DATA_ROOT;
-        }
-        if has_legacy {
-            return LEGACY_DATA_ROOT;
-        }
-    }
-    if new_root.join("device").exists() {
-        return DATA_ROOT;
-    }
-    if legacy_root.join("device").exists() {
-        return LEGACY_DATA_ROOT;
-    }
-    DATA_ROOT
-}
 /// Where Gizlet OS mounts the current profile.
 pub const MOUNT: &str = "/run/gizlet/profile";
 /// The current profile's ID, written by `gizlet-mount-data` as it mounts it.
@@ -172,9 +102,9 @@ impl Profiles {
         Profiles { root }
     }
 
-    /// The profiles of [`crate::apps::prefix`].
+    /// The profiles of [`crate::paths::prefix`].
     pub fn open() -> Profiles {
-        Profiles::new(crate::apps::prefix())
+        Profiles::new(crate::paths::prefix())
     }
 
     /// `<root>/profiles`.
@@ -188,7 +118,7 @@ impl Profiles {
 
     /// Whether the current profile is the one Gizlet OS mounted at boot.
     fn mounted(&self) -> bool {
-        cfg!(feature = "gizlet-os") && crate::storage_v2::is_system_data_root(&self.root)
+        cfg!(feature = "gizlet-os") && crate::paths::is_system_data_root(&self.root)
     }
 
     /// Every profile, oldest first.
@@ -246,6 +176,14 @@ impl Profiles {
         }
         let id = self.current_id()?;
         Ok(self.dir().join(id))
+    }
+
+    /// The current profile's folder, or [`MOUNT`] when it cannot be told, which is said on stderr.
+    pub fn current_dir_or_mount(&self) -> PathBuf {
+        self.current_dir().unwrap_or_else(|e| {
+            eprintln!("gizlet: {e}");
+            PathBuf::from(MOUNT)
+        })
     }
 
     /// The profile the next boot mounts, if `boot-profile` names one that exists.
@@ -308,7 +246,7 @@ impl Profiles {
             file.sync_all()?;
             // On Gizlet OS apps reach their own folders and the home, nothing else.
             if crate::accounts::enforced() {
-                crate::layout::profile_folders(&staging)?;
+                crate::ownership::profile_folders(&staging)?;
             }
             crate::sync_dir(&staging)?;
             fs::rename(&staging, dir.join(&id))?;
@@ -370,6 +308,29 @@ impl Profiles {
         Ok(())
     }
 
+    /// Prepares a switch to the profile `key` names: `stop_services` stops every service of the
+    /// current profile and waits until each has exited, then the new profile is named for the next
+    /// boot. The caller restarts the device ([`restart`]); until then the current profile stays
+    /// mounted.
+    pub fn prepare_switch<T>(&self, key: &str, pin: Option<&str>, stop_services: impl FnOnce() -> Result<T, String>) -> Result<Profile, String> {
+        let current = self.current_id()?;
+        let _lock = self.lock()?;
+        let current = if self.mounted() { current } else { self.next_id().ok_or("no active profile")? };
+        let target = self.find(key)?;
+        if current == target.id {
+            return Err(format!("{} is already the current profile", target.label()));
+        }
+        let controls = crate::parental::Parental::read(&crate::parental::Parental::path_in(&self.root))
+            .map_err(|error| format!("cannot read parental controls: {error}"))?;
+        if controls.kids(&current) {
+            let pin = pin.ok_or("a parent PIN is required. Switch in the Launcher or use --pin-stdin.")?;
+            controls.verify_pin(&self.root, pin).map_err(|error| error.to_string())?;
+        }
+        stop_services().map_err(|e| format!("cannot switch to {}: {e}", target.label()))?;
+        self.write_next(&target.id)?;
+        Ok(target)
+    }
+
     /// Removes what a create or delete cut short left behind.
     fn sweep(&self) {
         for e in fs::read_dir(self.dir()).into_iter().flatten().flatten() {
@@ -391,38 +352,15 @@ impl Profiles {
     }
 }
 
-/// Prepares a switch to the profile `key` names: stops every service of the
-/// current profile and waits until each has exited, then names the new
-/// profile for the next boot. The caller restarts the device ([`restart`]);
-/// until then the current profile stays mounted.
-pub fn prepare_switch(library: &crate::apps::Library, profiles: &Profiles, key: &str, pin: Option<&str>) -> Result<Profile, String> {
-    let current = profiles.current_id()?;
-    let _lock = profiles.lock()?;
-    let current = if profiles.mounted() { current } else { profiles.next_id().ok_or("no active profile")? };
-    let target = profiles.find(key)?;
-    if current == target.id {
-        return Err(format!("{} is already the current profile", target.label()));
-    }
-    let controls = crate::parental::Parental::read(&crate::parental::Parental::path_in(&profiles.root))
-        .map_err(|error| format!("cannot read parental controls: {error}"))?;
-    if controls.kids(&current) {
-        let pin = pin.ok_or("a parent PIN is required. Switch in the Launcher or use --pin-stdin.")?;
-        controls.verify_pin(&profiles.root, pin).map_err(|error| error.to_string())?;
-    }
-    library.stop_services().map_err(|e| format!("cannot switch to {}: {e}", target.label()))?;
-    profiles.write_next(&target.id)?;
-    Ok(target)
-}
-
 /// Whether a switch takes a restart here: on Gizlet OS, where the boot mounts the profile.
 pub fn switch_restarts() -> bool {
     cfg!(feature = "gizlet-os")
 }
 
-/// Restarts the device so the boot mounts the profile [`prepare_switch`] chose.
+/// Restarts the device so the boot mounts the profile [`Profiles::prepare_switch`] chose.
 pub fn restart() -> Result<(), String> {
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    crate::manual_time::save_current_if_manual(Path::new(system_data_root()));
+    crate::manual_time::save_current_if_manual(std::path::Path::new(crate::paths::system_data_root()));
     let mut cmd = std::process::Command::new("systemctl");
     cmd.arg("reboot").stdin(std::process::Stdio::null());
     let status = crate::process::isolate_fds(&mut cmd)
@@ -520,10 +458,9 @@ mod tests {
 
         // A boot-profile naming a missing profile falls back to the oldest.
         let carl = profiles.create("Carl").unwrap();
-        let library = crate::apps::Library::new(root.clone());
-        prepare_switch(&library, &profiles, &carl.id, None).unwrap();
+        profiles.prepare_switch(&carl.id, None, || Ok(())).unwrap();
         assert_eq!(profiles.current_id().unwrap(), carl.id);
-        assert!(prepare_switch(&library, &profiles, "ffffffffffffffff", None).is_err());
+        assert!(profiles.prepare_switch("ffffffffffffffff", None, || Ok(())).is_err());
         fs::write(root.join("device/boot-profile"), "ffffffffffffffff\n").unwrap();
         assert_eq!(profiles.current_id().unwrap(), first.id);
         let _ = fs::remove_dir_all(&root);
@@ -539,54 +476,6 @@ mod tests {
         assert!(!root.join("profiles/.new-0123456789abcdef").exists());
         assert!(!root.join("profiles/.delete-0123456789abcdee").exists());
         assert_eq!(profiles.list().len(), 1);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn resolve_system_data_root_falls_back_to_legacy_data_mount() {
-        let root = temp("sysroot-compat");
-        let new_root = root.join("var-lib-gizlet");
-        let legacy_root = root.join("data");
-        fs::create_dir_all(legacy_root.join("device")).unwrap();
-        fs::create_dir_all(&new_root).unwrap();
-
-        // 1. Old base image: `/data` is mounted (not a symlink), `/var/lib/gizlet` is not.
-        let legacy_mountinfo = format!(
-            "30 1 179:3 / {} rw,noatime - ext4 /dev/mmcblk0p3 rw\n",
-            legacy_root.display()
-        );
-        assert_eq!(
-            resolve_system_data_root(&new_root, &legacy_root, Some(&legacy_mountinfo)),
-            LEGACY_DATA_ROOT
-        );
-        // Also falls back by `device/` presence when mountinfo is absent.
-        assert_eq!(resolve_system_data_root(&new_root, &legacy_root, None), LEGACY_DATA_ROOT);
-
-        // 2. Storage-v2 base image: `/var/lib/gizlet` is mounted directly.
-        let v2_mountinfo = format!(
-            "30 1 179:3 / {} rw,noatime - ext4 /dev/mmcblk0p3 rw\n",
-            new_root.display()
-        );
-        assert_eq!(
-            resolve_system_data_root(&new_root, &legacy_root, Some(&v2_mountinfo)),
-            DATA_ROOT
-        );
-
-        // 3. Storage-v2 base image with static `/data -> /var/lib/gizlet` symlink.
-        #[cfg(unix)]
-        {
-            fs::remove_dir_all(&legacy_root).unwrap();
-            std::os::unix::fs::symlink(&new_root, &legacy_root).unwrap();
-            assert_eq!(
-                resolve_system_data_root(&new_root, &legacy_root, Some(&legacy_mountinfo)),
-                DATA_ROOT
-            );
-        }
-
-        assert!(is_system_data_root(Path::new(DATA_ROOT)));
-        assert!(is_system_data_root(Path::new(LEGACY_DATA_ROOT)));
-        assert!(!is_system_data_root(Path::new("/tmp/custom")));
-
         let _ = fs::remove_dir_all(&root);
     }
 }

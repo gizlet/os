@@ -10,7 +10,7 @@
 //!   attached to the current default sink so audio plays locally and streams
 //!   to the TV simultaneously.
 
-use crate::cast::CastAudioMode;
+use crate::cast_status::CastAudioMode;
 use std::sync::atomic::AtomicBool;
 
 /// Returns whether the system-wide PipeWire daemon is ready for Cast audio capture.
@@ -156,7 +156,7 @@ impl Default for SystemVolumeTracker {
 impl SystemVolumeTracker {
     pub fn new() -> Self {
         #[cfg(target_os = "linux")]
-        let prefix = crate::apps::prefix();
+        let prefix = crate::paths::prefix();
         #[cfg(target_os = "linux")]
         let last_tuning_stamp = read_tuning_file_stamp(&crate::audio_tuning::audio_tuning_path(&prefix));
         #[cfg(target_os = "linux")]

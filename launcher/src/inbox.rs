@@ -73,7 +73,7 @@ fn names_path(prefix: &Path) -> PathBuf {
 /// What lasts for one boot: the lock an apply holds, which plan this boot applied, and which
 /// summary the Launcher has shown. `/run/gizlet-inbox` on Gizlet OS.
 pub fn runtime_dir(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && crate::profiles::is_system_data_root(prefix) {
+    if cfg!(feature = "gizlet-os") && crate::paths::is_system_data_root(prefix) {
         PathBuf::from("/run/gizlet-inbox")
     } else {
         prefix.join("device/store/inbox-run")
@@ -743,7 +743,7 @@ fn parse_change(value: &Value, plan_schema: u64) -> Change {
 
 fn parse_id(object: &Map<String, Value>) -> Result<String, String> {
     match text(object, "id") {
-        Some(id) if apps::is_valid_id(id) => Ok(id.into()),
+        Some(id) if crate::names::is_valid_id(id) => Ok(id.into()),
         Some(id) => Err(format!("{id:?} is not an app ID")),
         None => Err("the change names no id".into()),
     }

@@ -1,9 +1,10 @@
 //! Settings → Gizlet Account's AI rows: whether apps may use AI, whether the
 //! account connected an AI provider on the site, and the test.
 
+use gizlet_launcher::account::Device;
 use gizlet_launcher::ai::{check::Clip, AiSettings};
+use gizlet_launcher::gizlet_io::Error;
 use gizlet_launcher::settings::Language;
-use gizlet_launcher::store::{Error, Store};
 use gizlet_launcher::BgWriter;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -88,7 +89,7 @@ impl AiUi {
 
     /// While the page is shown: asks the site about the provider, again once
     /// the answer is a minute old or the handheld signed in or out.
-    pub fn refresh(&mut self, store: &Store, signed_in: bool, now: f64) {
+    pub fn refresh(&mut self, device: &Device, signed_in: bool, now: f64) {
         if signed_in != self.signed_in {
             self.signed_in = signed_in;
             self.provider = None;
@@ -104,9 +105,9 @@ impl AiUi {
         self.checked_at = now;
         let (send, receive) = mpsc::channel();
         self.checking = Some(receive);
-        let store = store.clone();
+        let device = device.clone();
         std::thread::spawn(move || {
-            let _ = send.send(match store.ai_provider_connected() {
+            let _ = send.send(match device.ai_provider_connected() {
                 Ok(true) => Provider::Connected,
                 Ok(false) => Provider::Unlinked,
                 Err(Error::Api { status: 401, .. }) => Provider::SignedOut,

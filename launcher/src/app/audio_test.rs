@@ -5,10 +5,11 @@ use crate::i18n::T;
 use crate::input::{Action, Input};
 use gizlet_launcher::diagnostics::audio::{
     write_snapshot_report, AlsaCard, AlsaDevice, AudioBaseline, AudioDiagSession,
-    AudioHardwareReport, AudioPaths, MixerState, MixerVolume, PcmSubstreamInfo, PlaybackMux,
-    PopReproConfig, Rk817Regmap, SampleRate, SynthOptions, TestPattern,
+    AudioHardwareReport, AudioPaths, PcmSubstreamInfo, PopReproConfig, Rk817Regmap, SampleRate,
+    SynthOptions, TestPattern,
 };
 use gizlet_launcher::diagnostics::{format_utc_timestamp, BoardModel, DebugGpioPin, GpioDirection};
+use gizlet_launcher::mixer::{MixerState, MixerVolume, PlaybackMux};
 use rayui::platform::sound::Player;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

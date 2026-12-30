@@ -15,7 +15,7 @@ const SESSION: &str = "gizlet-session.service";
 /// partition and the TF2 card, and on Gizlet OS the battery.
 pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     let (launcher, runtime) = crate::ota::running_tags();
-    let launcher = launcher.or_else(crate::ota::launcher_release_tag).unwrap_or_else(|| "development".into());
+    let launcher = launcher.or_else(crate::version::launcher_release_tag).unwrap_or_else(|| "development".into());
     let runtime = match runtime {
         Some(tag) => tag,
         None if cfg!(feature = "gizlet-os") => "local".into(),
@@ -30,7 +30,7 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
         .and_then(|text| text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string()));
     let mut storage = Vec::new();
     let data = if cfg!(feature = "gizlet-os") {
-        Path::new(crate::profiles::system_data_root()).to_path_buf()
+        Path::new(crate::paths::system_data_root()).to_path_buf()
     } else {
         prefix.to_path_buf()
     };
@@ -42,7 +42,7 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
             storage.push(json!({ "id": "tf1", "path": tf1.public_root, "fs": space.kind.label(), "free": space.free, "total": space.total }));
         }
     }
-    if let Some(card) = tf2.filter(|card| super::fs::mounted(card)) {
+    if let Some(card) = tf2.filter(|card| crate::files::mounted(card)) {
         if let Some(space) = space(card) {
             storage.push(json!({ "id": "tf2", "path": card, "fs": space.kind.label(), "free": space.free, "total": space.total }));
         }
@@ -62,10 +62,10 @@ pub fn info(prefix: &Path, tf2: Option<&Path>) -> Value {
     })
 }
 
-fn space(path: &Path) -> Option<super::fs::Space> {
+fn space(path: &Path) -> Option<crate::files::Space> {
     use std::os::fd::AsRawFd;
     let dir = std::fs::File::open(path).ok()?;
-    super::fs::space_of(dir.as_raw_fd()).ok()
+    crate::files::space_of(dir.as_raw_fd()).ok()
 }
 
 /// Runs `command`, and returns what it printed, or why it failed with what it printed.
@@ -109,7 +109,7 @@ pub fn restart_launcher() -> Result<String, String> {
 pub fn reboot() -> Result<String, String> {
     gizlet_os()?;
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    crate::manual_time::save_current_if_manual(Path::new(crate::profiles::system_data_root()));
+    crate::manual_time::save_current_if_manual(Path::new(crate::paths::system_data_root()));
     output(crate::process::isolate_fds(Command::new("systemctl").arg("reboot")))
 }
 

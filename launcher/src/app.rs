@@ -27,7 +27,7 @@ use gizlet_launcher::bt_remote::{
     },
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
-use gizlet_launcher::cast::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
+use gizlet_launcher::cast_status::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
 use gizlet_launcher::confirm;
 use gizlet_launcher::inbox;
 use gizlet_launcher::inputd::{
@@ -1189,7 +1189,7 @@ const SIMULATED_OLD_SERVICE: (&str, &str) = ("dev.example.clock-sync", "1.1.0");
 
 impl NeedsUpdateUi {
     fn new(prefix: &std::path::Path) -> Self {
-        let boot = (cfg!(feature = "gizlet-os") && profiles::is_system_data_root(prefix))
+        let boot = (cfg!(feature = "gizlet-os") && gizlet_launcher::paths::is_system_data_root(prefix))
             .then(|| PathBuf::from("/run/gizlet/launcher"));
         let marked = |name: &str| boot.as_ref().is_some_and(|dir| dir.join(name).exists());
         NeedsUpdateUi { shown_before: marked(NEEDS_UPDATE_SHOWN), checked: marked(UPDATES_CHECKED), boot, ..Self::default() }
@@ -2328,7 +2328,7 @@ pub struct App {
 
 impl App {
     pub fn new(release: Option<String>) -> App {
-        App::with_prefix(apps::prefix(), release)
+        App::with_prefix(gizlet_launcher::paths::prefix(), release)
     }
 
     pub fn return_page(&self) -> ReturnPage {
@@ -5042,7 +5042,7 @@ impl App {
         let target = id.clone();
         let prefix = self.prefix.clone();
         std::thread::spawn(move || {
-            let result = profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix), &target, pin.as_deref()).map(drop);
+            let result = services::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix), &target, pin.as_deref()).map(drop);
             let result = result.and_then(|()| if profiles::switch_restarts() { profiles::restart() } else { Ok(()) });
             let _ = send.send(result);
         });
@@ -11118,14 +11118,14 @@ impl App {
         if let Some(why) = &self.ai.failure {
             items.push(Item::notice(self.t(T::AiTestFailed), why.clone()));
         }
-        items.push(Item::new(ItemId::None, self.t(T::AiGateway), ItemValue::WideInfo(gizlet_launcher::ai::BASE_URL.into())));
+        items.push(Item::new(ItemId::None, self.t(T::AiGateway), ItemValue::WideInfo(gizlet_launcher::names::BASE_URL.into())));
     }
 
     /// While Settings → Gizlet Account is shown, keeps the AI rows current.
     fn update_ai(&mut self) {
         if self.settings_category_settled(Category::Account) {
             let signed_in = self.store.account.is_some();
-            self.ai.refresh(self.store.store(), signed_in, self.time);
+            self.ai.refresh(self.store.store().device(), signed_in, self.time);
         }
         let (changed, passed) = self.ai.poll();
         if changed {
@@ -14190,7 +14190,8 @@ mod tests {
     /// A data root of its own, so a test never touches the user's launcher folder.
     #[test]
     fn settings_account_signs_the_device_in_and_out() {
-        use gizlet_launcher::store::{Account, DeviceCode, Error};
+        use gizlet_launcher::account::{Account, DeviceCode};
+        use gizlet_launcher::store::Error;
 
         let prefix = test_prefix("store-account");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -14416,7 +14417,7 @@ mod tests {
         let path = crate::settings::settings_path(&profiles.dir().join(&profile.id));
         let settings = Settings { theme: Theme::Light, ..Settings::default() };
         settings.save(&path).unwrap();
-        profiles::prepare_switch(&app.library, &profiles, &profile.id, None).unwrap();
+        services::prepare_switch(&app.library, &profiles, &profile.id, None).unwrap();
 
         assert!(app.update(&Input::default(), 0.01));
         assert_eq!(app.profiles.current.as_deref(), Some(profile.id.as_str()));
@@ -14794,7 +14795,7 @@ mod tests {
     #[test]
     #[cfg_attr(feature = "gizlet-os", ignore = "a computer's Remote Connection: off until switched on, run by the Launcher")]
     fn remote_connection_puts_wifi_access_above_ssh_for_the_signed_in_account() {
-        use gizlet_launcher::store::Account;
+        use gizlet_launcher::account::Account;
         let prefix = test_prefix("remote");
         let mut app = App::with_prefix(prefix.clone(), None);
         // The system's own reports would replace the address this test gives.
@@ -14833,8 +14834,8 @@ mod tests {
         app.activate(&web);
         assert!(app.settings_items(Category::Ssh).contains(&Item::new(ItemId::None, app.t(T::RemoteStarting), ItemValue::Busy)));
         app.update(&Input::default(), 0.01);
-        assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).enabled);
-        let run = gizlet_launcher::remote::run_dir(&prefix);
+        assert!(gizlet_launcher::wifi_access::RemoteSettings::load(&prefix).enabled);
+        let run = gizlet_launcher::paths::run_dir(&prefix);
         std::fs::create_dir_all(&run).unwrap();
         std::fs::write(run.join("remote.json"), format!(r#"{{"port":80,"tls_port":443,"pid":{}}}"#, std::process::id())).unwrap();
         app.time += 2.0;
@@ -14847,7 +14848,7 @@ mod tests {
         assert!(items.contains(&browsers) && items.contains(&Item::notice(app.t(T::RemoteBrowsersOff), "")));
         assert!(!items.iter().any(|item| item.id == ItemId::RemoteQr), "no address for browsers yet");
         app.activate(&browsers);
-        assert!(gizlet_launcher::remote::RemoteSettings::load(&prefix).browsers);
+        assert!(gizlet_launcher::wifi_access::RemoteSettings::load(&prefix).browsers);
         let items = app.settings_items(Category::Ssh);
         assert!(items.contains(&Item::info(app.t(T::RemoteAddress), "http://192.168.1.23")));
         assert!(items.contains(&Item::info("", "http://gizlet-a1b2.local")));
@@ -15934,7 +15935,7 @@ mod tests {
     #[test]
     fn a_child_profile_stays_in_kids_mode_across_restarts() {
         let (prefix, _, kid) = kids_device("kids-restart");
-        profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
+        services::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         assert!(app.kids);
         assert_eq!(app.page(), Page::Kids);
@@ -15968,7 +15969,7 @@ mod tests {
         let mut controls = Parental::load(&Parental::path_in(&prefix));
         controls.set_child(&sibling, true);
         controls.save(&Parental::path_in(&prefix)).unwrap();
-        profiles::prepare_switch(&Library::new(prefix.clone()), &profiles, &kid, None).unwrap();
+        services::prepare_switch(&Library::new(prefix.clone()), &profiles, &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         for (source, target) in [(&kid, &sibling), (&sibling, &parent)] {
             // Down must not move focus to the removed invisible dock row.
@@ -16035,7 +16036,7 @@ mod tests {
     #[test]
     fn a_parent_changes_the_allowed_apps_in_kids_mode_with_the_pin() {
         let (prefix, _, kid) = kids_device("kids-apps");
-        profiles::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
+        services::prepare_switch(&Library::new(prefix.clone()), &Profiles::new(prefix.clone()), &kid, None).unwrap();
         let mut app = App::with_prefix(prefix.clone(), None);
         app.open_profile(&kid);
         choose_detail(&mut app, ItemId::ParentalUnlock);
@@ -18293,11 +18294,9 @@ mod tests {
             audio_tuning_path, AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps,
             DEFAULT_BOOST_DB, DEFAULT_DIRECT_SPK_HEADROOM_DB,
         };
-        use gizlet_launcher::diagnostics::audio::{
-            AlsaCard, AudioHardwareReport, MixerState, MixerVolume, PcmSubstreamInfo,
-            SimpleMixerControl,
-        };
+        use gizlet_launcher::diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
         use gizlet_launcher::diagnostics::BoardModel;
+        use gizlet_launcher::mixer::{MixerState, MixerVolume, SimpleMixerControl};
 
         let prefix = test_prefix("audio-tuning-ui");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -18717,10 +18716,9 @@ mod tests {
         use gizlet_launcher::audio_tuning::{
             AudioTuning, AudioTuningCaps, AudioTuningState, LineOutCaps, DEFAULT_BOOST_DB,
         };
-        use gizlet_launcher::diagnostics::audio::{
-            AlsaCard, AudioHardwareReport, MixerState, MixerVolume, PcmSubstreamInfo,
-        };
+        use gizlet_launcher::diagnostics::audio::{AlsaCard, AudioHardwareReport, PcmSubstreamInfo};
         use gizlet_launcher::diagnostics::BoardModel;
+        use gizlet_launcher::mixer::{MixerState, MixerVolume};
 
         let prefix = test_prefix("audio-test-stale-seq");
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -19741,7 +19739,7 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ItemId::LanOpenAccount));
 
         // 2. Signed in, binary missing shows system update notice.
-        app.store.account = Some(gizlet_launcher::store::Account {
+        app.store.account = Some(gizlet_launcher::account::Account {
             origin: "https://gizlet.io".into(),
             name: "Alice".into(),
             email: "alice@example.com".into(),
@@ -19755,7 +19753,7 @@ mod tests {
         // 3. Binary available + active & invited gateways + connected peers toggle.
         app.lan.binary_available = true;
         app.lan.gateways = Some(vec![
-            gizlet_launcher::store::LanGateway {
+            gizlet_launcher::account::LanGateway {
                 id: "gw_1".into(),
                 name: "Weekend".into(),
                 owner_user_id: "u_alice".into(),
@@ -19769,7 +19767,7 @@ mod tests {
                 max_devices: 32,
                 rev: 1,
             },
-            gizlet_launcher::store::LanGateway {
+            gizlet_launcher::account::LanGateway {
                 id: "gw_2".into(),
                 name: "Friends".into(),
                 owner_user_id: "u_bob".into(),

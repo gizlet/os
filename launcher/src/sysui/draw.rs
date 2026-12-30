@@ -27,7 +27,7 @@
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
 use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, Update};
-use gizlet_launcher::handoff::XFCE_ID;
+use gizlet_launcher::names::XFCE_ID;
 use gizlet_launcher::osd::{sd_round_rect, Canvas};
 use rayui::ffi;
 use std::collections::HashMap;
@@ -1612,7 +1612,7 @@ pub(super) fn open_art_file(path: &Path, peer_uid: Option<u32>) -> Option<(std::
             return None;
         }
         #[cfg(target_os = "linux")]
-        if gizlet_launcher::remote::fs::virtual_fs(file.as_raw_fd()) {
+        if gizlet_launcher::files::virtual_fs(file.as_raw_fd()) {
             return None;
         }
         #[cfg(target_os = "linux")]

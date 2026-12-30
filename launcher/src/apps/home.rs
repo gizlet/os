@@ -2,7 +2,7 @@
 //! layout reset owners to 1000 at boot. Only import names specific to this
 //! package and leave the originals available in /home for older releases.
 
-use crate::remote::fs as rfs;
+use crate::files as rfs;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 const DIR: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW;
 
 /// Only a package that already had saves on this profile can have legacy state.
-pub(super) fn prepare(
+pub(crate) fn prepare(
     saves: &Path,
     user: &crate::accounts::Credentials,
     existing: bool,
@@ -28,7 +28,7 @@ pub(super) fn prepare(
         migrate(&profile.join("home"), saves, user.uid, title, rfs::DATA_RESERVE)?;
     }
     if crate::accounts::is_root() {
-        crate::layout::make_dir(&home, user.uid, user.gid, 0o700)?;
+        crate::ownership::make_dir(&home, user.uid, user.gid, 0o700)?;
     } else {
         match fs::DirBuilder::new().mode(0o700).create(&home) {
             Ok(()) => {}
@@ -77,7 +77,7 @@ fn cleared_marker(id: &str) -> String {
 /// An explicit clear wins over legacy state, including before an app's first
 /// launch after OTA. Keep this outside the saved files and their ZIP backups.
 pub(crate) fn record_clear(apps: RawFd, id: &str) -> io::Result<()> {
-    if !super::is_valid_id(id) {
+    if !crate::names::is_valid_id(id) {
         return Err(io::Error::other("invalid app ID"));
     }
     let marker = cleared_marker(id);
@@ -95,7 +95,7 @@ pub(super) fn migrate(legacy: &Path, saves: &Path, uid: u32, title: &str, reserv
     let Some(id) = saves
         .file_name()
         .and_then(OsStr::to_str)
-        .filter(|id| super::is_valid_id(id))
+        .filter(|id| crate::names::is_valid_id(id))
     else {
         return Err(io::Error::other("invalid app save folder"));
     };

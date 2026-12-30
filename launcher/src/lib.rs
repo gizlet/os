@@ -1,81 +1,124 @@
-//! App management and settings shared by the launcher and its command line.
+//! What the Launcher, its command line and its services share.
+//!
+//! The modules are in layers. A module uses only its own layer and the ones listed before it, so
+//! what the whole system stands on never depends on one feature. When something needs a part of a
+//! later layer, move that part down (as [`cast_status`] is out of [`cast`]) or take it as an
+//! argument (as [`profiles::Profiles::prepare_switch`] does).
 
+// The base: paths, names, users, profiles, settings, processes, the network and gizlet.io's sites.
 pub mod accounts;
-pub mod ai;
-pub mod apps;
-pub mod audio_tuning;
-pub mod audio_volume;
-pub mod backlight;
-pub mod bluetooth;
 pub mod bootfs;
-pub mod broker;
-pub mod bt_remote;
-pub mod cast;
-pub mod cli;
-pub mod confirm;
-pub mod custom_audio;
 #[cfg(unix)]
 pub mod dbus;
 mod desktop_userns;
-pub mod device_levels;
-pub mod compatibility;
-pub mod diagnostics;
-#[cfg(unix)]
-pub mod downloads;
-pub mod drm_reset;
-pub mod freq;
-pub mod gpu_driver;
-pub mod handoff;
-pub mod hold_select;
-#[cfg(unix)]
-pub mod host_broker;
 pub mod http;
-pub mod inbox;
 pub mod image_size;
-pub mod input_resolve;
-pub mod inputd;
-pub mod lan;
-pub mod layout;
-pub mod local_assets;
 pub mod machine;
 pub mod manual_time;
+pub mod mdns;
 pub mod mirror_ip;
+pub mod names;
 pub mod network;
-pub mod osd;
-pub mod ota;
+pub mod ownership;
 pub mod parental;
-pub mod permissions;
-pub mod pipewire;
+pub mod paths;
 pub mod platforms;
-pub mod print;
 pub mod process;
 pub mod profiles;
 mod region_timezones;
-pub mod remote;
-pub mod rgb_leds;
+pub mod relay_status;
 pub mod rir_geoip;
-pub mod rom_catalog;
-pub mod services;
 pub mod settings;
 pub mod sites;
-pub mod splash;
-pub mod storage_v2;
-pub mod store;
-pub mod store_jobs;
 pub mod stun;
-mod supervise;
+#[cfg(test)]
+mod testing;
+pub mod units;
+pub mod version;
+
+// The hardware: sound, display, input, radios, power.
+pub mod audio_tuning;
+pub mod audio_volume;
 #[cfg(unix)]
-pub mod system_ui;
-pub mod uinput_broker;
+pub mod awake;
+pub mod backlight;
+pub mod bluetooth;
+pub mod cast_status;
+pub mod device_levels;
+pub mod drm_reset;
+pub mod freq;
+pub mod gpu_driver;
+pub mod input_resolve;
+pub mod lan;
+pub mod mixer;
+pub mod osd;
+pub mod pipewire;
+pub mod rgb_leds;
 pub mod usb;
 pub mod usb_audio;
-pub mod usb_gamepad;
-#[cfg(unix)]
-pub mod usb_relay;
+pub mod virtual_input;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
 pub mod volume_keys;
 pub mod wifi_power_save;
 pub mod zram;
+
+// gizlet.io: requests to it, and the account the handheld is signed in to.
+pub mod account;
+pub mod gizlet_io;
+pub mod wifi_access;
+
+// Packages and files: apps, services, the Store, updates, games and their assets.
+pub mod apps;
+#[cfg(unix)]
+pub mod downloads;
+#[cfg(unix)]
+pub mod files;
+pub mod inbox;
+pub mod layout;
+pub mod local_assets;
+pub mod ota;
+pub mod permissions;
+pub mod rom_catalog;
+pub mod services;
+pub mod storage_v2;
+pub mod store;
+pub mod store_jobs;
+#[cfg(unix)]
+pub mod zip;
+
+// Features. None uses another, but for the pairs `bt_remote` and `inputd`, `compatibility` and
+// `diagnostics`, `usb_relay` and `usb_gamepad`.
+pub mod ai;
+pub mod bt_remote;
+pub mod cast;
+pub mod compatibility;
+pub mod diagnostics;
+pub mod inputd;
+pub mod print;
+pub mod usb_gamepad;
+#[cfg(unix)]
+pub mod usb_relay;
+
+// What runs on the screen, and what the running program may ask for.
+pub mod broker;
+pub mod confirm;
+pub mod handoff;
+pub mod hold_select;
+#[cfg(unix)]
+pub mod host_broker;
+pub mod launch;
+mod supervise;
+#[cfg(unix)]
+pub mod system_ui;
+pub mod uinput_broker;
+
+// Wi-Fi Access.
+pub mod remote;
+
+// The command line, and what only the Launcher's interface needs.
+pub mod cli;
+pub mod custom_audio;
+pub mod splash;
 
 /// Fsyncs a directory so renames, creations and removals inside it survive power loss
 /// without stalling the entire filesystem via global `libc::sync()`.

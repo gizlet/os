@@ -52,7 +52,7 @@ mod zones;
 
 use gizlet_launcher::handoff::{self, BuiltinArgs, LauncherMode, Target};
 use gizlet_launcher::splash::{self, Splash};
-use gizlet_launcher::{apps, ota, settings};
+use gizlet_launcher::{apps, paths, settings, version};
 use rayui::ffi::{self, ConfigFlags as F};
 use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
 use rayui::platform::{fonts::Fonts, sound};
@@ -92,7 +92,7 @@ fn main() {
         // On a computer, Remote Connection runs this program as its service.
         Some("remote") if !KMS => std::process::exit(gizlet_launcher::cli::main(&args)),
         Some("--version") => {
-            println!("gizlet-launcher {}", ota::launcher_release_tag().as_deref().unwrap_or("development"));
+            println!("gizlet-launcher {}", version::launcher_release_tag().as_deref().unwrap_or("development"));
             return;
         }
         // Keep the dictionary notices accessible even on OTA-updated cards with an older rootfs.
@@ -105,7 +105,7 @@ fn main() {
             return;
         }
         Some("--castd") if args.len() == 1 => {
-            if let Err(error) = gizlet_launcher::cast::daemon::run(apps::prefix()) {
+            if let Err(error) = gizlet_launcher::cast::daemon::run(paths::prefix()) {
                 eprintln!("gizlet-castd: {error}");
                 std::process::exit(1);
             }
@@ -140,7 +140,7 @@ fn main() {
         eprintln!("usage: gizlet-launcher [--open PAGE] [--stay-home]\n{error}");
         std::process::exit(2);
     });
-    let release = ota::launcher_release_tag();
+    let release = version::launcher_release_tag();
     println!("Gizlet launcher {}", release.as_deref().unwrap_or("development"));
     if KMS && !has_display() {
         println!("Gizlet launcher: no display (/dev/dri/card0 is missing)");
@@ -161,7 +161,7 @@ fn main() {
     // never flashes; while a system update is on trial, only once it is confirmed healthy; and
     // while a computer's changes to it wait to be made (`gizlet inbox apply`, beside this
     // Launcher at boot), only once they are: while it runs, they would wait for another boot.
-    let auto = if KMS { handoff::auto_launcher(&apps::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
+    let auto = if KMS { handoff::auto_launcher(&paths::prefix(), &handoff::Paths::system(), builtin.stay_home, builtin.open.is_some()) } else { None };
     // SELECT held as the handheld starts keeps the system home (see `gizlet_launcher::hold_select`).
     let auto = auto.filter(|id| {
         let held = gizlet_launcher::hold_select::held();
@@ -172,7 +172,7 @@ fn main() {
         !held
     });
     let on_trial = KMS && std::fs::symlink_metadata("/run/gizlet-ota-trial").is_ok();
-    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&apps::prefix(), id));
+    let inbox_holds = auto.as_deref().is_some_and(|id| gizlet_launcher::inbox::holds(&paths::prefix(), id));
     let mut boot_splash = boot_splash;
     if let (Some(id), false, false) = (&auto, on_trial, inbox_holds) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -216,7 +216,7 @@ fn restore_device_levels_once() {
     if std::env::var_os("GIZLET_FAKE_DEVICES").is_some_and(|v| v == "1") {
         return;
     }
-    let prefix = apps::prefix();
+    let prefix = paths::prefix();
     let brightness_stamp = device_levels::brightness_stamp_path(&prefix);
     device_levels::restore_brightness_once(&prefix, &brightness_stamp, |v| {
         let mut bl = Backlight::detect().map_err(|m| format!("{m:?}"))?;
@@ -249,7 +249,7 @@ fn has_display() -> bool {
 
 /// Prints one line per device, for tests and for looking at a device over ssh.
 fn probe() {
-    let s = system::probe(apps::prefix());
+    let s = system::probe(paths::prefix());
     let show = |name: &str, v: String| println!("{name}: {v}");
     show("battery", format!("{:?}", s.battery));
     show("brightness", format!("{:?}", s.brightness));
@@ -375,7 +375,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         let _ = std::fs::remove_file(apps::LAUNCH_RETURN);
         if let Some(saved) = saved.ok().and_then(|data| serde_json::from_slice::<ReturnState>(&data).ok()) {
             if let Some(id) = saved.page.launched.as_deref() {
-                if let Err(error) = gizlet_launcher::compatibility::mark_handoff_return(&apps::prefix(), id) {
+                if let Err(error) = gizlet_launcher::compatibility::mark_handoff_return(&paths::prefix(), id) {
                     eprintln!("gizlet compatibility test: handoff return record failed: {error}");
                 }
             }
@@ -456,7 +456,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
 
     let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
-    fonts.set_cache_dir(apps::prefix().join("device/cache/launcher/fonts-v1"));
+    fonts.set_cache_dir(paths::prefix().join("device/cache/launcher/fonts-v1"));
     if fonts.has_phosphor() {
         fonts.ensure(PHOSPHOR_SEED);
         fonts.ensure(&ui::glyphs::phosphor_seed());
@@ -498,7 +498,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // Discover custom BGM/SFX off the UI thread so boot never stalls scanning
     // `/media/tf1/shared/launcher/` or reading up to 11 MiB of custom SFX bytes.
     let (custom_audio_tx, custom_audio_rx) = std::sync::mpsc::channel();
-    let audio_prefix = apps::prefix();
+    let audio_prefix = paths::prefix();
     let _ = std::thread::Builder::new().name("custom-audio".into()).spawn(move || {
         let _ = custom_audio_tx.send(gizlet_launcher::custom_audio::CustomAudio::discover_for_prefix(&audio_prefix));
     });
@@ -524,26 +524,26 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     // that did not start the AI gateway or Remote Connection.
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     std::thread::spawn(|| {
-        if let Err(error) = gizlet_launcher::storage_v2::sync_tf1_apps_readme_for_prefix(&apps::prefix()) {
+        if let Err(error) = gizlet_launcher::storage_v2::sync_tf1_apps_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync apps/README.md: {error}");
         }
-        if let Err(error) = gizlet_launcher::custom_audio::sync_launcher_readme_for_prefix(&apps::prefix()) {
+        if let Err(error) = gizlet_launcher::custom_audio::sync_launcher_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync shared/launcher/README.md: {error}");
         }
-        if let Err(error) = gizlet_launcher::ai::ensure_running(&apps::prefix()) {
+        if let Err(error) = gizlet_launcher::ai::ensure_running(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot start the AI gateway: {error}");
         }
-        if let Err(error) = gizlet_launcher::remote::ensure_running(&apps::prefix()) {
+        if let Err(error) = gizlet_launcher::remote::ensure_running(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot start Remote Connection: {error}");
         }
         if gizlet_launcher::bluetooth::has_adapter() {
-            if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&apps::prefix()) {
+            if let Err(error) = gizlet_launcher::bt_remote::ensure_running(&paths::prefix()) {
                 eprintln!("Gizlet launcher: cannot start Bluetooth remote service: {error}");
             }
         }
     });
     let mut script = script::Script::from_env();
-    let mut compatibility = compat_test::Runner::load(apps::prefix());
+    let mut compatibility = compat_test::Runner::load(paths::prefix());
     compatibility.recover_with_app(&mut app);
     app.set_scripted(script.running());
     let mut last_lang = app.lang();
@@ -1063,7 +1063,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                         .is_ok_and(|status| status.success());
                     if confirmed {
                         // The system update is installed: desktop Launchers read what runs now.
-                        gizlet_launcher::inbox::describe_device(&apps::prefix());
+                        gizlet_launcher::inbox::describe_device(&paths::prefix());
                     }
                     confirmed
                 };

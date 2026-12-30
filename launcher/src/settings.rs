@@ -215,7 +215,7 @@ impl Settings {
                 "ui_sounds" => s.ui_sounds = parse_bool(v).unwrap_or(s.ui_sounds),
                 "bgm_on" => s.bgm_on = parse_bool(v).unwrap_or(s.bgm_on),
                 // Anything but an app ID means the built-in launcher.
-                "launcher" => s.launcher = Some(v).filter(|id| crate::apps::is_valid_id(id)).map(str::to_string),
+                "launcher" => s.launcher = Some(v).filter(|id| crate::names::is_valid_id(id)).map(str::to_string),
                 _ => {}
             }
         }
@@ -271,7 +271,7 @@ impl Power {
     /// A device setting, shared by every profile: `/data/device/settings/power.ini`
     /// on Gizlet OS, which gizlet-power reads.
     pub fn path() -> PathBuf {
-        crate::apps::prefix().join("device/settings/power.ini")
+        crate::paths::prefix().join("device/settings/power.ini")
     }
 
     /// Without `sleep_after_charging` the device never sleeps while charging,
@@ -369,7 +369,7 @@ pub fn clear_welcome_pending(prefix: &Path) -> std::io::Result<()> {
 
 /// The current profile's Launcher settings.
 pub fn current() -> Settings {
-    let prefix = crate::apps::prefix();
+    let prefix = crate::paths::prefix();
     let mut s = crate::profiles::Profiles::new(prefix.clone())
         .current_dir()
         .map(|dir| Settings::load(&settings_path(&dir)))
@@ -380,25 +380,6 @@ pub fn current() -> Settings {
         }
     }
     s
-}
-
-/// The data root without `GIZLET_PREFIX`: the system state partition (`/var/lib/gizlet` on
-/// storage-v2 Gizlet OS bases, or `/data` on older bases), or the platform's per-user folder.
-pub fn data_dir() -> PathBuf {
-    if cfg!(feature = "gizlet-os") {
-        return PathBuf::from(crate::profiles::system_data_root());
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/Gizlet Launcher")
-    } else if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home).join("Gizlet Launcher")
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("gizlet-launcher")
-    }
 }
 
 #[cfg(test)]

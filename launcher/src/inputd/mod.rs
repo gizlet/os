@@ -282,8 +282,8 @@ fn ensure_running_linux(prefix: &Path) -> Result<(), String> {
         if release_runner.is_file() {
             run_cmd.arg(release_runner).args(["start", "--inputd"]);
         } else {
-            let cli = crate::services::cli_path()?;
-            let cli = crate::services::unit_safe(&cli)
+            let cli = crate::units::cli_path()?;
+            let cli = crate::units::safe_path(&cli)
                 .ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
             run_cmd.arg(cli).args(["inputd", "serve"]);
         }

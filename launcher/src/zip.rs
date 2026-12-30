@@ -228,7 +228,7 @@ fn timestamp_extra(mtime: i64) -> [u8; 9] {
 
 /// MS-DOS time and date fields, in UTC, clamped to what they can hold.
 fn dos_time(mtime: i64) -> (u16, u16) {
-    let (y, m, d) = super::fs::civil(mtime.div_euclid(86_400));
+    let (y, m, d) = crate::files::civil(mtime.div_euclid(86_400));
     if y < 1980 {
         return (0, (1 << 5) | 1);
     }

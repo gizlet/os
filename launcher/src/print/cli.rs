@@ -70,7 +70,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let as_json = words.contains(&"--json");
     let wait = words.contains(&"--wait");
     let plain: Vec<&str> = words.iter().copied().filter(|w| !matches!(*w, "--json" | "--wait")).collect();
-    let prefix = crate::apps::prefix();
+    let prefix = crate::paths::prefix();
     let prefix = prefix.as_path();
     let spool = Spool::new(prefix);
     match plain.as_slice() {
@@ -109,7 +109,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ["discover"] => {
-            let found = super::mdns::browse(super::BROWSE_TIME)?;
+            let found = crate::mdns::browse(super::BROWSE_TIME)?;
             if as_json {
                 return json(&found);
             }
@@ -131,7 +131,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
             let printer = if target.contains("://") {
                 super::add_uri(prefix, target, name)?
             } else {
-                let found = super::mdns::browse(super::BROWSE_TIME)?;
+                let found = crate::mdns::browse(super::BROWSE_TIME)?;
                 let found = found.iter().find(|f| f.name.eq_ignore_ascii_case(target)).ok_or_else(|| format!("no printer called {target} answered on this network"))?;
                 super::add_found(prefix, found)?
             };

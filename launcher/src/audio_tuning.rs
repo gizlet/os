@@ -733,7 +733,7 @@ pub fn remove(prefix: &Path) -> io::Result<()> {
 /// `/proc/device-tree/gizlet-audio` configuration, and an optional captured
 /// pre-override `Line Out` baseline for unconfigured boards.
 pub fn caps_from_mixer_with_board_and_baseline(
-    mixer: &crate::diagnostics::audio::MixerState,
+    mixer: &crate::mixer::MixerState,
     has_boost: bool,
     probed_boost_max_db: f32,
     line_out_db_bounds: Option<(f32, f32)>,
@@ -840,7 +840,7 @@ pub fn caps_from_mixer_with_board_and_baseline(
 /// PipeWire boost plugin availability/ceiling, and optional per-board
 /// `/proc/device-tree/gizlet-audio` configuration.
 pub fn caps_from_mixer_with_board(
-    mixer: &crate::diagnostics::audio::MixerState,
+    mixer: &crate::mixer::MixerState,
     has_boost: bool,
     probed_boost_max_db: f32,
     line_out_db_bounds: Option<(f32, f32)>,
@@ -859,7 +859,7 @@ pub fn caps_from_mixer_with_board(
 /// Infers [`AudioTuningCaps`] from a parsed onboard ALSA mixer snapshot and
 /// PipeWire boost plugin availability/ceiling (no board DT declaration).
 pub fn caps_from_mixer(
-    mixer: &crate::diagnostics::audio::MixerState,
+    mixer: &crate::mixer::MixerState,
     has_boost: bool,
     probed_boost_max_db: f32,
     line_out_db_bounds: Option<(f32, f32)>,
@@ -907,7 +907,7 @@ pub fn read_default_line_out_baseline() -> Option<u8> {
 /// boost plugin, then loads persisted user tuning.
 #[cfg(target_os = "linux")]
 pub fn detect_on_device(prefix: &Path) -> Option<AudioTuningState> {
-    use crate::diagnostics::audio::{read_mixer, run_amixer};
+    use crate::mixer::{read_mixer, run_amixer};
 
     let card = crate::usb_audio::onboard_card();
     let mixer = read_mixer(card).unwrap_or_default();
@@ -1025,7 +1025,7 @@ pub fn apply_onboard_line_out(
     headphones: bool,
     board: Option<&BoardAudioConfig>,
 ) -> Result<bool, String> {
-    use crate::diagnostics::audio::{parse_amixer_scontents, run_amixer, set_mixer_volume};
+    use crate::mixer::{parse_amixer_scontents, run_amixer, set_mixer_volume};
 
     let Ok(raw) = run_amixer(card, &["sget", "Line Out"]) else {
         return Ok(false);
@@ -1062,7 +1062,7 @@ pub fn apply_onboard_headphone(
     card: u32,
     board: Option<&BoardAudioConfig>,
 ) -> Result<bool, String> {
-    use crate::diagnostics::audio::{parse_amixer_scontents, run_amixer, set_mixer_volume};
+    use crate::mixer::{parse_amixer_scontents, run_amixer, set_mixer_volume};
 
     let Some(wanted) = board.and_then(|b| b.headphone_default) else {
         return Ok(true);
@@ -1084,7 +1084,7 @@ pub fn apply_onboard_headphone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostics::audio::parse_amixer_scontents;
+    use crate::mixer::parse_amixer_scontents;
 
     fn temp_prefix(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

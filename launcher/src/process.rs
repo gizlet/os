@@ -784,6 +784,22 @@ pub fn run_for_with(
     Err(if msg.is_empty() { format!("{program} failed ({status})") } else { msg })
 }
 
+/// Whether the process `pid` runs, whoever it belongs to.
+pub fn alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,7 +966,7 @@ mod tests {
 
         // 2) Verify timeout kills the entire process group even when outer sh exited
         //    early while a backgrounded grandchild kept stdout open.
-        let dir = crate::apps::tests::temp(if no_fork { "process-pgid-timeout-nofork" } else { "process-pgid-timeout" });
+        let dir = crate::testing::temp(if no_fork { "process-pgid-timeout-nofork" } else { "process-pgid-timeout" });
         let pid_file = dir.join("grandchild.pid");
         let script = format!("sleep 30 & echo $! > \"{}\"", pid_file.display());
         let started = Instant::now();
@@ -1066,7 +1082,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tracker_cancel_all_kills_in_flight_child_and_blocks_new_spawns() {
-        let dir = crate::apps::tests::temp("process-tracker-cancel");
+        let dir = crate::testing::temp("process-tracker-cancel");
         let pid_file = dir.join("child.pid");
         let script = format!("echo $$ > \"{}\"; exec sleep 30", pid_file.display());
         let tracker = std::sync::Arc::new(ChildTracker::new());
@@ -1109,7 +1125,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tracker_cancel_all_kills_descendants_after_group_leader_exits() {
-        let dir = crate::apps::tests::temp("process-tracker-cancel-descendant");
+        let dir = crate::testing::temp("process-tracker-cancel-descendant");
         let leader_file = dir.join("leader.pid");
         let child_file = dir.join("child.pid");
         // Write leader/child PIDs after spawning `sleep 30 &` so the shell leader

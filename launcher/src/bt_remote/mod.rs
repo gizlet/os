@@ -121,8 +121,8 @@ fn ensure_running_unix(prefix: &Path) -> Result<(), String> {
         }
     }
 
-    let cli = crate::services::cli_path()?;
-    let cli = crate::services::unit_safe(&cli)
+    let cli = crate::units::cli_path()?;
+    let cli = crate::units::safe_path(&cli)
         .ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
     let _ = prefix;
     let mut run_cmd = Command::new("systemd-run");

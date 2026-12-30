@@ -116,7 +116,7 @@ fn prefix(name: &str, enabled: bool, signed_in: bool) -> PathBuf {
 
 /// Starts a gateway for `prefix` forwarding to `upstream`; its base URL and address.
 async fn gateway(prefix: PathBuf, upstream: &str, tune: impl FnOnce(&mut Config)) -> (String, String) {
-    install_tls();
+    crate::http::install_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let mut config = Config::new(prefix);
@@ -131,7 +131,7 @@ async fn gateway(prefix: PathBuf, upstream: &str, tune: impl FnOnce(&mut Config)
 }
 
 fn app() -> reqwest::Client {
-    install_tls();
+    crate::http::install_tls();
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
 
@@ -342,7 +342,7 @@ async fn a_queued_request_is_refused_once_ai_is_turned_off() {
 
 #[tokio::test]
 async fn stops_taking_requests_when_told_to() {
-    install_tls();
+    crate::http::install_tls();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let mut config = Config::new(prefix("stop", true, true));
