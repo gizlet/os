@@ -89,7 +89,7 @@ _RK3326_PATCHES = [
     "patches/rk3326/dw-mipi-dsi-wakeup-timing.patch",
     "patches/rk3326/dwc2-role-switch-fix.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
-    "patches/rk3326/rk817-charger-dc-det-and-calibration.patch",
+    "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
     "patches/rk3326/rk817-regulator-suspend-follow-active.patch",
     "patches/rk3326/rockchip-i2s-pm-sleep.patch",
     "patches/rk3326/rockchip-px30-frac-max-prate.patch",
@@ -127,6 +127,7 @@ _RK3566_PATCHES = [
     _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
     _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
+    "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
 ]
 
 patched_archive(
@@ -251,6 +252,19 @@ sh_test(
     srcs = ["adc_keys_test.sh"],
     args = ["$(rootpath patches/rk3326/adc-keys-press-tolerance.patch)"],
     data = ["patches/rk3326/adc-keys-press-tolerance.patch"],
+)
+
+sh_test(
+    name = "rk817_soc_test",
+    srcs = ["rk817_soc_test.sh"],
+    args = [
+        "$(rootpath patches/rockchip/rk817-low-voltage-soc.patch)",
+        "$(rootpath patches/rockchip/rk817-charger-dc-det-and-calibration.patch)",
+    ],
+    data = [
+        "patches/rockchip/rk817-low-voltage-soc.patch",
+        "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
+    ],
 )
 
 sh_test(

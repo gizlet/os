@@ -135,6 +135,7 @@ test_suite(
         "//soc/rockchip/rk3326:wifi_power_test",
         "//third_party/linux:adc_keys_test",
         "//third_party/linux:hci_h5_retry_test",
+        "//third_party/linux:rk817_soc_test",
         "//third_party/linux:rk915_sdio_test",
         "//third_party/linux:rtl8xxxu_cam_test",
         "//third_party/mesa:glthread_test",
