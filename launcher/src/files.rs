@@ -1,5 +1,5 @@
-//! The handheld's files, as the web page reaches them: every path is
-//! absolute, from the service's root (`/` on Gizlet OS).
+//! The handheld's files, as Wi-Fi Access's web page and the host broker reach
+//! them: every path is absolute, from the service's root (`/` on Gizlet OS).
 //!
 //! A path is `/`-separated with no empty, `.` or `..` component. Each
 //! component is opened from the one before, following symbolic links as a
@@ -512,7 +512,7 @@ pub(crate) fn home_permissions(fd: RawFd, dir: bool) -> io::Result<()> {
     if crate::accounts::enforced() {
         return Owner::Home.give(fd, dir);
     }
-    let mode = crate::layout::wanted(crate::layout::Modes::Home, dir, 0);
+    let mode = crate::ownership::wanted(crate::ownership::Modes::Home, dir, 0);
     if unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -525,7 +525,7 @@ impl Owner {
     fn give(self, fd: RawFd, dir: bool) -> io::Result<()> {
         use crate::accounts::{HOME_GID, HOME_UID};
         let (uid, gid, mode) = match self {
-            Owner::Home => (HOME_UID, HOME_GID, Some(crate::layout::wanted(crate::layout::Modes::Home, dir, 0))),
+            Owner::Home => (HOME_UID, HOME_GID, Some(crate::ownership::wanted(crate::ownership::Modes::Home, dir, 0))),
             Owner::Package(uid) => (uid, uid, None),
         };
         if unsafe { libc::fchown(fd, uid, gid) } != 0 {
@@ -549,7 +549,7 @@ fn owner_of(dir: RawFd) -> Option<Owner> {
         return None;
     }
     use std::os::unix::fs::MetadataExt;
-    let prefix = crate::apps::prefix();
+    let prefix = crate::paths::prefix();
     let key = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
     let mut owners: Vec<((u64, u64), Owner)> = Vec::new();
     let table = crate::accounts::Table::read(&prefix).unwrap_or_default();

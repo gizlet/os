@@ -241,7 +241,7 @@ fn parse_rules_json(bytes: &[u8]) -> Result<Vec<AssetRuleEntry>, Error> {
     let mut seen: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::with_capacity(parsed.entries.len());
     for (idx, entry) in parsed.entries.into_iter().enumerate() {
-        if !apps::is_valid_id(&entry.id) {
+        if !crate::names::is_valid_id(&entry.id) {
             return Err(Error::invalid(format!("entry[{idx}] has invalid app id {:?}", entry.id)));
         }
         if !apps::is_valid_asset_name(&entry.asset) {

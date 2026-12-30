@@ -189,7 +189,7 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert!(out.contains("signed in as Mae <mae@example.com>"), "{out}");
 
     let id = fs::read_to_string(store.join("device-id")).unwrap();
-    assert!(gizlet_launcher::store::is_device_id(&id), "{id}");
+    assert!(gizlet_launcher::account::is_device_id(&id), "{id}");
     let code = &requests("/api/v1/auth/device/code")[0];
     assert_eq!(serde_json::from_str::<serde_json::Value>(&code.body).unwrap()["client_id"], "gizlet-os");
     let polls = requests("/api/v1/auth/device/token");
@@ -209,12 +209,12 @@ fn signing_in_names_the_device_and_its_downloads() {
     assert_eq!(account["origin"], origin);
     assert_eq!(account["expires_at"], 4_071_006_245u64, "when the site said the session ends");
     // Signed in, the device tells its account what it is, as Settings → System shows it.
-    let mut this_device = serde_json::to_value(gizlet_launcher::store::DeviceInfo::detect()).unwrap();
+    let mut this_device = serde_json::to_value(gizlet_launcher::account::DeviceInfo::detect()).unwrap();
     assert_eq!(this_device["name"], gizlet_launcher::machine::hostname().trim());
     this_device.as_object_mut().unwrap().remove("lan");
     // And how computers of the account reach it over Wi-Fi: the LAN key made at sign-in, and the switch, off on a computer.
-    let key = gizlet_launcher::remote::lan::Identity::load(&dir.0).expect("a LAN key made at sign-in").key();
-    let reportable = gizlet_launcher::remote::lan::valid_host(&gizlet_launcher::remote::lan_host());
+    let key = gizlet_launcher::wifi_access::Identity::load(&dir.0).expect("a LAN key made at sign-in").key();
+    let reportable = gizlet_launcher::wifi_access::valid_host(&gizlet_launcher::wifi_access::lan_host());
     let reports = || {
         requests("/api/v1/me/device").iter().map(|r| {
             assert_eq!(r.method, "PUT");

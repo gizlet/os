@@ -17,6 +17,7 @@
 #[cfg(unix)]
 pub(crate) mod home;
 
+use crate::names::is_valid_id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -58,14 +59,6 @@ pub fn request_launch(id: &str) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
-}
-
-/// The data root: `/data` on Gizlet OS, the launcher's data folder elsewhere, or `GIZLET_PREFIX`.
-pub fn prefix() -> PathBuf {
-    if let Some(dir) = std::env::var_os("GIZLET_PREFIX") {
-        return PathBuf::from(dir);
-    }
-    crate::settings::data_dir()
 }
 
 /// The target triple packages are built for here, or `GIZLET_TARGET`.
@@ -844,15 +837,6 @@ fn localized<'a>(map: &'a BTreeMap<String, String>, lang: &str) -> Option<&'a st
     map.iter().find(|(k, _)| k.split(['-', '_']).next() == Some(primary)).map(|(_, v)| v.as_str())
 }
 
-pub fn is_valid_id(id: &str) -> bool {
-    let parts: Vec<&str> = id.split('.').collect();
-    id.len() <= 128
-        && parts.len() >= 2
-        && parts.iter().all(|p| {
-            !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        })
-}
-
 fn single_filename_problem(name: &str) -> Option<&'static str> {
     if let Some(problem) = name_problem(name) {
         return Some(problem);
@@ -1315,16 +1299,13 @@ impl Library {
     /// A library whose services run under `manager`, with their runtime folders in `run_dir`.
     pub fn with_manager(prefix: PathBuf, manager: Box<dyn crate::services::Manager>, run_dir: PathBuf) -> Library {
         let prefix = std::path::absolute(&prefix).unwrap_or(prefix);
-        let profile = crate::profiles::Profiles::new(prefix.clone()).current_dir().unwrap_or_else(|e| {
-            eprintln!("gizlet: {e}");
-            PathBuf::from(crate::profiles::MOUNT)
-        });
+        let profile = crate::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
         let tf1 = crate::storage_v2::detect_tf1(&prefix);
         Library { prefix, profile, manager, run_dir, tf1 }
     }
 
     pub fn open() -> Library {
-        Library::new(prefix())
+        Library::new(crate::paths::prefix())
     }
 
     /// Active 4-partition TF1 volume, if mounted and ready.
@@ -1769,7 +1750,7 @@ impl Library {
         }
         let dir = self.shared(id);
         if let Some(user) = user.filter(|_| crate::accounts::is_root()) {
-            crate::layout::make_dir(&dir, user.uid, user.gid, 0o700)?;
+            crate::ownership::make_dir(&dir, user.uid, user.gid, 0o700)?;
         } else {
             fs::create_dir_all(&dir)?;
         }
@@ -1846,9 +1827,9 @@ impl Library {
         crate::accounts::clear_root_env(cmd);
         cmd.env("XDG_CACHE_HOME", &cache)
             .env("PATH", crate::layout::app_path())
-            .env_remove(crate::broker::BROKER_ENV)
-            .env_remove(crate::broker::FOR_ENV)
-            .env_remove(crate::uinput_broker::UINPUT_SOCK_ENV);
+            .env_remove(crate::names::BROKER_ENV)
+            .env_remove(crate::names::FOR_ENV)
+            .env_remove(crate::names::UINPUT_SOCK_ENV);
         // In the command line, so it holds through the systemd scope an app runs in.
         if cfg!(target_os = "linux") {
             *cmd = run_as.wrap(cmd, &std::env::current_exe()?);
@@ -1864,7 +1845,7 @@ impl Library {
             self.package_folder(apps)?;
         }
         if crate::accounts::is_root() {
-            crate::layout::make_dir(&cache, uid, gid, 0o700)?;
+            crate::ownership::make_dir(&cache, uid, gid, 0o700)?;
         } else {
             fs::create_dir_all(&cache)?;
         }
@@ -1890,7 +1871,7 @@ impl Library {
         }
         if crate::accounts::enforced() {
             for folder in dir.ancestors().take_while(|a| a.starts_with(&device)) {
-                crate::layout::fix_dir(folder, 0, 0, 0o711)?;
+                crate::ownership::fix_dir(folder, 0, 0, 0o711)?;
             }
         }
         Ok(())
@@ -5355,7 +5336,7 @@ pub fn command_in(
     let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
-        crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
+        crate::ownership::make_dir(&saves, user.uid, user.gid, 0o700)?;
     }
     let exec_dir = effective_app_dir.unwrap_or(&app.dir);
     let exec_entry = exec_dir.join(&app.manifest.entry);
@@ -5480,7 +5461,7 @@ pub fn runner_command_in(
     let existing = saves.is_dir();
     fs::create_dir_all(&saves)?;
     if let Some(user) = run_as.filter(|_| crate::accounts::is_root()) {
-        crate::layout::make_dir(&saves, user.uid, user.gid, 0o700)?;
+        crate::ownership::make_dir(&saves, user.uid, user.gid, 0o700)?;
     }
 
     let runtimes_json = serialize_runtimes_json(runtimes)?;
@@ -5599,6 +5580,7 @@ pub(crate) fn entry_command_for(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testing::temp;
 
     /// A minimal zip writer for the tests: stored entries with Unix modes.
     pub(crate) fn zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
@@ -5674,13 +5656,6 @@ pub(crate) mod tests {
         let path = dir.join("hello.gzl");
         fs::write(&path, zip(&files)).unwrap();
         path
-    }
-
-    pub(crate) fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("gizlet-apps-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -5850,6 +5825,13 @@ pub(crate) mod tests {
         assert!(with(Some("heavy")).heavy());
         assert!(!with(Some("light")).heavy());
         assert!(!with(None).heavy(), "older manifests have no memory_tier");
+    }
+
+    #[test]
+    fn every_capability_a_service_may_declare_can_be_given_to_it() {
+        for name in CAPABILITIES {
+            assert!(crate::accounts::capability_number(name).is_some(), "{name}");
+        }
     }
 
     #[test]
@@ -7246,42 +7228,6 @@ pub(crate) mod tests {
         fs::write(home.join(".local/share/Example/Game/slot.sav"), b"next").unwrap();
         assert_eq!(fs::read(legacy.join(".local/share/Example/Game/slot.sav")).unwrap(), b"progress");
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
-        use crate::host_broker::{call, mock::Mock, Ctx};
-        use crate::permissions::{Mode, Permission};
-        let root = temp("home-clear");
-        let apps = root.join("apps");
-        let legacy = root.join("home");
-        let id = "dev.example.game";
-        let saves = apps.join(id);
-        fs::create_dir_all(&saves).unwrap();
-        fs::create_dir_all(legacy.join(".local/share/Example/Game")).unwrap();
-        let slot = ".local/share/Example/Game/slot.sav";
-        fs::write(legacy.join(slot), b"level 8").unwrap();
-        let game = crate::accounts::Credentials::app(20113);
-        let home = home::prepare(&saves, &game, true, "Game").unwrap();
-        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
-        let manager = Ctx {
-            app_id: "dev.example.manager".into(), mode: Mode::App, kids: false,
-            profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
-            effective: [Permission::SavesManage].into(), without_kids: Default::default(),
-        };
-        let backend = || Mock::new(Vec::new(), Vec::new(), legacy.clone(), apps.clone());
-        let params = serde_json::json!({"app_id": id});
-        assert!(call(&manager, &backend().declining(), "saves.clear", &params).is_err());
-        assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
-        for _ in 0..2 {
-            call(&manager, &backend(), "saves.clear", &params).unwrap();
-            assert!(fs::read_dir(&saves).unwrap().next().is_none());
-            let fresh = home::prepare(&saves, &game, true, "Game").unwrap();
-            assert!(fs::read_dir(fresh).unwrap().next().is_none());
-            assert_eq!(fs::read(legacy.join(slot)).unwrap(), b"level 8");
-        }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]

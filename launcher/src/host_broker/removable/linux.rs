@@ -596,7 +596,7 @@ impl Session {
     }
 
     pub(crate) fn eject(&self, prefix: &Path, slot: &str, token: &str) -> Result<(), Error> {
-        if !crate::accounts::enforced() || !crate::profiles::is_system_data_root(prefix) {
+        if !crate::accounts::enforced() || !crate::paths::is_system_data_root(prefix) {
             return Err(changed());
         }
         // Serialize desktop eject requests with OTG mode switching. Never

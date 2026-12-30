@@ -133,8 +133,8 @@ pub fn detect_supported() -> bool {
     } else {
         let candidates = [
             PathBuf::from("/run/gizlet-ota-runtime"),
-            crate::profiles::system_device_path("runtime/1-current"),
-            crate::profiles::system_device_path("runtime/1"),
+            crate::paths::system_device_path("runtime/1-current"),
+            crate::paths::system_device_path("runtime/1"),
         ];
         candidates
             .into_iter()

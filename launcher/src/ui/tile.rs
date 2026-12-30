@@ -229,7 +229,7 @@ pub(super) struct TileMasks {
 
 impl Default for TileMasks {
     fn default() -> Self {
-        let dir = gizlet_launcher::apps::prefix().join("device/cache/launcher/masks-v1");
+        let dir = gizlet_launcher::paths::prefix().join("device/cache/launcher/masks-v1");
         Self::with_cache_dir(Some(dir))
     }
 }

@@ -378,7 +378,7 @@ pub fn current(prefix: &Path) -> OfficialSite {
     }
     let links = network::links();
     #[cfg(unix)]
-    let usb_online = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+    let usb_online = crate::relay_status::read().is_some_and(|r| r.connected && r.sharing);
     #[cfg(not(unix))]
     let usb_online = false;
     let online = !links.is_empty() || !network::SUPPORTED || usb_online;
@@ -472,7 +472,7 @@ impl PublishedEndpoint {
 
 /// Publishes `origin` at [`PUBLISHED`] when root works out Gizlet OS's own site.
 fn publish(prefix: &Path, origin: &str) {
-    if crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix) {
+    if crate::accounts::enforced() && crate::paths::is_system_data_root(prefix) {
         if let Err(e) = crate::write_readable(Path::new(PUBLISHED), format!("{origin}\n").as_bytes()) {
             eprintln!("gizlet: cannot publish the site at {PUBLISHED}: {e}");
         }
@@ -484,7 +484,7 @@ fn publish(prefix: &Path, origin: &str) {
 /// different network or one older than [`MAX_AGE`] when no fresh endpoint was
 /// discovered.
 fn publish_endpoint(prefix: &Path, selection: Option<&Selection>, current_network: u64) {
-    if !(crate::accounts::enforced() && crate::storage_v2::is_system_data_root(prefix)) {
+    if !(crate::accounts::enforced() && crate::paths::is_system_data_root(prefix)) {
         return;
     }
     let path = Path::new(PUBLISHED_ENDPOINT);
@@ -565,7 +565,7 @@ pub fn cached_endpoint_on(prefix: &Path, network: u64) -> Option<PublishedEndpoi
 pub fn cached_endpoint(prefix: &Path) -> Option<PublishedEndpoint> {
     let links = network::links();
     #[cfg(unix)]
-    let usb_online = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+    let usb_online = crate::relay_status::read().is_some_and(|r| r.connected && r.sharing);
     #[cfg(not(unix))]
     let usb_online = false;
     if links.is_empty() && network::SUPPORTED && !usb_online {
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn the_clock_can_read_the_shared_zone_without_waiting_for_a_lookup() {
-        let prefix = crate::apps::tests::temp("location-cache");
+        let prefix = crate::testing::temp("location-cache");
         let network = 42;
         let (table, fresh) = MirrorTable::refresh(&prefix, true, || Some(mirrors("cn: gizlet.cc")));
         let address = Address {
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn preferences_ignore_legacy_files_and_unknown_fields() {
-        let prefix = crate::apps::tests::temp("site-prefs");
+        let prefix = crate::testing::temp("site-prefs");
         let table = mirrors("cn: gizlet.cc, jp: jp.gizlet.io");
         crate::write_atomic(&prefix.join("device/settings/ota-mirror"), b"gizlet.cc").unwrap();
         crate::write_atomic(&prefix.join("device/store/mirror"), b"custom.example").unwrap();
@@ -1026,6 +1026,14 @@ mod tests {
         loaded.mirror = None;
         assert_eq!(loaded.host(&table, None), "gizlet.cc");
         let _ = fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn origins() {
+        assert_eq!(origin_of("https://gizlet.io/api"), "https://gizlet.io");
+        assert_eq!(origin_of("https://gizlet.io/assets/github.com/a/b/v1/x.gzl"), "https://gizlet.io");
+        assert_eq!(origin_of("http://127.0.0.1:8787?x=1"), "http://127.0.0.1:8787");
+        assert_ne!(origin_of("https://gizlet.io.example/api"), origin_of("https://gizlet.io/api"));
     }
 
     #[test]
@@ -1221,7 +1229,7 @@ mod tests {
 
     #[test]
     fn reuses_the_cached_table_for_new_regions_and_keeps_it_when_refresh_fails() {
-        let prefix = crate::apps::tests::temp("mirror-catalog");
+        let prefix = crate::testing::temp("mirror-catalog");
         let (table, fresh) = MirrorTable::refresh(&prefix, false, || {
             Some(mirrors("CN: Gizlet.CC, jp: jp.gizlet.io, hk: JP.GIZLET.IO, us: gizlet.io"))
         });
@@ -1368,7 +1376,7 @@ mod tests {
 
     #[test]
     fn preserves_last_known_region_across_failed_probes_and_network_switches() {
-        let prefix = crate::apps::tests::temp("preserve-region");
+        let prefix = crate::testing::temp("preserve-region");
         let first = selection_on_with(
             &prefix,
             100,
@@ -1426,7 +1434,7 @@ mod tests {
         assert_eq!(recovered.endpoint, "202.12.27.33:55555".parse().ok());
 
         // Without any previously known region, a failed probe cleanly defaults to gizlet.io.
-        let fresh_prefix = crate::apps::tests::temp("no-prior-region");
+        let fresh_prefix = crate::testing::temp("no-prior-region");
         let cold_fail = selection_on_with(
             &fresh_prefix,
             300,

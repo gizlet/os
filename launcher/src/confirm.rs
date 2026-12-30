@@ -85,7 +85,7 @@ pub enum ConfirmResult {
 /// and waits for the answer; or leaves the request for the Launcher where there is no overlay.
 /// A request that cannot be left there either is declined.
 pub fn ask_install(req: &InstallRequest) -> ConfirmResult {
-    ask_install_in(&queue_dir(&crate::apps::prefix()), req, None)
+    ask_install_in(&queue_dir(&crate::paths::prefix()), req, None)
 }
 
 /// [`ask_install`], leaving a deferred request in `dir`: the broker's CLI passes
@@ -340,7 +340,7 @@ pub fn lockout_dir(queue: &Path) -> PathBuf {
 
 /// Keeps `requester` from asking to install anything until the next boot.
 pub fn lock_out(queue: &Path, requester: &str) -> io::Result<()> {
-    if !crate::apps::is_valid_id(requester) {
+    if !crate::names::is_valid_id(requester) {
         return Err(io::Error::other(format!("{requester:?} is not an app ID")));
     }
     let dir = lockout_dir(queue);
@@ -350,7 +350,7 @@ pub fn lock_out(queue: &Path, requester: &str) -> io::Result<()> {
 
 /// Whether `requester` answered a confirmation wrongly this boot.
 pub fn locked_out(queue: &Path, requester: &str) -> bool {
-    crate::apps::is_valid_id(requester) && lockout_dir(queue).join(requester).exists()
+    crate::names::is_valid_id(requester) && lockout_dir(queue).join(requester).exists()
 }
 
 /// What an app is told when its request is refused for a wrong sequence, now or earlier this boot.
@@ -379,7 +379,7 @@ const SCHEMA: u32 = 1;
 
 /// Where requests wait for the data root `prefix`: [`QUEUE`] on Gizlet OS, else `run/confirm` in it.
 pub fn queue_dir(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") && crate::profiles::is_system_data_root(prefix) {
+    if cfg!(feature = "gizlet-os") && crate::paths::is_system_data_root(prefix) {
         PathBuf::from(QUEUE)
     } else {
         prefix.join("run/confirm")
@@ -1107,7 +1107,7 @@ pub struct Fonts {
 impl Fonts {
     /// The Runtime's Gizlet Sans: from `GIZLET_FONT_DIR`, else the Runtime this boot runs.
     pub fn discover() -> Option<Fonts> {
-        let prefix = crate::apps::prefix();
+        let prefix = crate::paths::prefix();
         let dirs = std::env::var_os("GIZLET_FONT_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
@@ -1775,7 +1775,7 @@ mod overlay {
                     // Ignore app-controlled virtual devices from GIZLET_UINPUT_SOCK so an app
                     // can never spoof an install confirmation press, and skip raw physical
                     // gamepads whenever gizlet-inputd exposes canonical virtual pads.
-                    if crate::uinput_broker::is_broker_device_fd(file.as_raw_fd())
+                    if crate::virtual_input::is_broker_device_fd(file.as_raw_fd())
                         || crate::inputd::should_skip_physical_gamepad(file.as_raw_fd())
                     {
                         continue;
@@ -2186,11 +2186,11 @@ mod tests {
     #[test]
     fn requests_wait_in_run_on_gizlet_os_and_beside_the_data_elsewhere() {
         assert_eq!(queue_dir(Path::new("/tmp/gizlet-test")), Path::new("/tmp/gizlet-test/run/confirm"));
-        let data = queue_dir(Path::new(crate::profiles::DATA_ROOT));
+        let data = queue_dir(Path::new(crate::paths::DATA_ROOT));
         if cfg!(feature = "gizlet-os") {
             assert_eq!(data, Path::new(QUEUE));
         } else {
-            assert_eq!(data, Path::new(crate::profiles::DATA_ROOT).join("run/confirm"));
+            assert_eq!(data, Path::new(crate::paths::DATA_ROOT).join("run/confirm"));
         }
     }
 

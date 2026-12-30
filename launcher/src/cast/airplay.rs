@@ -31,9 +31,10 @@ use crate::cast::crypto::{
 };
 use crate::cast::tlv8;
 use crate::cast::{
-    hex_decode, hex_encode, CastDevice, CastMode, CastProtocol, CastSink, PairingStore, StoredPairing,
-    RAOP_CODEC_ALAC, RAOP_CODEC_PCM, RAOP_ENC_NONE, RAOP_ENC_RSA,
+    hex_decode, hex_encode, CastSink, PairingStore, RAOP_CODEC_ALAC, RAOP_CODEC_PCM, RAOP_ENC_NONE,
+    RAOP_ENC_RSA, StoredPairing,
 };
+use crate::cast_status::{CastDevice, CastMode, CastProtocol};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};

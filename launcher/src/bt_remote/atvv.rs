@@ -128,7 +128,7 @@ fn run_atvv_supervisor(
 ) {
     let mut text_session: Option<u64> = None;
     let mut screen_off = false;
-    let dictation_worker = DictationWorker::spawn(crate::ai::BASE_URL.to_string(), Arc::clone(&emit_event));
+    let dictation_worker = DictationWorker::spawn(crate::names::BASE_URL.to_string(), Arc::clone(&emit_event));
 
     loop {
         if drain_control_only(&cmd_rx, &mut cfg, &mut text_session, &mut screen_off) {

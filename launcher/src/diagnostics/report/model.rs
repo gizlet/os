@@ -74,7 +74,7 @@ pub struct ReportPaths {
 
 impl Default for ReportPaths {
     fn default() -> Self {
-        Self::for_prefix(Path::new(crate::profiles::system_data_root()))
+        Self::for_prefix(Path::new(crate::paths::system_data_root()))
     }
 }
 
@@ -473,7 +473,7 @@ pub fn collect_from(paths: &ReportPaths) -> HardwareReport {
 
     let (launcher_tag, runtime_tag) = crate::ota::running_tags();
     let launcher_version = launcher_tag
-        .or_else(crate::ota::launcher_release_tag)
+        .or_else(crate::version::launcher_release_tag)
         .unwrap_or_else(|| "development".into());
     let runtime_version = match runtime_tag {
         Some(tag) => tag,

@@ -103,7 +103,7 @@ pub fn start(library: &Library, id: &str) -> Result<(), String> {
     if !cfg!(feature = "gizlet-os") {
         return Err("opening a program on the screen needs Gizlet OS".into());
     }
-    crate::cli::start(library, id)
+    crate::launch::start(library, id)
 }
 
 /// `gizlet service start|stop|enable|disable ID`; returns its state after.

@@ -20,6 +20,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod tlv8;
 
+use crate::cast_status::{CastAudioMode, CastDevice, CastMode, CastQuality, CastStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,24 +32,6 @@ pub const UNIT: &str = "gizlet-castd.service";
 pub const UNIT_FILE: &str = "/usr/lib/systemd/system/gizlet-castd.service";
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CastProtocol {
-    AirPlay1,
-    AirPlay2,
-}
-
-/// Active AirPlay streaming mode:
-/// - `Screen`: H.264 screen mirroring + synchronized ALAC audio (Settings → Display).
-/// - `Audio`: Audio-only streaming with no screen capture (Settings → Sound).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CastMode {
-    #[default]
-    Screen,
-    Audio,
-}
-
 /// RAOP `_raop._tcp` audio codec bitmask parsed from TXT `cn=`.
 pub const RAOP_CODEC_PCM: u8 = 1 << 0;
 pub const RAOP_CODEC_ALAC: u8 = 1 << 1;
@@ -59,167 +42,6 @@ pub const RAOP_ENC_RSA: u8 = 1 << 1;
 pub const RAOP_ENC_FAIRPLAY: u8 = 1 << 3;
 pub const RAOP_ENC_MFI: u8 = 1 << 4;
 pub const RAOP_ENC_FAIRPLAY_V25: u8 = 1 << 5;
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CastQuality {
-    /// 512x384 @ 25 fps (1200 kbps): default on R36MAX2, keeps 3D gameplay at full clock.
-    #[default]
-    Smooth,
-    /// 640x480 @ 30 fps (1800 kbps): sharper text/2D games.
-    Standard,
-}
-
-impl CastQuality {
-    pub fn dimensions(self) -> (usize, usize) {
-        match self {
-            CastQuality::Smooth => (512, 384),
-            CastQuality::Standard => (640, 480),
-        }
-    }
-
-    pub fn fps(self) -> u32 {
-        match self {
-            CastQuality::Smooth => 25,
-            CastQuality::Standard => 30,
-        }
-    }
-
-    pub fn kbps(self) -> u32 {
-        match self {
-            CastQuality::Smooth => 1200,
-            CastQuality::Standard => 1800,
-        }
-    }
-
-    pub fn toggle(self) -> Self {
-        match self {
-            CastQuality::Smooth => CastQuality::Standard,
-            CastQuality::Standard => CastQuality::Smooth,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CastAudioMode {
-    #[default]
-    TvOnly,
-    Both,
-}
-
-impl CastAudioMode {
-    pub fn toggle(self) -> Self {
-        match self {
-            CastAudioMode::TvOnly => CastAudioMode::Both,
-            CastAudioMode::Both => CastAudioMode::TvOnly,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CastDevice {
-    pub id: String,
-    pub name: String,
-    pub address: String,
-    pub port: u16,
-    #[serde(default)]
-    pub raop_port: Option<u16>,
-    #[serde(default)]
-    pub model: String,
-    pub protocol: CastProtocol,
-    #[serde(default)]
-    pub requires_pin: bool,
-    #[serde(default = "default_true")]
-    pub supports_screen: bool,
-    #[serde(default = "default_true")]
-    pub supports_audio: bool,
-    #[serde(default)]
-    pub raop_codecs: u8,
-    #[serde(default)]
-    pub raop_encryption: u8,
-    #[serde(default)]
-    pub acl_restricted: bool,
-}
-
-impl CastDevice {
-    /// Port to connect to for audio-only streaming: prefers the advertised
-    /// `_raop._tcp` port for AirPlay 1 receivers (which may differ from the
-    /// `_airplay._tcp` port), and the primary AirPlay port for AirPlay 2.
-    pub fn audio_port(&self) -> u16 {
-        match self.protocol {
-            CastProtocol::AirPlay1 => self.raop_port.unwrap_or(self.port),
-            CastProtocol::AirPlay2 => self.port,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CastPhase {
-    #[default]
-    Idle,
-    Connecting,
-    PinRequired,
-    Casting,
-    Reconnecting,
-    Error,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CastStatus {
-    pub pid: u32,
-    pub phase: CastPhase,
-    #[serde(default)]
-    pub mode: CastMode,
-    #[serde(default)]
-    pub device: Option<CastDevice>,
-    #[serde(default)]
-    pub quality: CastQuality,
-    #[serde(default)]
-    pub audio_mode: CastAudioMode,
-    #[serde(default)]
-    pub audio_supported: bool,
-    #[serde(default)]
-    pub audio_active: bool,
-    #[serde(default)]
-    pub rga_active: bool,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl CastStatus {
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self.phase,
-            CastPhase::Connecting | CastPhase::PinRequired | CastPhase::Casting | CastPhase::Reconnecting
-        )
-    }
-
-    pub fn is_casting(&self) -> bool {
-        matches!(self.phase, CastPhase::Casting | CastPhase::Reconnecting)
-    }
-
-    pub fn is_screen_casting(&self) -> bool {
-        self.is_casting() && self.mode == CastMode::Screen
-    }
-
-    pub fn is_audio_casting(&self) -> bool {
-        self.is_casting() && self.mode == CastMode::Audio
-    }
-
-    pub fn active_audio_name(&self) -> Option<&str> {
-        if self.is_casting() && self.audio_active {
-            self.device.as_ref().map(|d| d.name.as_str())
-        } else {
-            None
-        }
-    }
-}
 
 /// Internal protocol backend abstraction so future streaming protocols can be
 /// added without altering capture, audio routing, or IPC.
@@ -323,50 +145,8 @@ pub enum CastResponse {
     Error(String),
 }
 
-pub fn run_dir(prefix: &Path) -> PathBuf {
-    if cfg!(feature = "gizlet-os") {
-        PathBuf::from("/run/gizlet")
-    } else {
-        prefix.join("run")
-    }
-}
-
 pub fn socket_path(prefix: &Path) -> PathBuf {
-    run_dir(prefix).join("cast.sock")
-}
-
-pub fn status_path(prefix: &Path) -> PathBuf {
-    run_dir(prefix).join("cast-status.json")
-}
-
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 {
-            return false;
-        }
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-/// Reads the live status written by `gizlet-castd`, returning `None` if the
-/// daemon is not running.
-pub fn read_status(prefix: &Path) -> Option<CastStatus> {
-    let status: CastStatus = fs::read(status_path(prefix))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())?;
-    alive(status.pid).then_some(status)
-}
-
-/// Returns the active cast target name when `gizlet-castd` is actively
-/// capturing system audio over PipeWire.
-pub fn active_audio_device(prefix: &Path) -> Option<String> {
-    read_status(prefix).and_then(|s| s.active_audio_name().map(str::to_string))
+    crate::paths::run_dir(prefix).join("cast.sock")
 }
 
 /// Builds the `systemd-run` arguments for launching `gizlet-castd` as a
@@ -423,7 +203,7 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
         let mut reset_cmd = Command::new("systemctl");
         reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
         let _ = crate::process::isolate_child(&mut reset_cmd).status();
-        let prefix_str = crate::services::unit_safe(prefix)
+        let prefix_str = crate::units::safe_path(prefix)
             .ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
         let mut run_cmd = Command::new("systemd-run");
         run_cmd.args(transient_run_args(prefix_str));
@@ -536,15 +316,6 @@ mod tests {
         assert!(args.contains(&"--unit=gizlet-castd.service".to_string()));
         assert!(args.contains(&"--property=Nice=10".to_string()));
         assert_eq!(&args[args.len() - 3..], ["/usr/lib/gizlet/launcher-release", "start", "--castd"]);
-    }
-
-    #[test]
-    fn quality_presets_match_verified_r36max2_profiles() {
-        assert_eq!(CastQuality::Smooth.dimensions(), (512, 384));
-        assert_eq!(CastQuality::Smooth.fps(), 25);
-        assert_eq!(CastQuality::Standard.dimensions(), (640, 480));
-        assert_eq!(CastQuality::Standard.fps(), 30);
-        assert_eq!(CastQuality::Smooth.toggle(), CastQuality::Standard);
     }
 
     #[test]

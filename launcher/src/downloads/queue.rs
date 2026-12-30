@@ -43,7 +43,7 @@ impl Job {
     fn valid(&self) -> bool {
         self.id.starts_with("dl-")
             && self.id[3..].bytes().all(|b| b.is_ascii_hexdigit())
-            && crate::apps::is_valid_id(&self.app_id)
+            && crate::names::is_valid_id(&self.app_id)
             && storage::relative(&self.dest)
             && match (&self.profile_id, self.scope.as_str()) {
                 (None, "shared") => true,
@@ -209,7 +209,7 @@ impl Queue {
 
     pub fn submit(&mut self, actor: &Actor, spec: Value) -> Result<Value> {
         let id = actor.app.as_deref().ok_or("application ID required")?;
-        if !crate::apps::is_valid_id(id) || spec.get("app_id").is_some_and(|v| v != id) {
+        if !crate::names::is_valid_id(id) || spec.get("app_id").is_some_and(|v| v != id) {
             return Err("wrong application".into());
         }
         let scope = spec
@@ -304,7 +304,7 @@ impl Queue {
     }
 
     pub fn clear(&mut self, id: &str) -> Result<Value> {
-        if !crate::apps::is_valid_id(id) {
+        if !crate::names::is_valid_id(id) {
             return Err("invalid application ID".into());
         }
         let ids: Vec<_> = self

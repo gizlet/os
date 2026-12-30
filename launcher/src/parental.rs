@@ -70,9 +70,9 @@ impl Parental {
         prefix.join("device/settings/parental.ini")
     }
 
-    /// The settings of [`crate::apps::prefix`].
+    /// The settings of [`crate::paths::prefix`].
     pub fn path() -> PathBuf {
-        Parental::path_in(&crate::apps::prefix())
+        Parental::path_in(&crate::paths::prefix())
     }
 
     /// Reads the file; unknown lines are skipped, and a missing file means no controls.
@@ -95,7 +95,7 @@ impl Parental {
                 "allow" => {
                     if let Some((profile, app)) = value.split_once(char::is_whitespace) {
                         let app = app.trim();
-                        if crate::profiles::is_valid_id(profile) && crate::apps::is_valid_id(app) {
+                        if crate::profiles::is_valid_id(profile) && crate::names::is_valid_id(app) {
                             p.children.entry(profile.into()).or_default().insert(app.into());
                         }
                     }
@@ -369,7 +369,7 @@ mod tests {
         p.set_allowed(&kid.id, "dev.example.game", true);
         p.save(&Parental::path_in(&prefix)).unwrap();
         assert!(check_launch(&prefix, "dev.example.other").is_ok(), "{} is not a child profile", parent.label());
-        crate::profiles::prepare_switch(&crate::apps::Library::new(prefix.clone()), &profiles, &kid.id, None).unwrap();
+        profiles.prepare_switch(&kid.id, None, || Ok(())).unwrap();
         assert!(check_launch(&prefix, "dev.example.game").is_ok());
         let refused = check_launch(&prefix, "dev.example.other").unwrap_err();
         assert!(refused.contains("not allowed"), "{refused}");

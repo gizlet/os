@@ -435,7 +435,7 @@ fn percent(map: &Map<String, Value>, key: &str, min: u8, max: u8) -> Result<u8, 
 
 fn app_id<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
     let id = string(map, key)?;
-    if crate::apps::is_valid_id(id) {
+    if crate::names::is_valid_id(id) {
         Ok(id)
     } else {
         Err(Error::invalid(format!("{key} {id:?} is not an app ID")))
@@ -845,7 +845,7 @@ fn bind(dir: &Path, path: &Path, uid: u32) -> io::Result<UnixListener> {
     let created = !dir.exists();
     fs::create_dir_all(dir)?;
     if crate::accounts::is_root() && fixes_dir(dir, created) {
-        crate::layout::fix_dir(dir, 0, 0, 0o711)?;
+        crate::ownership::fix_dir(dir, 0, 0, 0o711)?;
     }
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
@@ -887,7 +887,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream) {
         let _ = (&*stream).write_all(&line);
         let _ = stream.shutdown(std::net::Shutdown::Both);
     };
-    match crate::broker::peer_uid(&stream) {
+    match crate::accounts::peer_uid(&stream) {
         Ok(uid) if uid == shared.uid => {}
         Ok(uid) => return refuse(&stream, format!("user {uid} is not {}", shared.ctx.app_id)),
         Err(e) => return refuse(&stream, format!("cannot tell who asks: {e}")),
@@ -1010,7 +1010,7 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
 fn take_request(paths: &crate::handoff::Paths) -> Option<String> {
     let text = fs::read_to_string(&paths.request).ok()?;
     let _ = fs::remove_file(&paths.request);
-    text.lines().next().map(str::trim).filter(|id| crate::apps::is_valid_id(id)).map(str::to_string)
+    text.lines().next().map(str::trim).filter(|id| crate::names::is_valid_id(id)).map(str::to_string)
 }
 
 impl Ctx {
@@ -1266,7 +1266,7 @@ pub fn command(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let Some(app) = std::env::var(crate::broker::FOR_ENV).ok().filter(|id| crate::apps::is_valid_id(id)) else {
+    let Some(app) = std::env::var(crate::names::FOR_ENV).ok().filter(|id| crate::names::is_valid_id(id)) else {
         eprintln!("gizlet host: for apps, which reach it through the Launcher's gizlet; on a computer, try gizlet host mock");
         return crate::broker::REFUSED;
     };

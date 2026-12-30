@@ -165,7 +165,7 @@ impl Default for RgbLedConfig {
 impl RgbLedConfig {
     /// Device-wide preference file under `<prefix>/device/settings/rgb-leds.ini`.
     pub fn path() -> PathBuf {
-        crate::apps::prefix().join("device/settings/rgb-leds.ini")
+        crate::paths::prefix().join("device/settings/rgb-leds.ini")
     }
 
     pub fn parse(text: &str) -> Self {

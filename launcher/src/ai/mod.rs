@@ -28,10 +28,6 @@ use std::path::{Path, PathBuf};
 
 /// The gateway's address, which is also the only `Host` it answers.
 pub const HOST: &str = "127.0.0.1:8766";
-/// What apps set as the OpenAI SDK's base URL.
-pub const BASE_URL: &str = "http://127.0.0.1:8766/v1";
-/// gizlet.io's test model: fixed answers on every endpoint, free, for any signed-in account.
-pub const TEST_MODEL: &str = "gizlet/test";
 /// The gateway's unit, which `gizlet service boot` writes and starts.
 pub const UNIT: &str = "gizlet-ai.service";
 
@@ -105,9 +101,9 @@ pub fn ensure_running(prefix: &Path) -> Result<(), String> {
     let mut reset_cmd = Command::new("systemctl");
     reset_cmd.args(["reset-failed", UNIT]).stderr(Stdio::null());
     let _ = crate::process::isolate_child(&mut reset_cmd).status();
-    let cli = crate::services::cli_path()?;
-    let cli = crate::services::unit_safe(&cli).ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
-    let prefix = crate::services::unit_safe(prefix).ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
+    let cli = crate::units::cli_path()?;
+    let cli = crate::units::safe_path(&cli).ok_or_else(|| format!("{} cannot be passed to systemd", cli.display()))?;
+    let prefix = crate::units::safe_path(prefix).ok_or_else(|| format!("{} cannot be passed to systemd", prefix.display()))?;
     let mut run_cmd = Command::new("systemd-run");
     run_cmd.args(run_args(cli, prefix));
     let out = crate::process::isolate_child(&mut run_cmd).output().map_err(|e| format!("cannot run systemd-run: {e}"))?;
@@ -132,7 +128,7 @@ pub fn message_language_in(prefix: &Path, profile: &Path) -> crate::settings::La
 
 /// The language of the gateway's messages under the active data prefix.
 pub fn message_language(profile: &Path) -> crate::settings::Language {
-    message_language_in(&crate::apps::prefix(), profile)
+    message_language_in(&crate::paths::prefix(), profile)
 }
 
 /// What an error the gateway returns says, in `lang`. `site` is the official

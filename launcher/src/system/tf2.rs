@@ -225,7 +225,7 @@ mod device {
     }
 
     pub(in crate::system) fn probe(prefix: &Path, cached: Option<&State>) -> Option<State> {
-        if !profiles::is_system_data_root(prefix) || !accounts::is_root() {
+        if !gizlet_launcher::paths::is_system_data_root(prefix) || !accounts::is_root() {
             return None;
         }
         let target = current(&mounts().ok()?, cached)?;
@@ -286,7 +286,7 @@ mod device {
 
     pub(in crate::system) fn change(prefix: &Path, target: &Target) -> Result<(), Error> {
         let table = mounts()?;
-        if !profiles::is_system_data_root(prefix)
+        if !gizlet_launcher::paths::is_system_data_root(prefix)
             || !accounts::is_root()
             || current(&table, None).as_ref() != Some(target)
         {

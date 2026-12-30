@@ -26,6 +26,7 @@
 //! folder; each profile's state stays.
 
 use crate::apps::{self, App, Kind, Library, Manifest};
+use crate::profiles::{Profile, Profiles};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
@@ -461,20 +462,10 @@ pub fn unit_file_with_assets(
     ))
 }
 
-/// Characters a path may have to be written into a unit file as it is.
-pub(crate) fn unit_safe(path: &Path) -> Option<&str> {
-    let text = path.to_str()?;
-    (text.starts_with('/') && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b))).then_some(text)
-}
-
-/// The command a unit runs: `/usr/bin/gizlet` on Gizlet OS, which runs the
-/// CLI of the Launcher release selected at boot; elsewhere this program,
-/// the CLI or the launcher, which both take `service exec ID`.
-pub(crate) fn cli_path() -> Result<PathBuf, String> {
-    if cfg!(feature = "gizlet-os") {
-        return Ok(PathBuf::from("/usr/bin/gizlet"));
-    }
-    std::env::current_exe().map_err(|e| format!("cannot find the gizlet command: {e}"))
+/// Prepares a switch to the profile `key` names, once every service of the current one has exited
+/// ([`Profiles::prepare_switch`]).
+pub fn prepare_switch(library: &Library, profiles: &Profiles, key: &str, pin: Option<&str>) -> Result<Profile, String> {
+    profiles.prepare_switch(key, pin, || library.stop_services())
 }
 
 impl Library {
@@ -502,7 +493,7 @@ impl Library {
             .unwrap_or_default()
             .lines()
             .map(str::trim)
-            .filter(|id| apps::is_valid_id(id))
+            .filter(|id| crate::names::is_valid_id(id))
             .map(String::from)
             .collect()
     }
@@ -608,10 +599,10 @@ impl Library {
     /// The unit that runs the service: on Gizlet OS as its own user (see
     /// [`unit_file_with_assets`]), with the capabilities it declares and no others.
     pub fn unit_text(&self, id: &str) -> Result<String, String> {
-        let cli = cli_path()?;
-        let cli = unit_safe(&cli).ok_or_else(|| format!("{} cannot be written into a unit", cli.display()))?;
+        let cli = crate::units::cli_path()?;
+        let cli = crate::units::safe_path(&cli).ok_or_else(|| format!("{} cannot be written into a unit", cli.display()))?;
         let prefix = self.prefix();
-        let prefix = unit_safe(prefix).ok_or_else(|| format!("{} cannot be written into a unit", prefix.display()))?;
+        let prefix = crate::units::safe_path(prefix).ok_or_else(|| format!("{} cannot be written into a unit", prefix.display()))?;
         // Before the service could run: an ID keeps its user for good.
         if crate::accounts::enforced() {
             self.package_uid(id)?;
@@ -656,7 +647,7 @@ impl Library {
 
     /// The service `id` as installed, without the lock.
     pub(crate) fn find_service(&self, id: &str) -> Result<App, String> {
-        if !apps::is_valid_id(id) {
+        if !crate::names::is_valid_id(id) {
             return Err(format!("{id:?} is not a service ID"));
         }
         let dir = self.services_dir().join(id);
@@ -1077,7 +1068,7 @@ impl Library {
         // service that is still installed as it was: it runs again.
         for e in fs::read_dir(self.run_dir()).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_prefix(".restart-").filter(|id| apps::is_valid_id(id)) else { continue };
+            let Some(id) = name.strip_prefix(".restart-").filter(|id| crate::names::is_valid_id(id)) else { continue };
             if !root.join(id).is_dir() || self.backup_in(&root, id).exists() || self.owns(&unit_name(id)).is_err() {
                 continue;
             }
@@ -1257,7 +1248,7 @@ impl Library {
         if crate::accounts::enforced() && !crate::accounts::is_root() {
             return Err(format!("cleanup-assets for {id} must run as root"));
         }
-        if !apps::is_valid_id(id) {
+        if !crate::names::is_valid_id(id) {
             return Err(format!("{id:?} is not a service ID"));
         }
         #[cfg(target_os = "linux")]
@@ -1476,7 +1467,7 @@ impl Library {
         if let Some(user) = run_as {
             let state = self.service_data(id);
             if crate::accounts::is_root() {
-                crate::layout::make_dir(&state, user.uid, user.gid, 0o700).map_err(|e| format!("{}: {e}", state.display()))?;
+                crate::ownership::make_dir(&state, user.uid, user.gid, 0o700).map_err(|e| format!("{}: {e}", state.display()))?;
             }
             self.run_unprivileged(&mut cmd, id, user).map_err(|e| format!("cannot prepare {id}: {e}"))?;
         }
@@ -1551,7 +1542,7 @@ impl Library {
 
     /// Whether `id` is installed as a service rather than an app.
     pub fn is_service(&self, id: &str) -> bool {
-        apps::is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir()
+        crate::names::is_valid_id(id) && !self.apps_dir().join(id).is_dir() && self.services_dir().join(id).is_dir()
     }
 }
 
@@ -1599,7 +1590,8 @@ fn give_folder(dir: &Path, uid: u32) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::apps::tests::{leftovers, manifest_v, package, temp};
+    use crate::apps::tests::{leftovers, manifest_v, package};
+    use crate::testing::temp;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 

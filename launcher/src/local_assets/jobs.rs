@@ -406,7 +406,6 @@ impl Worker {
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 mod systemd {
     use super::*;
-    use crate::apps;
     use crate::store::sha256_hex;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixListener;
@@ -416,7 +415,7 @@ mod systemd {
 
     fn unit_and_paths(prefix: &Path) -> (String, PathBuf, PathBuf, PathBuf) {
         let mirror = crate::sites::env_override();
-        let unit = if crate::storage_v2::is_system_data_root(prefix) && mirror.is_none() {
+        let unit = if crate::paths::is_system_data_root(prefix) && mirror.is_none() {
             "gizlet-asset-scan".to_string()
         } else {
             let mut key = prefix.as_os_str().as_encoded_bytes().to_vec();
@@ -563,7 +562,7 @@ mod systemd {
         listener
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure listener: {e}"))?;
-        let prefix = apps::prefix();
+        let prefix = crate::paths::prefix();
         let (_, _, state_file, active_file) = unit_and_paths(&prefix);
         // Clear any stale `.active` left by a hard kill before this worker started.
         let _ = std::fs::remove_file(&active_file);

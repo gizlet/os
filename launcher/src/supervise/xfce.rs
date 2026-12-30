@@ -7,7 +7,8 @@ mod groups;
 
 use super::xfce_policy::{controllers_available, field, meminfo, Action, Budget, Events, Pressure, RESERVE, TASKS};
 use super::{pad, spawn, system_ui, Exit, Foreground, Outcome, PidFd, ENDING, INPUT_WAIT, KILL_AFTER};
-use crate::handoff::{Paths, XfceNotice as Notice, XFCE_ID, XFCE_PRESSURE};
+use crate::handoff::{Paths, XfceNotice as Notice, XFCE_PRESSURE};
+use crate::names::XFCE_ID;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;

@@ -5,11 +5,11 @@
 //! no empty, `.` or `..` component. Every component is opened from the one before without following
 //! a symbolic link (`O_NOFOLLOW`), and must be on the same filesystem, so no path leaves its volume
 //! or home, whatever an app put there. Walking a tree never follows a link either: links are left
-//! out of copies and archives, and deleting removes the link itself (`crate::remote::fs::remove`).
+//! out of copies and archives, and deleting removes the link itself (`crate::files::remove`).
 
 use super::{code, Backend, Ctx, Error, Volume};
 use crate::confirm::{Action, HostAnswer, InstallRequest};
-use crate::remote::fs::{self as rfs, FsError, FsKind};
+use crate::files::{self as rfs, FsError, FsKind};
 use serde_json::{json, Value};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -675,7 +675,7 @@ pub fn saves_list(ctx: &Ctx, backend: &dyn Backend) -> Result<Value, Error> {
     let start = Start::open(&apps)?;
     let mut saves = Vec::new();
     for name in rfs::names(start.fd.as_raw_fd()).map_err(|e| io_error(e, "apps"))? {
-        if !crate::apps::is_valid_id(&name) {
+        if !crate::names::is_valid_id(&name) {
             continue;
         }
         let Ok(dir) = start.dir(std::slice::from_ref(&name)) else { continue };
@@ -697,7 +697,7 @@ fn saves_dir(ctx: &Ctx, backend: &dyn Backend, id: &str) -> Result<(Start, Owned
 }
 
 /// Writes everything below `dir` into `zip` under `prefix`, counting each entry in `taken`.
-fn zip_tree<W: Write>(zip: &mut crate::remote::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize, taken: &mut Taken) -> io::Result<()> {
+fn zip_tree<W: Write>(zip: &mut crate::zip::ZipWriter<W>, dir: RawFd, dev: u64, prefix: &str, depth: usize, taken: &mut Taken) -> io::Result<()> {
     // A backup holds everything or fails: one restored later replaces the saves whole.
     if depth > 64 {
         return Err(io::Error::other(format!("{prefix}: folders nested more than 64 deep")));
@@ -781,7 +781,7 @@ pub fn saves_export(ctx: &Ctx, backend: &dyn Backend, id: &str, dest: &str) -> R
     rfs::require_space(folder.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, dest))?;
     let file = rfs::create_private_new_at(folder.as_raw_fd(), &partial).map_err(|e| io_error(e, dest))?;
     let written = (|| {
-        let mut zip = crate::remote::zip::ZipWriter::new(rfs::ReservedWriter::new(&file, rfs::DATA_RESERVE));
+        let mut zip = crate::zip::ZipWriter::new(rfs::ReservedWriter::new(&file, rfs::DATA_RESERVE));
         zip_tree(&mut zip, dir.as_raw_fd(), start.dev, "", 0, &mut Taken::default())?;
         zip.finish()?.flush()?;
         rfs::home_permissions(file.as_raw_fd(), false)?;
@@ -1073,7 +1073,7 @@ pub fn saves_import(ctx: &Ctx, backend: &dyn Backend, id: &str, src: &str) -> Re
         }
         Err(error) => eprintln!("gizlet: {id}'s restored saves may not be on disk yet ({error}); the old ones stay beside them"),
     }
-    if let Err(error) = crate::layout::fix_tree(&path, &crate::layout::Rule::private(uid)) {
+    if let Err(error) = crate::ownership::fix_tree(&path, &crate::ownership::Rule::private(uid)) {
         eprintln!("gizlet: cannot give {id}'s restored saves to its user: {error}");
     }
     Ok(json!({ "restored_files": files, "bytes": total }))

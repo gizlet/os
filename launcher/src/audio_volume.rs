@@ -1066,7 +1066,7 @@ impl AudioVolume {
         let unity_applied = pw
             .as_mut()
             .map_or_else(Default::default, |mgr| mgr.ensure_onboard_unity(false));
-        let tuning = crate::audio_tuning::AudioTuning::load(&crate::apps::prefix());
+        let tuning = crate::audio_tuning::AudioTuning::load(&crate::paths::prefix());
         let max_boost_db = crate::pipewire::probe_boost_max_db();
         let board_audio = crate::audio_tuning::BoardAudioConfig::current();
         match onboard {
@@ -1151,7 +1151,7 @@ impl AudioVolume {
                 Some(explicit.clamp(0.0, 1.0))
             } else {
                 let live = self.read_onboard_for_jack(headphones);
-                let stored = crate::device_levels::AudioVolumeStore::load(&crate::apps::prefix())
+                let stored = crate::device_levels::AudioVolumeStore::load(&crate::paths::prefix())
                     .onboard
                     .map(crate::device_levels::SavedVolume::effective_level);
                 // Snap to the persisted level only when it matches the live mixer
@@ -1222,7 +1222,7 @@ impl AudioVolume {
             Some(mgr) => (mgr.has_onboard_boost(), mgr.has_cast_sink()),
             None => (false, false),
         };
-        let cast_active = has_cast_sink || crate::cast::active_audio_device(&crate::apps::prefix()).is_some();
+        let cast_active = has_cast_sink || crate::cast_status::active_audio_device(&crate::paths::prefix()).is_some();
         (has_boost, cast_active)
     }
 

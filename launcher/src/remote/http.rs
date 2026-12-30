@@ -14,12 +14,14 @@
 //!   `Origin` is refused; `curl` and other tools send no `Origin` and are served.
 //! - A browser's session is an `HttpOnly`, `SameSite=Strict` cookie.
 
-use super::awake::Awake;
-use super::fs::{self, FsError, Root};
-use super::lan::{self, ClientKind, Identity, Nonces, Refused, Sessions, TrustedKeys};
+use crate::awake::Awake;
+use crate::files::{self, FsError, Root};
+use super::lan::{self, ClientKind, Nonces, Refused, Sessions, TrustedKeys};
 use super::upload::{Uploads, WriteError, ABANDONED, CHUNK};
-use super::zip::ZipWriter;
-use super::{logs, programs, system, Notice, NoticeEvent, RemoteSettings, Status};
+use super::{logs, programs, system, Notice, NoticeEvent, Status};
+use crate::account::Device;
+use crate::wifi_access::{Identity, RemoteSettings};
+use crate::zip::ZipWriter;
 use crate::apps::Library;
 use crate::store::FileOrigin;
 use bytes::Bytes;
@@ -371,7 +373,7 @@ impl Lan {
     /// signed out. Signed in by a Launcher that did not keep the account's
     /// id, the first tick asks gizlet.io for it.
     fn open(prefix: &Path) -> Result<Option<Lan>, String> {
-        let Some(account) = super::store(prefix).account() else { return Ok(None) };
+        let Some(account) = Device::new(prefix).account() else { return Ok(None) };
         let identity = Identity::ensure(prefix, crate::machine::hostname().trim())?;
         let saved = std::fs::read(Identity::path(prefix)).map_err(|e| format!("{}: {e}", Identity::path(prefix).display()))?;
         let lan = Lan::new(identity, saved, TrustedKeys::load(prefix), &account.user_id, account.label(), crate::sites::current(prefix).origin(), true);
@@ -399,7 +401,7 @@ impl Lan {
         }
     }
 
-    /// TLS through ring, as the AI gateway's (`crate::ai::gateway::install_tls`).
+    /// TLS through ring, as every client's (`crate::http::install_tls`).
     #[allow(deprecated)]
     fn tls_config(&self) -> Result<rustls::ServerConfig, String> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -430,7 +432,7 @@ pub struct Server {
 impl Server {
     fn new(prefix: PathBuf, port: u16, tls_port: Option<u16>, lan: Lan) -> Server {
         let data = if cfg!(feature = "gizlet-os") {
-            PathBuf::from(crate::profiles::system_data_root())
+            PathBuf::from(crate::paths::system_data_root())
         } else {
             prefix.clone()
         };
@@ -467,7 +469,7 @@ impl Server {
         if !self.lan.online {
             return;
         }
-        self.spawn_report(super::lan_addresses(), true);
+        self.spawn_report(crate::wifi_access::lan_addresses(), true);
     }
 
     fn spawn_report(self: &Arc<Self>, attempted: Vec<String>, refresh_keys: bool) {
@@ -483,11 +485,11 @@ impl Server {
                 }
             }
             let _release = Release(&server.lan.reporting);
-            let store = super::store(&server.prefix);
-            let reported = store.report_device();
+            let device = Device::new(&server.prefix);
+            let reported = device.report();
             server.lan.report.lock().unwrap().finish(BootInstant::now(), attempted, reported);
             if refresh_keys {
-                server.refresh_keys(&store);
+                server.refresh_keys(&device);
             }
         });
     }
@@ -501,10 +503,10 @@ impl Server {
         }
     }
 
-    fn refresh_keys(&self, store: &crate::store::Store) {
-        match store.refresh_lan_keys() {
+    fn refresh_keys(&self, device: &Device) {
+        match lan::refresh_keys(&self.prefix, device) {
             Ok(()) => *self.lan.keys.lock().unwrap() = TrustedKeys::load(&self.prefix),
-            Err(crate::store::Error::Offline) => {}
+            Err(crate::gizlet_io::Error::Offline) => {}
             Err(error) => eprintln!("gizlet remote: reading gizlet.io's ticket keys: {error}"),
         }
     }
@@ -515,9 +517,9 @@ impl Server {
     fn lan_tick(self: &Arc<Self>) -> Option<End> {
         let now = BootInstant::now();
         let lan = &self.lan;
-        let store = super::store(&self.prefix);
+        let device = Device::new(&self.prefix);
         let key = std::fs::read(Identity::path(&self.prefix)).ok();
-        match store.account() {
+        match device.account() {
             Some(account) if key.is_some() => {
                 let mut view = lan.account.lock().unwrap();
                 if !account.user_id.is_empty() {
@@ -565,7 +567,7 @@ impl Server {
         }
         // A new network, or a previous report that failed (e.g. transient DNS timeout):
         // retry until gizlet.io confirms the current addresses.
-        let addresses = super::lan_addresses();
+        let addresses = crate::wifi_access::lan_addresses();
         let should_report = !lan.reporting.load(Ordering::Acquire)
             && lan.report.lock().unwrap().should_report(now, &addresses);
         if should_report {
@@ -578,15 +580,15 @@ impl Server {
             *lan.checked.lock().unwrap() = now;
             let server = self.clone();
             std::thread::spawn(move || {
-                let store = super::store(&server.prefix);
-                let before = store.account().is_some();
-                if before && !store.check_account() {
+                let device = Device::new(&server.prefix);
+                let before = device.account().is_some();
+                if before && !device.check_account() {
                     server.lan.signed_out_on_site.store(true, Ordering::Release);
                 } else {
-                    if let Some(account) = store.account().filter(|a| !a.user_id.is_empty()) {
+                    if let Some(account) = device.account().filter(|a| !a.user_id.is_empty()) {
                         server.lan.account.lock().unwrap().user_id = account.user_id;
                     }
-                    server.refresh_keys(&store);
+                    server.refresh_keys(&device);
                 }
                 server.lan.checking.store(false, Ordering::Release);
             });
@@ -634,11 +636,11 @@ impl Server {
             if let Some(tf1) = crate::storage_v2::detect_tf1(&self.prefix) {
                 places.push(json!({ "id": "tf1", "path": tf1.public_root }));
             }
-            if let Some(card) = super::tf2_mount(&self.prefix).filter(|card| fs::mounted(card)) {
+            if let Some(card) = crate::storage_v2::tf2_mount(&self.prefix).filter(|card| files::mounted(card)) {
                 places.push(json!({ "id": "tf2", "path": card }));
             }
             places.push(json!({ "id": "profile", "path": crate::profiles::MOUNT }));
-            places.push(json!({ "id": "device", "path": Path::new(crate::profiles::system_data_root()).join("device") }));
+            places.push(json!({ "id": "device", "path": Path::new(crate::paths::system_data_root()).join("device") }));
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));
@@ -936,7 +938,7 @@ impl Server {
                 "local": local,
                 "places": server.places(),
                 "uploads": super::uploads_dir(&server.prefix),
-                "system": system::info(&server.prefix, super::tf2_mount(&server.prefix).as_deref()),
+                "system": system::info(&server.prefix, crate::storage_v2::tf2_mount(&server.prefix).as_deref()),
             }))
         }).await)
     }
@@ -945,11 +947,11 @@ impl Server {
         let root = self.root.clone();
         let path = query.get("path").to_string();
         outcome(blocking(move || {
-            let parts = fs::split(&path)?;
+            let parts = files::split(&path)?;
             let dir = root.open_dir(&parts)?;
-            let entries = fs::list(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &fs::shown(&parts)))?;
-            let space = fs::space_of(dir.as_raw_fd()).ok();
-            let mut out = json!({ "path": fs::shown(&parts), "entries": entries });
+            let entries = files::list(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &files::shown(&parts)))?;
+            let space = files::space_of(dir.as_raw_fd()).ok();
+            let mut out = json!({ "path": files::shown(&parts), "entries": entries });
             if let Some(space) = space {
                 let reserve = root.reserve_for(space.dev);
                 out["fs"] = json!(space.kind.label());
@@ -966,7 +968,7 @@ impl Server {
     }
 
     async fn download(self: &Arc<Self>, query: &Query, headers: &HeaderMap) -> Response<Body> {
-        let parts = match fs::split(query.get("path")) {
+        let parts = match files::split(query.get("path")) {
             Ok(parts) if !parts.is_empty() => parts,
             Ok(_) => return fs_error(&FsError::Invalid("no file named".into())),
             Err(e) => return fs_error(&e),
@@ -983,9 +985,9 @@ impl Server {
         let name = parts.last().cloned().unwrap_or_default();
         let inline = query.get("inline") == "1";
         // `/proc` and `/sys` files report 0 or 4096 bytes whatever they hold: read whole, served as read.
-        if fs::size_unknown(&file, &stat) {
-            let shown = fs::shown(&parts);
-            let data = match blocking(move || fs::read_whole(&mut file).map_err(|e| FsError::from_io(e, &shown))).await {
+        if files::size_unknown(&file, &stat) {
+            let shown = files::shown(&parts);
+            let data = match blocking(move || files::read_whole(&mut file).map_err(|e| FsError::from_io(e, &shown))).await {
                 Ok(data) => data,
                 Err(e) => return fs_error(&e),
             };
@@ -1045,7 +1047,7 @@ impl Server {
     async fn zip(self: &Arc<Self>, query: &Query) -> Response<Body> {
         let mut items = Vec::new();
         for p in query.all("p") {
-            match fs::split(p) {
+            match files::split(p) {
                 Ok(parts) if !parts.is_empty() => items.push(parts),
                 Ok(_) => return fs_error(&FsError::Forbidden("/ cannot be downloaded whole".into())),
                 Err(e) => return fs_error(&e),
@@ -1061,9 +1063,9 @@ impl Server {
                 for parts in &items {
                     let (name, folder) = parts.split_last().unwrap();
                     let dir = root.open_dir(folder)?;
-                    let stat = fs::stat_follow(dir.as_raw_fd(), name).map_err(|e| FsError::from_io(e, &fs::shown(parts)))?;
+                    let stat = files::stat_follow(dir.as_raw_fd(), name).map_err(|e| FsError::from_io(e, &files::shown(parts)))?;
                     if !stat.dir && !stat.file {
-                        return Err(FsError::Forbidden(format!("{} is not a folder or a regular file", fs::shown(parts))));
+                        return Err(FsError::Forbidden(format!("{} is not a folder or a regular file", files::shown(parts))));
                     }
                 }
                 Ok(())
@@ -1207,15 +1209,15 @@ impl Server {
         };
         let root = self.root.clone();
         let result = blocking(move || {
-            let parts = fs::split(&body.path)?;
+            let parts = files::split(&body.path)?;
             let (name, folder) = parts.split_last().ok_or_else(|| FsError::Exists("/ already exists".into()))?;
             let dir = root.open_dir_write(folder)?;
-            let kind = fs::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(fs::FsKind::Other);
-            fs::check_name(kind, name)?;
-            if fs::stat_at(dir.as_raw_fd(), name).is_ok() {
-                return Err(FsError::Exists(format!("{} already exists", fs::shown(&parts))));
+            let kind = files::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(files::FsKind::Other);
+            files::check_name(kind, name)?;
+            if files::stat_at(dir.as_raw_fd(), name).is_ok() {
+                return Err(FsError::Exists(format!("{} already exists", files::shown(&parts))));
             }
-            fs::mkdir_at(dir.as_raw_fd(), name).map_err(|e| FsError::from_io(e, &fs::shown(&parts)))
+            files::mkdir_at(dir.as_raw_fd(), name).map_err(|e| FsError::from_io(e, &files::shown(&parts)))
         })
         .await;
         match result {
@@ -1236,19 +1238,19 @@ impl Server {
         };
         let root = self.root.clone();
         let result = blocking(move || {
-            let parts = fs::split(&body.path)?;
+            let parts = files::split(&body.path)?;
             let (old, folder) = parts.split_last().ok_or_else(|| FsError::Forbidden("/ cannot be renamed".into()))?;
-            let what = fs::shown(&parts);
-            if old.ends_with(fs::PART_SUFFIX) {
+            let what = files::shown(&parts);
+            if old.ends_with(files::PART_SUFFIX) {
                 return Err(FsError::NotFound(format!("{what} does not exist")));
             }
             let dir = root.open_dir_write(folder)?;
-            let kind = fs::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(fs::FsKind::Other);
-            fs::check_name(kind, &body.name)?;
+            let kind = files::space_of(dir.as_raw_fd()).map(|s| s.kind).unwrap_or(files::FsKind::Other);
+            files::check_name(kind, &body.name)?;
             if *old == body.name {
                 return Ok(());
             }
-            fs::rename_entry(dir.as_raw_fd(), old, &body.name, &what)
+            files::rename_entry(dir.as_raw_fd(), old, &body.name, &what)
         })
         .await;
         match result {
@@ -1270,12 +1272,12 @@ impl Server {
         let result = blocking(move || {
             let mut deleted = 0;
             for path in &body.paths {
-                let parts = fs::split(path)?;
+                let parts = files::split(path)?;
                 let (name, folder) = parts.split_last().ok_or_else(|| FsError::Forbidden("/ cannot be deleted".into()))?;
                 let dir = root.open_dir_write(folder)?;
-                fs::remove(dir.as_raw_fd(), name).map_err(|e| match e.raw_os_error() {
-                    Some(libc::EBUSY) => FsError::Forbidden(format!("{} is on another filesystem mounted there: delete what is inside it instead", fs::shown(&parts))),
-                    _ => FsError::from_io(e, &fs::shown(&parts)),
+                files::remove(dir.as_raw_fd(), name).map_err(|e| match e.raw_os_error() {
+                    Some(libc::EBUSY) => FsError::Forbidden(format!("{} is on another filesystem mounted there: delete what is inside it instead", files::shown(&parts))),
+                    _ => FsError::from_io(e, &files::shown(&parts)),
                 })?;
                 deleted += 1;
             }
@@ -1300,7 +1302,7 @@ impl Server {
 
     /// `path`, a file on the handheld, as a path, once it is there and may be read.
     async fn existing_file(&self, path: &str) -> Result<PathBuf, Response<Body>> {
-        let parts = fs::split(path).map_err(|e| fs_error(&e))?;
+        let parts = files::split(path).map_err(|e| fs_error(&e))?;
         let root = self.root.clone();
         let checked = blocking({
             let parts = parts.clone();
@@ -1787,26 +1789,26 @@ fn add_tree<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &str, zip_name: &s
 /// is not UTF-8 is written into the archive with U+FFFD where it is not.
 fn add_item<W: Write>(zip: &mut ZipWriter<W>, dir: i32, name: &std::ffi::OsStr, zip_name: &str, report: &mut dyn FnMut(u64), top: bool) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    if name.as_bytes().ends_with(fs::PART_SUFFIX.as_bytes()) {
+    if name.as_bytes().ends_with(files::PART_SUFFIX.as_bytes()) {
         return Ok(());
     }
-    let (stat, nofollow) = if top { (fs::stat_follow(dir, name)?, 0) } else { (fs::stat_at(dir, name)?, libc::O_NOFOLLOW) };
+    let (stat, nofollow) = if top { (files::stat_follow(dir, name)?, 0) } else { (files::stat_at(dir, name)?, libc::O_NOFOLLOW) };
     if stat.dir {
         zip.add_dir(zip_name, stat.modified)?;
-        let sub = fs::open_at(dir, name, libc::O_DIRECTORY | nofollow)?;
-        for (child, shown) in archive_names(fs::names_raw(sub.as_raw_fd())?) {
+        let sub = files::open_at(dir, name, libc::O_DIRECTORY | nofollow)?;
+        for (child, shown) in archive_names(files::names_raw(sub.as_raw_fd())?) {
             add_item(zip, sub.as_raw_fd(), &child, &format!("{zip_name}/{shown}"), report, false)?;
         }
     } else if stat.file {
-        let fd = fs::open_at(dir, name, nofollow | libc::O_NONBLOCK)?;
-        let opened = fs::fstat(fd.as_raw_fd())?;
+        let fd = files::open_at(dir, name, nofollow | libc::O_NONBLOCK)?;
+        let opened = files::fstat(fd.as_raw_fd())?;
         if !opened.file {
             return Ok(());
         }
         let mut file = std::fs::File::from(fd);
-        if fs::size_unknown(&file, &opened) {
+        if files::size_unknown(&file, &opened) {
             // A `/proc` or `/sys` file: as much as reading it gives.
-            let data = fs::read_whole(&mut file)?;
+            let data = files::read_whole(&mut file)?;
             zip.add_file(zip_name, opened.modified, data.len() as u64, &mut data.as_slice(), report)?;
         } else {
             zip.add_file(zip_name, opened.modified, opened.size, &mut file, report)?;

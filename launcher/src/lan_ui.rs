@@ -4,11 +4,10 @@
 //! and `gizlet-lan` Unix-socket IPC calls run off the UI thread so the Launcher
 //! stays responsive at 60 fps.
 
-use gizlet_launcher::apps::Library;
+use gizlet_launcher::account::{Device, LanGateway};
 use gizlet_launcher::lan::{self, DaemonStatus, SavedLanGateway};
-use gizlet_launcher::remote::lan::Identity;
 use gizlet_launcher::sites;
-use gizlet_launcher::store::{LanGateway, Store};
+use gizlet_launcher::wifi_access::Identity;
 use gizlet_launcher::wifi_power_save::{self, Backend, LeaseReason, SystemBackend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,8 +227,8 @@ impl LanUi {
         let (tx, rx) = mpsc::channel();
         self.list_rx = Some(rx);
         std::thread::spawn(move || {
-            let store = Store::new(&Library::new(prefix));
-            let res = store.list_gateways().map_err(|e| e.to_string());
+            let device = Device::new(&prefix);
+            let res = device.list_gateways().map_err(|e| e.to_string());
             let _ = tx.send(OpResult::Gateways { epoch, res });
         });
     }
@@ -252,8 +251,8 @@ impl LanUi {
         let (tx, rx) = mpsc::channel();
         self.op_rx = Some(rx);
         std::thread::spawn(move || {
-            let store = Store::new(&Library::new(prefix.clone()));
-            let Some(token) = store.session_token() else {
+            let device = Device::new(&prefix);
+            let Some(token) = device.session_token() else {
                 let _ = tx.send(OpResult::Connected {
                     epoch,
                     name: gateway_name,
@@ -287,7 +286,7 @@ impl LanUi {
             // worker can never leave credentials or an auto-connect target behind after logout.
             match &res {
                 Ok(st) => {
-                    if store.session_token().as_deref() == Some(token.as_str()) {
+                    if device.session_token().as_deref() == Some(token.as_str()) {
                         let _ = SavedLanGateway {
                             gateway_id,
                             gateway_name: gateway_name.clone(),
@@ -390,8 +389,8 @@ impl LanUi {
         let (tx, rx) = mpsc::channel();
         self.op_rx = Some(rx);
         std::thread::spawn(move || {
-            let store = Store::new(&Library::new(prefix));
-            let res = store.apply_gateway_code(&code).map_err(|e| e.to_string());
+            let device = Device::new(&prefix);
+            let res = device.apply_gateway_code(&code).map_err(|e| e.to_string());
             let _ = tx.send(OpResult::CodeApplied { epoch, res });
         });
     }
@@ -409,8 +408,8 @@ impl LanUi {
         let (tx, rx) = mpsc::channel();
         self.op_rx = Some(rx);
         std::thread::spawn(move || {
-            let store = Store::new(&Library::new(prefix));
-            let res = store
+            let device = Device::new(&prefix);
+            let res = device
                 .approve_gateway_member(&gateway_id, &user_id)
                 .map_err(|e| e.to_string());
             let _ = tx.send(OpResult::InviteAccepted {

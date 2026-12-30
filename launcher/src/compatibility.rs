@@ -133,7 +133,7 @@ impl State {
         let boot_log_file = Some(BOOT_LOG_NAME.to_owned());
         let (launcher_tag, runtime_tag) = crate::ota::running_tags();
         let launcher_version = launcher_tag
-            .or_else(crate::ota::launcher_release_tag)
+            .or_else(crate::version::launcher_release_tag)
             .unwrap_or_else(|| "development".into());
         let runtime_version = runtime_tag
             .or_else(|| {

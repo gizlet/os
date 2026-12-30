@@ -335,7 +335,7 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
         })
         .ok()?;
     let fd = file.as_raw_fd();
-    if super::is_vpad_fd(fd) || crate::uinput_broker::is_broker_device_fd(fd) {
+    if super::is_vpad_fd(fd) || crate::virtual_input::is_broker_device_fd(fd) {
         return None;
     }
     let name = read_ioctl_string(fd, 0x06);
@@ -1113,7 +1113,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
 
     let mut inotify_fd = create_inotify_input_watch();
-    let mut screen_watch = crate::remote::awake::ScreenWatch::connect_default();
+    let mut screen_watch = crate::awake::ScreenWatch::connect_default();
     let mut daemon = Daemon::new(device_dir);
     daemon.screen_off = screen_watch.screen_off;
     daemon.scan_input_dir();
@@ -1201,7 +1201,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                 FdTag::Listener => loop {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if !matches!(crate::broker::peer_uid(&stream), Ok(0)) {
+                            if !matches!(crate::accounts::peer_uid(&stream), Ok(0)) {
                                 continue;
                             }
                             let _ = stream.set_nonblocking(true);

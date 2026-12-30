@@ -707,7 +707,7 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
     assert_eq!(gm.title, "My Homebrew Game");
     assert_eq!(gm.descriptor_repo, "gizlet.io/idy/platform-nes", "installed runner descriptor must win");
     assert!(gm.synthetic_id.starts_with("io.gizlet.rom.nes."));
-    assert!(apps::is_valid_id(&gm.synthetic_id));
+    assert!(gizlet_launcher::names::is_valid_id(&gm.synthetic_id));
 
     let library = Library::new(base.clone());
     let store = Store::new(&library);

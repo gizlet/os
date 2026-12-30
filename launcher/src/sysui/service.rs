@@ -11,7 +11,8 @@ use crate::system::{Backlight, Level};
 use gizlet_launcher::audio_tuning::AudioTuning;
 use gizlet_launcher::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_launcher::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
-use gizlet_launcher::handoff::{XFCE_ID, XFCE_PRESSURE};
+use gizlet_launcher::handoff::XFCE_PRESSURE;
+use gizlet_launcher::names::XFCE_ID;
 use gizlet_launcher::volume_keys::{
     self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
 };
@@ -25,7 +26,7 @@ use gizlet_launcher::system_ui::proto::{AppLine, Command, Commands, ControlLine,
 use gizlet_launcher::system_ui::avrcp::{self, Player, Request};
 use gizlet_launcher::system_ui::sessions::{Conn, Effect, Sessions, Source};
 use gizlet_launcher::system_ui::{self as sys, BACKGROUND_FILE, BACKGROUND_IDLE_LIMIT_SECS, HANDOFF_TIMEOUT_MS};
-use gizlet_launcher::{apps, profiles, settings, BgWriter};
+use gizlet_launcher::{apps, paths, profiles, settings, BgWriter};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
@@ -423,7 +424,7 @@ struct Service {
 
 impl Service {
     fn new(app_listener: UnixListener, control_listener: UnixListener, volume_device: Option<PathBuf>) -> Service {
-        let prefix = apps::prefix();
+        let prefix = paths::prefix();
         let bg_writer = Arc::new(BgWriter::start());
         let persister = LevelPersister::new(prefix.clone(), Arc::clone(&bg_writer));
         let pending_boot_brightness = if device_levels::brightness_stamp_path(&prefix).exists() {
@@ -562,7 +563,7 @@ impl Service {
             return;
         }
         self.boot_restore_attempts = self.boot_restore_attempts.saturating_add(1);
-        let prefix = apps::prefix();
+        let prefix = paths::prefix();
         if let Some(percent) = self.pending_boot_brightness {
             let stamp = device_levels::brightness_stamp_path(&prefix);
             if stamp.exists() {
@@ -1635,14 +1636,14 @@ impl Service {
         }
         match &new {
             ActiveOutput::Onboard if !matches!(&old, ActiveOutput::Onboard) => {
-                if let Some(saved) = AudioVolumeStore::load(&apps::prefix()).onboard {
+                if let Some(saved) = AudioVolumeStore::load(&paths::prefix()).onboard {
                     self.hydrate_onboard_mute(saved);
                 }
                 let headphones = self.jack.headphones_inserted();
                 self.reconcile_onboard_jack(true, headphones);
             }
             ActiveOutput::Usb { card, usbid, node_id, channels } => {
-                if let Some(saved) = device_levels::saved_usb_volume(&apps::prefix(), usbid) {
+                if let Some(saved) = device_levels::saved_usb_volume(&paths::prefix(), usbid) {
                     if self.mixer.is_none() {
                         self.mixer = AudioVolume::detect().ok();
                     }
@@ -1817,7 +1818,7 @@ impl Service {
         reconcile_onboard_jack_with(
             mixer,
             &mut self.volume_state,
-            &apps::prefix(),
+            &paths::prefix(),
             &self.persister,
             onboard_active,
             from_external,
@@ -2015,7 +2016,7 @@ impl Service {
         let ctx = self.context();
         let menu = Menu::open(&ctx);
         self.download_switch = None;
-        let downloads = download::Watch::start(apps::prefix(), ctx.zh);
+        let downloads = download::Watch::start(paths::prefix(), ctx.zh);
         self.menu = Some(OpenMenu { menu, ctx, downloads, select_first: true, _awake: power_lease("awake"), used_at: BootInstant::now() });
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
@@ -2109,7 +2110,7 @@ impl Service {
             Action::Redraw => {
                 // The question to restart or power off warns about an update as it is now.
                 if let Some(open) = self.menu.as_mut().filter(|open| open.menu.asking().is_some()) {
-                    open.ctx.update = update_state(&apps::prefix());
+                    open.ctx.update = update_state(&paths::prefix());
                 }
                 self.redraw_menu()
             }
@@ -2205,7 +2206,7 @@ impl Service {
             }
             Action::Power(menu::Power::Sleep) => {
                 gizlet_launcher::manual_time::save_current_if_manual(Path::new(
-                    gizlet_launcher::profiles::system_data_root(),
+                    gizlet_launcher::paths::system_data_root(),
                 ));
                 self.close_menu_for_screen_off();
                 println!("system ui: sleeping from the menu");
@@ -2271,7 +2272,7 @@ impl Service {
         std::thread::spawn(move || {
             #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
             gizlet_launcher::manual_time::save_current_if_manual(std::path::Path::new(
-                gizlet_launcher::profiles::system_data_root(),
+                gizlet_launcher::paths::system_data_root(),
             ));
             let mut cmd = std::process::Command::new("systemctl");
             cmd.arg(verb).stdin(Stdio::null()).stdout(Stdio::null());
@@ -2380,7 +2381,7 @@ impl Service {
             can_dpad_stick,
             dpad_as_left_stick,
             power: power_actions(self.kids),
-            update: update_state(&apps::prefix()),
+            update: update_state(&paths::prefix()),
         }
     }
 
@@ -2776,7 +2777,7 @@ impl Device {
             .or_else(|_| fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path))
             .ok()?;
         let fd = file.as_raw_fd();
-        if gizlet_launcher::uinput_broker::is_broker_device_fd(fd) {
+        if gizlet_launcher::virtual_input::is_broker_device_fd(fd) {
             return None;
         }
         let mut types = [0u8; 4];
@@ -3207,7 +3208,7 @@ pub(crate) fn parse_cgroup(text: &str) -> Option<(String, Source)> {
 
 /// The package of app or service ID: its folder and manifest.
 fn package(id: &str) -> Option<(PathBuf, Value)> {
-    let lib = apps::Library::new(apps::prefix());
+    let lib = apps::Library::new(paths::prefix());
     if let Ok(app) = lib.lookup(id) {
         if app.manifest.kind() != apps::Kind::Runtime && app.pending_gzl.is_none() {
             let text = fs::read_to_string(app.dir.join(apps::MANIFEST)).ok()?;
@@ -3247,8 +3248,8 @@ fn package_icon(id: &str) -> Option<PathBuf> {
 
 /// Recheck before leaving a game and again before requesting the launch.
 fn can_open_download(id: &str) -> bool {
-    let prefix = apps::prefix();
-    apps::is_valid_id(id)
+    let prefix = paths::prefix();
+    gizlet_launcher::names::is_valid_id(id)
         && gizlet_launcher::parental::check_launch(&prefix, id).is_ok()
         && apps::Library::new(prefix)
             .lookup(id)
@@ -3257,7 +3258,7 @@ fn can_open_download(id: &str) -> bool {
 
 /// Whether the current profile is a child's.
 fn kids_profile() -> bool {
-    let prefix = apps::prefix();
+    let prefix = paths::prefix();
     let Ok(id) = profiles::Profiles::open().current_id() else { return false };
     Parental::load(&Parental::path_in(&prefix)).kids(&id)
 }

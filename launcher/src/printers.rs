@@ -2,7 +2,8 @@
 //! nearby. Everything that talks to a printer or the network runs on a
 //! worker thread, so the page never waits for a printer that is off.
 
-use gizlet_launcher::print::{self, device::Device, mdns::Found, spool::{Job, JobState, Printer, Spool}, Status};
+use gizlet_launcher::mdns::{self, Found};
+use gizlet_launcher::print::{self, device::Device, spool::{Job, JobState, Printer, Spool}, Status};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -136,7 +137,7 @@ impl PrintersUi {
                     ..Found::default()
                 }])
             } else {
-                print::mdns::browse(print::BROWSE_TIME)
+                mdns::browse(print::BROWSE_TIME)
             };
             let _ = send.send(found);
         });

@@ -7,10 +7,8 @@ use crate::cast::airplay::{self, ConnectOutcome, PendingPinSession};
 use crate::cast::alac;
 use crate::cast::audio::{self, CastAudioCapture};
 use crate::cast::discovery;
-use crate::cast::{
-    status_path, CastAudioMode, CastConfig, CastDevice, CastMode, CastPhase, CastQuality, CastRequest,
-    CastResponse, CastSink, CastStatus, SCAN_TIMEOUT,
-};
+use crate::cast::{CastConfig, CastRequest, CastResponse, CastSink, SCAN_TIMEOUT};
+use crate::cast_status::{status_path, CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality, CastStatus};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -1076,7 +1074,7 @@ fn install_signal_handlers(shutdown: &Arc<AtomicBool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cast::CastProtocol;
+    use crate::cast_status::CastProtocol;
 
     #[test]
     fn stop_active_joins_worker_that_acquires_state_lock_without_deadlock() {

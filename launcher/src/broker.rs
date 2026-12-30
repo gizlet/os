@@ -14,6 +14,7 @@
 //! inner run still takes Home (Fn) first.
 
 use crate::apps;
+use crate::names::{BROKER_ENV, FOR_ENV};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -24,10 +25,6 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The socket an app's `gizlet` reaches its root side through.
-pub const BROKER_ENV: &str = "GIZLET_BROKER";
-/// Set by the broker on the commands it runs: the app they run for.
-pub const FOR_ENV: &str = "GIZLET_BROKERED_FOR";
 /// Where the sockets are: root's, 0711, so each app reaches only its own by name.
 const DIR: &str = "/run/gizlet/broker";
 /// The exit status of a command refused, as sysexits' EX_NOPERM.
@@ -72,7 +69,7 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
                 _ => Err("usage: gizlet store install LINK [--dev]".into()),
             }
         }
-        ["store", "upgrade", id] if apps::is_valid_id(id) => Ok(Allowed::Command),
+        ["store", "upgrade", id] if crate::names::is_valid_id(id) => Ok(Allowed::Command),
         ["store", "upgrade", ..] => Err("an app may update one Store app at a time: gizlet store upgrade ID".into()),
         ["print", rest @ ..] => print_policy(rest),
         ["download", "capabilities" | "list" | "watch", "--json"]
@@ -80,12 +77,12 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
         | ["download", "submit", "-"] | ["download", "submit", "-", "--json"]
         | ["download", "status" | "cancel", _] | ["download", "status" | "cancel", _, "--json"]
         | ["shared", "migrate", _, "--json"] | ["shared", "usage", "--json"] if !caller.service => Ok(Allowed::Command),
-        ["run", id, ..] if apps::is_valid_id(id) => {
+        ["run", id, ..] if crate::names::is_valid_id(id) => {
             if caller.mode == crate::permissions::Mode::Preview {
                 Err("`gizlet run` is not available while previewing a launcher".into())
             } else if caller.service {
                 Err("`gizlet run` is not available to a service's settings program".into())
-            } else if caller.id == crate::handoff::XFCE_ID {
+            } else if caller.id == crate::names::XFCE_ID {
                 // A second foreground scope would have its own FN owner.
                 Err("close XFCE before starting another Gizlet".into())
             } else {
@@ -213,7 +210,7 @@ impl Broker {
         static SEQUENCE: AtomicU32 = AtomicU32::new(0);
         fs::create_dir_all(dir)?;
         if crate::accounts::is_root() {
-            crate::layout::fix_dir(dir, 0, 0, 0o711)?;
+            crate::ownership::fix_dir(dir, 0, 0, 0o711)?;
         }
         // A path of the app's own, so an app that went to the background reaches its broker again
         // when it comes forward, through the GIZLET_BROKER it started with; one another run of
@@ -286,7 +283,7 @@ fn refuse(stream: &UnixStream, error: String) {
 
 fn serve(shared: &Shared, stream: UnixStream) {
     let caller = &shared.caller;
-    match peer_uid(&stream) {
+    match crate::accounts::peer_uid(&stream) {
         Ok(uid) if uid == caller.uid => {}
         Ok(uid) => return refuse(&stream, format!("user {uid} is not {}", caller.id)),
         Err(e) => return refuse(&stream, format!("cannot tell who asks: {e}")),
@@ -319,7 +316,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
     cmd.args(&request.args)
         .current_dir("/")
         .env_remove(BROKER_ENV)
-        .env_remove(crate::uinput_broker::UINPUT_SOCK_ENV)
+        .env_remove(crate::names::UINPUT_SOCK_ENV)
         .env(FOR_ENV, &caller.id)
         .env(crate::host_broker::MODE_ENV, caller.mode.as_str())
         .env("GIZLET_APP_ID", &caller.id)
@@ -399,29 +396,6 @@ fn wait_exited(pid: libc::pid_t) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = pid;
-}
-
-/// The user of the process at the other end of `stream` (`SO_PEERCRED`).
-pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let fd = stream.as_raw_fd();
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let ok = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-        if ok != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(cred.uid)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (mut uid, mut gid) = (0, 0);
-        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(uid)
-    }
 }
 
 /// Reads the request and the three descriptors that came with it.
@@ -623,7 +597,7 @@ mod tests {
     #[test]
     fn xfce_cannot_open_a_second_foreground_scope_through_its_broker() {
         let mut desktop = caller(false);
-        desktop.id = crate::handoff::XFCE_ID.into();
+        desktop.id = crate::names::XFCE_ID.into();
         assert!(check(&desktop, "run io.gizlet.live --fullscreen").is_err());
         assert!(check(&desktop, "run io.gizlet.xfce").is_err());
         assert_eq!(check(&desktop, "input resolve"), Ok(Allowed::Command));
@@ -794,7 +768,7 @@ mod tests {
     fn a_broker_socket_fits_its_address_whatever_the_id() {
         let long = format!("dev.example.{}", "a".repeat(128 - "dev.example.".len()));
         assert_eq!(long.len(), 128);
-        assert!(apps::is_valid_id(&long), "a valid ID of the longest kind");
+        assert!(crate::names::is_valid_id(&long), "a valid ID of the longest kind");
         let name = socket_name(&long);
         assert_eq!(name, socket_name(&long), "the same for the run that brings it back");
         assert_ne!(name, socket_name("dev.example.app"));

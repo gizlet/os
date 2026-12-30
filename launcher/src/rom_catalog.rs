@@ -3008,7 +3008,7 @@ pub fn provision_direct_launch_shell(
     let Some(entry) = game.entry.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Err("missing entry specification".into());
     };
-    if !apps::is_valid_id(&game.id) {
+    if !crate::names::is_valid_id(&game.id) {
         return Err(format!("invalid app id {:?}", game.id));
     }
 

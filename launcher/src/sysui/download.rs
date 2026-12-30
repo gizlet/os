@@ -57,7 +57,7 @@ fn current(prefix: &Path, zh: bool) -> Option<Download> {
         in_profile
             && matches!(job.state.as_str(), "pending" | "downloading")
             && job.id.strip_prefix("dl-").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            && apps::is_valid_id(&job.app_id)
+            && gizlet_launcher::names::is_valid_id(&job.app_id)
             && parental.allowed(&profile, &job.app_id)
     });
     let job = visible.next()?;

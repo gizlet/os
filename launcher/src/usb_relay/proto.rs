@@ -8,7 +8,6 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PORT: u16 = 4438;
@@ -21,7 +20,6 @@ pub const TUN_ADDR_V4: Ipv4Addr = Ipv4Addr::new(10, 199, 0, 2);
 pub const TUN_DNS_V4: Ipv4Addr = Ipv4Addr::new(10, 199, 0, 1);
 pub const DEFAULT_IPV6_LL: &str = "fe80::2";
 
-pub const STATUS_PATH: &str = "/run/gizlet/usb-relay.json";
 pub const DNSSD_PATH: &str = "/run/systemd/dnssd/gizlet-usb.dnssd";
 
 pub const TYPE_HELLO: u8 = 0x00;
@@ -237,37 +235,6 @@ pub struct PolicyUpdate {
     pub share_internet: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gamepad_mode: Option<bool>,
-}
-
-/// Live runtime status written by `gizlet usb-relay serve` to `/run/gizlet/usb-relay.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayStatus {
-    pub connected: bool,
-    pub host: String,
-    pub os: String,
-    pub sharing: bool,
-    #[serde(default)]
-    pub peer_ip: Option<String>,
-    #[serde(default)]
-    pub rx_bytes: u64,
-    #[serde(default)]
-    pub tx_bytes: u64,
-    #[serde(default)]
-    pub gamepad_available: bool,
-    #[serde(default)]
-    pub gamepad_active: bool,
-}
-
-impl RelayStatus {
-    pub fn read_from(path: &Path) -> Option<Self> {
-        let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    pub fn write_to(&self, path: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        crate::write_readable(path, &bytes)
-    }
 }
 
 /// Builds `/run/systemd/dnssd/gizlet-usb.dnssd` announcing `_gizlet-usb._tcp`.

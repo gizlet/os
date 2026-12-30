@@ -22,6 +22,8 @@
 //! - Immediate `UI_DEV_DESTROY` + fd close on client disconnect or broker drop,
 //!   plus inode-checked socket unlink.
 
+#[cfg(target_os = "linux")]
+use crate::virtual_input::{BROKER_PRODUCT_ID, BROKER_VENDOR_ID, BROKER_VERSION, BUS_VIRTUAL};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -33,8 +35,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Environment variable naming the per-app uinput broker Unix socket.
-pub const UINPUT_SOCK_ENV: &str = "GIZLET_UINPUT_SOCK";
 /// Maximum concurrent virtual input devices (and active connections) per broker.
 pub const MAX_DEVICES: usize = 4;
 /// Maximum wire protocol line length in bytes (including trailing `\n`).
@@ -44,13 +44,6 @@ const DIR: &str = "/run/gizlet/uinput";
 /// Cap on concurrent short drainers for limit-rejected connections.
 const MAX_REJECT_DRAINERS: usize = 8;
 
-/// Dedicated Linux `input_id` assigned to broker-created virtual devices so
-/// privileged OS input consumers (`confirm`, `supervise`, `sysui`) can ignore
-/// untrusted app-synthesized devices.
-pub const BUS_VIRTUAL: u16 = 0x06;
-pub const BROKER_VENDOR_ID: u16 = 0x475a; // "GZ"
-pub const BROKER_PRODUCT_ID: u16 = 0x5549; // "UI"
-pub const BROKER_VERSION: u16 = 1;
 #[cfg(target_os = "linux")]
 const BROKER_PHYS: &std::ffi::CStr = c"gizlet-uinput-broker";
 
@@ -169,23 +162,6 @@ pub const FORBIDDEN_KEYS: &[u16] = &[
 /// Returns true if `code` is a forbidden system-reserved key.
 pub fn is_forbidden_key(code: u16) -> bool {
     FORBIDDEN_KEYS.contains(&code)
-}
-
-/// Returns true if an `input_id` tuple identifies a virtual device created by this broker.
-pub fn is_broker_device_id(bustype: u16, vendor: u16, product: u16) -> bool {
-    bustype == BUS_VIRTUAL && vendor == BROKER_VENDOR_ID && product == BROKER_PRODUCT_ID
-}
-
-/// Queries `EVIOCGID` on an open evdev file descriptor and returns true if it
-/// belongs to a virtual device created by this broker.
-#[cfg(target_os = "linux")]
-pub fn is_broker_device_fd(fd: libc::c_int) -> bool {
-    const EVIOCGID: libc::c_ulong = 0x8008_4502;
-    let mut id = [0u16; 4];
-    if unsafe { libc::ioctl(fd, EVIOCGID as _, id.as_mut_ptr()) } < 0 {
-        return false;
-    }
-    is_broker_device_id(id[0], id[1], id[2])
 }
 
 /// Supported virtual input device profiles.
@@ -572,36 +548,6 @@ fn socket_ino(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
-fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
-    let fd = stream.as_raw_fd();
-    #[cfg(target_os = "linux")]
-    {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let ok = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        if ok != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(cred.uid)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (mut uid, mut gid) = (0, 0);
-        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(uid)
-    }
-}
-
 fn is_ctrl_key(code: u16) -> bool {
     matches!(code, KEY_LEFTCTRL | KEY_RIGHTCTRL)
 }
@@ -946,7 +892,7 @@ impl UinputBroker {
         crate::accounts::create_traversable_parents(dir)?;
         fs::create_dir_all(dir)?;
         if crate::accounts::is_root() {
-            crate::layout::fix_dir(dir, 0, 0, 0o755)?;
+            crate::ownership::fix_dir(dir, 0, 0, 0o755)?;
         }
 
         let hash = socket_hash(app_id);
@@ -1035,7 +981,7 @@ fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
     for incoming in listener.incoming() {
         match incoming {
             Ok(mut stream) => {
-                match peer_uid(&stream) {
+                match crate::accounts::peer_uid(&stream) {
                     Ok(uid) if uid == shared.expected_uid => {}
                     Ok(_) | Err(_) => {
                         let _ = stream.write_all(b"ERR unauthorized\n");
@@ -2074,13 +2020,5 @@ mod tests {
 
         drop(kbd_b);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn broker_device_id_distinguishes_broker_from_bt_remote() {
-        assert!(is_broker_device_id(BUS_VIRTUAL, BROKER_VENDOR_ID, BROKER_PRODUCT_ID));
-        // bt_remote/uhid.rs uses BUS_VIRTUAL + 0x1d6b:0x0104 and must NOT be treated as a broker device.
-        assert!(!is_broker_device_id(BUS_VIRTUAL, 0x1d6b, 0x0104));
-        assert!(!is_broker_device_id(0x03, BROKER_VENDOR_ID, BROKER_PRODUCT_ID));
     }
 }

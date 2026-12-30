@@ -14,8 +14,8 @@ pub mod stack;
 pub mod tun;
 
 use proto::{
-    dnssd_service, Frame, Hello, HelloAck, PolicyUpdate, RelayStatus, DEFAULT_IPV6_LL, DNSSD_PATH,
-    PORT, PROTOCOL_VERSION, STATUS_PATH, TYPE_HELLO, TYPE_PING, TYPE_POLICY_UPDATE, TYPE_PONG,
+    dnssd_service, Frame, Hello, HelloAck, PolicyUpdate, DEFAULT_IPV6_LL, DNSSD_PATH,
+    PORT, PROTOCOL_VERSION, TYPE_HELLO, TYPE_PING, TYPE_POLICY_UPDATE, TYPE_PONG,
 };
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use crate::network::BootInstant;
+use crate::relay_status::{RelayStatus, STATUS_PATH};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -35,14 +36,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_QUEUE_CAPACITY: usize = 256;
 const TUN_HEADROOM: usize = 32;
 const USB_IFACE: &str = "usb0";
-
-pub fn read_status() -> Option<RelayStatus> {
-    RelayStatus::read_from(Path::new(STATUS_PATH))
-}
-
-pub fn clear_status() {
-    let _ = std::fs::remove_file(STATUS_PATH);
-}
 
 fn read_board_model() -> String {
     std::fs::read("/sys/firmware/devicetree/base/model")
@@ -74,11 +67,11 @@ fn read_iface_ipv4(iface: &str) -> Option<String> {
 fn account_announcement(prefix: &Path) -> (bool, String) {
     #[cfg(unix)]
     {
-        let signed = crate::remote::signed_in(prefix);
+        let signed = crate::account::signed_in(prefix);
         if !signed {
             return (false, String::new());
         }
-        let key_prefix = crate::remote::lan::Identity::load(prefix)
+        let key_prefix = crate::wifi_access::Identity::load(prefix)
             .map(|id| id.key().chars().take(16).collect())
             .unwrap_or_default();
         (true, key_prefix)
@@ -219,7 +212,7 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
 
     let iface = if cfg!(target_os = "linux") { Some(USB_IFACE) } else { None };
     let listener = bind_listener(PORT, iface).map_err(|e| format!("bind usb-relay :{PORT}: {e}"))?;
-    clear_status();
+    crate::relay_status::clear();
     publish_dnssd(&model, last_signed, &last_key);
 
     let mut refresh = interval(Duration::from_secs(3));
@@ -258,7 +251,7 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
                                 eprintln!("gizlet usb-relay: session ended ({peer}): {err}");
                             }
                             if gen_ref.load(Ordering::SeqCst) == my_gen {
-                                clear_status();
+                                crate::relay_status::clear();
                             }
                         });
                         active_session = Some((cancel_tx, handle));
@@ -279,7 +272,7 @@ pub async fn serve(prefix: &Path) -> Result<(), String> {
             let _ = handle.await;
         }
     }
-    clear_status();
+    crate::relay_status::clear();
     remove_dnssd();
     Ok(())
 }
@@ -387,7 +380,7 @@ async fn handle_session(
         }
     }
 
-    let awake = Arc::new(crate::remote::awake::Awake::default());
+    let awake = Arc::new(crate::awake::Awake::default());
     let _busy = awake.hold();
 
     let mut status = RelayStatus {

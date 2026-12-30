@@ -16,7 +16,7 @@
 //! touched for [`ABANDONED`] is cancelled, and after [`TAKEOVER`] another
 //! page may replace it.
 
-use super::fs::{self, FsError, Result, Root};
+use crate::files::{self, FsError, Result, Root};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -114,7 +114,7 @@ impl Upload {
             let room = if upload.reserve == 0 {
                 Ok(())
             } else {
-                fs::space_of(upload.dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &upload.path)).and_then(|space| {
+                files::space_of(upload.dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &upload.path)).and_then(|space| {
                     if space.free < data.len() as u64 + upload.reserve {
                         Err(FsError::Space(format!("no room left for {} on the handheld", upload.path)))
                     } else {
@@ -161,24 +161,24 @@ impl Upload {
         if *cancelled {
             return Err(FsError::NotFound(format!("the upload of {} was cancelled", self.path)));
         }
-        let _names = fs::NAMES.lock().unwrap();
+        let _names = files::NAMES.lock().unwrap();
         let dir = self.dir.as_raw_fd();
-        let ours = fs::fstat(file.as_raw_fd()).map_err(|e| FsError::from_io(e, &self.path))?;
-        match fs::stat_at(dir, &self.part) {
+        let ours = files::fstat(file.as_raw_fd()).map_err(|e| FsError::from_io(e, &self.path))?;
+        match files::stat_at(dir, &self.part) {
             Ok(part) if part.file && !part.link && (part.dev, part.ino) == (ours.dev, ours.ino) => {}
             _ => return Err(FsError::Invalid(format!("the upload of {} was changed on the handheld while it was sent", self.path))),
         }
         // Inspect destination without following symlinks so a symlink planted by an app cannot
         // donate another file's owner/mode or trick replacement into checking the link target.
-        let existing_regular = match fs::stat_at(dir, &self.name) {
+        let existing_regular = match files::stat_at(dir, &self.name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{} is a folder", self.path))),
             Ok(_) if !self.replace => return Err(FsError::Exists(format!("{} already exists", self.path))),
             Ok(existing) if existing.file && !existing.link => Some(existing),
             _ => None,
         };
-        fs::apply_upload_perms(dir, file.as_raw_fd(), existing_regular.as_ref())
+        files::apply_upload_perms(dir, file.as_raw_fd(), existing_regular.as_ref())
             .map_err(|e| FsError::from_io(e, &self.path))?;
-        let named = if self.replace { fs::rename_at(dir, &self.part, &self.name) } else { fs::rename_noreplace_at(dir, &self.part, &self.name) };
+        let named = if self.replace { files::rename_at(dir, &self.part, &self.name) } else { files::rename_noreplace_at(dir, &self.part, &self.name) };
         named.map_err(|e| FsError::from_io(e, &self.path))?;
         unsafe { libc::fsync(dir) };
         Ok(())
@@ -187,7 +187,7 @@ impl Upload {
     fn discard(&self) {
         let mut cancelled = self.cancelled.lock().unwrap();
         *cancelled = true;
-        let _ = fs::unlink_at(self.dir.as_raw_fd(), &self.part, false);
+        let _ = files::unlink_at(self.dir.as_raw_fd(), &self.part, false);
     }
 }
 
@@ -203,7 +203,7 @@ pub enum WriteError {
 /// `a.gba` for the same file).
 pub type Key = (u64, u64, String);
 
-pub fn key(kind: fs::FsKind, dir: &fs::Stat, name: &str) -> Key {
+pub fn key(kind: files::FsKind, dir: &files::Stat, name: &str) -> Key {
     (dir.dev, dir.ino, if kind.windows_names() { name.to_lowercase() } else { name.to_string() })
 }
 
@@ -219,8 +219,8 @@ struct Table {
 
 /// `.NAME.ID.gizlet-part`, or `.ID.gizlet-part` for a name too long for that.
 fn part_name(name: &str, id: &str) -> String {
-    let part = format!(".{name}.{id}{}", fs::PART_SUFFIX);
-    if part.len() <= 255 { part } else { format!(".{id}{}", fs::PART_SUFFIX) }
+    let part = format!(".{name}.{id}{}", files::PART_SUFFIX);
+    if part.len() <= 255 { part } else { format!(".{id}{}", files::PART_SUFFIX) }
 }
 
 /// Whether `id` is an upload ID: `u` and twelve hexadecimal digits.
@@ -232,7 +232,7 @@ fn is_id(id: &str) -> bool {
 /// `.NAME.ID.gizlet-part`, or `.ID.gizlet-part` where `name` is too long for
 /// that, which any upload with a name that long in the folder may have made.
 fn part_id<'a>(file: &'a str, name: &str) -> Option<&'a str> {
-    let inner = file.strip_prefix('.')?.strip_suffix(fs::PART_SUFFIX)?;
+    let inner = file.strip_prefix('.')?.strip_suffix(files::PART_SUFFIX)?;
     let id = if part_name(name, "u000000000000").starts_with(&format!(".{name}.")) {
         inner.strip_prefix(name)?.strip_prefix('.')?
     } else {
@@ -264,21 +264,21 @@ impl Uploads {
     /// for `client`, which calls it `token`.
     #[allow(clippy::too_many_arguments)]
     pub fn create(&self, root: &Root, path: &str, size: u64, replace: bool, client: u64, token: &str) -> Result<Created> {
-        let parts = fs::split(path)?;
+        let parts = files::split(path)?;
         let Some((name, folder)) = parts.split_last() else { return Err(FsError::Invalid("no file named".into())) };
-        let path = fs::shown(&parts);
+        let path = files::shown(&parts);
         // What needs nothing made: the name, and the size the filesystem takes.
         {
             let near = root.nearest_dir(folder)?;
-            let kind = fs::space_of(near.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?.kind;
-            fs::check_name(kind, name)?;
+            let kind = files::space_of(near.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?.kind;
+            files::check_name(kind, name)?;
             if let Some(max) = kind.max_file().filter(|max| size > *max) {
                 return Err(FsError::TooLarge(format!("{path} is on {}: files can be at most {max} bytes", kind.label())));
             }
         }
         let dir = root.make_dirs(folder)?;
-        let space = fs::space_of(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?;
-        let here = fs::fstat(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?;
+        let space = files::space_of(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?;
+        let here = files::fstat(dir.as_raw_fd()).map_err(|e| FsError::from_io(e, &path))?;
         let key = key(space.kind, &here, name);
         let reserve = root.reserve_for(space.dev);
         let (epoch, active) = {
@@ -308,15 +308,15 @@ impl Uploads {
         };
         // Part files a service that lost power left for this name go first, so
         // their bytes count as free; those of uploads in progress stay.
-        if let Ok(names) = fs::names(dir.as_raw_fd()) {
+        if let Ok(names) = files::names(dir.as_raw_fd()) {
             let long = !part_name(name, "u000000000000").starts_with(&format!(".{name}."));
-            let old = |file: &str| fs::stat_at(dir.as_raw_fd(), file).ok()
+            let old = |file: &str| files::stat_at(dir.as_raw_fd(), file).ok()
                 .and_then(|st| st.modified.elapsed().ok()).is_some_and(|age| age >= STALE_SHORT);
             for stale in names.iter().filter(|n| part_id(n, name).is_some_and(|id| !active.contains(id)) && (!long || old(n))) {
-                let _ = fs::unlink_at(dir.as_raw_fd(), stale, false);
+                let _ = files::unlink_at(dir.as_raw_fd(), stale, false);
             }
         }
-        let free = fs::space_of(dir.as_raw_fd()).map(|s| s.free).unwrap_or(space.free);
+        let free = files::space_of(dir.as_raw_fd()).map(|s| s.free).unwrap_or(space.free);
         {
             let mut table = self.table.lock().unwrap();
             let uploading: u64 = table.uploads.values().filter(|u| u.dev == space.dev).map(|u| u.remaining()).sum();
@@ -347,14 +347,14 @@ impl Uploads {
     /// Makes the part file in `dir` for an upload whose destination is reserved.
     #[allow(clippy::too_many_arguments)]
     fn start(dir: OwnedFd, path: &str, name: &str, size: u64, replace: bool, (client, token): (u64, &str), key: Key, (dev, reserve): (u64, u64)) -> Result<Created> {
-        match fs::stat_at(dir.as_raw_fd(), name) {
+        match files::stat_at(dir.as_raw_fd(), name) {
             Ok(existing) if existing.dir => return Err(FsError::Exists(format!("{path} is a folder"))),
             Ok(_) if !replace => return Err(FsError::Exists(format!("{path} already exists"))),
             _ => {}
         }
         let id = format!("u{}", super::hex(&super::random(6)));
         let part = part_name(name, &id);
-        let file = fs::create_private_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
+        let file = files::create_private_new_at(dir.as_raw_fd(), &part).map_err(|e| FsError::from_io(e, path))?;
         let upload = Arc::new(Upload {
             id,
             client,
@@ -460,7 +460,7 @@ mod tests {
 
     fn parts_in(dir: &std::path::Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.ends_with(fs::PART_SUFFIX)).collect();
+            .filter(|n| n.ends_with(files::PART_SUFFIX)).collect();
         names.sort();
         names
     }
@@ -589,9 +589,9 @@ mod tests {
         assert!(!root.join("stale/.b.bin.u0123456789ab.gizlet-part").exists(), "a stale part file goes");
         assert!(root.join("stale/.b.bin.notes.gizlet-part").exists(), "only part files of uploads");
         // FAT32, exFAT and NTFS take names whatever their case.
-        let dir = fs::fstat(place.open_root().unwrap().as_raw_fd()).unwrap();
-        assert_eq!(key(fs::FsKind::Fat32, &dir, "A.gba"), key(fs::FsKind::Fat32, &dir, "a.GBA"));
-        assert_ne!(key(fs::FsKind::Ext4, &dir, "A.gba"), key(fs::FsKind::Ext4, &dir, "a.gba"));
+        let dir = files::fstat(place.open_root().unwrap().as_raw_fd()).unwrap();
+        assert_eq!(key(files::FsKind::Fat32, &dir, "A.gba"), key(files::FsKind::Fat32, &dir, "a.GBA"));
+        assert_ne!(key(files::FsKind::Ext4, &dir, "A.gba"), key(files::FsKind::Ext4, &dir, "a.gba"));
         let _ = std::fs::remove_dir_all(root);
     }
 

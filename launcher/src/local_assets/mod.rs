@@ -330,7 +330,7 @@ impl MountedVolumes {
     /// An ejected TF2 can leave an empty directory on /media's tmpfs. On the
     /// handheld, neither the scanner nor the file picker should offer that stub.
     pub fn media_root_present(&self, prefix: &Path, path: &Path) -> bool {
-        if crate::profiles::is_system_data_root(prefix) {
+        if crate::paths::is_system_data_root(prefix) {
             self.volumes.iter().any(|v| v.mount_root == path)
         } else {
             path.is_dir()
@@ -341,7 +341,7 @@ impl MountedVolumes {
     /// or custom `/media/*` directories configured in `r36-disks.conf` / `r36s-disks.conf`).
     /// Never called automatically; only used when the user triggers a manual scan without `--root`.
     pub fn default_scan_roots(&self) -> Vec<PathBuf> {
-        self.default_scan_roots_for_prefix(Path::new(crate::profiles::system_data_root()))
+        self.default_scan_roots_for_prefix(Path::new(crate::paths::system_data_root()))
     }
 
     /// Like [`Self::default_scan_roots`], reading optional disk remap config under `prefix`.
@@ -4109,7 +4109,7 @@ pub fn rom_cache_entry_path(
     zip_entry: &str,
     zip_entry_b64: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
-    if !crate::apps::is_valid_id(app_id) {
+    if !crate::names::is_valid_id(app_id) {
         return Err(format!("invalid app id {app_id:?}"));
     }
     if slot_name.is_empty()
@@ -4530,7 +4530,7 @@ pub(crate) fn prepare_with_media(
                             target: target.clone(),
                             kind: slot.kind,
                         });
-                        if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.id() == crate::handoff::XFCE_ID {
+                        if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.id() == crate::names::XFCE_ID {
                             // A local TF1 slot is bound into the mounted view, never the
                             // raw package. Both exported asset variables must agree.
                             PathBuf::from(APP_VIEW_ROOT).join(pkg.id()).join(&slot.mount)
@@ -4699,7 +4699,7 @@ fn bind_mount_ro(
     }
 
     // Preserve existing mount flags (e.g. ST_NOEXEC / ST_NOATIME) required by strict kernels.
-    let preserved = preserved_mount_flags(&tgt_c);
+    let preserved = crate::accounts::preserved_mount_flags(&tgt_c);
     let remount_flags = if allow_exec {
         (preserved & !libc::MS_NOEXEC)
             | libc::MS_BIND
@@ -4756,7 +4756,7 @@ fn open_union_child_dirs(
     let mut out = Vec::new();
     for &(idx, dir_fd) in layer_fds {
         if let Ok(child_fd) =
-            crate::remote::fs::open_at(dir_fd, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            crate::files::open_at(dir_fd, name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
         {
             out.push((idx, child_fd));
         }
@@ -4792,7 +4792,7 @@ fn mount_union_ro(
     view_binds: &[&BindMountSpec],
     view_dir: &Path,
 ) -> Result<(), String> {
-    use crate::remote::fs as rfs;
+    use crate::files as rfs;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -5031,7 +5031,7 @@ pub fn cleanup_service_overlay_view(app_id: &str) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if !crate::apps::is_valid_id(app_id) {
+    if !crate::names::is_valid_id(app_id) {
         return Err(format!("invalid service id {app_id:?}"));
     }
     let view_dir = PathBuf::from(APP_VIEW_ROOT).join(app_id);
@@ -5221,31 +5221,6 @@ fn escape_overlay_path(path: &Path) -> String {
         out.push(ch);
     }
     out
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn preserved_mount_flags(target: &std::ffi::CStr) -> libc::c_ulong {
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(target.as_ptr(), &mut st) } != 0 {
-        return 0;
-    }
-    let mut flags: libc::c_ulong = 0;
-    if st.f_flag & (libc::ST_NOEXEC as libc::c_ulong) != 0 {
-        flags |= libc::MS_NOEXEC;
-    }
-    if st.f_flag & (libc::ST_NOATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_NOATIME;
-    }
-    if st.f_flag & (libc::ST_NODIRATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_NODIRATIME;
-    }
-    if st.f_flag & (libc::ST_RELATIME as libc::c_ulong) != 0 {
-        flags |= libc::MS_RELATIME;
-    }
-    if st.f_flag & (libc::ST_SYNCHRONOUS as libc::c_ulong) != 0 {
-        flags |= libc::MS_SYNCHRONOUS;
-    }
-    flags
 }
 
 // ── Linux Volume UUID / Mountinfo Detection ──────────────────────────────────
@@ -5524,7 +5499,7 @@ fn now_iso8601() -> String {
 #[cfg(all(test, unix))]
 mod union_tests {
     use super::open_union_child_dirs;
-    use crate::remote::fs as rfs;
+    use crate::files as rfs;
     use std::ffi::OsStr;
     use std::fs;
     use std::os::fd::AsRawFd;
@@ -5626,7 +5601,7 @@ mod rules_v2_tests {
     fn restricted_desktop_skips_optional_external_slots_without_losing_bindings() {
         let tmp = TempPrefix::new("desktop-media");
         let library = Library::new(tmp.path().to_owned());
-        let id = crate::handoff::XFCE_ID;
+        let id = crate::names::XFCE_ID;
         write_app_manifest(&library, id, "Desktop", serde_json::json!([
             {"name":"note", "kind":"file", "mount":"note.txt", "download":false, "required":false}
         ]));
@@ -6168,7 +6143,7 @@ mod rules_v2_tests {
         let zip_path = card1.join("nes/Contra (U).zip");
         {
             let file = fs::File::create(&zip_path).unwrap();
-            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            let mut zw = crate::zip::ZipWriter::new(file);
             zw.add_file(
                 "Contra.nes",
                 SystemTime::UNIX_EPOCH,
@@ -6453,7 +6428,7 @@ mod rules_v2_tests {
         let zip_path = card.join("nes/000001.zip");
         {
             let file = fs::File::create(&zip_path).unwrap();
-            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            let mut zw = crate::zip::ZipWriter::new(file);
             let mut cursor = std::io::Cursor::new(rom_bytes.as_slice());
             zw.add_file(
                 "Contra.nes",
@@ -6793,7 +6768,7 @@ mod rules_v2_tests {
         {
             let rom_bytes = b"NES\x1aCONTRA_DEEP_ROM_BYTES";
             let file = fs::File::create(&numeric_zip).unwrap();
-            let mut zw = crate::remote::zip::ZipWriter::new(file);
+            let mut zw = crate::zip::ZipWriter::new(file);
             let mut cursor = std::io::Cursor::new(rom_bytes.as_slice());
             zw.add_file(
                 "Contra.nes",

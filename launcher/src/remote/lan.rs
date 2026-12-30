@@ -8,7 +8,7 @@
 //! - The handheld's **LAN key** is an ECDSA P-256 key with a self-signed
 //!   certificate, made when it signs in and deleted when it signs out
 //!   (`<prefix>/device/store/lan-key`, owner only). It tells gizlet.io the
-//!   SHA-256 of the key's SubjectPublicKeyInfo ([`Identity::key`]), and
+//!   SHA-256 of the key's SubjectPublicKeyInfo ([`crate::wifi_access::Identity::key`]), and
 //!   computers accept the handheld's HTTPS only with that key.
 //! - A **ticket** is an EdDSA JWT that gizlet.io signs: `sub` the account,
 //!   `aud` the handheld's key, `nonce` one the handheld gave out, `client`
@@ -35,10 +35,12 @@
 //! 12 hours. Computers, which can check the key, use HTTPS only, and their
 //! tokens never travel in the clear.
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use crate::account::Device;
+use crate::gizlet_io::{other, Error};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{EcdsaKeyPair, KeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1_SIGNING, ED25519};
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -63,10 +65,6 @@ const BUILT_IN_X: &str = "QcMsfXrEyg2hc5eE5E4PpS4lCk1vR6n5A9SoqAti3pk";
 pub const SESSION_COOKIE: &str = "gizlet_lan";
 pub const PENDING_COOKIE: &str = "gizlet_lan_pending";
 
-fn store_dir(prefix: &Path) -> PathBuf {
-    prefix.join("device/store")
-}
-
 pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -86,182 +84,10 @@ pub fn token(n: usize) -> String {
     URL_SAFE_NO_PAD.encode(random(n))
 }
 
-/// A name a handheld reports: letters, digits and `-`, 1 to 63 of them.
-pub fn valid_host(host: &str) -> bool {
-    (1..=63).contains(&host.len()) && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
 /// One line of at most 64 characters, as a name shown to people.
 pub fn one_line(text: &str) -> String {
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect()
-}
-
-// ---------- the LAN key and its certificate ----------
-
-/// The handheld's LAN key and its self-signed certificate.
-#[derive(Clone)]
-pub struct Identity {
-    pkcs8: Vec<u8>,
-    cert: Vec<u8>,
-    spki: Vec<u8>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    pkcs8: String,
-    cert: String,
-}
-
-impl Identity {
-    pub fn path(prefix: &Path) -> PathBuf {
-        store_dir(prefix).join("lan-key")
-    }
-
-    /// A new key, with a certificate naming `host` (`CN=host`, `DNS:host.local`).
-    pub fn generate(host: &str) -> Result<Identity, String> {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).map_err(|_| "cannot make a LAN key".to_string())?;
-        Identity::from_parts(pkcs8.as_ref().to_vec(), None, host)
-    }
-
-    fn from_parts(pkcs8: Vec<u8>, cert: Option<Vec<u8>>, host: &str) -> Result<Identity, String> {
-        let rng = SystemRandom::new();
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &rng).map_err(|_| "the LAN key cannot be read".to_string())?;
-        let spki = spki(pair.public_key().as_ref());
-        let cert = match cert {
-            Some(cert) => cert,
-            None => self_signed(&pair, &rng, &spki, host)?,
-        };
-        Ok(Identity { pkcs8, cert, spki })
-    }
-
-    /// What gizlet.io and computers know the handheld by: the SHA-256 of
-    /// its key's SubjectPublicKeyInfo (DER), in lowercase hex.
-    pub fn key(&self) -> String {
-        hex(ring::digest::digest(&ring::digest::SHA256, &self.spki).as_ref())
-    }
-
-    pub fn cert(&self) -> &[u8] {
-        &self.cert
-    }
-
-    pub fn pkcs8(&self) -> &[u8] {
-        &self.pkcs8
-    }
-
-    /// The saved key, if there is one that can be read.
-    pub fn load(prefix: &Path) -> Option<Identity> {
-        let saved: Saved = serde_json::from_slice(&std::fs::read(Self::path(prefix)).ok()?).ok()?;
-        let pkcs8 = STANDARD.decode(saved.pkcs8).ok()?;
-        let cert = STANDARD.decode(saved.cert).ok()?;
-        Identity::from_parts(pkcs8, Some(cert), "").ok()
-    }
-
-    fn save(&self, prefix: &Path) -> std::io::Result<()> {
-        let saved = Saved { pkcs8: STANDARD.encode(&self.pkcs8), cert: STANDARD.encode(&self.cert) };
-        write_private(&Self::path(prefix), &serde_json::to_vec(&saved)?)
-    }
-
-    /// A new key in place of any other, as at sign-in.
-    pub fn renew(prefix: &Path, host: &str) -> Result<Identity, String> {
-        let _lock = lock(prefix)?;
-        let identity = Identity::generate(host)?;
-        identity.save(prefix).map_err(|e| format!("{}: {e}", Self::path(prefix).display()))?;
-        Ok(identity)
-    }
-
-    /// The saved key, made now if there is none, as for a handheld that was
-    /// signed in before it had one.
-    pub fn ensure(prefix: &Path, host: &str) -> Result<Identity, String> {
-        if let Some(identity) = Identity::load(prefix) {
-            return Ok(identity);
-        }
-        let _lock = lock(prefix)?;
-        if let Some(identity) = Identity::load(prefix) {
-            return Ok(identity);
-        }
-        let identity = Identity::generate(host)?;
-        identity.save(prefix).map_err(|e| format!("{}: {e}", Self::path(prefix).display()))?;
-        Ok(identity)
-    }
-
-    /// Forgets the key, as at sign-out: no ticket names this handheld any more.
-    pub fn remove(prefix: &Path) {
-        let _ = std::fs::remove_file(Self::path(prefix));
-    }
-}
-
-fn lock(prefix: &Path) -> Result<std::fs::File, String> {
-    let dir = store_dir(prefix);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join(".lan-key.lock")).map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    Ok(lock)
-}
-
-/// Writes a file only its owner can read, replacing it whole.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
-}
-
-/// DER: a tag, its length and its content.
-fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let n = content.len();
-    let mut out = vec![tag];
-    if n < 0x80 {
-        out.push(n as u8);
-    } else if n < 0x100 {
-        out.extend([0x81, n as u8]);
-    } else {
-        out.extend([0x82, (n >> 8) as u8, n as u8]);
-    }
-    out.extend_from_slice(content);
-    out
-}
-
-fn seq(parts: &[&[u8]]) -> Vec<u8> {
-    tlv(0x30, &parts.concat())
-}
-
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
-const OID_P256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
-const OID_ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
-const OID_COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
-const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
-
-/// The SubjectPublicKeyInfo of a P-256 public key (an uncompressed point).
-fn spki(point: &[u8]) -> Vec<u8> {
-    let algorithm = seq(&[OID_EC_PUBLIC_KEY, OID_P256]);
-    seq(&[&algorithm, &tlv(0x03, &[&[0u8][..], point].concat())])
-}
-
-/// A self-signed X.509 v3 certificate for the key: valid from 2000 to 9999,
-/// so a clock that is wrong does not matter; computers check its key alone.
-fn self_signed(pair: &EcdsaKeyPair, rng: &SystemRandom, spki: &[u8], host: &str) -> Result<Vec<u8>, String> {
-    let host = if valid_host(host) { host.to_ascii_lowercase() } else { "gizlet".to_string() };
-    let mut serial = [0u8; 16];
-    rng.fill(&mut serial).map_err(|_| "no random numbers".to_string())?;
-    serial[0] = (serial[0] & 0x7f) | 0x40;
-    let algorithm = seq(&[OID_ECDSA_SHA256]);
-    let name = seq(&[&tlv(0x31, &seq(&[OID_COMMON_NAME, &tlv(0x0c, host.as_bytes())]))]);
-    let validity = seq(&[&tlv(0x17, b"000101000000Z"), &tlv(0x18, b"99991231235959Z")]);
-    let alt_names = seq(&[&tlv(0x82, format!("{host}.local").as_bytes())]);
-    let extensions = tlv(0xa3, &seq(&[&seq(&[OID_SUBJECT_ALT_NAME, &tlv(0x04, &alt_names)])]));
-    let tbs = seq(&[&tlv(0xa0, &tlv(0x02, &[2])), &tlv(0x02, &serial), &algorithm, &name, &validity, &name, spki, &extensions]);
-    let signature = pair.sign(rng, &tbs).map_err(|_| "cannot sign the certificate".to_string())?;
-    Ok(seq(&[&tbs, &algorithm, &tlv(0x03, &[&[0u8][..], signature.as_ref()].concat())]))
 }
 
 // ---------- tickets ----------
@@ -348,7 +174,7 @@ pub struct TrustedKeys(Vec<(String, [u8; 32])>);
 
 impl TrustedKeys {
     pub fn site_path(prefix: &Path) -> PathBuf {
-        store_dir(prefix).join("lan-keys.json")
+        prefix.join("device/store/lan-keys.json")
     }
 
     pub fn extra_path(prefix: &Path) -> PathBuf {
@@ -417,6 +243,17 @@ impl TrustedKeys {
         self.0.push((kid.to_string(), x));
         self
     }
+}
+
+/// Reads the keys the official site signs tickets with (`GET /api/v1/lan/keys`) into
+/// `lan-keys.json`. A site that lists none, or cannot be reached, leaves the ones kept before.
+pub fn refresh_keys(prefix: &Path, device: &Device) -> Result<(), Error> {
+    let url = format!("{}/api/v1/lan/keys", device.official());
+    let bytes = Device::official_request(reqwest::Method::GET, &url, Vec::new(), None)?;
+    if TrustedKeys::parse(&bytes).is_empty() {
+        return Err(Error::Other(format!("{url} lists no Ed25519 key")));
+    }
+    crate::write_atomic(&TrustedKeys::site_path(prefix), &bytes).map_err(other)
 }
 
 /// Reads a ticket: its signature must check out with a trusted key, `alg`
@@ -693,7 +530,7 @@ pub fn browser_name(agent: &str) -> &'static str {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use ring::signature::Ed25519KeyPair;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     /// A ticket signer for tests, as gizlet.io signs them.
     pub struct Signer {
@@ -746,56 +583,6 @@ pub mod tests {
         // RFC 7638: the thumbprint of the key's required members, in order.
         let thumb = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{BUILT_IN_X}"}}"#);
         assert_eq!(URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, thumb.as_bytes())), BUILT_IN_KID);
-    }
-
-    #[test]
-    fn a_key_is_kept_owner_only_and_renewed_at_sign_in() {
-        let prefix = temp("identity");
-        assert!(Identity::load(&prefix).is_none());
-        let made = Identity::ensure(&prefix, "gizlet-a1b2").unwrap();
-        let key = made.key();
-        assert_eq!(key.len(), 64);
-        assert!(key.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_eq!(Identity::ensure(&prefix, "gizlet-a1b2").unwrap().key(), key, "kept");
-        assert_eq!(Identity::load(&prefix).unwrap().cert(), made.cert());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(Identity::path(&prefix)).unwrap().permissions().mode() & 0o777, 0o600);
-        }
-        let renewed = Identity::renew(&prefix, "gizlet-a1b2").unwrap();
-        assert_ne!(renewed.key(), key);
-        assert_eq!(Identity::load(&prefix).unwrap().key(), renewed.key());
-        Identity::remove(&prefix);
-        assert!(Identity::load(&prefix).is_none());
-        let _ = std::fs::remove_dir_all(&prefix);
-    }
-
-    #[test]
-    fn the_key_names_the_certificate_s_public_key() {
-        let identity = Identity::generate("Gizlet-A1B2").unwrap();
-        // The certificate holds the SubjectPublicKeyInfo whose SHA-256 is the key.
-        let cert = identity.cert();
-        assert!(cert.windows(identity.spki.len()).any(|w| w == identity.spki.as_slice()));
-        assert_eq!(identity.spki.len(), 91, "P-256 SPKI");
-        assert!(cert.windows(b"gizlet-a1b2.local".len()).any(|w| w == b"gizlet-a1b2.local"));
-        // The same as openssl reads it, where openssl is here.
-        let dir = temp("openssl");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("cert.der"), cert).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("openssl x509 -inform der -in cert.der -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -r")
-            .current_dir(&dir)
-            .output();
-        let has_openssl = std::process::Command::new("openssl").arg("version").output().is_ok_and(|o| o.status.success());
-        if has_openssl {
-            let out = out.unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let text = String::from_utf8_lossy(&out.stdout);
-            assert_eq!(text.split_whitespace().next(), Some(identity.key().as_str()), "{text}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -906,6 +693,5 @@ pub mod tests {
         assert_eq!(browser_name("Mozilla/5.0 Chrome/140.0 Safari/537.36 Edg/140.0"), "Edge");
         assert_eq!(one_line("  a\n b\tc  "), "a b c");
         assert_eq!(one_line(&"x".repeat(100)).len(), 64);
-        assert!(valid_host("gizlet-a1b2") && !valid_host("") && !valid_host("a.b") && !valid_host(&"a".repeat(64)));
     }
 }

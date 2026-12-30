@@ -12,9 +12,13 @@ use crate::assets::{LAUNCHER_CARD, PLATFORMS};
 use crate::i18n::T;
 use crate::input::Action;
 use crate::settings::Language;
+use gizlet_launcher::account::{Account, Device, DeviceCode};
 use gizlet_launcher::apps::{Kind, Library};
 use gizlet_launcher::confirm::InstallRequest;
-use gizlet_launcher::store::{self, Account, Channel, Channels, Detail, DeviceCode, Error, Featured, Minimum, Origin, Progress, Store, Summary, UpdateStatus};
+use gizlet_launcher::store::{
+    self, Channel, Channels, Detail, Error, Featured, Minimum, Origin, Progress, Store, Summary,
+    UpdateStatus,
+};
 use gizlet_launcher::store_jobs::{Job, Operation, Request, Snapshot};
 #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
 use gizlet_launcher::store_jobs::Queue;
@@ -1136,7 +1140,7 @@ impl Storefront {
         };
         Storefront {
             origins: store.all_origins(&Library::new(prefix.clone())),
-            account: store.account(),
+            account: store.device().account(),
             minimums: store.minimums(),
             store,
             prefix,
@@ -1316,20 +1320,20 @@ impl Storefront {
     /// Starts signing the device in: asks for a code, then waits until it is
     /// approved, it expires or [`Storefront::cancel_sign_in`].
     pub fn sign_in(&mut self) {
-        self.start_sign_in(|store, show, cancelled| {
-            let code = store.sign_in_code()?;
+        self.start_sign_in(|device, show, cancelled| {
+            let code = device.sign_in_code()?;
             show(code.clone());
             // Sessions a sign-out set aside while the site could not be reached end now.
-            let leftovers = store.clone();
+            let leftovers = device.clone();
             std::thread::spawn(move || leftovers.end_detached_sessions());
-            store.sign_in(&code, cancelled)
+            device.sign_in(&code, cancelled)
         });
     }
 
     /// Runs a sign-in on a worker: `work` shows its code, and stops once cancelled.
     fn start_sign_in<W>(&mut self, work: W)
     where
-        W: FnOnce(&Store, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
+        W: FnOnce(&Device, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
     {
         if self.signing_in.is_some() {
             return;
@@ -1339,13 +1343,13 @@ impl Storefront {
         let seq = self.sign_ins;
         let cancel = Arc::new(AtomicBool::new(false));
         self.signing_in = Some(SigningIn { code: None, qr: false, seq, cancel: cancel.clone() });
-        let (store, send) = (self.store.clone(), self.send.clone());
+        let (device, send) = (self.store.device().clone(), self.send.clone());
         std::thread::spawn(move || {
             let show = |code: DeviceCode| {
                 let _ = send.send(Done::SignInCode(seq, code));
             };
-            let result = work(&store, &show, &|| cancel.load(Ordering::Acquire));
-            let disk_account = if result.is_ok() { store.account() } else { None };
+            let result = work(&device, &show, &|| cancel.load(Ordering::Acquire));
+            let disk_account = if result.is_ok() { device.account() } else { None };
             let _ = send.send(Done::SignedIn(seq, result, disk_account));
         });
     }
@@ -1353,7 +1357,7 @@ impl Storefront {
     #[cfg(test)]
     pub fn sign_in_with<W>(&mut self, work: W)
     where
-        W: FnOnce(&Store, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
+        W: FnOnce(&Device, &dyn Fn(DeviceCode), &dyn Fn() -> bool) -> Result<Account, Error> + Send + 'static,
     {
         self.start_sign_in(work);
     }
@@ -1395,10 +1399,10 @@ impl Storefront {
     /// Forgets the session at once, then ends it on the site in the background.
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
-        self.store.detach_session();
+        self.store.device().detach_session();
         self.forget_account();
         self.spawn(|store| {
-            store.end_detached_sessions();
+            store.device().end_detached_sessions();
             Done::SignedOut
         });
     }
@@ -1864,8 +1868,8 @@ impl Storefront {
         self.account_seq += 1;
         let seq = self.account_seq;
         self.spawn(move |store| {
-            store.check_account();
-            Done::AccountChecked(seq, store.account())
+            store.device().check_account();
+            Done::AccountChecked(seq, store.device().account())
         });
     }
 
@@ -1873,7 +1877,7 @@ impl Storefront {
     /// hostname changed; nothing while signed out.
     pub fn report_device(&mut self) {
         self.spawn(|store| {
-            store.report_device();
+            store.device().report();
             Done::DeviceReported
         });
     }

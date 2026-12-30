@@ -109,7 +109,7 @@ pub fn config_path(prefix: &Path) -> PathBuf {
 }
 
 pub fn default_run_dir(prefix: &Path) -> PathBuf {
-    crate::cast::run_dir(prefix)
+    crate::paths::run_dir(prefix)
 }
 
 pub fn lock_path(run_dir: &Path) -> PathBuf {

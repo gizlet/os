@@ -240,7 +240,7 @@ impl Grants {
             .and_then(|bytes| serde_json::from_slice::<Grants>(&bytes).ok())
             .filter(|g| g.schema == SCHEMA)
             .map(|mut g| {
-                g.apps.retain(|id, _| crate::apps::is_valid_id(id));
+                g.apps.retain(|id, _| crate::names::is_valid_id(id));
                 g
             })
             .unwrap_or_default()

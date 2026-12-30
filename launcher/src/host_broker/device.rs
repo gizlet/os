@@ -299,7 +299,7 @@ fn write_volume(value: f32) -> Result<(), Error> {
 
 /// What sound plays through now.
 fn output() -> &'static str {
-    if crate::cast::active_audio_device(&crate::apps::prefix()).is_some() {
+    if crate::cast_status::active_audio_device(&crate::paths::prefix()).is_some() {
         return "cast";
     }
     if let Ok(graph) = crate::pipewire::query_graph() {
@@ -526,7 +526,7 @@ impl Backend for Device {
     fn status(&self) -> Value {
         let battery = crate::machine::battery_level(Path::new("/sys/class/power_supply"));
         let links = crate::network::links();
-        let relay_sharing = crate::usb_relay::read_status().is_some_and(|r| r.connected && r.sharing);
+        let relay_sharing = crate::relay_status::read().is_some_and(|r| r.connected && r.sharing);
         let (main, kind, usb_sharing) = network_status(&links, relay_sharing);
         let signal = main.filter(|l| l.kind == crate::network::Kind::Wifi).and_then(|l| wifi_signal(&l.name));
         let volume = read_volume();
@@ -657,7 +657,7 @@ impl Backend for Device {
 
     fn volumes(&self) -> Vec<Volume> {
         let tf1 = crate::storage_v2::detect_tf1(&self.prefix);
-        let tf2 = crate::remote::tf2_mount(&self.prefix);
+        let tf2 = crate::storage_v2::tf2_mount(&self.prefix);
         let mut volumes = Vec::new();
         let home = self.home();
         if home.is_dir() {
@@ -670,11 +670,11 @@ impl Backend for Device {
                 rw_mount: Some(tf1.rw_root.clone()),
                 protected_dirs: vec![
                     crate::storage_v2::TF1_APPS_DIR.into(),
-                    crate::storage_v2::TF1_SHARED_DIR.into(),
+                    crate::paths::TF1_SHARED_DIR.into(),
                 ],
             });
         }
-        if let Some(path) = tf2.as_ref().filter(|p| crate::remote::fs::mounted(p)) {
+        if let Some(path) = tf2.as_ref().filter(|p| crate::files::mounted(p)) {
             volumes.push(Volume::new("tf2", path.clone()));
         }
         let mut others: Vec<PathBuf> = std::fs::read_dir("/media").into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -687,7 +687,7 @@ impl Backend for Device {
                 || Some(&path) == tf2.as_ref()
                 || name == "emmc"
                 || name.starts_with('.')
-                || !crate::remote::fs::mounted(&path)
+                || !crate::files::mounted(&path)
             {
                 continue;
             }
@@ -716,13 +716,13 @@ impl Backend for Device {
         let library = self.library();
         let (total, free) = std::fs::File::open(&self.prefix)
             .ok()
-            .and_then(|dir| crate::remote::fs::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok())
+            .and_then(|dir| crate::files::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok())
             .map_or((None, None), |s| (Some(s.total), Some(s.free)));
         let (tf1_mount, tf1_total, tf1_free) = match library.tf1() {
             Some(tf1) => {
                 let space = std::fs::File::open(&tf1.public_root)
                     .ok()
-                    .and_then(|dir| crate::remote::fs::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok());
+                    .and_then(|dir| crate::files::space_of(std::os::fd::AsRawFd::as_raw_fd(&dir)).ok());
                 (
                     Some(tf1.public_root.to_string_lossy().into_owned()),
                     space.map(|s| s.total),
@@ -745,7 +745,7 @@ impl Backend for Device {
     fn staging(&self) -> PathBuf {
         let dir = staging_dir(&self.prefix);
         if std::fs::create_dir_all(&dir).is_ok() && crate::accounts::is_root() {
-            let _ = crate::layout::fix_dir(&dir, 0, 0, 0o700);
+            let _ = crate::ownership::fix_dir(&dir, 0, 0, 0o700);
         }
         dir
     }

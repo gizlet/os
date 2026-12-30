@@ -3,7 +3,8 @@
 //! model, which costs nothing. It checks the gateway, the official site or
 //! mirror and the session; the Launcher then plays the speech on the speaker.
 
-use super::{message, BASE_URL, TEST_MODEL};
+use super::message;
+use crate::names::{BASE_URL, TEST_MODEL};
 use crate::settings::Language;
 use std::io::Write;
 use std::path::PathBuf;
