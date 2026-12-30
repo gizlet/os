@@ -997,7 +997,6 @@ pub(super) fn draw_top_bar(
                 crate::storefront::StoreSection::Featured
                     | crate::storefront::StoreSection::Updates
                     | crate::storefront::StoreSection::Launchers
-                    | crate::storefront::StoreSection::Installers
             )
         })
     } else {

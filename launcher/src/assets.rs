@@ -18,19 +18,7 @@ pub const BGM_TECH_PULSE: &[u8] = include_bytes!("../assets/bgm/tech-pulse.mp3")
 /// The Launchers card groups home screens by subcategory, independent of runtime platform.
 pub const LAUNCHER_CARD: &str = "launcher";
 
-/// The Installers visual card used by the Store sidebar (`安装器`); never shown on Home.
-pub const INSTALLER_CARD: &str = "installer";
-
-/// Store-only artwork for the Installers category (`安装器`).
-pub const INSTALLER_SPEC: PlatformSpec = PlatformSpec {
-    key: INSTALLER_CARD,
-    name: "安装器",
-    hue: 0x2a88c8,
-    icon: include_bytes!("../assets/icons/plat-installer.jpg"),
-    backdrop: include_bytes!("../assets/backdrops/plat-installer.png"),
-};
-
-/// Canonical 14-card order for the Home (My Pocket) platform selector — no PortMaster, no Installers.
+/// Canonical 14-card order for the Home (My Pocket) platform selector — no PortMaster.
 pub const HOME_PLATFORMS: [PlatformSpec; 14] = [
     PlatformSpec {
         key: "native",
@@ -165,7 +153,7 @@ pub const ROM_PLATFORMS: [PlatformSpec; 23] = [
 ];
 
 /// Match Home's exclusive platform buckets for installed apps, downloads and inbox previews.
-/// Installers and apps requiring user-supplied local assets are excluded from Home platform cards
+/// Apps requiring user-supplied local assets are excluded from Home platform cards
 /// (local-asset games live exclusively in `我的 ROM`). Self-contained download-and-play apps on any
 /// platform stay on Home, mapping to their dedicated Home card or `"native"` when no Home card exists.
 pub fn app_card_key(
@@ -173,7 +161,7 @@ pub fn app_card_key(
     tags: &[String],
     requires_local_assets: bool,
 ) -> Option<&'static str> {
-    if crate::app::installer_tagged(tags) || requires_local_assets {
+    if requires_local_assets {
         return None;
     }
     if crate::app::launcher_tagged(tags) {
@@ -198,9 +186,6 @@ pub fn platform(key: &str) -> Option<&'static PlatformSpec> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.eq_ignore_ascii_case(INSTALLER_CARD) {
-        return Some(&INSTALLER_SPEC);
-    }
     if let Some(spec) = HOME_PLATFORMS
         .iter()
         .chain(ROM_PLATFORMS.iter())
@@ -223,7 +208,6 @@ impl PlatformSpec {
                 "service" => return "Services",
                 "port" => return "Ports",
                 LAUNCHER_CARD => return "Launchers",
-                INSTALLER_CARD => return "Installers",
                 _ => {}
             }
         }
@@ -242,11 +226,6 @@ mod tests {
             assert_eq!(app_card_key(None, &tags, false), Some(LAUNCHER_CARD));
             assert_eq!(app_card_key(Some("native"), &tags, false), Some(LAUNCHER_CARD));
         }
-        for tag in ["installer", " INSTALLERS "] {
-            let tags = ["utility".into(), tag.into()];
-            assert_eq!(app_card_key(None, &tags, false), None, "installers are excluded from Home cards");
-            assert_eq!(app_card_key(Some("native"), &tags, false), None);
-        }
         assert_eq!(app_card_key(None, &[], false), Some("native"));
         assert_eq!(app_card_key(Some("native"), &[], false), Some("native"));
         assert_eq!(app_card_key(Some("port"), &[], false), Some("port"), "self-contained ports stay on Home");
@@ -256,12 +235,11 @@ mod tests {
         assert_eq!(app_card_key(Some("nes"), &[], true), None, "local-asset ROMs live in My ROMs, not Home");
         assert_eq!(app_card_key(Some("portmaster"), &[], true), None, "local-asset portmaster lives in My ROMs, not Home");
         assert_eq!(platform(LAUNCHER_CARD).unwrap().display_name(gizlet_base::settings::Language::En), "Launchers");
-        assert_eq!(platform(INSTALLER_CARD).unwrap().display_name(gizlet_base::settings::Language::En), "Installers");
         assert_eq!(HOME_PLATFORMS.len(), 14);
         assert_eq!(ROM_PLATFORMS.len(), 23);
         let keys: Vec<_> = HOME_PLATFORMS.iter().map(|p| p.key).collect();
         assert!(!keys.contains(&"portmaster"));
-        assert!(!keys.contains(&INSTALLER_CARD));
+        assert!(!keys.contains(&"installer"));
         assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique");
         let all_keys: Vec<_> = HOME_PLATFORMS.iter().chain(ROM_PLATFORMS.iter()).map(|p| p.key).collect();
         assert_eq!(

@@ -2420,7 +2420,6 @@ fn store_section_title(app: &App) -> String {
         StoreSection::Apps => T::StoreKindApp.get(l).into(),
         StoreSection::Services => T::StoreKindService.get(l).into(),
         StoreSection::Launchers => T::TagLauncher.get(l).into(),
-        StoreSection::Installers => T::StoreNavInstallers.get(l).into(),
         StoreSection::Downloads | StoreSection::Fame | StoreSection::Updated | StoreSection::Newest
         | StoreSection::All => T::StoreSecAll.get(l).into(),
         StoreSection::Platforms => app
@@ -2959,8 +2958,6 @@ fn summary_caption(app: &App, g: &Summary, index: usize, count: usize) -> Captio
     let lc = app.lang_code();
     let kind = if g.kind == "service" {
         T::StoreKindService.get(l)
-    } else if crate::app::installer_tagged(&g.tags) {
-        T::TagInstaller.get(l)
     } else if crate::app::launcher_tagged(&g.tags) {
         T::TagLauncher.get(l)
     } else if g.category.as_deref() == Some("game") {

@@ -2,7 +2,7 @@
 //! Phosphor glyphs (35 codepoints with crisp vector fallbacks), and embedded
 //! platform cover/backdrop GPU texture cache.
 
-use crate::assets::{INSTALLER_SPEC, PLATFORMS};
+use crate::assets::PLATFORMS;
 use crate::storefront::JobStatus;
 use rayui::ffi::{self, Color, Rectangle, Texture2D, Vector2};
 use rayui::icons;
@@ -904,16 +904,10 @@ impl Drop for PlatformArt {
     }
 }
 
-/// Extra texture slot in [`PlatformArt`] for Store's `安装器` (`plat-installer`) artwork.
-pub const INSTALLER_ART_INDEX: usize = PLATFORMS.len();
-const PLATFORM_ART_COUNT: usize = PLATFORMS.len() + 1;
+const PLATFORM_ART_COUNT: usize = PLATFORMS.len();
 
 pub fn platform_art_spec(index: usize) -> Option<&'static crate::assets::PlatformSpec> {
-    if index == INSTALLER_ART_INDEX {
-        Some(&INSTALLER_SPEC)
-    } else {
-        PLATFORMS.get(index)
-    }
+    PLATFORMS.get(index)
 }
 fn decode_mem(ext: &str, bytes: &[u8], square_icon: bool) -> Option<DecodedImage> {
     let cext = CString::new(ext).ok()?;

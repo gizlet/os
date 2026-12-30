@@ -401,7 +401,7 @@ impl App {
     }
 
     /// Whether `package` is offered as a launcher: an app that reads the apps here or starts them,
-    /// excluding installer apps (respecting effective Store origin tags as well as manifest tags).
+    /// excluding local-asset apps (managed in `我的 ROM`).
     pub fn is_launcher_candidate(&self, package: &apps::App) -> bool {
         !self.is_hidden_from_home(package)
             && declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))

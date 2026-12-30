@@ -132,14 +132,12 @@ pub enum StoreSection {
     Featured,
     /// Primary category 1: curated games (`category = "game"`, `awesome = true`).
     Games,
-    /// Primary category 2: curated apps (`category = "app"` excluding launcher/installer, `awesome = true`).
+    /// Primary category 2: curated apps (`category = "app"` excluding launcher, `awesome = true`).
     Apps,
     /// Primary category 3: curated services (`kind = "service"`, `awesome = true`).
     Services,
     /// Primary category 4: curated custom home launchers (`tag = "launcher"`, `awesome = true`).
     Launchers,
-    /// Primary category 5: curated ROM & port installers (`tag = "installer"`, `awesome = true`).
-    Installers,
     Downloads,
     Fame,
     Platforms,
@@ -177,7 +175,6 @@ impl StoreSection {
             Self::Services => T::StoreKindService,
             Self::Launchers => T::TagLauncher,
             Self::Updates => T::HomeTabUpdates,
-            Self::Installers => T::StoreNavInstallers,
             _ => T::StoreSecFeatured,
         }
     }
@@ -3846,10 +3843,10 @@ impl Storefront {
         self.section == StoreSection::Platforms && self.store_platform.is_none()
     }
 
-    /// Whether the current Store section is a fixed single-tag subcategory shelf
-    /// (`Launchers` or `Installers`), where gizlet.io ORs tags so the `X` filter drawer is disabled.
+    /// Whether the current Store section is the fixed single-tag `Launchers` subcategory shelf,
+    /// where gizlet.io ORs tags so the `X` filter drawer is disabled.
     pub fn on_launcher_card(&self) -> bool {
-        matches!(self.section, StoreSection::Launchers | StoreSection::Installers)
+        self.section == StoreSection::Launchers
             || (self.section == StoreSection::Platforms
                 && self.store_platform.and_then(|i| PLATFORMS.get(i)).is_some_and(|p| p.key == LAUNCHER_CARD))
     }
@@ -4294,7 +4291,7 @@ impl Storefront {
             },
             StoreSection::Apps => {
                 let mut tags = tags_from_mask(key.tags_mask & StoreKind::App.tag_mask());
-                tags.retain(|t| t != LAUNCHER_CARD && t != crate::assets::INSTALLER_CARD);
+                tags.retain(|t| t != LAUNCHER_CARD);
                 store::CatalogQuery {
                     awesome: Some(true),
                     hero: None,
@@ -4324,16 +4321,6 @@ impl Storefront {
                 platform: None,
                 sort: store::CatalogSort::Default,
                 tags: vec![LAUNCHER_CARD.to_string()],
-                limit: 100,
-            },
-            StoreSection::Installers => store::CatalogQuery {
-                awesome: Some(true),
-                hero: None,
-                kind: Some("app".into()),
-                category: Some("app".into()),
-                platform: None,
-                sort: store::CatalogSort::Default,
-                tags: vec![crate::assets::INSTALLER_CARD.to_string()],
                 limit: 100,
             },
             _ => {
@@ -4496,28 +4483,22 @@ impl Storefront {
     }
 
     /// Whether a Store catalog item is excluded from Store browsing/search/lists
-    /// (legacy Store installers and apps requiring user-supplied local assets, which live in `我的 ROM`).
+    /// (apps requiring user-supplied local assets, which live in `我的 ROM`).
     fn is_store_hidden_summary(g: &Summary) -> bool {
-        crate::app::installer_tagged(&g.tags) || g.requires_local_assets
+        g.requires_local_assets
     }
 
     /// Whether an installed-app update entry is excluded from Store / Home Updates.
     fn is_store_hidden_update(&self, u: &UpdateStatus) -> bool {
-        let tags = u
-            .tags
-            .as_deref()
-            .or_else(|| self.origins.get(&u.id).and_then(|o| o.tags.as_deref()))
-            .unwrap_or(&[]);
-        let requires_local = u.requires_local_assets
+        u.requires_local_assets
             || self
                 .origins
                 .get(&u.id)
-                .is_some_and(|o| o.requires_local_assets);
-        crate::app::installer_tagged(tags) || requires_local
+                .is_some_and(|o| o.requires_local_assets)
     }
 
-    /// Enforces per-section membership cleanly, keeping emulator ROM apps and legacy
-    /// installers out of Store shelves and `Select` (`All` & sort lists).
+    /// Enforces per-section membership cleanly, keeping local-asset ROM apps
+    /// out of Store shelves and `Select` (`All` & sort lists).
     fn filter_gizlets(key: BrowseKey, page: &mut store::CatalogPage) {
         match key.section {
             StoreSection::Featured => {
@@ -4547,9 +4528,6 @@ impl Storefront {
             StoreSection::Launchers => {
                 page.gizlets.retain(|g| g.kind == "app" && crate::app::launcher_tagged(&g.tags));
             }
-            StoreSection::Installers => {
-                page.gizlets.retain(|g| g.kind == "app" && crate::app::installer_tagged(&g.tags));
-            }
             _ if key.section.is_list() => {
                 page.gizlets.retain(|g| !g.is_runtime() && !Self::is_store_hidden_summary(g));
             }
@@ -4567,7 +4545,6 @@ impl Storefront {
             && summary.category.as_deref().is_none_or(|category| category == "game")
             && !summary.requires_local_assets
             && !crate::app::launcher_tagged(&summary.tags)
-            && !crate::app::installer_tagged(&summary.tags)
     }
 
     pub fn ensure_hero(&mut self, force: bool) {
@@ -6724,7 +6701,7 @@ mod tests {
             .unwrap()
         };
 
-        // 1. All 5 primary Store sections query `awesome = Some(true)` with exact filters.
+        // 1. All 4 primary curated Store sections query `awesome = Some(true)` with exact filters.
         let key = |section| BrowseKey { section, platform: None, kind: StoreKind::All, tags_mask: 0 };
         let q_games = Storefront::query_for(key(StoreSection::Games));
         assert_eq!((q_games.awesome, q_games.kind.as_deref(), q_games.category.as_deref()), (Some(true), Some("app"), Some("game")));
@@ -6735,27 +6712,20 @@ mod tests {
         let q_launch = Storefront::query_for(key(StoreSection::Launchers));
         assert_eq!((q_launch.awesome, q_launch.kind.as_deref(), q_launch.category.as_deref()), (Some(true), Some("app"), Some("app")));
         assert_eq!(q_launch.tags, ["launcher"]);
-        let q_inst = Storefront::query_for(key(StoreSection::Installers));
-        assert_eq!((q_inst.awesome, q_inst.kind.as_deref(), q_inst.category.as_deref()), (Some(true), Some("app"), Some("app")));
-        assert_eq!(q_inst.tags, ["installer"]);
 
-        // 2. Apps excludes launcher and installer tagged apps; Launchers/Installers keep only their own.
+        // 2. Apps excludes launcher-tagged apps; Launchers keeps only its own.
         let mut apps_page = store::CatalogPage {
             gizlets: vec![
                 mk("plain-app", "app", Some("app"), Some("native"), &["utility"], true, true),
                 mk("custom-launcher", "app", Some("app"), Some("native"), &["launcher"], true, true),
-                mk("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true),
             ],
             next_cursors: Vec::new(),
         };
         let mut launchers_page = apps_page.clone();
-        let mut installers_page = apps_page.clone();
         Storefront::filter_gizlets(key(StoreSection::Apps), &mut apps_page);
         assert_eq!(apps_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["plain-app"]);
         Storefront::filter_gizlets(key(StoreSection::Launchers), &mut launchers_page);
         assert_eq!(launchers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["custom-launcher"]);
-        Storefront::filter_gizlets(key(StoreSection::Installers), &mut installers_page);
-        assert_eq!(installers_page.gizlets.iter().map(|g| g.repo.as_str()).collect::<Vec<_>>(), ["nes-installer"]);
 
         let mk_local = |repo: &str, kind: &str, category: Option<&str>, platform: Option<&str>, tags: &[&str], awesome: bool, curated: bool, requires_local_assets: bool| -> Summary {
             serde_json::from_value(serde_json::json!({
@@ -6773,8 +6743,8 @@ mod tests {
             .unwrap()
         };
 
-        // 3. Select (`StoreSection::All`) queries `awesome = None` and hides runtimes,
-        //    legacy installers, and local-asset packages (managed in My ROMs), while keeping
+        // 3. Select (`StoreSection::All`) queries `awesome = None` and hides runtimes
+        //    and local-asset packages (managed in My ROMs), while keeping
         //    self-contained port and retro homebrew games discoverable in Store.
         let all_key = BrowseKey { section: StoreSection::All, platform: None, kind: StoreKind::All, tags_mask: 0 };
         let q_all = Storefront::query_for(all_key);
@@ -6788,7 +6758,6 @@ mod tests {
                 mk_local("port-game", "app", Some("game"), Some("port"), &[], false, false, false),
                 mk_local("port-local", "app", Some("game"), Some("port"), &[], false, false, true),
                 mk_local("nes-homebrew", "app", Some("game"), Some("nes"), &[], true, false, false),
-                mk_local("nes-installer", "app", Some("app"), Some("native"), &["installer"], true, true, false),
                 mk_local("pm-game", "app", Some("game"), Some("portmaster"), &[], false, false, true),
                 mk_local("runtime-rag", "runtime", None, None, &[], false, false, false),
             ],
@@ -6799,7 +6768,7 @@ mod tests {
         assert_eq!(
             repos,
             ["native-game", "native-app", "svc", "port-game", "nes-homebrew"],
-            "Select All must keep self-contained port & retro games discoverable while excluding local-asset apps, legacy installers, and runtimes"
+            "Select All must keep self-contained port & retro games discoverable while excluding local-asset apps and runtimes"
         );
 
         let games_key = BrowseKey { section: StoreSection::Games, platform: None, kind: StoreKind::All, tags_mask: 0 };
