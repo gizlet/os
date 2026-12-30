@@ -979,6 +979,8 @@ pub struct Storefront {
     account_asked: f64,
     #[cfg(test)]
     pub last_install_kind: Option<Kind>,
+    #[cfg(test)]
+    network_disabled: bool,
 }
 
 impl Storefront {
@@ -1106,7 +1108,13 @@ impl Storefront {
 
     /// The Store of the library at `prefix`, which its workers open again.
     pub fn new(library: &Library, prefix: PathBuf) -> Storefront {
+        #[cfg(not(test))]
         let store = Store::new(library);
+        // Unit tests run outside the offline CI sandbox on developer machines:
+        // pin Store to an unreachable loopback endpoint so background Storefront
+        // work never triggers public STUN/DoH or live gizlet.io/gizlet.cc traffic.
+        #[cfg(test)]
+        let store = Store::with_api(library, "http://127.0.0.1:9");
         // Tests have no systemd to run the Store's service: like a computer, they queue jobs here.
         #[cfg(all(feature = "gizlet-os", target_os = "linux", not(test)))]
         let jobs = Jobs::Remote(RemoteWorker::start(gizlet_launcher::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
@@ -1226,6 +1234,8 @@ impl Storefront {
             account_asked: f64::NEG_INFINITY,
             #[cfg(test)]
             last_install_kind: None,
+            #[cfg(test)]
+            network_disabled: false,
         }
     }
 
@@ -1400,6 +1410,10 @@ impl Storefront {
     }
 
     fn spawn_multi(&self, work: impl FnOnce(&Store, &WorkSender) + Send + 'static) {
+        #[cfg(test)]
+        if self.network_disabled {
+            return;
+        }
         let (store, send) = (self.store.clone(), self.send.clone());
         let job = Box::new(move || work(&store, &send));
         if let Some(pool) = store_pool() {
@@ -3403,6 +3417,10 @@ impl Storefront {
     }
 
     fn pump_art(&mut self) {
+        #[cfg(test)]
+        if self.network_disabled {
+            return;
+        }
         while self.art_running < ART_AT_ONCE {
             let Some(url) = self.next_art_url() else { break };
             self.art_running += 1;
@@ -3915,10 +3933,19 @@ impl Storefront {
 
     #[cfg(test)]
     pub(crate) fn disable_network_for_test(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        self.send.tx = tx;
-        self.work = rx;
-        self.work_ready.store(0, Ordering::Release);
+        self.network_disabled = true;
+        let (tx, work) = mpsc::channel();
+        self.work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (art_tx, art_rx) = mpsc::channel();
+        self.art_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.send = WorkSender {
+            tx,
+            ready: Arc::clone(&self.work_ready),
+            art_tx,
+            art_ready: Arc::clone(&self.art_ready),
+        };
+        self.work = work;
+        self.art_rx = art_rx;
     }
 
     #[cfg(test)]
@@ -6881,5 +6908,49 @@ mod tests {
             assert!(s.art_queue.is_empty());
             t += delay;
         }
+    }
+
+    #[test]
+    fn disable_network_for_test_suppresses_background_spawns() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.browsing = true;
+        s.section = StoreSection::All;
+        let key = s.active_browse_key().unwrap();
+
+        s.ensure_browse(true);
+        s.want("https://gizlet.io/icon.png");
+        s.pump_art();
+        assert_eq!(s.art_running, 0, "disabled network must not start art workers");
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            s.work_ready.load(Ordering::Acquire),
+            0,
+            "disabled network must not deliver background state replies"
+        );
+        assert_eq!(
+            s.art_ready.load(Ordering::Acquire),
+            0,
+            "disabled network must not deliver background art replies"
+        );
+        assert!(s.work.try_recv().is_err(), "work channel must stay empty");
+        assert!(s.art_rx.try_recv().is_err(), "art channel must stay empty");
+
+        // Synthetic test replies sent directly into `s.send` must still be received.
+        s.send
+            .send(Done::Browse {
+                seq: s.catalog_seq,
+                key,
+                append: false,
+                result: Ok(store::CatalogPage {
+                    gizlets: vec![card("local-one")],
+                    next_cursors: vec![None],
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.browse_status(), CatalogStatus::Ready { .. }));
+        assert_eq!(s.browse_items().len(), 1);
     }
 }
