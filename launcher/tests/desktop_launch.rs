@@ -56,6 +56,11 @@ fn first_party_clients_follow_the_device_site() {
     use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
 
     if let Ok(mode) = std::env::var("GIZLET_TEST_SITE_CLIENT") {
+        // Redirect-contract cases exercise the mock curl path on https://gizlet.cc
+        // without resolving live DNS or hitting direct mirror IPv4 HTTPS.
+        if std::env::var_os("GIZLET_TEST_DISABLE_MIRROR_IP").is_some() {
+            gizlet_launcher::mirror_ip::record_fallback("gizlet.cc");
+        }
         let current = ota::installed();
         assert!(matches!(ota::check(&current).unwrap(), ota::CheckOutcome::Current));
         let library = apps::Library::open();
@@ -158,7 +163,8 @@ esac
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("GIZLET_TEST_SITE_REQUESTS", &requests)
             .env("GIZLET_STUN_SERVERS", &stun_env)
-            .env_remove("GIZLET_MIRROR");
+            .env_remove("GIZLET_MIRROR")
+            .env_remove("GIZLET_TEST_DISABLE_MIRROR_IP");
     };
     let cli = |args: &[&str]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_gizlet-cli"));
@@ -226,6 +232,7 @@ esac
         let mut command = Command::new(std::env::current_exe().unwrap());
         env(command.args(["--exact", "first_party_clients_follow_the_device_site"]));
         let output = command.env("GIZLET_MIRROR", "https://gizlet.cc").env("GIZLET_TEST_SITE_CLIENT", "resolve")
+            .env("GIZLET_TEST_DISABLE_MIRROR_IP", "1")
             .env("GIZLET_TEST_REDIRECT", target).env("GIZLET_TEST_CDN_STATUS", status)
             .env("GIZLET_TEST_REDIRECT_SECOND", second).output().unwrap();
         (output.status.success(), fs::read_to_string(&requests).unwrap(), String::from_utf8_lossy(&output.stderr).into_owned())

@@ -35,6 +35,7 @@ struct MockApiGuard {
 impl Drop for MockApiGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        std::env::remove_var("GIZLET_MIRROR");
     }
 }
 
@@ -71,6 +72,10 @@ fn spawn_mock_api(
         while !stop_bg.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets inherit O_NONBLOCK on macOS/BSD; switch back
+                    // to blocking mode so `read` honors the read timeout instead of
+                    // returning WouldBlock immediately.
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
                     let n = stream.read(&mut buf).unwrap_or(0);
