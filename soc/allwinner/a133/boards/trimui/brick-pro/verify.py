@@ -115,16 +115,17 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, led_node, "function") == "gamepad", led_node
         assert fdt(dtb, led_node, "function-enumerator", "u") == str(idx), led_node
 
-    # Onboard A100 audio codec (DMA DRQ 7, PH6 speaker PA, Speaker + Headphone routing).
+    # Onboard A100 audio codec (DMA DRQ 7, HMIC IRQ SPI 25, PH6 speaker PA, HPOUT shared routing).
     codec_node = "/soc/codec@5096000"
     assert fdt(dtb, codec_node, "clock-names", "s").split() == ["apb", "codec"]
     assert fdt(dtb, codec_node, "dma-names") == "tx"
+    assert fdt(dtb, codec_node, "interrupts", "u").split() == ["0", "25", "4"]
     dmas = fdt(dtb, codec_node, "dmas", "u").split()
     assert dmas == [fdt(dtb, "/soc/dma-controller@3002000", "phandle", "u"), "7"], dmas
     pa_gpios = fdt(dtb, codec_node, "allwinner,pa-gpios", "u").split()
     assert pa_gpios == [fdt(dtb, "/soc/pinctrl@300b000", "phandle", "u"), "7", "6", "0"], pa_gpios
     routing = fdt(dtb, codec_node, "allwinner,audio-routing", "s").split()
-    assert routing == ["Speaker", "LINEOUT", "Headphone", "HPOUT"], routing
+    assert routing == ["Speaker", "HPOUT", "Headphone", "HPOUT"], routing
 
     # PMIC (AXP2202 / AXP717) on r_i2c0 with NMI wakeup IRQ and real power rails.
     pmic_node = "/soc/i2c@7081400/pmic@34"
@@ -232,11 +233,8 @@ def check(dtb, fdt, check_device_tree):
         "5200000.usb",
         "5200400.usb",
     ]
-    assert fdt(dtb, "/gizlet-audio", "line-out-min", "u") == "16"
-    assert fdt(dtb, "/gizlet-audio", "line-out-default", "u") == "31"
-    assert fdt(dtb, "/gizlet-audio", "line-out-stock-max", "u") == "31"
-    assert fdt(dtb, "/gizlet-audio", "line-out-max", "u") == "31"
+    tree.absent("/gizlet-audio", "line-out-min", "line-out-default", "line-out-stock-max", "line-out-max")
     assert fdt(dtb, "/gizlet-audio", "headphone-default", "u") == "7"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "8"
-    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "8"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "4"
+    assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "6"
     assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"

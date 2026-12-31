@@ -22,7 +22,7 @@ def check(dtb, fdt, check_device_tree):
         "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1",
     ], init="c0b3d8d711c85d52b43925a1f532f13f56a08b6ce0800b291d263f0aa37af791")
     board.has([["/rk817-sound", "simple-audio-card,name", "rk817_int"]])
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     board.has([
         ["/joypad", "compatible", "rocknix-singleadc-joypad"],
         ["/joypad", "joypad-name", "r36s_Gamepad"],

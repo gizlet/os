@@ -1911,6 +1911,7 @@ pub struct AudioBaseline {
     pub line_out_volume: Option<i64>,
     pub headphone_volume: Option<i64>,
     pub boost_gain_db: Option<f32>,
+    pub boost_hpf_hz: Option<f32>,
     pub jack_inserted: Option<bool>,
     pub pmdown_time_ms: Option<i32>,
     pub jack_service_was_active: Option<bool>,
@@ -2142,6 +2143,7 @@ pub struct AudioDiagSession {
     headphone_modified: bool,
     boost_modified: bool,
     current_boost_db: f32,
+    hpf_bypassed: bool,
     pmdown_modified: bool,
     jack_service_paused: bool,
     gpio3_pa7_override: Option<GpioLineHandle>,
@@ -2210,13 +2212,32 @@ impl AudioDiagSession {
     /// recording initial mixer controls, `pmdown_time`, and `gizlet-audio-jack` state.
     pub fn open(paths: AudioPaths, card: u32) -> Self {
         let is_real_asound = paths.asound_dir == Path::new("/proc/asound");
-        let initial_boost_db = if is_real_asound {
+        let (initial_boost_db, initial_hpf_hz) = if is_real_asound {
             gizlet_device::pipewire::query_graph()
                 .ok()
-                .and_then(|g| g.onboard_boost_sink()?.boost_gain_db)
+                .and_then(|g| {
+                    let s = g.onboard_boost_sink()?;
+                    Some((s.boost_gain_db, s.boost_hpf_hz))
+                })
+                .unwrap_or((None, None))
         } else {
-            None
+            (None, None)
         };
+        #[cfg(target_os = "linux")]
+        let hpf_bypassed = if is_real_asound && initial_hpf_hz.is_some_and(|h| h > 0.0) {
+            if let Ok(mut mgr) =
+                gizlet_device::pipewire::linux::PwManager::connect("gizlet-diag-hpf")
+            {
+                mgr.set_onboard_boost_hpf_hz(gizlet_device::pipewire::HPF_BYPASS_HZ)
+                    .is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let hpf_bypassed = false;
         #[cfg(target_os = "linux")]
         let pw_suspend = is_real_asound
             .then(|| gizlet_device::pipewire::linux::OnboardDeviceSuspendGuard::suspend_card(card))
@@ -2233,6 +2254,7 @@ impl AudioDiagSession {
             line_out_volume: mixer.line_out.map(|m| m.value),
             headphone_volume: mixer.headphone.map(|m| m.value),
             boost_gain_db: initial_boost_db,
+            boost_hpf_hz: initial_hpf_hz,
             jack_inserted: entry_jack,
             pmdown_time_ms: read_pmdown_time_for_card(&paths, card),
             jack_service_was_active: is_jack_service_active(),
@@ -2259,6 +2281,7 @@ impl AudioDiagSession {
             headphone_modified: false,
             boost_modified: false,
             current_boost_db: initial_boost_db.unwrap_or(0.0),
+            hpf_bypassed,
             pmdown_modified: false,
             jack_service_paused: false,
             gpio3_pa7_override: None,
@@ -2397,11 +2420,18 @@ impl AudioDiagSession {
                     }
                     thread::sleep(Duration::from_millis(40));
                 }
-                if self.boost_modified {
+                if self.boost_modified || self.hpf_bypassed {
                     if let Ok(mut mgr) =
                         gizlet_device::pipewire::linux::PwManager::connect("gizlet-diag-boost")
                     {
-                        let _ = mgr.set_onboard_boost_gain_db(self.current_boost_db);
+                        if self.boost_modified {
+                            let _ = mgr.set_onboard_boost_gain_db(self.current_boost_db);
+                        }
+                        if self.hpf_bypassed {
+                            let _ = mgr.set_onboard_boost_hpf_hz(
+                                gizlet_device::pipewire::HPF_BYPASS_HZ,
+                            );
+                        }
                     }
                 }
             }
@@ -2650,18 +2680,32 @@ impl AudioDiagSession {
             }
             self.speaker_modified = false;
         }
-        if self.boost_modified {
-            let target = self.baseline.boost_gain_db.unwrap_or(0.0);
+        if self.boost_modified || self.hpf_bypassed {
+            let target_boost = self.baseline.boost_gain_db.unwrap_or(0.0);
+            let target_hpf = self
+                .baseline
+                .boost_hpf_hz
+                .unwrap_or(gizlet_device::pipewire::HPF_BYPASS_HZ);
             #[cfg(target_os = "linux")]
             if self.paths.asound_dir == Path::new("/proc/asound") {
                 if let Ok(mut mgr) =
                     gizlet_device::pipewire::linux::PwManager::connect("gizlet-diag-restore")
                 {
-                    record(mgr.set_onboard_boost_gain_db(target).map_err(io::Error::other));
+                    if self.boost_modified {
+                        record(mgr.set_onboard_boost_gain_db(target_boost).map_err(io::Error::other));
+                    }
+                    if self.hpf_bypassed {
+                        record(mgr.set_onboard_boost_hpf_hz(target_hpf).map_err(io::Error::other));
+                    }
                 }
             }
-            self.current_boost_db = target;
-            self.boost_modified = false;
+            #[cfg(not(target_os = "linux"))]
+            let _ = target_hpf;
+            if self.boost_modified {
+                self.current_boost_db = target_boost;
+                self.boost_modified = false;
+            }
+            self.hpf_bypassed = false;
         }
         // Keep `pw_suspend` intact across in-session `Y` resets so direct `hw`/`plughw`
         // playback continues to own the card; `Drop` releases it when leaving the page.
@@ -3298,6 +3342,7 @@ mod tests {
                 headphone_modified: false,
                 boost_modified: false,
                 current_boost_db: 0.0,
+                hpf_bypassed: false,
                 pmdown_modified: false,
                 jack_service_paused,
                 gpio3_pa7_override: None,

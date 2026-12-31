@@ -6,7 +6,7 @@
 //! rebooting and shared between `gizlet-launcher`, `gizlet-system-ui`,
 //! `gizlet-castd`, and `gizlet host`:
 //! - **Digital speaker boost ceiling** (`0..=+12 dB` in 2 dB steps, default
-//!   `+8 dB` or board-declared `speaker-boost-default-db`, capped to both the
+//!   `+4 dB` or board-declared `speaker-boost-default-db`, capped to both the
 //!   installed rootfs `libgizlet_boost_ladspa.so` `gain_db` upper bound and
 //!   any board `speaker-boost-max-db`).
 //! - **Analog `Line Out` stage level** on Allwinner codecs (H700 / A133,
@@ -49,18 +49,18 @@ pub const STORE_VERSION: u32 = 1;
 /// Discrete speaker digital boost ceilings (dB), ascending.
 pub const BOOST_STEPS_DB: &[u8] = &[0, 2, 4, 6, 8, 10, 12];
 
-/// Default speaker digital boost ceiling (dB); steps above this are marked warn.
-pub const DEFAULT_BOOST_DB: u8 = 8;
+/// Default speaker digital boost ceiling (dB).
+pub const DEFAULT_BOOST_DB: u8 = 4;
 
 /// Maximum recommended boost ceiling (dB) before highlighting as high-gain.
-pub const STOCK_MAX_BOOST_DB: u8 = 8;
+pub const STOCK_MAX_BOOST_DB: u8 = 6;
 
 /// Discrete hardware speaker headroom values (dB below `0 dBFS`), ordered from
 /// quietest (`-10 dB`) to loudest (`0 dB`) for left-to-right display.
 pub const HEADROOM_STEPS_DB: &[u8] = &[10, 6, 4, 2, 0];
 
 /// Default speaker headroom (dB) for direct RK817 Class-D `SPK` speakers.
-pub const DEFAULT_DIRECT_SPK_HEADROOM_DB: u8 = 2;
+pub const DEFAULT_DIRECT_SPK_HEADROOM_DB: u8 = 4;
 
 /// Default speaker headroom (dB) for external-amp or DAC-controlled boards.
 pub const DEFAULT_CLEAN_HEADROOM_DB: u8 = 0;
@@ -134,6 +134,18 @@ pub fn read_dt_audio(dt_dir: &Path) -> Option<BoardAudioConfig> {
 }
 
 impl BoardAudioConfig {
+    /// Returns true when the board's `/gizlet-audio` node explicitly declares
+    /// any `line-out-*` property, indicating that `Line Out` is wired as an
+    /// active analog output stage (e.g. Allwinner H700, unlike A133 Brick Pro
+    /// whose speakers and headphones share `HPOUT`).
+    pub fn declares_line_out(&self) -> bool {
+        self.line_out_min.is_some()
+            || self.line_out_default.is_some()
+            || self.line_out_stock_max.is_some()
+            || self.line_out_max.is_some()
+            || self.line_out_headphone.is_some()
+    }
+
     /// Cached per-process read of `/proc/device-tree/gizlet-audio` on Linux
     /// (`None` on non-Linux hosts or boards without `/gizlet-audio`).
     pub fn current() -> Option<Self> {
@@ -740,22 +752,27 @@ pub fn caps_from_mixer_with_board_and_baseline(
     board: Option<&BoardAudioConfig>,
     line_out_baseline: Option<u8>,
 ) -> AudioTuningCaps {
-    let line_out = mixer.line_out.as_ref().and_then(|v| {
-        let bounds = line_out_db_bounds.or_else(|| {
-            // Fall back to known Allwinner 1.5 dB/step scale only when the
-            // control matches `0..=31` and reports a dB reading.
-            let db = v.db?;
-            if v.min == 0 && v.max == 31 && v.value <= 31 {
-                let top = db + (31 - v.value) as f32 * 1.5;
-                if top.abs() <= 1.0 {
-                    return Some((top - 31.0 * 1.5, top));
+    let board_omits_line_out = board.is_some_and(|b| !b.declares_line_out());
+    let line_out = if board_omits_line_out {
+        None
+    } else {
+        mixer.line_out.as_ref().and_then(|v| {
+            let bounds = line_out_db_bounds.or_else(|| {
+                // Fall back to known Allwinner 1.5 dB/step scale only when the
+                // control matches `0..=31` and reports a dB reading.
+                let db = v.db?;
+                if v.min == 0 && v.max == 31 && v.value <= 31 {
+                    let top = db + (31 - v.value) as f32 * 1.5;
+                    if top.abs() <= 1.0 {
+                        return Some((top - 31.0 * 1.5, top));
+                    }
                 }
-            }
-            None
-        });
-        let baseline_or_live = line_out_baseline.map(i64::from).or(Some(v.value));
-        LineOutCaps::from_hw_with_board(v.min, v.max, bounds, baseline_or_live, board)
-    });
+                None
+            });
+            let baseline_or_live = line_out_baseline.map(i64::from).or(Some(v.value));
+            LineOutCaps::from_hw_with_board(v.min, v.max, bounds, baseline_or_live, board)
+        })
+    };
     let has_internal_speakers = mixer.internal_speakers.is_some();
     let has_playback_mux = mixer.playback_mux.is_some();
     let heuristic_direct = has_playback_mux && !has_internal_speakers && line_out.is_none();
@@ -1027,6 +1044,9 @@ pub fn apply_onboard_line_out(
 ) -> Result<bool, String> {
     use crate::mixer::{parse_amixer_scontents, run_amixer, set_mixer_volume};
 
+    if board.is_some_and(|b| !b.declares_line_out()) {
+        return Ok(false);
+    }
     let Ok(raw) = run_amixer(card, &["sget", "Line Out"]) else {
         return Ok(false);
     };
@@ -1423,10 +1443,12 @@ Simple mixer control 'Playback Mux',0
 ";
         let v30 = caps_from_mixer(&parse_amixer_scontents(v30_raw), true, 12.0, None);
         assert_eq!(v30.boost_steps(), &[0, 2, 4, 6, 8, 10, 12]);
+        assert_eq!(v30.default_boost_db, 4);
+        assert_eq!(v30.stock_max_boost_db, 6);
         assert!(v30.has_headroom);
         assert!(v30.is_direct_speaker);
-        assert_eq!(v30.default_headroom_db, 2);
-        assert_eq!(v30.stock_min_headroom_db, 2);
+        assert_eq!(v30.default_headroom_db, 4);
+        assert_eq!(v30.stock_min_headroom_db, 4);
         assert_eq!(v30.min_headroom_db, 0);
         assert!(v30.line_out.is_none());
 
@@ -1434,8 +1456,31 @@ Simple mixer control 'Playback Mux',0
         assert!(!state.any_warn());
         let oc_hr = state.step_headroom(1, false).unwrap();
         let st_hr = AudioTuningState::new(state.caps.clone(), oc_hr);
-        assert_eq!(st_hr.effective_headroom_db(), 0);
+        assert_eq!(st_hr.effective_headroom_db(), 2);
         assert!(st_hr.headroom_is_warn());
+
+        // Board declaring /gizlet-audio WITHOUT line-out-* (e.g. TrimUI Brick Pro A133
+        // routed through HPOUT) must hide the unwired Line Out slider cleanly.
+        let brick_pro_board = BoardAudioConfig {
+            headphone_default: Some(7),
+            speaker_boost_default_db: Some(4),
+            speaker_boost_stock_max_db: Some(6),
+            speaker_boost_max_db: Some(12),
+            ..BoardAudioConfig::default()
+        };
+        let brick_pro = caps_from_mixer_with_board(
+            &parse_amixer_scontents(h700_raw),
+            true,
+            12.0,
+            Some((-46.5, 0.0)),
+            Some(&brick_pro_board),
+        );
+        assert!(brick_pro.line_out.is_none());
+        assert!(!brick_pro.has_headroom);
+        assert_eq!(
+            (brick_pro.default_boost_db, brick_pro.stock_max_boost_db, brick_pro.max_boost_db),
+            (4, 6, 12)
+        );
 
         // Board-declared headroom hard floor blocks 0 dB completely.
         let hr_board = BoardAudioConfig {

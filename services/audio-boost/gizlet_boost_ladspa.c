@@ -1,12 +1,13 @@
-/* LADSPA v1.1 stereo dynamics peak-limiter & soft-knee speaker boost plugin
- * for PipeWire's libpipewire-module-filter-chain.
+/* LADSPA v1.1 stereo speaker HPF and lookahead true-peak limiter plugin for
+ * PipeWire's libpipewire-module-filter-chain.
  *
- * Ports:
- *   0: gain_db (control input, -12.0..+12.0 dB, default 0.0 dB unity pass-through)
+ * Ports (ports 0..4 keep the v1 ABI verbatim; port 5 appends hpf_hz):
+ *   0: gain_db (control input, -12.0..+12.0 dB, default 0.0 dB)
  *   1: in_l    (audio input)
  *   2: in_r    (audio input)
  *   3: out_l   (audio output)
  *   4: out_r   (audio output)
+ *   5: hpf_hz  (control input, 0.0..400.0 Hz, default 0.0 Hz bypass)
  *
  * Self-contained LADSPA v1.1 ABI declarations avoid any external -dev header
  * dependency in the hermetic Bazel build VM.
@@ -23,12 +24,14 @@ enum {
     PORT_IN_R = 2,
     PORT_OUT_L = 3,
     PORT_OUT_R = 4,
-    PORT_COUNT = 5,
+    PORT_HPF_HZ = 5,
+    PORT_COUNT = 6,
 };
 
 typedef struct gizlet_boost_ladspa {
     unsigned int sample_rate;
     const LADSPA_Data *gain_db;
+    const LADSPA_Data *hpf_hz;
     const LADSPA_Data *in_l;
     const LADSPA_Data *in_r;
     LADSPA_Data *out_l;
@@ -61,6 +64,7 @@ static void gizlet_boost_connect_port(
         case PORT_IN_R:    inst->in_r = data_location;    break;
         case PORT_OUT_L:   inst->out_l = data_location;   break;
         case PORT_OUT_R:   inst->out_r = data_location;   break;
+        case PORT_HPF_HZ:  inst->hpf_hz = data_location;  break;
         default: break;
     }
 }
@@ -75,7 +79,8 @@ static void gizlet_boost_run(LADSPA_Handle instance, unsigned long sample_count)
     gizlet_boost_ladspa_t *inst = (gizlet_boost_ladspa_t *)instance;
     if (!inst || !inst->in_l || !inst->in_r || !inst->out_l || !inst->out_r) return;
     float gain_db = inst->gain_db ? *inst->gain_db : 0.0f;
-    gizlet_boost_process_f32_stereo(
+    float hpf_hz = inst->hpf_hz ? *inst->hpf_hz : 0.0f;
+    gizlet_boost_process_f32_stereo_hpf(
         &inst->dsp,
         inst->out_l,
         inst->out_r,
@@ -83,6 +88,7 @@ static void gizlet_boost_run(LADSPA_Handle instance, unsigned long sample_count)
         inst->in_r,
         (size_t)sample_count,
         gain_db,
+        hpf_hz,
         inst->sample_rate);
 }
 
@@ -96,6 +102,7 @@ static const LADSPA_PortDescriptor PORT_DESCRIPTORS[PORT_COUNT] = {
     LADSPA_PORT_INPUT | LADSPA_PORT_AUDIO,
     LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,
     LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,
+    LADSPA_PORT_INPUT | LADSPA_PORT_CONTROL,
 };
 
 static const char *const PORT_NAMES[PORT_COUNT] = {
@@ -104,6 +111,7 @@ static const char *const PORT_NAMES[PORT_COUNT] = {
     "in_r",
     "out_l",
     "out_r",
+    "hpf_hz",
 };
 
 static const LADSPA_PortRangeHint PORT_RANGE_HINTS[PORT_COUNT] = {
@@ -116,6 +124,11 @@ static const LADSPA_PortRangeHint PORT_RANGE_HINTS[PORT_COUNT] = {
     {0, 0.0f, 0.0f},
     {0, 0.0f, 0.0f},
     {0, 0.0f, 0.0f},
+    {
+        LADSPA_HINT_BOUNDED_BELOW | LADSPA_HINT_BOUNDED_ABOVE | LADSPA_HINT_DEFAULT_0,
+        0.0f,
+        GIZLET_BOOST_HPF_MAX_HZ,
+    },
 };
 
 static const LADSPA_Descriptor GIZLET_BOOST_DESCRIPTOR = {

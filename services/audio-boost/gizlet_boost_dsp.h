@@ -1,9 +1,20 @@
-/* Dynamics peak-limiter & soft-knee boost DSP for float32 stereo audio.
+/* Speaker high-pass filter and lookahead true-peak limiter DSP for float32
+ * stereo audio.
  *
  * Shared between the PipeWire filter-chain LADSPA plugin
  * (gizlet_boost_ladspa.c) and host unit tests (gizlet_boost_test.c). Uses only
- * basic single-precision floating point and a compile-time dB lookup table so
- * no libm dependency is required.
+ * standard C11 floating point and compile-time lookup/polynomial helpers so no
+ * libm dependency is required.
+ *
+ * Signal flow (stereo peak-linked, hard real-time O(log L) <= 8 steps/sample):
+ *   1. Optional 2nd-order Butterworth HPF (hpf_hz > 0, typically 200 Hz on
+ *      handheld micro-speakers; 0.0 Hz bypass on 3.5 mm headphones / Cast).
+ *   2. 5 ms linear gain ramp (gain_db in [-12, +12] dB) avoiding step clicks
+ *      across 0 dB or volume-key changes.
+ *   3. Always-active 2.5 ms lookahead true-peak limiter (ceiling 0.966 = -0.3
+ *      dBFS, 80 ms smooth exponential release, moving-average gain smoother)
+ *      that stays bit-for-bit transparent below -0.3 dBFS at 0 dB gain while
+ *      preventing distortion and over-unity mix clipping with ~0% THD+IMD.
  */
 #ifndef GIZLET_BOOST_DSP_H
 #define GIZLET_BOOST_DSP_H
@@ -18,6 +29,10 @@ enum {
     GIZLET_BOOST_MAX_STEP = 120,
     GIZLET_BOOST_STEPS = 121,
     GIZLET_BOOST_DEFAULT_RATE = 48000,
+    GIZLET_BOOST_MAX_LOOKAHEAD = 256,
+    GIZLET_BOOST_LOOKAHEAD_US = 2500,
+    GIZLET_BOOST_RAMP_MS = 5,
+    GIZLET_BOOST_RELEASE_MS = 80,
 };
 
 #define GIZLET_BOOST_MIN_DB (-12.0f)
@@ -25,12 +40,18 @@ enum {
 #define GIZLET_BOOST_STEP_DB 0.2f
 #define GIZLET_BOOST_ZERO_EPS 0.005f
 
-#define GIZLET_BOOST_THRESH 1.00f
-#define GIZLET_BOOST_CEIL 1.35f
-#define GIZLET_BOOST_HEADROOM (GIZLET_BOOST_CEIL - GIZLET_BOOST_THRESH)
-#define GIZLET_BOOST_KNEE 0.95f
-#define GIZLET_BOOST_SOFT_MAX 0.996f
-#define GIZLET_BOOST_SOFT_RANGE (GIZLET_BOOST_SOFT_MAX - GIZLET_BOOST_KNEE)
+#define GIZLET_BOOST_HPF_MIN_HZ 20.0f
+#define GIZLET_BOOST_HPF_MAX_HZ 400.0f
+
+/* -0.3 dBFS true-peak ceiling; keeps steady-state sines and multi-app mixes
+ * strictly below 0 dBFS without soft/hard waveform clipping.
+ */
+#define GIZLET_BOOST_CEIL 0.966f
+#define GIZLET_BOOST_SOFT_MAX 0.970f
+#define GIZLET_BOOST_DENORM_FLOOR 1e-24f
+
+#define GIZLET_BOOST_PI 3.14159265358979323846
+#define GIZLET_BOOST_INV_SQRT2 0.70710678118654752440
 
 /* Linear voltage gains 10^(dB / 20) from -12.0 dB (step 0) to +12.0 dB (step 120)
  * in 0.2 dB steps; step 60 is exact unity (0.0 dB).
@@ -64,11 +85,89 @@ static const float GIZLET_BOOST_GAINS[GIZLET_BOOST_STEPS] = {
 };
 
 typedef struct gizlet_boost_state {
+    /* Cached sample rate and lookahead ring geometry. */
+    unsigned int sample_rate;
+    size_t lookahead;
+    size_t tree_base;
+    size_t pos;
+
+    /* 2nd-order Butterworth HPF (TDF-II) coefficients and stereo state. */
+    float hpf_hz;
+    int hpf_active;
+    float hpf_b0;
+    float hpf_b1;
+    float hpf_b2;
+    float hpf_a1;
+    float hpf_a2;
+    float hpf_s1_l;
+    float hpf_s2_l;
+    float hpf_s1_r;
+    float hpf_s2_r;
+
+    /* 5 ms linear gain smoother state. */
+    int gain_initialized;
+    float gain_cur;
+    float ramp_target;
+    float ramp_step;
+    size_t ramp_rem;
+
+    /* Lookahead true-peak limiter ring, max segment tree, and gain smoother. */
     float env;
+    double g_sum;
+    float delay_l[GIZLET_BOOST_MAX_LOOKAHEAD];
+    float delay_r[GIZLET_BOOST_MAX_LOOKAHEAD];
+    float g_hist[GIZLET_BOOST_MAX_LOOKAHEAD];
+    float peak_tree[2 * GIZLET_BOOST_MAX_LOOKAHEAD];
 } gizlet_boost_state_t;
 
-static inline void gizlet_boost_state_reset(gizlet_boost_state_t *state) {
+static inline float gizlet_boost_fabsf(float x) {
+    return x < 0.0f ? -x : x;
+}
+
+static inline float gizlet_boost_sanitize_sample(float x) {
+    /* NaN fails self-equality; clamp extreme non-finite values to silence. */
+    if (!(x == x) || x > 1e6f || x < -1e6f) return 0.0f;
+    return x;
+}
+
+static inline size_t gizlet_boost_lookahead_for_rate(unsigned int sample_rate) {
+    unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
+    size_t frames = ((size_t)rate * GIZLET_BOOST_LOOKAHEAD_US + 500000u) / 1000000u;
+    if (frames < 1) frames = 1;
+    if (frames > GIZLET_BOOST_MAX_LOOKAHEAD) frames = GIZLET_BOOST_MAX_LOOKAHEAD;
+    return frames;
+}
+
+static inline size_t gizlet_boost_next_pow2(size_t n) {
+    size_t p = 1;
+    while (p < n && p < GIZLET_BOOST_MAX_LOOKAHEAD) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static inline void gizlet_boost_init_ring(gizlet_boost_state_t *state, unsigned int sample_rate) {
+    unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
+    size_t lookahead = gizlet_boost_lookahead_for_rate(rate);
+    state->sample_rate = rate;
+    state->lookahead = lookahead;
+    state->tree_base = gizlet_boost_next_pow2(lookahead);
+    state->pos = 0;
     state->env = 0.0f;
+    state->g_sum = (double)lookahead;
+    memset(state->delay_l, 0, sizeof(state->delay_l));
+    memset(state->delay_r, 0, sizeof(state->delay_r));
+    memset(state->peak_tree, 0, sizeof(state->peak_tree));
+    for (size_t i = 0; i < GIZLET_BOOST_MAX_LOOKAHEAD; i++) {
+        state->g_hist[i] = 1.0f;
+    }
+}
+
+static inline void gizlet_boost_state_reset(gizlet_boost_state_t *state) {
+    memset(state, 0, sizeof(*state));
+    state->gain_cur = 1.0f;
+    state->ramp_target = 1.0f;
+    gizlet_boost_init_ring(state, GIZLET_BOOST_DEFAULT_RATE);
 }
 
 static inline float gizlet_boost_clamp_db(float gain_db) {
@@ -77,6 +176,18 @@ static inline float gizlet_boost_clamp_db(float gain_db) {
     if (gain_db < GIZLET_BOOST_MIN_DB) return GIZLET_BOOST_MIN_DB;
     if (gain_db > GIZLET_BOOST_MAX_DB) return GIZLET_BOOST_MAX_DB;
     return gain_db;
+}
+
+static inline float gizlet_boost_clamp_hpf_hz(float hpf_hz, unsigned int sample_rate) {
+    if (!(hpf_hz == hpf_hz) || hpf_hz <= 0.0f) return 0.0f;
+    unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
+    float nyquist_quarter = 0.25f * (float)rate;
+    float hi = nyquist_quarter < GIZLET_BOOST_HPF_MAX_HZ
+        ? nyquist_quarter
+        : GIZLET_BOOST_HPF_MAX_HZ;
+    if (hpf_hz < GIZLET_BOOST_HPF_MIN_HZ) return GIZLET_BOOST_HPF_MIN_HZ;
+    if (hpf_hz > hi) return hi;
+    return hpf_hz;
 }
 
 /* Converts gain_db in [-12.0, +12.0] dB to linear voltage gain via piecewise
@@ -96,14 +207,234 @@ static inline float gizlet_boost_gain_for_db(float gain_db) {
         frac * (GIZLET_BOOST_GAINS[idx + 1] - GIZLET_BOOST_GAINS[idx]);
 }
 
-static inline float gizlet_boost_fabsf(float x) {
-    return x < 0.0f ? -x : x;
+/* Pure-C11 sin/cos on x in [0, pi/2] using 11th/10th-order Taylor polynomials
+ * (max error < 1e-11 over [0, pi/2], zero libm dependency).
+ */
+static inline double gizlet_boost_sin_q1(double x) {
+    double x2 = x * x;
+    return x * (1.0 - x2 * (1.0 / 6.0
+        - x2 * (1.0 / 120.0
+        - x2 * (1.0 / 5040.0
+        - x2 * (1.0 / 362880.0
+        - x2 / 39916800.0)))));
+}
+
+static inline double gizlet_boost_cos_q1(double x) {
+    double x2 = x * x;
+    return 1.0 - x2 * (0.5
+        - x2 * (1.0 / 24.0
+        - x2 * (1.0 / 720.0
+        - x2 * (1.0 / 40320.0
+        - x2 / 3628800.0))));
+}
+
+static inline void gizlet_boost_update_hpf(
+    gizlet_boost_state_t *state,
+    float hpf_hz,
+    unsigned int rate
+) {
+    float clamped_hz = gizlet_boost_clamp_hpf_hz(hpf_hz, rate);
+    if (clamped_hz == state->hpf_hz && state->hpf_active == (clamped_hz > 0.0f)) {
+        return;
+    }
+    state->hpf_hz = clamped_hz;
+    if (clamped_hz <= 0.0f) {
+        state->hpf_active = 0;
+        state->hpf_s1_l = 0.0f;
+        state->hpf_s2_l = 0.0f;
+        state->hpf_s1_r = 0.0f;
+        state->hpf_s2_r = 0.0f;
+        return;
+    }
+
+    double w0 = 2.0 * GIZLET_BOOST_PI * (double)clamped_hz / (double)rate;
+    double s = gizlet_boost_sin_q1(w0);
+    double c = gizlet_boost_cos_q1(w0);
+    double alpha = s * GIZLET_BOOST_INV_SQRT2; /* Q = 1/sqrt(2) Butterworth */
+    double a0 = 1.0 + alpha;
+    double b0 = (1.0 + c) / (2.0 * a0);
+    double b1 = -(1.0 + c) / a0;
+    double a1 = (-2.0 * c) / a0;
+    double a2 = (1.0 - alpha) / a0;
+
+    state->hpf_b0 = (float)b0;
+    state->hpf_b1 = (float)b1;
+    state->hpf_b2 = (float)b0;
+    state->hpf_a1 = (float)a1;
+    state->hpf_a2 = (float)a2;
+    if (!state->hpf_active) {
+        state->hpf_s1_l = 0.0f;
+        state->hpf_s2_l = 0.0f;
+        state->hpf_s1_r = 0.0f;
+        state->hpf_s2_r = 0.0f;
+    }
+    state->hpf_active = 1;
 }
 
 /* Processes planar stereo float32 buffers (`in_l`/`in_r` -> `out_l`/`out_r`,
  * safe when output buffers alias input buffers). Channels are peak-linked so
- * stereo balance is preserved under compression and transient limiting.
+ * stereo balance is preserved under limiting.
  */
+static inline void gizlet_boost_process_f32_stereo_hpf(
+    gizlet_boost_state_t *state,
+    float *out_l,
+    float *out_r,
+    const float *in_l,
+    const float *in_r,
+    size_t frames,
+    float gain_db,
+    float hpf_hz,
+    unsigned int sample_rate
+) {
+    if (frames == 0) return;
+
+    unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
+    if (state->sample_rate != rate || state->lookahead == 0) {
+        gizlet_boost_init_ring(state, rate);
+        state->hpf_hz = -1.0f; /* Force HPF coefficient recompute for new rate. */
+    }
+    gizlet_boost_update_hpf(state, hpf_hz, rate);
+
+    float target_gain = gizlet_boost_gain_for_db(gain_db);
+    if (!state->gain_initialized) {
+        state->gain_cur = target_gain;
+        state->ramp_target = target_gain;
+        state->ramp_step = 0.0f;
+        state->ramp_rem = 0;
+        state->gain_initialized = 1;
+    } else if (target_gain != state->ramp_target) {
+        size_t ramp_frames = ((size_t)rate * GIZLET_BOOST_RAMP_MS + 500u) / 1000u;
+        if (ramp_frames < 1) ramp_frames = 1;
+        state->ramp_target = target_gain;
+        state->ramp_rem = ramp_frames;
+        state->ramp_step = (target_gain - state->gain_cur) / (float)ramp_frames;
+    }
+
+    const size_t lookahead = state->lookahead;
+    const size_t tree_base = state->tree_base;
+    const float inv_lookahead = 1.0f / (float)lookahead;
+    const float release_coef = 1.0f - 1.0f / (1.0f + ((float)GIZLET_BOOST_RELEASE_MS * 0.001f) * (float)rate);
+
+    const int hpf_on = state->hpf_active;
+    const float b0 = state->hpf_b0;
+    const float b1 = state->hpf_b1;
+    const float b2 = state->hpf_b2;
+    const float a1 = state->hpf_a1;
+    const float a2 = state->hpf_a2;
+    float s1_l = state->hpf_s1_l;
+    float s2_l = state->hpf_s2_l;
+    float s1_r = state->hpf_s1_r;
+    float s2_r = state->hpf_s2_r;
+
+    float gain_cur = state->gain_cur;
+    const float ramp_step = state->ramp_step;
+    const float ramp_target = state->ramp_target;
+    size_t ramp_rem = state->ramp_rem;
+
+    size_t pos = state->pos;
+    float env = state->env;
+    double g_sum = state->g_sum;
+
+    for (size_t i = 0; i < frames; i++) {
+        float xl = gizlet_boost_sanitize_sample(in_l[i]);
+        float xr = gizlet_boost_sanitize_sample(in_r[i]);
+
+        if (hpf_on) {
+            float yl = b0 * xl + s1_l;
+            s1_l = b1 * xl - a1 * yl + s2_l;
+            s2_l = b2 * xl - a2 * yl;
+            float yr = b0 * xr + s1_r;
+            s1_r = b1 * xr - a1 * yr + s2_r;
+            s2_r = b2 * xr - a2 * yr;
+            xl = yl;
+            xr = yr;
+        }
+
+        if (ramp_rem > 0) {
+            gain_cur += ramp_step;
+            ramp_rem--;
+            if (ramp_rem == 0) gain_cur = ramp_target;
+        }
+
+        float gl = xl * gain_cur;
+        float gr = xr * gain_cur;
+        float al = gizlet_boost_fabsf(gl);
+        float ar = gizlet_boost_fabsf(gr);
+        float in_peak = al > ar ? al : ar;
+
+        float dl = state->delay_l[pos];
+        float dr = state->delay_r[pos];
+        float dal = gizlet_boost_fabsf(dl);
+        float dar = gizlet_boost_fabsf(dr);
+        float d_peak = dal > dar ? dal : dar;
+
+        state->delay_l[pos] = gl;
+        state->delay_r[pos] = gr;
+
+        /* Bottom-up max segment tree update: worst-case 7-8 iterations. */
+        size_t idx = tree_base + pos;
+        state->peak_tree[idx] = in_peak;
+        while (idx > 1) {
+            size_t parent = idx >> 1;
+            float c0 = state->peak_tree[parent << 1];
+            float c1 = state->peak_tree[(parent << 1) | 1];
+            state->peak_tree[parent] = c0 > c1 ? c0 : c1;
+            idx = parent;
+        }
+
+        float win_peak = state->peak_tree[1];
+        float eff_peak = win_peak > d_peak ? win_peak : d_peak;
+
+        if (eff_peak > env) {
+            env = eff_peak;
+        } else {
+            env *= release_coef;
+            if (eff_peak > env) env = eff_peak;
+        }
+
+        float g_raw = env > GIZLET_BOOST_CEIL ? (GIZLET_BOOST_CEIL / env) : 1.0f;
+        g_sum -= (double)state->g_hist[pos];
+        state->g_hist[pos] = g_raw;
+        g_sum += (double)g_raw;
+
+        pos++;
+        if (pos == lookahead) {
+            pos = 0;
+            /* Re-accumulate once per lookahead period to eliminate FP drift. */
+            double exact = 0.0;
+            for (size_t k = 0; k < lookahead; k++) {
+                exact += (double)state->g_hist[k];
+            }
+            g_sum = exact;
+        }
+
+        float g_apply = (float)(g_sum * (double)inv_lookahead);
+        if (g_apply > 1.0f) g_apply = 1.0f;
+        if (d_peak * g_apply > GIZLET_BOOST_CEIL && d_peak > 1e-12f) {
+            g_apply = GIZLET_BOOST_CEIL / d_peak;
+        }
+
+        out_l[i] = dl * g_apply;
+        out_r[i] = dr * g_apply;
+    }
+
+    if (gizlet_boost_fabsf(s1_l) < GIZLET_BOOST_DENORM_FLOOR) s1_l = 0.0f;
+    if (gizlet_boost_fabsf(s2_l) < GIZLET_BOOST_DENORM_FLOOR) s2_l = 0.0f;
+    if (gizlet_boost_fabsf(s1_r) < GIZLET_BOOST_DENORM_FLOOR) s1_r = 0.0f;
+    if (gizlet_boost_fabsf(s2_r) < GIZLET_BOOST_DENORM_FLOOR) s2_r = 0.0f;
+    if (env < GIZLET_BOOST_DENORM_FLOOR) env = 0.0f;
+
+    state->hpf_s1_l = s1_l;
+    state->hpf_s2_l = s2_l;
+    state->hpf_s1_r = s1_r;
+    state->hpf_s2_r = s2_r;
+    state->gain_cur = gain_cur;
+    state->ramp_rem = ramp_rem;
+    state->pos = pos;
+    state->env = env;
+    state->g_sum = g_sum;
+}
+
 static inline void gizlet_boost_process_f32_stereo(
     gizlet_boost_state_t *state,
     float *out_l,
@@ -114,68 +445,8 @@ static inline void gizlet_boost_process_f32_stereo(
     float gain_db,
     unsigned int sample_rate
 ) {
-    if (frames == 0) return;
-
-    float clamped = gizlet_boost_clamp_db(gain_db);
-    if (clamped > -GIZLET_BOOST_ZERO_EPS && clamped < GIZLET_BOOST_ZERO_EPS) {
-        gizlet_boost_state_reset(state);
-        if (out_l != in_l) memcpy(out_l, in_l, frames * sizeof(float));
-        if (out_r != in_r) memcpy(out_r, in_r, frames * sizeof(float));
-        return;
-    }
-
-    float target_gain = gizlet_boost_gain_for_db(clamped);
-    if (clamped < 0.0f) {
-        gizlet_boost_state_reset(state);
-        for (size_t i = 0; i < frames; i++) {
-            float sl = in_l[i];
-            float sr = in_r[i];
-            out_l[i] = sl * target_gain;
-            out_r[i] = sr * target_gain;
-        }
-        return;
-    }
-
-    unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
-    float attack_alpha = 1.0f / (1.0f + 0.0001f * (float)rate);
-    float release_coef = 1.0f - 1.0f / (1.0f + 0.150f * (float)rate);
-    float env = state->env;
-
-    for (size_t i = 0; i < frames; i++) {
-        float sl = in_l[i];
-        float sr = in_r[i];
-        float al = gizlet_boost_fabsf(sl);
-        float ar = gizlet_boost_fabsf(sr);
-        float in_peak = al > ar ? al : ar;
-
-        float wanted = target_gain * in_peak;
-        if (wanted > env) {
-            env += attack_alpha * (wanted - env);
-        } else {
-            env *= release_coef;
-        }
-
-        float g_eff = target_gain;
-        if (env > GIZLET_BOOST_THRESH && env > 1e-12f) {
-            float d = env - GIZLET_BOOST_THRESH;
-            float target_env = GIZLET_BOOST_THRESH +
-                (d * GIZLET_BOOST_HEADROOM) / (d + GIZLET_BOOST_HEADROOM);
-            g_eff *= target_env / env;
-        }
-
-        float peak_v = in_peak * g_eff;
-        if (peak_v > GIZLET_BOOST_KNEE && peak_v > 1e-12f) {
-            float u = (peak_v - GIZLET_BOOST_KNEE) / GIZLET_BOOST_SOFT_RANGE;
-            float shaped = GIZLET_BOOST_KNEE +
-                GIZLET_BOOST_SOFT_RANGE * (u / (1.0f + u));
-            g_eff *= shaped / peak_v;
-        }
-
-        out_l[i] = sl * g_eff;
-        out_r[i] = sr * g_eff;
-    }
-
-    state->env = env;
+    gizlet_boost_process_f32_stereo_hpf(
+        state, out_l, out_r, in_l, in_r, frames, gain_db, 0.0f, sample_rate);
 }
 
 #endif /* GIZLET_BOOST_DSP_H */

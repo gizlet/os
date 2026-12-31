@@ -255,12 +255,23 @@ fn volume_route() -> VolumeRoute {
     VolumeRoute::Onboard
 }
 
+fn onboard_headphones_inserted() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        gizlet_device::audio_volume::JackSwitch::default().headphones_inserted()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// What the Launcher keeps for the output the volume goes to now; for a Bluetooth device, which
 /// keeps its own level, what its mute set aside ([`gizlet_device::device_levels::BLUETOOTH_MUTED`]).
 fn saved_volume(prefix: &Path) -> Option<gizlet_device::device_levels::SavedVolume> {
     let store = gizlet_device::device_levels::AudioVolumeStore::load(prefix);
     match volume_route() {
-        VolumeRoute::Onboard => store.onboard,
+        VolumeRoute::Onboard => store.onboard_for(onboard_headphones_inserted()),
         VolumeRoute::Usb(usbid) => store.usb(&usbid),
         VolumeRoute::Bluetooth(device) => gizlet_device::device_levels::bluetooth_muted(Path::new(gizlet_device::device_levels::BLUETOOTH_MUTED), &device),
     }
@@ -271,7 +282,7 @@ fn persist_volume(prefix: &Path, saved: gizlet_device::device_levels::SavedVolum
     let writer = Arc::new(gizlet_base::BgWriter::start());
     let persister = gizlet_device::device_levels::LevelPersister::new(prefix.to_path_buf(), writer);
     match volume_route() {
-        VolumeRoute::Onboard => persister.save_onboard_volume(saved),
+        VolumeRoute::Onboard => persister.save_onboard_volume_for(onboard_headphones_inserted(), saved),
         VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
         VolumeRoute::Bluetooth(device) => {
             gizlet_device::device_levels::keep_bluetooth_muted(Path::new(gizlet_device::device_levels::BLUETOOTH_MUTED), &device, saved)

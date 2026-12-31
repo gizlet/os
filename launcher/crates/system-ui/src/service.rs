@@ -435,8 +435,10 @@ impl Service {
         } else {
             device_levels::load_brightness(&prefix)
         };
+        let mut jack = JackSwitch::default();
+        let initial_headphones = jack.headphones_inserted();
         let volume_store = AudioVolumeStore::load(&prefix);
-        let saved_onboard = volume_store.onboard;
+        let saved_onboard = volume_store.onboard_for(initial_headphones);
         let volume_stamped = device_levels::volume_stamp_path(&prefix).exists();
         let pending_boot_volume = if volume_stamped { None } else { saved_onboard };
         let audio_tuning = AudioTuning::load(&prefix);
@@ -484,7 +486,7 @@ impl Service {
             volume_state: VolumeState::default(),
             mixer: None,
             backlight: Backlight::detect().ok(),
-            jack: JackSwitch::default(),
+            jack,
             feedback: Feedback::new().ok(),
             volume_commands: volume_keys::bind_cmd_socket(),
             bg_writer,
@@ -503,13 +505,18 @@ impl Service {
         let (initial_output, initial_nodes) = OutputWatch::probe_once();
         service.output.seed(initial_output.clone(), pipewire::OnboardNodes::default());
         match &initial_output {
-            ActiveOutput::Usb { card, usbid, node_id, channels } => {
+            ActiveOutput::Usb { card, usbid, node_id, route, channels } => {
                 if let Some(saved) = volume_store.usb(usbid) {
                     if service.mixer.is_none() {
                         service.mixer = AudioVolume::detect().ok();
                     }
                     if let Some(mixer) = service.mixer.as_mut() {
-                        let _ = mixer.set_pipewire_sink_level(*node_id, *channels, saved.effective_level());
+                        let _ = mixer.set_pipewire_route_or_node_level(
+                            *node_id,
+                            *route,
+                            *channels,
+                            saved.effective_level(),
+                        );
                     }
                     hydrate_saved_mute(&mut service.volume_state, AudioTarget::usb_target(*card, usbid), saved);
                 }
@@ -583,22 +590,6 @@ impl Service {
                 }
             }
         }
-        if let Some(saved) = self.pending_boot_volume {
-            let stamp = device_levels::volume_stamp_path(&prefix);
-            if stamp.exists() {
-                self.pending_boot_volume = None;
-                // Another process (such as the Launcher OTA fallback) created
-                // the restore stamp during startup: hydrate mute memory from
-                // the store without rewriting hardware volume.
-                if let Some(latest) = AudioVolumeStore::load(&prefix).onboard {
-                    self.hydrate_onboard_mute(latest);
-                }
-            } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
-                device_levels::mark_restored(&stamp);
-                self.pending_boot_volume = None;
-                self.hydrate_onboard_mute(saved);
-            }
-        }
         if self.pending_boot_line_out {
             if self.mixer.is_none() {
                 if let Ok(mut m) = AudioVolume::detect() {
@@ -613,6 +604,23 @@ impl Service {
                 if line_out_ok && headphone_ok {
                     self.pending_boot_line_out = false;
                 }
+            }
+        }
+        if let Some(saved) = self.pending_boot_volume {
+            let stamp = device_levels::volume_stamp_path(&prefix);
+            let headphones = self.jack.headphones_inserted();
+            if stamp.exists() {
+                self.pending_boot_volume = None;
+                // Another process (such as the Launcher OTA fallback) created
+                // the restore stamp during startup: hydrate mute memory from
+                // the store without rewriting hardware volume.
+                if let Some(latest) = AudioVolumeStore::load(&prefix).onboard_for(headphones) {
+                    self.hydrate_onboard_mute(latest);
+                }
+            } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
+                device_levels::mark_restored(&stamp);
+                self.pending_boot_volume = None;
+                self.hydrate_onboard_mute(saved);
             }
         }
     }
@@ -1669,19 +1677,24 @@ impl Service {
         }
         match &new {
             ActiveOutput::Onboard if !matches!(&old, ActiveOutput::Onboard) => {
-                if let Some(saved) = AudioVolumeStore::load(&paths::prefix()).onboard {
+                let headphones = self.jack.headphones_inserted();
+                if let Some(saved) = AudioVolumeStore::load(&paths::prefix()).onboard_for(headphones) {
                     self.hydrate_onboard_mute(saved);
                 }
-                let headphones = self.jack.headphones_inserted();
                 self.reconcile_onboard_jack(true, headphones);
             }
-            ActiveOutput::Usb { card, usbid, node_id, channels } => {
+            ActiveOutput::Usb { card, usbid, node_id, route, channels } => {
                 if let Some(saved) = device_levels::saved_usb_volume(&paths::prefix(), usbid) {
                     if self.mixer.is_none() {
                         self.mixer = AudioVolume::detect().ok();
                     }
                     if let Some(mixer) = self.mixer.as_mut() {
-                        let _ = mixer.set_pipewire_sink_level(*node_id, *channels, saved.effective_level());
+                        let _ = mixer.set_pipewire_route_or_node_level(
+                            *node_id,
+                            *route,
+                            *channels,
+                            saved.effective_level(),
+                        );
                     }
                     hydrate_saved_mute(
                         &mut self.volume_state,
@@ -1847,7 +1860,9 @@ impl Service {
         let Some(mixer) = self.mixer.as_mut() else {
             return;
         };
-        let _ = mixer.sync_line_out(inserted);
+        if !onboard_active {
+            let _ = mixer.sync_line_out(inserted);
+        }
         reconcile_onboard_jack_with(
             mixer,
             &mut self.volume_state,
@@ -1932,8 +1947,12 @@ impl Service {
         };
         let saved = SavedVolume::new(applied.display_step.saturating_mul(5), applied.muted);
         match &target {
-            AudioTarget::Speaker | AudioTarget::Headphone => {
-                self.persister.save_onboard_volume(saved);
+            AudioTarget::Speaker => {
+                self.persister.save_speaker_volume(saved);
+                self.pending_boot_volume = None;
+            }
+            AudioTarget::Headphone => {
+                self.persister.save_headphone_volume(saved);
                 self.pending_boot_volume = None;
             }
             AudioTarget::Usb(_) => {
@@ -2732,9 +2751,10 @@ impl OnboardReconciler for AudioVolume {
     }
 }
 
-/// Reconciles onboard hardware gain and `VolumeState` mute memory whenever the
-/// headphone jack flips (`from_external == false`) or audio returns to onboard
-/// from an external route (`from_external == true`).
+/// Reconciles onboard hardware gain, HPF state, and `VolumeState` mute memory
+/// whenever the headphone jack flips (`from_external == false`) or audio returns
+/// to onboard from an external route (`from_external == true`), preserving
+/// independent speaker and 3.5 mm headphone volumes.
 fn reconcile_onboard_jack_with(
     mixer: &mut dyn OnboardReconciler,
     volume_state: &mut VolumeState,
@@ -2751,7 +2771,7 @@ fn reconcile_onboard_jack_with(
         return;
     }
     persister.flush();
-    let disk_saved = AudioVolumeStore::load(prefix).onboard;
+    let store = AudioVolumeStore::load(prefix);
     let new_target = if inserted {
         AudioTarget::Headphone
     } else {
@@ -2764,35 +2784,66 @@ fn reconcile_onboard_jack_with(
     };
     let prev_headphones = if from_external { inserted } else { !inserted };
     let live = mixer.read_onboard_for_jack(prev_headphones);
+
+    if !from_external && store.onboard_for(prev_headphones).is_none() {
+        // Snapshot the previous output side once before switching so plugging
+        // and unplugging headphones on a fresh device remembers where it was.
+        match live {
+            Some(v) if v > 0.0 => {
+                persister.save_onboard_volume_for(prev_headphones, SavedVolume::from_fraction(v, false));
+            }
+            Some(_) => {
+                if let Some(step) = volume_state.muted_step_for(&old_target) {
+                    persister.save_onboard_volume_for(
+                        prev_headphones,
+                        SavedVolume::new(step.saturating_mul(5), true),
+                    );
+                } else {
+                    persister.save_onboard_volume_for(prev_headphones, SavedVolume::new(0, false));
+                }
+            }
+            None => {}
+        }
+    }
+
+    if let Some(saved) = store.onboard_for(inserted) {
+        if saved.muted {
+            if let Some(step) = saved.remembered_step() {
+                volume_state.restore_muted(new_target, step);
+            } else {
+                volume_state.clear_muted();
+            }
+            let _ = mixer.set_onboard(0.0);
+        } else {
+            if volume_state.muted_step_for(&old_target).is_some()
+                || volume_state.muted_step_for(&new_target).is_some()
+            {
+                volume_state.clear_muted();
+            }
+            let _ = mixer.set_onboard(saved.effective_level());
+        }
+        return;
+    }
+
+    // No independent volume persisted yet for the active output side.
     if let Some(level) = live.filter(|&v| v > 0.0) {
         if volume_state.muted_step_for(&old_target).is_some()
             || volume_state.muted_step_for(&new_target).is_some()
         {
             volume_state.clear_muted();
         }
-        let target_level = if from_external {
-            match disk_saved {
-                Some(s) if !s.muted && s.level > 0 => s.effective_level(),
-                _ => level,
-            }
+        // First-ever headphone plug-in caps a loud speaker setting at 40% so
+        // 3.5 mm earphones are never blasted on initial insertion.
+        let target_level = if !from_external && inserted {
+            level.min(0.40)
         } else {
             level
         };
         let _ = mixer.set_onboard(target_level);
-        return;
-    }
-
-    if live == Some(0.0) {
-        let muted_step = match disk_saved {
-            Some(s) if s.muted => s.remembered_step(),
-            Some(s) if !s.muted && s.level == 0 => {
-                volume_state.clear_muted();
-                None
-            }
-            _ => volume_state
-                .muted_step_for(&new_target)
-                .or_else(|| volume_state.muted_step_for(&old_target)),
-        };
+    } else if live == Some(0.0) {
+        let muted_step = volume_state
+            .muted_step_for(&new_target)
+            .or_else(|| volume_state.muted_step_for(&old_target));
         if let Some(step) = muted_step {
             volume_state.restore_muted(new_target, step);
         }
@@ -3570,6 +3621,7 @@ enum ActiveOutput {
         card: u32,
         usbid: String,
         node_id: u32,
+        route: Option<pipewire::RouteTarget>,
         channels: usize,
     },
     Bluetooth(String),
@@ -3619,6 +3671,7 @@ impl OutputWatch {
                         card: card.unwrap_or(0),
                         usbid,
                         node_id: sink.id,
+                        route: sink.route_target(),
                         channels: sink.channels,
                     }
                 }
@@ -3936,66 +3989,77 @@ mod tests {
         let writer = Arc::new(BgWriter::start());
         let persister = LevelPersister::new(dir.clone(), Arc::clone(&writer));
 
-        // 1. Boot at 100% speaker -> Settings lowers volume to 40% directly -> jack insert.
+        // 1. Fresh device at 100% speaker -> first headphone insert caps at safe 40%
+        //    without mutating speaker memory; unplug restores speaker 100%.
         let mut mixer = MockOnboardMixer { hw_db: 0.0, boost_db: 0.0, muted: false, headphones: false };
         mixer.set_onboard(1.0).unwrap();
         let mut state = VolumeState::default();
-        persister.save_onboard_volume(SavedVolume::new(100, false));
+        persister.save_speaker_volume(SavedVolume::new(100, false));
         persister.flush();
-        // External Settings write updates hardware to 40% (even before/while persisted).
-        mixer.set_onboard(0.40).unwrap();
-        persister.save_onboard_volume(SavedVolume::new(40, false));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
-        assert!((mixer.level() - 0.40).abs() < 1e-4, "must not restore stale 100%: {}", mixer.level());
+        assert!((mixer.level() - 0.40).abs() < 1e-4, "first-time HP must cap at 40%: {}", mixer.level());
+        assert_eq!(mixer.boost_db, 0.0);
+        // Save independent headphone volume (25%); unplugging restores speaker 100%.
+        mixer.set_onboard(0.25).unwrap();
+        persister.save_headphone_volume(SavedVolume::new(25, false));
+        persister.flush();
+        mixer.headphones = false;
+        reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, false);
+        assert!((mixer.level() - 1.0).abs() < 1e-4, "unplug must restore speaker 100%: {}", mixer.level());
+        assert_eq!(mixer.boost_db, 4.0);
+        // Re-inserting headphones restores independent 25% headphone volume cleanly.
+        mixer.headphones = true;
+        reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
+        assert!((mixer.level() - 0.25).abs() < 1e-4, "re-insert must restore HP 25%: {}", mixer.level());
         assert_eq!(mixer.boost_db, 0.0);
 
-        // 2. Muted in sysui at 80% -> External Settings unmutes to 35% -> jack insert clears stale mute.
+        // 2. Muted in sysui on speaker -> External Settings sets HP 35% unmuted -> jack insert clears stale mute.
         state.restore_muted(AudioTarget::Speaker, 16);
         mixer.headphones = false;
         mixer.set_onboard(0.35).unwrap();
-        persister.save_onboard_volume(SavedVolume::new(35, false));
+        persister.save_headphone_volume(SavedVolume::new(35, false));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
         assert!((mixer.level() - 0.35).abs() < 1e-4);
         assert_eq!(state.muted_step_for(&AudioTarget::Speaker), None);
         assert_eq!(state.muted_step_for(&AudioTarget::Headphone), None);
 
-        // 3. Muted externally via host_broker (65%, muted=true) -> jack insert keeps mute at step 13.
+        // 3. Muted externally on headphones via host_broker (65%, muted=true) -> jack insert keeps mute at step 13.
         mixer.set_onboard(0.0).unwrap();
-        persister.save_onboard_volume(SavedVolume::new(65, true));
+        persister.save_headphone_volume(SavedVolume::new(65, true));
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, false, true);
         assert!(mixer.muted);
         assert_eq!(mixer.boost_db, 0.0);
         assert_eq!(state.muted_step_for(&AudioTarget::Headphone), Some(13));
 
-        // 4. Play onboard at 100% (boost +8) -> switch to USB -> insert headphones -> return onboard.
+        // 4. Play onboard at 100% (boost +4) -> switch to USB -> insert headphones -> return onboard.
         state.clear_muted();
         mixer.headphones = false;
         mixer.set_onboard(1.0).unwrap();
-        persister.save_onboard_volume(SavedVolume::new(100, false));
-        assert_eq!(mixer.boost_db, 8.0);
+        persister.save_speaker_volume(SavedVolume::new(100, false));
+        persister.save_headphone_volume(SavedVolume::new(70, false));
+        assert_eq!(mixer.boost_db, 4.0);
         // Jack inserted while USB owns playback clears Gizlet Boost immediately.
         mixer.headphones = true;
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, false, false, true);
         assert_eq!(mixer.boost_db, 0.0, "headphones plugged during USB/BT must clear speaker boost");
-        // Returning from USB keeps headphones boost at 0.0 dB and reapplies 100% HP curve cleanly.
+        // Returning from USB keeps headphones boost at 0.0 dB and restores independent 70% HP level.
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, true, true);
         assert_eq!(mixer.boost_db, 0.0);
-        assert!((mixer.level() - 1.0).abs() < 1e-4);
+        assert!((mixer.level() - 0.70).abs() < 1e-4);
 
-        // 5. Low 5% speaker (~ -35.25 dB, reads ~1.67% on HP curve) -> USB -> insert HP -> return onboard.
-        mixer.headphones = false;
-        mixer.set_onboard(0.05).unwrap();
-        persister.save_onboard_volume(SavedVolume::new(5, false));
-        persister.flush();
+        // 5. Low 5% headphone level -> USB -> return onboard must restore 5% instead of 0.
         mixer.headphones = true;
+        mixer.set_onboard(0.05).unwrap();
+        persister.save_headphone_volume(SavedVolume::new(5, false));
+        persister.flush();
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, false, false, true);
         reconcile_onboard_jack_with(&mut mixer, &mut state, &dir, &persister, true, true, true);
         assert!(
             (mixer.level() - 0.05).abs() < 1e-4,
-            "5% saved onboard level must be restored instead of dropping to 0: {}",
+            "5% saved headphone level must be restored instead of dropping to 0: {}",
             mixer.level()
         );
 

@@ -128,7 +128,7 @@ class Board(DeviceTree):
         self.has([
             ["/gizlet-audio", f"speaker-{name}-db", str(value)] for name, value in [
                 ("headroom-default", headroom), ("headroom-stock-min", headroom), ("headroom-min", 0),
-                ("boost-default", 8), ("boost-stock-max", 8), ("boost-max", 12),
+                ("boost-default", 4), ("boost-stock-max", 6), ("boost-max", 12),
             ]
         ])
 

@@ -38,13 +38,9 @@
 	};
 
 	gizlet-audio {
-		line-out-min = <16>;
-		line-out-default = <31>;
-		line-out-stock-max = <31>;
-		line-out-max = <31>;
 		headphone-default = <7>;
-		speaker-boost-default-db = <8>;
-		speaker-boost-stock-max-db = <8>;
+		speaker-boost-default-db = <4>;
+		speaker-boost-stock-max-db = <6>;
 		speaker-boost-max-db = <12>;
 	};
 
@@ -609,7 +605,7 @@
 		dma-names = "tx";
 		allwinner,pa-gpios = <&pio 7 6 GPIO_ACTIVE_HIGH>; /* PH6 */
 		allwinner,audio-routing =
-			"Speaker", "LINEOUT",
+			"Speaker", "HPOUT",
 			"Headphone", "HPOUT";
 		status = "okay";
 	};
