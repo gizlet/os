@@ -64,7 +64,7 @@ soc_linux_kernel(
     },
     config = "kernel/kernel.config",
     module_archives = [
-        "@aic8800dc//:aic8800dc.tar.gz",
+        "//third_party/aic8800dc:source",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
         "//third_party/rk915:source",
     ],

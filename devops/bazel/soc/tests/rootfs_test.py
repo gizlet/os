@@ -1405,6 +1405,11 @@ def main():
     alias = "usb:vA69Cp88DCd0000dc00dsc00dp00icFFiscFFipFFin00"
     resolved = output("modprobe", "-d", root, "-S", release, "--show-depends", alias)
     assert resolved.index("aic_load_fw.ko") < resolved.index("aic8800_fdrv.ko")
+    aic_fdrv = root / "usr/lib/modules" / release / "extra/aic8800_fdrv.ko"
+    aic_syms = output("readelf", "-sW", aic_fdrv)
+    for sym in ("rwnx_he_cap_default", "aicwf_cca_fix_resume_8800dc", "usb_poison_urb", "usb_unpoison_urb"):
+        assert f" {sym}\n" in aic_syms or f" {sym}@" in aic_syms, \
+            f"aic8800_fdrv.ko lacks expected patched symbol {sym}"
     extra_modules = sorted((root / "usr/lib/modules" / release / "extra").glob("*.ko"))
     assert extra_modules, "no out-of-tree kernel modules installed"
     leaked_paths = [m.name for m in extra_modules if b"/tmp/" in m.read_bytes()]

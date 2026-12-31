@@ -1,0 +1,363 @@
+Fix USB suspend/resume kthread exit, in-flight URB quiescing, and U02 CCA recovery.
+
+Three compounding PM defects broke AIC8800DC Wi-Fi after system suspend:
+1. aicwf_usb_suspend() called aicwf_bus_stop(), overwriting USB_SLEEP_ST with
+   USB_DOWN_ST / BUS_DOWN_ST. usb_bustx_thread, usb_busrx_thread, and
+   usb_msg_busrx_thread all treat BUS_DOWN_ST as permanent disconnect teardown
+   and exit their loops permanently.
+2. aicwf_usb_bus_stop() had aicwf_usb_cancel_all_urbs() commented out, leaving
+   all RX, MSG-RX, and TX URBs submitted to the HCD across suspend. Calling
+   usb_poison_anchored_urbs() + usb_unpoison_anchored_urbs() does not work for
+   reusable pooled URBs because completed URBs leave the anchor with urb->reject
+   still elevated, causing every post-resume usb_submit_urb() to fail with -EPERM.
+3. aicwf_cca_fix_work_8800dc() exits permanently when usbdev->state != USB_UP_ST
+   and aicwf_usb_resume() never restarted it, permanently disabling the U02
+   adaptive-CCA uplink-stall workaround after the first sleep cycle.
+
+Keep bus_if->state at BUS_UP_ST while suspended (USB_SLEEP_ST only), cancel
+RX refill works, symmetrically poison/unpoison every URB in the fixed pools
+plus msg_out_urb under a balanced pm_poisoned guard (draining tx_post_list),
+stop and resume aicwf_cca_fix_work_8800dc across suspend/resume, reject stray
+messages/TX/RX while sleeping without returning 0 with uninitialized confirm
+buffers, and fix the TX submit-failure buffer ownership split and RX refill
+error return.
+
+diff --git a/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.c b/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.c
+index 6818e07..a504d34 100644
+--- a/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.c
++++ b/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.c
+@@ -2287,7 +2287,7 @@ void aicwf_cca_fix_work_8800dc(struct work_struct *work)
+             atomic_set(&rwnx_hw->cca_fix_due, 1);
+     }
+ 
+-    if (rwnx_hw->usbdev->state == USB_DOWN_ST ||
++    if (rwnx_hw->usbdev->state != USB_UP_ST ||
+         rwnx_hw->cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED)
+         return;
+     if (ret == -ENOENT) {
+@@ -2297,15 +2297,32 @@ void aicwf_cca_fix_work_8800dc(struct work_struct *work)
+     schedule_delayed_work(&rwnx_hw->cca_fix_work, AICWF_CCA_FIX_PERIOD);
+ }
+ 
++static bool aicwf_cca_fix_supported_8800dc(struct rwnx_hw *rwnx_hw)
++{
++    if (!aicwf_cca_fix || testmode || chip_sub_id != AICWF_CCA_FIX_CHIP_SUB_ID_U02)
++        return false;
++    if (rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DC &&
++        rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DW)
++        return false;
++    return true;
++}
++
+ void aicwf_cca_fix_start_8800dc(struct rwnx_hw *rwnx_hw)
+ {
+     INIT_DELAYED_WORK(&rwnx_hw->cca_fix_work, aicwf_cca_fix_work_8800dc);
+     atomic_set(&rwnx_hw->cca_fix_due, 1);
+ 
+-    if (!aicwf_cca_fix || testmode || chip_sub_id != AICWF_CCA_FIX_CHIP_SUB_ID_U02)
++    if (!aicwf_cca_fix_supported_8800dc(rwnx_hw))
+         return;
+-    if (rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DC &&
+-        rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DW)
++
++    schedule_delayed_work(&rwnx_hw->cca_fix_work, AICWF_CCA_FIX_PERIOD);
++}
++
++void aicwf_cca_fix_resume_8800dc(struct rwnx_hw *rwnx_hw)
++{
++    atomic_set(&rwnx_hw->cca_fix_due, 1);
++
++    if (!aicwf_cca_fix_supported_8800dc(rwnx_hw))
+         return;
+ 
+     schedule_delayed_work(&rwnx_hw->cca_fix_work, AICWF_CCA_FIX_PERIOD);
+diff --git a/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.h b/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.h
+index 5e670fd..e52266b 100644
+--- a/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.h
++++ b/drivers/aic8800/aic8800_fdrv/aicwf_compat_8800dc.h
+@@ -11,6 +11,7 @@ int aicwf_cca_fix_disable_adaptive_8800dc(struct rwnx_hw *rwnx_hw);
+ void aicwf_cca_fix_pin_8800dc(struct rwnx_hw *rwnx_hw);
+ void aicwf_cca_fix_work_8800dc(struct work_struct *work);
+ void aicwf_cca_fix_start_8800dc(struct rwnx_hw *rwnx_hw);
++void aicwf_cca_fix_resume_8800dc(struct rwnx_hw *rwnx_hw);
+ void aicwf_cca_fix_recheck_8800dc(struct rwnx_hw *rwnx_hw);
+ void aicwf_cca_fix_stop_8800dc(struct rwnx_hw *rwnx_hw);
+ 
+diff --git a/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 05e4c6d..b248c2e 100644
+--- a/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -14,6 +14,7 @@
+ #include "rwnx_defs.h"
+ #include "usb_host.h"
+ #include "rwnx_platform.h"
++#include "aicwf_compat_8800dc.h"
+ 
+ #ifdef CONFIG_GPIO_WAKEUP
+ #ifdef CONFIG_PLATFORM_ROCKCHIP
+@@ -502,8 +503,10 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
+         usb_unanchor_urb(usb_buf->urb);
+         aicwf_prealloc_rxbuff_free(rx_buff, &usb_dev->rx_priv->rxbuff_lock);
+         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
+-
++        if (usb_dev->state != USB_UP_ST || ret == -EPERM)
++            return ret;
+         msleep(100);
++        return ret;
+     }else{
+     	atomic_inc(&rx_urb_cnt);
+ 	}
+@@ -549,8 +552,10 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
+         aicwf_dev_skb_free(usb_buf->skb);
+         usb_buf->skb = NULL;
+         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
+-
++        if (usb_dev->state != USB_UP_ST || ret == -EPERM)
++            return ret;
+         msleep(100);
++        return ret;
+     }else{
+     	atomic_inc(&rx_urb_cnt);
+ 	}
+@@ -616,8 +621,10 @@ static int aicwf_usb_submit_msg_rx_urb(struct aic_usb_dev *usb_dev,
+         aicwf_dev_skb_free(usb_buf->skb);
+         usb_buf->skb = NULL;
+         aicwf_usb_msg_rx_buf_put(usb_dev, usb_buf);
+-
++        if (usb_dev->state != USB_UP_ST || ret == -EPERM)
++            return ret;
+         msleep(100);
++        return ret;
+     }
+     return 0;
+ }
+@@ -913,8 +920,17 @@ static void aicwf_usb_tx_process(struct aic_usb_dev *usb_dev)
+ #ifndef CONFIG_USB_TX_AGGR
+ fail:
+         usb_txc_sta_flowctrl(usb_buf, usb_dev);
+-        dev_kfree_skb(usb_buf->skb);
+-        usb_buf->skb = NULL;
++        if (usb_buf->skb) {
++            if (usb_buf->cfm == false) {
++                dev_kfree_skb_any(usb_buf->skb);
++            }
++            #if !defined CONFIG_USB_NO_TRANS_DMA_MAP
++            else {
++                kfree((u8 *)usb_buf->skb);
++            }
++            #endif
++            usb_buf->skb = NULL;
++        }
+         aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
+                     &usb_dev->tx_free_count, &usb_dev->tx_free_lock);
+ #endif
+@@ -1544,26 +1560,12 @@ static int aicwf_usb_bus_start(struct device *dev)
+     return 0;
+ }
+ 
+-static void aicwf_usb_cancel_all_urbs_(struct aic_usb_dev *usb_dev)
++static void aicwf_usb_drain_tx_post(struct aic_usb_dev *usb_dev)
+ {
+     struct aicwf_usb_buf *usb_buf, *tmp;
+     unsigned long flags;
+     LIST_HEAD(post_drain);
+ 
+-    if (usb_dev->msg_out_urb)
+-        usb_kill_urb(usb_dev->msg_out_urb);
+-
+-    /* Poison instead of kill: aicwf_usb_tx_process() can be past its
+-     * USB_UP_ST check by the time we get here, and a poisoned anchor makes
+-     * its submit fail instead of leaving a fresh URB in flight behind us. */
+-    usb_poison_anchored_urbs(&usb_dev->tx_submitted);
+-    usb_poison_anchored_urbs(&usb_dev->rx_submitted);
+-#ifdef CONFIG_USB_MSG_IN_EP
+-	if(usb_dev->chipid != PRODUCT_ID_AIC8801){
+-   		usb_poison_anchored_urbs(&usb_dev->msg_rx_submitted);
+-	}
+-#endif
+-
+     /* Buffers queued for TX but never submitted. The state check in
+      * aicwf_usb_tx_process() stops the queue draining itself. */
+     spin_lock_irqsave(&usb_dev->tx_post_lock, flags);
+@@ -1592,6 +1594,84 @@ static void aicwf_usb_cancel_all_urbs_(struct aic_usb_dev *usb_dev)
+     }
+ }
+ 
++static void aicwf_usb_quiesce_urbs(struct aic_usb_dev *usb_dev)
++{
++    int i;
++
++    if (usb_dev->pm_poisoned)
++        return;
++
++    if (usb_dev->msg_out_urb)
++        usb_poison_urb(usb_dev->msg_out_urb);
++
++    for (i = 0; i < AICWF_USB_TX_URBS; i++) {
++        if (usb_dev->usb_tx_buf[i].urb)
++            usb_poison_urb(usb_dev->usb_tx_buf[i].urb);
++    }
++    for (i = 0; i < AICWF_USB_RX_URBS; i++) {
++        if (usb_dev->usb_rx_buf[i].urb)
++            usb_poison_urb(usb_dev->usb_rx_buf[i].urb);
++    }
++#ifdef CONFIG_USB_MSG_IN_EP
++    if (usb_dev->chipid != PRODUCT_ID_AIC8801) {
++        for (i = 0; i < AICWF_USB_MSG_RX_URBS; i++) {
++            if (usb_dev->usb_msg_rx_buf[i].urb)
++                usb_poison_urb(usb_dev->usb_msg_rx_buf[i].urb);
++        }
++    }
++#endif
++    usb_dev->pm_poisoned = true;
++    aicwf_usb_drain_tx_post(usb_dev);
++}
++
++static void aicwf_usb_unquiesce_urbs(struct aic_usb_dev *usb_dev)
++{
++    int i;
++
++    if (!usb_dev->pm_poisoned)
++        return;
++
++    if (usb_dev->msg_out_urb)
++        usb_unpoison_urb(usb_dev->msg_out_urb);
++
++    for (i = 0; i < AICWF_USB_TX_URBS; i++) {
++        if (usb_dev->usb_tx_buf[i].urb)
++            usb_unpoison_urb(usb_dev->usb_tx_buf[i].urb);
++    }
++    for (i = 0; i < AICWF_USB_RX_URBS; i++) {
++        if (usb_dev->usb_rx_buf[i].urb)
++            usb_unpoison_urb(usb_dev->usb_rx_buf[i].urb);
++    }
++#ifdef CONFIG_USB_MSG_IN_EP
++    if (usb_dev->chipid != PRODUCT_ID_AIC8801) {
++        for (i = 0; i < AICWF_USB_MSG_RX_URBS; i++) {
++            if (usb_dev->usb_msg_rx_buf[i].urb)
++                usb_unpoison_urb(usb_dev->usb_msg_rx_buf[i].urb);
++        }
++    }
++#endif
++    usb_dev->pm_poisoned = false;
++}
++
++static void aicwf_usb_cancel_all_urbs_(struct aic_usb_dev *usb_dev)
++{
++    if (usb_dev->msg_out_urb)
++        usb_kill_urb(usb_dev->msg_out_urb);
++
++    /* Poison instead of kill: aicwf_usb_tx_process() can be past its
++     * USB_UP_ST check by the time we get here, and a poisoned anchor makes
++     * its submit fail instead of leaving a fresh URB in flight behind us. */
++    usb_poison_anchored_urbs(&usb_dev->tx_submitted);
++    usb_poison_anchored_urbs(&usb_dev->rx_submitted);
++#ifdef CONFIG_USB_MSG_IN_EP
++	if(usb_dev->chipid != PRODUCT_ID_AIC8801){
++   		usb_poison_anchored_urbs(&usb_dev->msg_rx_submitted);
++	}
++#endif
++
++    aicwf_usb_drain_tx_post(usb_dev);
++}
++
+ void aicwf_usb_cancel_all_urbs(struct aic_usb_dev *usb_dev){
+ 	aicwf_usb_cancel_all_urbs_(usb_dev);
+ }
+@@ -2143,9 +2223,19 @@ static int aicwf_usb_suspend(struct usb_interface *intf, pm_message_t state)
+ 	}
+ #endif
+ 
+-	aicwf_usb_state_change(usb_dev, USB_SLEEP_ST);
+-    aicwf_bus_stop(usb_dev->bus_if);
++	if (usb_dev->rwnx_hw)
++		aicwf_cca_fix_stop_8800dc(usb_dev->rwnx_hw);
+ 
++	/* Keep bus_if->state at BUS_UP_ST while suspended: USB_DOWN_ST /
++	 * BUS_DOWN_ST makes bustx/busrx/msg_busrx kthreads exit permanently. */
++	aicwf_usb_state_change(usb_dev, USB_SLEEP_ST);
++	smp_mb();
++	cancel_work_sync(&usb_dev->rx_urb_work);
++#ifdef CONFIG_USB_MSG_IN_EP
++	if (usb_dev->chipid != PRODUCT_ID_AIC8801)
++		cancel_work_sync(&usb_dev->msg_rx_urb_work);
++#endif
++	aicwf_usb_quiesce_urbs(usb_dev);
+ 
+     return 0;
+ }
+@@ -2175,7 +2265,10 @@ static int aicwf_usb_resume(struct usb_interface *intf)
+     if (usb_dev->state == USB_UP_ST)
+         return 0;
+ 
++    aicwf_usb_unquiesce_urbs(usb_dev);
+     aicwf_bus_start(usb_dev->bus_if);
++    if (usb_dev->rwnx_hw)
++        aicwf_cca_fix_resume_8800dc(usb_dev->rwnx_hw);
+     return 0;
+ }
+ 
+diff --git a/drivers/aic8800/aic8800_fdrv/aicwf_usb.h b/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+index f6723e4..1af791c 100644
+--- a/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
++++ b/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+@@ -175,6 +175,7 @@ struct aic_usb_dev {
+ #endif
+ 	u16 chipid;
+     bool tbusy;
++    bool pm_poisoned;
+ };
+ 
+ extern void aicwf_usb_exit(void);
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c b/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+index aaf0379..400088e 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -403,6 +403,10 @@ static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
+ 		AICWFDBG(LOGERROR, "%s bus is down\n", __func__);
+         return 0;
+     }
++    if (rwnx_hw->usbdev->state != USB_UP_ST) {
++        rwnx_msg_free(rwnx_hw, msg_params);
++        return -EIO;
++    }
+ #endif
+ #ifdef AICWF_SDIO_SUPPORT
+     if(rwnx_hw->sdiodev->bus_if->state == BUS_DOWN_ST) {
+@@ -492,6 +496,10 @@ static int rwnx_send_msg1(struct rwnx_hw *rwnx_hw, const void *msg_params,
+ 		AICWFDBG(LOGERROR, "%s bus is down\n", __func__);
+         return 0;
+     }
++    if (rwnx_hw->usbdev->state != USB_UP_ST) {
++        rwnx_msg_free(rwnx_hw, msg_params);
++        return -EIO;
++    }
+ 
+ 
+     msg = container_of((void *)msg_params, struct lmac_msg, param);
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_rx.c b/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+index 6c0de3e..3a479a4 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -1673,7 +1673,7 @@ void reord_timeout_handler (struct timer_list *t)
+ 	AICWFDBG(LOGTRACE, "%s Enter \r\n", __func__);
+ 
+ 
+-	if (g_rwnx_plat->usbdev->state == USB_DOWN_ST) {
++	if (g_rwnx_plat->usbdev->state != USB_UP_ST) {
+         usb_err("bus is down\n");
+         return;
+ 	}
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_tx.c b/drivers/aic8800/aic8800_fdrv/rwnx_tx.c
+index 40720b0..ce0f75e 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_tx.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_tx.c
+@@ -2018,7 +2018,7 @@ int rwnx_txdatacfm(void *pthis, void *host_id)
+     }
+ 
+ #ifdef AICWF_USB_SUPPORT
+-    if (rwnx_hw->usbdev->state == USB_DOWN_ST) {
++    if (rwnx_hw->usbdev->state != USB_UP_ST) {
+         headroom = sw_txhdr->headroom;
+         kmem_cache_free(rwnx_hw->sw_txhdr_cache, sw_txhdr);
+         skb_pull(skb, headroom);

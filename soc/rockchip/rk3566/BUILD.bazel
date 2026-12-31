@@ -63,7 +63,7 @@ soc_linux_kernel(
     image = "Image",
     initramfs = "//services/initramfs:initramfs",
     module_archives = [
-        "@aic8800dc//:aic8800dc.tar.gz",
+        "//third_party/aic8800dc:source",
         "@esp_hosted//:esp-hosted-linux.tar.gz",
     ],
     module_packagers = [
