@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 archive=$1 root=$2 release=$3 jobs=$4
-work=$(mktemp -d)
+work=/tmp/rk915
+mkdir "$work"
 trap 'rm -rf "$work"' EXIT
 tar -xf "$archive" --strip-components=1 -C "$work"
 make -s -j"$jobs" M="$work" BUSIF=SDIO ROM=true CHIP=RK915 modules
