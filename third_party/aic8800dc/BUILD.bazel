@@ -1,1 +1,19 @@
-exports_files(["package.sh"])
+load("//devops/bazel/soc:defs.bzl", "patched_archive")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "package.sh",
+    "patches/0001-aic8800dc-fix-2g-he-capabilities.patch",
+    "patches/0002-aic8800dc-usb-pm-and-cca-resume.patch",
+])
+
+patched_archive(
+    name = "source",
+    archive = "@aic8800dc//:aic8800dc.tar.gz",
+    out = "aic8800dc-patched.tar.gz",
+    patches = [
+        "patches/0001-aic8800dc-fix-2g-he-capabilities.patch",
+        "patches/0002-aic8800dc-usb-pm-and-cca-resume.patch",
+    ],
+)

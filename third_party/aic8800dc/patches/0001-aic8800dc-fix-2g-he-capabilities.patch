@@ -1,0 +1,140 @@
+Fix 2.4 GHz IEEE 802.11ax HE capability bits when use_2040=0 or 5 GHz is absent.
+
+rwnx_set_he_capa() previously shared one mutable rwnx_he_capa struct across
+the 2.4 GHz and 5 GHz bands without resetting it on re-probe, unconditionally
+set IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G on the 2.4 GHz
+band, and unconditionally set IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G
+even when use_2040=0 (phy_bw_max = 20 MHz). Because rwnx_send_me_config_req()
+copies band_2GHz->iftype_data->he_cap straight into firmware ME_CONFIG_REQ,
+these bogus capability bits were advertised verbatim in AssocReq frames on
+2.4 GHz-only AIC8800DC hardware.
+
+Give 2.4 GHz and 5 GHz separate iftype_data entries, reset each band's he_cap
+from a const default template before applying capability flags, gate 2.4 GHz
+40 MHz HE bits strictly on use_2040 and 5 GHz 40/80 MHz bits strictly on
+use_80, and preserve the 5 GHz width bit in ME_CONFIG_REQ when band_5g_support
+is present.
+
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 48eba54..d5832b1 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -320,10 +320,17 @@ static struct ieee80211_channel rwnx_5ghz_channels[] = {
+ //#endif
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)) || defined(CONFIG_HE_FOR_OLD_KERNEL)
++const struct ieee80211_sta_he_cap rwnx_he_cap_default = RWNX_HE_CAPABILITIES;
++
+ struct ieee80211_sband_iftype_data rwnx_he_capa = {
+     .types_mask = BIT(NL80211_IFTYPE_STATION)|BIT(NL80211_IFTYPE_AP),
+     .he_cap = RWNX_HE_CAPABILITIES,
+ };
++
++static struct ieee80211_sband_iftype_data rwnx_he_capa_5g = {
++    .types_mask = BIT(NL80211_IFTYPE_STATION)|BIT(NL80211_IFTYPE_AP),
++    .he_cap = RWNX_HE_CAPABILITIES,
++};
+ #endif
+ 
+ static struct ieee80211_supported_band rwnx_band_2GHz = {
+@@ -352,7 +359,7 @@ static struct ieee80211_supported_band rwnx_band_5GHz = {
+     .vht_cap    = RWNX_VHT_CAPABILITIES,
+ #endif
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+-    .iftype_data = &rwnx_he_capa,
++    .iftype_data = &rwnx_he_capa_5g,
+     .n_iftype_data = 1,
+ #endif
+ };
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_mod_params.c b/drivers/aic8800/aic8800_fdrv/rwnx_mod_params.c
+index 2c65f9e..62526ef 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_mod_params.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_mod_params.c
+@@ -1176,6 +1176,9 @@ static void rwnx_set_ht_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+ 	//#endif
+ }
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)) || defined(CONFIG_HE_FOR_OLD_KERNEL)
++extern const struct ieee80211_sta_he_cap rwnx_he_cap_default;
++#endif
+ #ifdef CONFIG_HE_FOR_OLD_KERNEL
+ extern struct ieee80211_sband_iftype_data rwnx_he_capa;
+ #endif
+@@ -1313,6 +1316,7 @@ static void rwnx_set_he_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+         return;
+     }
+     he_cap = (struct ieee80211_sta_he_cap *) &band_2GHz->iftype_data->he_cap;
++    *he_cap = rwnx_he_cap_default;
+     he_cap->has_he = true;
+     he_cap->he_cap_elem.mac_cap_info[2] |= IEEE80211_HE_MAC_CAP2_ALL_ACK;
+     if (rwnx_hw->mod_params->use_2040) {
+@@ -1320,11 +1324,6 @@ static void rwnx_set_he_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+                         IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+         he_cap->ppe_thres[0] |= 0x10;
+     }
+-    //if (rwnx_hw->mod_params->use_80)
+-    {
+-        he_cap->he_cap_elem.phy_cap_info[0] |=
+-                        IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+-    }
+     if (rwnx_hw->mod_params->ldpc_on) {
+         he_cap->he_cap_elem.phy_cap_info[1] |= IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+     } else {
+@@ -1379,7 +1378,8 @@ static void rwnx_set_he_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+                                            IEEE80211_HE_PHY_CAP6_PARTIAL_BANDWIDTH_DL_MUMIMO;
+ 	#endif
+     he_cap->he_cap_elem.phy_cap_info[7] |= IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI;
+-    he_cap->he_cap_elem.phy_cap_info[8] |= IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G;
++    if (rwnx_hw->mod_params->use_2040)
++        he_cap->he_cap_elem.phy_cap_info[8] |= IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G;
+     #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+     he_cap->he_cap_elem.phy_cap_info[9] |= IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
+                                            IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB;
+@@ -1419,17 +1419,13 @@ static void rwnx_set_he_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+ //#ifdef USE_5G
+ 	if(rwnx_hw->band_5g_support){
+ 	    he_cap = (struct ieee80211_sta_he_cap *) &band_5GHz->iftype_data->he_cap;
++	    *he_cap = rwnx_he_cap_default;
+ 	    he_cap->has_he = true;
+ 	    he_cap->he_cap_elem.mac_cap_info[2] |= IEEE80211_HE_MAC_CAP2_ALL_ACK;
+-	    if (rwnx_hw->mod_params->use_2040) {
+-	        he_cap->he_cap_elem.phy_cap_info[0] |=
+-	                        IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+-	        he_cap->ppe_thres[0] |= 0x10;
+-	    }
+-	    //if (rwnx_hw->mod_params->use_80)
+-	    {
++	    if (rwnx_hw->mod_params->use_80) {
+ 	        he_cap->he_cap_elem.phy_cap_info[0] |=
+ 	                        IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
++	        he_cap->ppe_thres[0] |= 0x10;
+ 	    }
+ 	    if (rwnx_hw->mod_params->ldpc_on) {
+ 	        he_cap->he_cap_elem.phy_cap_info[1] |= IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+@@ -1484,7 +1480,6 @@ static void rwnx_set_he_capa(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+ 	                                           IEEE80211_HE_PHY_CAP6_PARTIAL_BANDWIDTH_DL_MUMIMO;
+ #endif
+ 	    he_cap->he_cap_elem.phy_cap_info[7] |= IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI;
+-	    he_cap->he_cap_elem.phy_cap_info[8] |= IEEE80211_HE_PHY_CAP8_20MHZ_IN_40MHZ_HE_PPDU_IN_2G;
+ 	    #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+ 	    he_cap->he_cap_elem.phy_cap_info[9] |= IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
+ 	                                           IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB;
+diff --git a/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c b/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+index 1debbb1..aaf0379 100644
+--- a/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -1794,6 +1794,14 @@ int rwnx_send_me_config_req(struct rwnx_hw *rwnx_hw)
+ 		for (i = 0; i < ARRAY_SIZE(he_cap->he_cap_elem.phy_cap_info); i++) {
+ 			req->he_cap.phy_cap_info[i] = he_cap->he_cap_elem.phy_cap_info[i];
+ 		}
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
++		if (rwnx_hw->band_5g_support &&
++		    wiphy->bands[NL80211_BAND_5GHZ]->iftype_data != NULL) {
++			req->he_cap.phy_cap_info[0] |=
++				wiphy->bands[NL80211_BAND_5GHZ]->iftype_data->he_cap.he_cap_elem.phy_cap_info[0] &
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
++		}
++#endif
+ 		req->he_cap.mcs_supp.rx_mcs_80 = (__force u16_l)he_cap->he_mcs_nss_supp.rx_mcs_80;
+ 		req->he_cap.mcs_supp.tx_mcs_80 = (__force u16_l)he_cap->he_mcs_nss_supp.tx_mcs_80;
+ 		req->he_cap.mcs_supp.rx_mcs_160 = (__force u16_l)he_cap->he_mcs_nss_supp.rx_mcs_160;
