@@ -129,6 +129,11 @@ mod linux {
             self.fd.as_raw_fd()
         }
 
+        /// Returns the last canonical state emitted on this virtual gamepad.
+        pub fn last_state(&self) -> CanonicalState {
+            self.last
+        }
+
         /// Writes only changed keys/axes since the previous state plus one `SYN_REPORT`.
         pub fn sync_state(&mut self, next: &CanonicalState) -> io::Result<()> {
             if *next == self.last {

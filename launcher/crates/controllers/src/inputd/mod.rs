@@ -9,10 +9,12 @@ pub mod config;
 pub mod daemon;
 pub mod normalize;
 pub mod uinput;
+pub mod virtual_fn;
 
 pub use config::{DeviceProfile, ExtAction, ExtraBindings, InputdConfig, SlotMode};
 pub use normalize::{CanonicalState, PhysicalDeviceInfo, RawPhysicalEvent, Transport};
 pub use uinput::{VPAD_BUS, VPAD_NAME, VPAD_PHYS_PREFIX, VPAD_PRODUCT, VPAD_VENDOR, VPAD_VERSION};
+pub use virtual_fn::{SelectHoldFilter, SelectPreSync};
 
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -162,7 +164,7 @@ pub fn has_active_vpad() -> bool {
     false
 }
 
-/// Helper for root system consumers (`sysui`, `confirm`, `hold_select`, `supervise`):
+/// Helper for root system consumers (`sysui`, `confirm`, `supervise`):
 /// when `gizlet-inputd` has an active virtual gamepad (`gizlet-vpad/*`), skip raw
 /// physical gamepad nodes so root processes do not contend with `inputd`'s `EVIOCGRAB`
 /// or double-count buttons. Automatically falls back to physical nodes if `inputd` is off.
