@@ -4,8 +4,8 @@ package(default_visibility = ["//visibility:public"])
 
 # The desktop guard test and its disposable guest application are used together.
 exports_files([
-    "xfce_guard_fixture.sh",
-    "xfce_guard_test.py",
+    "desktop_guard_fixture.sh",
+    "desktop_guard_test.py",
 ])
 
 exports_files([

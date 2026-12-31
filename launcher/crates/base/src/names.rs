@@ -9,8 +9,24 @@ pub fn is_valid_id(id: &str) -> bool {
         })
 }
 
-/// Only the ordinary XFCE app uses the foreground memory guard.
-pub const XFCE_ID: &str = "io.gizlet.xfce";
+/// Set to `"1"` when an app runs inside a guarded Linux desktop session scope.
+pub const DESKTOP_GUARD_ENV: &str = "GIZLET_DESKTOP_GUARD";
+
+/// Path of the app's root-owned cgroup v2 scope (`/sys/fs/cgroup/system.slice/gizlet-desktop-<id>.scope`).
+pub const DESKTOP_CGROUP_ENV: &str = "GIZLET_DESKTOP_CGROUP";
+
+/// Inherited file descriptor of the pre-mapped 65536 sub-UID user namespace (`desktop_session = "container"`).
+pub const DESKTOP_USERNS_FD_ENV: &str = "GIZLET_DESKTOP_USERNS_FD";
+
+/// Path of the root-owned desktop memory-pressure state file (`/run/gizlet/desktop-pressure`).
+pub const DESKTOP_PRESSURE_ENV: &str = "GIZLET_DESKTOP_PRESSURE";
+
+/// Path of the filtered removable-media root (`/run/gizlet/desktop-media`).
+pub const DESKTOP_MEDIA_ENV: &str = "GIZLET_DESKTOP_MEDIA";
+
+/// Internal root-to-root handoff env consumed by `--drop-privileges` to provision
+/// the pre-mapped container user namespace (`desktop_session = "container"` only).
+pub const INTERNAL_DESKTOP_USERNS_ENV: &str = "GIZLET_INTERNAL_DESKTOP_USERNS";
 
 /// The socket an app's `gizlet` reaches its root side through.
 pub const BROKER_ENV: &str = "GIZLET_BROKER";

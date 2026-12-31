@@ -582,6 +582,7 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,
+        desktop_session: None,
         kids: false,
         profile_id: "0123456789abcdef".into(),
         profile_dir: root.join("profile"),

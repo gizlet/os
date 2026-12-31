@@ -7,7 +7,7 @@
 //! When AirPlay screen casting is active, `gizlet-castd` creates a `0600`
 //! sparse tmpfs file (`/run/gizlet/osd-mirror.shm`) via [`OsdMirrorHost`].
 //! Every `/dev/gizlet-osd` writer (`gizlet-system-ui`'s FN menu, volume
-//! capsule, launch overlay, XFCE warning, and `confirm.rs`'s install prompt)
+//! capsule, launch overlay, desktop pressure warning, and `confirm.rs`'s install prompt)
 //! goes through [`crate::osd::linux::HardwareOsd`], which lazily attaches an
 //! [`OsdMirrorWriter`] while that file exists and mirrors its premultiplied
 //! ARGB8888 pixels into a 2-slot lock-free ring buffer.

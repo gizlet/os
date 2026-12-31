@@ -44,6 +44,8 @@ pub struct Caller {
     pub swap_ab: bool,
     /// How it runs, for `gizlet host`: the profile's launcher, one tried out, or an app.
     pub mode: gizlet_packages::permissions::Mode,
+    /// Declared desktop session mode, if any.
+    pub desktop_session: Option<apps::DesktopSession>,
 }
 
 /// What [`policy`] lets a program run.
@@ -82,9 +84,10 @@ pub fn policy(caller: &Caller, args: &[String]) -> Result<Allowed, String> {
                 Err("`gizlet run` is not available while previewing a launcher".into())
             } else if caller.service {
                 Err("`gizlet run` is not available to a service's settings program".into())
-            } else if caller.id == gizlet_base::names::XFCE_ID {
-                // A second foreground scope would have its own FN owner.
-                Err("close XFCE before starting another Gizlet".into())
+            } else if caller.desktop_session.is_some() {
+                // A second foreground scope would have its own FN owner; custom
+                // desktop launchers start apps through host-proxy handoff instead.
+                Err("close the desktop session before starting another Gizlet".into())
             } else {
                 Ok(Allowed::Command)
             }
@@ -587,7 +590,15 @@ mod tests {
     use super::*;
 
     fn caller(service: bool) -> Caller {
-        Caller { id: "dev.example.app".into(), service, uid: unsafe { libc::getuid() }, lang: "en".into(), swap_ab: false, mode: gizlet_packages::permissions::Mode::App }
+        Caller {
+            id: "dev.example.app".into(),
+            service,
+            uid: unsafe { libc::getuid() },
+            lang: "en".into(),
+            swap_ab: false,
+            mode: gizlet_packages::permissions::Mode::App,
+            desktop_session: None,
+        }
     }
 
     fn check(caller: &Caller, line: &str) -> Result<Allowed, String> {
@@ -595,13 +606,19 @@ mod tests {
     }
 
     #[test]
-    fn xfce_cannot_open_a_second_foreground_scope_through_its_broker() {
+    fn desktop_session_cannot_open_a_second_foreground_scope_through_its_broker() {
         let mut desktop = caller(false);
-        desktop.id = gizlet_base::names::XFCE_ID.into();
+        desktop.id = "dev.example.desktop".into();
+        desktop.desktop_session = Some(apps::DesktopSession::Container);
         assert!(check(&desktop, "run io.gizlet.live --fullscreen").is_err());
-        assert!(check(&desktop, "run io.gizlet.xfce").is_err());
+        assert!(check(&desktop, "run dev.example.desktop").is_err());
         assert_eq!(check(&desktop, "input resolve"), Ok(Allowed::Command));
-        assert_eq!(check(&caller(false), "run io.gizlet.xfce"), Ok(Allowed::Command));
+        desktop.desktop_session = Some(apps::DesktopSession::Guarded);
+        desktop.mode = gizlet_packages::permissions::Mode::Launcher;
+        assert!(check(&desktop, "run io.gizlet.live").is_err());
+        assert_eq!(check(&desktop, "host launch io.gizlet.live"), Ok(Allowed::Command));
+        assert_eq!(check(&caller(false), "run dev.example.desktop"), Ok(Allowed::Command));
+        desktop.mode = gizlet_packages::permissions::Mode::App;
         desktop.service = true;
         assert!(check(&desktop, "run io.gizlet.live").unwrap_err().contains("service's settings"));
         desktop.service = false;

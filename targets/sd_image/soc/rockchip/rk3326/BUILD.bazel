@@ -72,15 +72,15 @@ gizlet_soc_image(
 # An offline, disposable QEMU instance exercises actual systemd scopes and
 # cgroup cleanup on the card kernel, including an intentionally small guest.
 vm_test(
-    name = "xfce_guard_test",
+    name = "desktop_guard_test",
     size = "medium",
     timeout = "eternal",
-    src = "//devops/bazel/soc/tests:xfce_guard_test.py",
+    src = "//devops/bazel/soc/tests:desktop_guard_test.py",
     data = [
         ":gizlet-os-rk3326",
         "//devops/bazel/soc/tests:card.py",
         "//devops/bazel/soc/tests:qemu",
-        "//devops/bazel/soc/tests:xfce_guard_fixture.sh",
+        "//devops/bazel/soc/tests:desktop_guard_fixture.sh",
     ],
     guest_args = ["$(rootpath :gizlet-os-rk3326)", "Image"],
     tags = ["manual"],
@@ -107,7 +107,7 @@ test_suite(
         ":ota_test",
         ":print_test",
         ":rootfs_test",
-        ":xfce_guard_test",
+        ":desktop_guard_test",
         "//devops/bazel/soc:runner_test",
         "//devops/bazel/soc/tests:storage_test",
         "//devops/scripts:doc_links_test",

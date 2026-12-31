@@ -1,6 +1,7 @@
-//! Storage policy shared by the host proxy and XFCE's private mount worker.
-//! Names and mount paths come from the kernel and the board's udev rules.
-//! A client can select an issued volume ID, never a path, device or unit.
+//! Storage policy shared by the host proxy and a desktop session's private
+//! mount worker. Names and mount paths come from the kernel and the board's
+//! udev rules. A client can select an issued volume ID, never a path, device
+//! or unit.
 
 use super::{Ctx, Error};
 use gizlet_packages::permissions::{Mode, Permission};
@@ -12,9 +13,8 @@ mod mounts;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{enter, Session};
 
-pub(crate) const APP: &str = gizlet_base::names::XFCE_ID;
 #[cfg(any(test, target_os = "linux"))]
-const TREE: &str = "/run/gizlet/xfce-media";
+pub(crate) const TREE: &str = "/run/gizlet/desktop-media";
 
 /// Check the actual result after cloning the worker namespace, before adding
 /// any writable group. Require a slave export and an empty, private /media.
@@ -63,9 +63,8 @@ pub(crate) enum Access {
 }
 
 pub(crate) fn access(ctx: &Ctx) -> Option<Access> {
-    if ctx.app_id != APP {
-        None
-    } else if ctx.kids || ctx.mode != Mode::App {
+    ctx.desktop_session?;
+    if ctx.kids || ctx.mode == Mode::Preview {
         Some(Access::SharedOnly)
     } else if ctx.effective.contains(&Permission::FsExternal) {
         Some(Access::Exchange)
@@ -77,7 +76,7 @@ pub(crate) fn access(ctx: &Ctx) -> Option<Access> {
 // Native programs can also speak the host protocol. Do not let a desktop
 // process turn a narrow exchange bind into arbitrary root file operations.
 pub(super) fn check_method(ctx: &Ctx, method: &str) -> Result<(), Error> {
-    if ctx.app_id == APP && method.starts_with("fs.external.") {
+    if ctx.desktop_session.is_some() && method.starts_with("fs.external.") {
         if ctx.kids {
             return Err(Error::kids("external storage is off in kids mode"));
         }
@@ -226,7 +225,7 @@ mod tests {
 
     #[test]
     fn isolation_requires_one_way_propagation_and_no_raw_media() {
-        let table = "3 1 0:1 / /media rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n4 2 0:2 / /run/gizlet/xfce-media rw,nosuid,nodev,noexec master:16 - tmpfs tmpfs rw";
+        let table = "3 1 0:1 / /media rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n4 2 0:2 / /run/gizlet/desktop-media rw,nosuid,nodev,noexec master:16 - tmpfs tmpfs rw";
         assert!(isolated(table));
         for invalid in [
             table.replace("master:16", ""),

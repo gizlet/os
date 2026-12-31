@@ -401,9 +401,10 @@ impl App {
     }
 
     /// Whether `package` is offered as a launcher: an app that reads the apps here or starts them,
-    /// excluding local-asset apps (managed in `我的 ROM`).
+    /// excluding local-asset apps (managed in `我的 ROM`) and container desktop sessions.
     pub fn is_launcher_candidate(&self, package: &apps::App) -> bool {
         !self.is_hidden_from_home(package)
+            && package.manifest.desktop_session != Some(apps::DesktopSession::Container)
             && declared(package).iter().any(|p| matches!(p, Permission::AppsRead | Permission::AppsLaunch))
     }
 

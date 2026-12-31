@@ -28,6 +28,7 @@ fn ctx(root: &Path, mode: Mode, kids: bool, granted: &[Permission]) -> Ctx {
     Ctx {
         app_id: HALL.into(),
         mode,
+        desktop_session: None,
         kids,
         profile_id: "0123456789abcdef".into(),
         profile_dir: root.join("profile"),
@@ -1124,12 +1125,14 @@ fn saves_stay_put_while_their_app_runs() {
 
 #[test]
 fn desktop_storage_uses_the_current_profile_and_only_the_exchange_binds() {
-    use super::removable::{access, Access, APP};
+    use super::removable::{access, Access};
+    use gizlet_packages::apps::DesktopSession;
     let root = temp("desktop-storage");
     let backend = mock(&root);
     let mut desktop = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
     assert_eq!(access(&desktop), None, "ordinary apps keep their policy");
-    desktop.app_id = APP.into();
+    desktop.app_id = "dev.example.desktop".into();
+    desktop.desktop_session = Some(DesktopSession::Container);
     assert_eq!(access(&desktop), Some(Access::Exchange));
     assert!(call(&desktop, &backend, "fs.external.volumes", &json!({})).is_ok());
     for method in ["ls", "stat", "mkdir", "copy", "move", "rm"] {
@@ -1140,6 +1143,10 @@ fn desktop_storage_uses_the_current_profile_and_only_the_exchange_binds() {
     for invalid in [json!({"volume":"tf2"}), json!({"volume":"tf2", "token":0}), json!({"volume":"tf2", "token":"x", "path":"/media/tf1"})] {
         assert_eq!(code_of(call(&desktop, &backend, "fs.external.eject", &invalid)), code::INVALID_PARAMS);
     }
+    // A guarded desktop launcher keeps Exchange access in Launcher mode, and drops to SharedOnly in Preview.
+    desktop.desktop_session = Some(DesktopSession::Guarded);
+    desktop.mode = Mode::Launcher;
+    assert_eq!(access(&desktop), Some(Access::Exchange));
     desktop.mode = Mode::Preview;
     assert_eq!(access(&desktop), Some(Access::SharedOnly));
     desktop.mode = Mode::App;
@@ -1176,20 +1183,21 @@ fn desktop_storage_cli_uses_the_live_session_and_reports_busy() {
 
 #[test]
 fn desktop_storage_resolves_live_profile_grants_again_at_each_launch() {
-    use super::removable::{access, Access, APP};
+    use super::removable::{access, Access};
     let root = temp("desktop-profiles");
     let profiles = gizlet_base::profiles::Profiles::new(root.clone());
     let active = profiles.current_dir().unwrap();
     let other = profiles.create("Other").unwrap();
-    let manifest = gizlet_packages::apps::Manifest::parse(r#"{"schema":3,"kind":"app","id":"io.gizlet.xfce","name":"Desktop","version":"1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"desktop","permissions":["fs.external"]}"#).unwrap();
+    let id = "dev.example.desktop";
+    let manifest = gizlet_packages::apps::Manifest::parse(r#"{"schema":3,"kind":"app","id":"dev.example.desktop","name":"Desktop","version":"1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"desktop","desktop_session":"guarded","permissions":["fs.external"]}"#).unwrap();
     let launch = || access(&Ctx::resolve(&root, &manifest, Mode::App, "en").unwrap());
     let mut grants = Grants::default();
-    grants.set(APP, Permission::FsExternal, true, "1", &[Permission::FsExternal]);
+    grants.set(id, Permission::FsExternal, true, "1", &[Permission::FsExternal]);
     grants.save(&Grants::path(&root.join("profiles").join(other.id))).unwrap();
     assert_eq!(launch(), Some(Access::Read));
     grants.save(&Grants::path(&active)).unwrap();
     assert_eq!(launch(), Some(Access::Exchange));
-    grants.set(APP, Permission::FsExternal, false, "1", &[Permission::FsExternal]);
+    grants.set(id, Permission::FsExternal, false, "1", &[Permission::FsExternal]);
     grants.save(&Grants::path(&active)).unwrap();
     assert_eq!(launch(), Some(Access::Read));
     fs::write(Grants::path(&active), "broken").unwrap();
@@ -1720,7 +1728,7 @@ fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
     let home = home::prepare(&saves, &game, true, "Game").unwrap();
     assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
     let manager = Ctx {
-        app_id: "dev.example.manager".into(), mode: Mode::App, kids: false,
+        app_id: "dev.example.manager".into(), mode: Mode::App, desktop_session: None, kids: false,
         profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
         effective: [Permission::SavesManage].into(), without_kids: Default::default(),
     };

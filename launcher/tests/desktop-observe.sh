@@ -1,7 +1,9 @@
 #!/bin/sh
-# Read-only. Run on the host before opening XFCE. Maximum 300 samples.
+# Read-only. Run on the host before opening a desktop session. Maximum 300 samples.
+# Usage: sh launcher/tests/desktop-observe.sh <app-id>
 set -eu
-scope=/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope
+app_id="${1:?usage: desktop-observe.sh <app-id>}"
+scope="/sys/fs/cgroup/system.slice/gizlet-desktop-${app_id}.scope"
 printf '%s\n' 'uptime_s available_KiB current_B high_B max_B swap_B swap_limit_B tasks high_events max_events oom oom_kill zram_phys_B pressure'
 for _ in $(seq 300); do
     read -r seconds _ < /proc/uptime
@@ -23,7 +25,7 @@ for _ in $(seq 300); do
             if [ -r /sys/block/zram0/mm_stat ]; then
                 read -r _ _ zram _ < /sys/block/zram0/mm_stat
             fi
-            state=$(cat /run/gizlet/xfce-pressure)
+            state=$(cat /run/gizlet/desktop-pressure)
             echo "$seconds $available $used $high $max $swap $swap_limit $tasks $events $zram $state"
         ) 2>/dev/null || echo "$seconds $available - - - - - - - - - - - changed"
     fi

@@ -132,6 +132,7 @@ impl Error {
 pub struct Ctx {
     pub app_id: String,
     pub mode: Mode,
+    pub desktop_session: Option<gizlet_packages::apps::DesktopSession>,
     pub kids: bool,
     pub profile_id: String,
     pub profile_dir: PathBuf,
@@ -153,6 +154,7 @@ impl Ctx {
         Ok(Ctx {
             app_id: manifest.id.clone(),
             mode,
+            desktop_session: manifest.desktop_session,
             kids: context.kids,
             profile_id: context.profile_id,
             profile_dir: context.profile_dir,
@@ -1251,7 +1253,7 @@ pub fn print_answer(result: Result<Value, Error>, json_only: bool) -> i32 {
 /// worker. Send these two commands as the app UID to the same authenticated
 /// socket the desktop uses directly. The server checks uid and permissions.
 pub fn desktop_storage(args: &[String]) -> Option<i32> {
-    if std::env::var("GIZLET_APP_ID").as_deref() != Ok(removable::APP) {
+    if std::env::var(gizlet_base::names::DESKTOP_GUARD_ENV).as_deref() != Ok("1") {
         return None;
     }
     let (method, params) = parse_command(args).ok()?;

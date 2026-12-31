@@ -114,6 +114,20 @@ pub enum Kind {
     Runtime,
 }
 
+/// Linux desktop session host mode declared by an app in `manifest.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopSession {
+    /// Guarded foreground desktop scope (cgroup v2 memory/PID limits, workload
+    /// OOM isolation, compositor watchdog, pressure HUD, and filtered removable
+    /// media). May also run as a profile's home-screen launcher.
+    Guarded,
+    /// Superset of [`DesktopSession::Guarded`] adding a private 65536 sub-UID
+    /// user namespace and boot-time `overlay/` ownership preservation. Requires
+    /// `rootfs` and cannot run as a home-screen launcher.
+    Container,
+}
+
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
@@ -412,6 +426,9 @@ pub struct Manifest {
     /// [`crate::permissions::Permission`]'s IDs (see [`crate::permissions`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
+    /// Optional Linux desktop session host mode (`"guarded"` or `"container"`), for apps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_session: Option<DesktopSession>,
 }
 
 /// The capabilities a service may declare: networking only.
@@ -662,6 +679,14 @@ impl Manifest {
         }
         if let Some(problem) = crate::permissions::declared_problem(kind, &self.permissions) {
             return Err(format!("{}: {problem}", self.id));
+        }
+        if let Some(session) = self.desktop_session {
+            if kind != Kind::App {
+                return Err(format!("{} is {}, which cannot declare desktop_session", self.id, kind_word(kind)));
+            }
+            if session == DesktopSession::Container && self.rootfs.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                return Err(format!("{}: desktop_session \"container\" requires rootfs", self.id));
+            }
         }
         Ok(self)
     }
@@ -3825,12 +3850,18 @@ impl Library {
             return Err(InstallError::Message(format!("{} is installed as a runtime; uninstall it first", manifest.id)));
         }
         let _not_running = self.not_running(&self.apps_lock_dir(), &manifest.id)?;
-        if let Some(tf1) = &self.tf1 {
-            self.swap_staged_tf1(staging, &manifest, &executables, tf1).map_err(InstallError::Message)
+        let installed = if let Some(tf1) = &self.tf1 {
+            self.swap_staged_tf1(staging, &manifest, &executables, tf1).map_err(InstallError::Message)?
         } else {
             self.swap_staged(staging, &self.legacy_apps_dir(), &manifest.id)
-                .map_err(InstallError::Message)
+                .map_err(InstallError::Message)?
+        };
+        if installed.manifest.desktop_session == Some(DesktopSession::Container) {
+            if let Err(e) = crate::layout::record_container_desktop(self.prefix(), &installed.manifest.id) {
+                eprintln!("gizlet: cannot record container desktop {}: {e}", installed.manifest.id);
+            }
         }
+        Ok(installed)
     }
 
     /// Removes the installed app, service or runtime. What each profile keeps of it,
@@ -7212,5 +7243,35 @@ pub(crate) mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_session_validates_kind_and_rootfs() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{"schema":3,"id":"dev.example.desk","name":"Desk","version":"1.0.0","runtime":1,"target":"aarch64-unknown-linux-gnu","tier":"lite","entry":"bin/desk"{extra}}}"#
+            )
+        };
+        let guarded = Manifest::parse(&base(r#","kind":"app","desktop_session":"guarded""#)).unwrap();
+        assert_eq!(guarded.desktop_session, Some(DesktopSession::Guarded));
+        let container = Manifest::parse(&base(
+            r#","kind":"app","rootfs":"desktop.sqfs","desktop_session":"container""#,
+        ))
+        .unwrap();
+        assert_eq!(container.desktop_session, Some(DesktopSession::Container));
+        let none = Manifest::parse(&base(r#","kind":"app""#)).unwrap();
+        assert_eq!(none.desktop_session, None);
+        assert!(Manifest::parse(&base(r#","kind":"app","desktop_session":"container""#))
+            .unwrap_err()
+            .contains("requires rootfs"));
+        assert!(Manifest::parse(&base(r#","kind":"service","desktop_session":"guarded""#))
+            .unwrap_err()
+            .contains("cannot declare desktop_session"));
+        assert!(Manifest::parse(&base(
+            r#","kind":"runtime","rootfs":"rt.sqfs","desktop_session":"container""#,
+        ))
+        .unwrap_err()
+        .contains("cannot declare desktop_session"));
+        assert!(Manifest::parse(&base(r#","kind":"app","desktop_session":"unknown""#)).is_err());
     }
 }

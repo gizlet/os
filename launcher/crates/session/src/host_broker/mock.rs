@@ -613,6 +613,7 @@ pub fn command(args: &[String]) -> i32 {
     let ctx = Ctx {
         app_id: id,
         mode,
+        desktop_session: None,
         kids,
         profile_id: "0123456789abcdef".into(),
         profile_dir: scratch.join("profile"),

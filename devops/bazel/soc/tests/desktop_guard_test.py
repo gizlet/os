@@ -21,17 +21,21 @@ import card  # noqa: E402
 from qemu.guest import PROMPT, Console, expect_lines, send  # noqa: E402
 from qemu.packages import gzl, rootfs_image  # noqa: E402
 
-APP = "io.gizlet.xfce"
-UNIT = f"gizlet-app-{APP}.scope"
+APP = "dev.example.desktop"
+GUARDED_APP = "dev.example.home"
+UNIT = f"gizlet-desktop-{APP}.scope"
 SCOPE = f"/sys/fs/cgroup/system.slice/{UNIT}"
-NOTICE = "/run/gizlet-xfce-notice.json"
+GUARDED_UNIT = f"gizlet-desktop-{GUARDED_APP}.scope"
+GUARDED_SCOPE = f"/sys/fs/cgroup/system.slice/{GUARDED_UNIT}"
+NOTICE = "/run/gizlet-desktop-notice.json"
 
 
 def fixture(rootfs, pack=None):
     manifest = {
-        "schema": 2, "kind": "app", "id": APP, "name": "XFCE guard fixture",
+        "schema": 3, "kind": "app", "id": APP, "name": "Desktop guard fixture",
         "version": "0.1.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu",
         "tier": "lite", "entry": "bin/probe", "rootfs": "desktop.sqfs",
+        "desktop_session": "container",
     }
     if pack is not None:
         manifest.update(schema=5, version="0.1.1", assets=[
@@ -39,9 +43,22 @@ def fixture(rootfs, pack=None):
              "required": True, "download": True},
             {"name": "note", "kind": "file", "mount": "manual/note.txt", "required": False, "download": False},
         ])
-    script = Path(__file__).with_name("xfce_guard_fixture.sh").read_bytes()
+    script = Path(__file__).with_name("desktop_guard_fixture.sh").read_bytes()
     return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
                 "bin/probe": (script, 0o755), "desktop.sqfs": (rootfs, 0o644)})
+
+
+def guarded_fixture():
+    manifest = {
+        "schema": 3, "kind": "app", "id": GUARDED_APP, "name": "Guarded desktop launcher fixture",
+        "version": "0.1.0", "runtime": 1, "target": "aarch64-unknown-linux-gnu",
+        "tier": "lite", "entry": "bin/probe",
+        "desktop_session": "guarded",
+        "permissions": ["apps.read", "apps.launch"],
+    }
+    script = Path(__file__).with_name("desktop_guard_fixture.sh").read_bytes()
+    return gzl({"manifest.json": (json.dumps(manifest).encode(), 0o644),
+                "bin/probe": (script, 0o755)})
 
 
 @contextmanager
@@ -68,36 +85,37 @@ def boot(image, kernel, root, mib, work):
                 guest.wait(timeout=10)
 
 
-def check(console, mode, notice, *, success=False, launched=True, extra=None):
+def check(console, mode, notice, *, app=APP, scope=SCOPE, flags="", success=False, launched=True, extra=None):
     # Match complete lines. A failed preflight may never reach even the first
     # instruction of the ordinary app. Keep the console command under 1 KiB.
     code = "-eq" if success else "-ne"
-    expected = "grep -qx guarded-entry /run/xfce-test" if launched else "! grep -qx entry-started /run/xfce-test"
-    run = f"gizlet run {APP} {mode} >/run/xfce-test 2>&1"
+    expected = "grep -qx guarded-entry /run/desktop-test" if launched else "! grep -qx entry-started /run/desktop-test"
+    parts = ["gizlet", "run", *(flags.split() if flags else []), app, *([mode] if mode else [])]
+    run = f"{' '.join(parts)} >/run/desktop-test 2>&1"
     if mode == "detached":
         # The app can read the public parent limits, but a strict host umask
         # makes the delegated children private to the supervisor. Inspect the
         # actual workload (not the short-lived support probe) from the host.
         console.command(f"{run} </dev/null & app=$!")
-        expect_lines(console, f"cg={SCOPE}; for i in $(seq 100); do "
-                     "grep -qx detached-ready /run/xfce-test && break; sleep 0.1; done; "
+        expect_lines(console, f"cg={scope}; for i in $(seq 100); do "
+                     "grep -qx detached-ready /run/desktop-test && break; sleep 0.1; done; "
                      "test $(cat $cg/desktop/memory.low) -gt 0 && "
                      "test $(cat $cg/work-*/memory.oom.group) -eq 1 && echo protected-children",
                      b"protected-children")
         run = "wait $app"
-    cmd = (f"{run}; rc=$?; cat /run/xfce-test; "
+    cmd = (f"{run}; rc=$?; cat /run/desktop-test; "
            f"test $rc {code} 0 && {expected} && grep -qx '\"{notice}\"' {NOTICE} "
-           f"&& ! mountpoint -q /run/gizlet-rootfs/{APP} && echo guard-result-ok")
+           f"&& ! mountpoint -q /run/gizlet-rootfs/{app} && echo guard-result-ok")
     expect_lines(console, cmd, *([extra] if extra else []), b"guard-result-ok")
     if notice != "Busy":
-        expect_lines(console, f"for i in $(seq 30); do [ ! -d {SCOPE} ] && break; sleep 0.1; done; "
-                     f"test ! -d {SCOPE} && test ! -e /run/gizlet/xfce-owner "
-                     "&& test ! -e /run/gizlet/xfce-pressure && echo empty", b"empty")
+        expect_lines(console, f"for i in $(seq 30); do [ ! -d {scope} ] && break; sleep 0.1; done; "
+                     f"test ! -d {scope} && test ! -e /run/gizlet/desktop-owner "
+                     "&& test ! -e /run/gizlet/desktop-pressure && echo empty", b"empty")
 
 
 def exercise(console, rootfs, low_memory):
-    send(console, fixture(rootfs), "/run/xfce-test.gzl")
-    expect_lines(console, "gizlet install /run/xfce-test.gzl && echo fixture-installed", b"fixture-installed")
+    send(console, fixture(rootfs), "/run/desktop-test.gzl")
+    expect_lines(console, "gizlet install /run/desktop-test.gzl && echo fixture-installed", b"fixture-installed")
     if low_memory:
         check(console, "ordinary", "LowMemory", launched=False)
         return
@@ -108,7 +126,19 @@ def exercise(console, rootfs, low_memory):
                  "&& awk 'NR == 1 {start=$1} NR == 2 {exit ($1-start < 2.9)}' $dir/leaving /proc/uptime "
                  "&& echo reaped", b"reaped")
     check(console, "relaunch", "Closed", success=True, extra=b"saved-state-intact")
+    check(console, "clean-logout", "Closed", success=True)
+    check(console, "teardown-race", "Failed")
     check(console, "display-exit", "Critical")
+    # Container desktop sessions cannot run in launcher mode.
+    expect_lines(console, f"! gizlet run --launcher-mode {APP} >/run/desktop-test 2>&1 "
+                 "&& grep -q 'cannot be a launcher' /run/desktop-test "
+                 "&& ! grep -qx entry-started /run/desktop-test && echo container-launcher-refused",
+                 b"container-launcher-refused")
+    # Guarded desktop sessions need no rootfs/userns and may run as a custom home-screen launcher.
+    send(console, guarded_fixture(), "/run/guarded-test.gzl")
+    expect_lines(console, "gizlet install /run/guarded-test.gzl && echo guarded-installed", b"guarded-installed")
+    check(console, "", "Closed", app=GUARDED_APP, scope=GUARDED_SCOPE,
+          flags="--launcher-mode", success=True, extra=b"guarded-launcher-ok")
     # A native TF1 payload, a hosted pack and an explicitly bound file must
     # survive removal of the original /media, without exposing their parents.
     art = {"schema": 1, "id": APP, "name": "art", "mount": "art"}
@@ -136,7 +166,7 @@ def main():
     args = parser.parse_args()
     parts, signature = card.partitions(args.image)
     root = f"PARTUUID={signature:08x}-{parts['root'][0]:02x}"
-    with tempfile.TemporaryDirectory(prefix="xfce-guard-") as temp:
+    with tempfile.TemporaryDirectory(prefix="desktop-guard-") as temp:
         work = Path(temp)
         kernel = work / "kernel"
         subprocess.run(["mcopy", "-i", f"{args.image}@@{parts['boot'][1]}", "::" + args.kernel_name, kernel], check=True)
@@ -150,7 +180,7 @@ def main():
             with boot(disk, kernel, root, mib, work) as console:
                 expect_lines(console, "test -e /run/gizlet-tf1.ready && echo tf1-ready", b"tf1-ready")
                 exercise(console, rootfs, mib == 512)
-    print("XFCE guard guest checks passed")
+    print("Desktop guard guest checks passed")
 
 
 if __name__ == "__main__":

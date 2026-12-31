@@ -7,7 +7,6 @@ use super::download::{self, Step};
 use super::draw::Renderer;
 use super::launch::{self, LaunchRenderer, ReadyAction, ReadyDetector, VisualPhase};
 use super::menu::{self, Action, Context, Input, Menu};
-use gizlet_base::names::XFCE_ID;
 use gizlet_base::network::BootInstant;
 use gizlet_base::parental::Parental;
 use gizlet_base::{paths, profiles, settings, BgWriter};
@@ -23,7 +22,7 @@ use gizlet_device::volume_keys::{
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_packages::apps;
-use gizlet_session::handoff::XFCE_PRESSURE;
+use gizlet_session::handoff::DESKTOP_PRESSURE;
 use gizlet_session::system_ui::avrcp::{self, Player, Request};
 use gizlet_session::system_ui::proto::{AppLine, Command, Commands, ControlLine, Lines, LINE_MAX};
 use gizlet_session::system_ui::sessions::{Conn, Effect, Sessions, Source};
@@ -247,8 +246,11 @@ struct ControlConn {
     watch: bool,
     /// The app this `gizlet run` supervises, its PID, and when it said so (for nesting order).
     supervises: Option<(String, u32, u64)>,
-    /// What it supervises is the profile's launcher (`launcher ID PID`), in place of the built-in home.
+    /// What it supervises is the profile's launcher (`launcher ID PID` or `desktop-launcher ID PID`),
+    /// in place of the built-in home.
     launcher: bool,
+    /// What it supervises is a guarded Linux desktop session (`desktop` or `desktop-launcher`).
+    desktop: bool,
 }
 
 /// An app in the background.
@@ -392,8 +394,8 @@ struct Service {
     /// The last two frames given to the overlay; the older is free to draw on again.
     canvases: VecDeque<Arc<Canvas>>,
     /// A host warning does not pause input or wait for the desktop panel.
-    xfce_warning: Option<&'static str>,
-    xfce_check: Instant,
+    desktop_warning: Option<&'static str>,
+    desktop_check: Instant,
     /// When to draw the menu once unseen, so its first opening is quick.
     warm_at: Option<Instant>,
     /// When to look for FN in the controllers' key state next.
@@ -473,8 +475,8 @@ impl Service {
             osd: OsdController::spawn(),
             renderer: Renderer::new(),
             canvases: VecDeque::new(),
-            xfce_warning: None,
-            xfce_check: Instant::now(),
+            desktop_warning: None,
+            desktop_check: Instant::now(),
             warm_at: Some(Instant::now() + WARM_AFTER),
             probe_at: Instant::now(),
             avrcp: None,
@@ -768,8 +770,10 @@ impl Service {
         if self.probing() {
             wait = wait.min(self.probe_at.saturating_duration_since(Instant::now()));
         }
-        if self.xfce_warning.is_some() || self.controls.values().any(|c| c.supervises.as_ref().is_some_and(|(id, _, _)| id == XFCE_ID)) {
-            wait = wait.min(self.xfce_check.saturating_duration_since(Instant::now()));
+        if self.desktop_warning.is_some()
+            || self.controls.values().any(|c| c.desktop && c.supervises.is_some())
+        {
+            wait = wait.min(self.desktop_check.saturating_duration_since(Instant::now()));
         }
         if let Some(open) = &self.menu {
             wait = wait.min(MENU_IDLE.saturating_sub(open.used_at.elapsed()));
@@ -978,7 +982,18 @@ impl Service {
                 continue;
             }
             let conn = self.conn_id();
-            self.controls.insert(conn, ControlConn { stream, lines: Lines::default(), out: Out::default(), watch: false, supervises: None, launcher: false });
+            self.controls.insert(
+                conn,
+                ControlConn {
+                    stream,
+                    lines: Lines::default(),
+                    out: Out::default(),
+                    watch: false,
+                    supervises: None,
+                    launcher: false,
+                    desktop: false,
+                },
+            );
         }
     }
 
@@ -1003,7 +1018,7 @@ impl Service {
     }
 
     fn drop_control(&mut self, conn: u64) {
-        self.end_xfce_ui(conn);
+        self.end_desktop_ui(conn);
         let removed = self.controls.remove(&conn);
         if let Some(control) = removed {
             if control.watch && self.launch.is_some() {
@@ -1032,36 +1047,43 @@ impl Service {
         }
     }
 
+    fn control_register(&mut self, conn: u64, id: String, pid: u32, launcher: bool, desktop: bool) {
+        self.next_conn += 1;
+        let order = self.next_conn;
+        if let Some(control) = self.controls.get_mut(&conn) {
+            control.supervises = Some((id.clone(), pid, order));
+            control.launcher = launcher;
+            control.desktop = desktop;
+        }
+        // An app started afresh while an older copy waits in the background.
+        if self.background.as_ref().is_some_and(|b| b.id == id && b.pid != pid) {
+            let old = self.background.take().unwrap();
+            self.stop_app(&old.id, old.pid);
+        }
+        let owns = self.menu_capable();
+        self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
+        self.identify_late(&id, pid);
+        if self.launch.is_some() {
+            let fb = self.poll_drm_fb();
+            if let Some(launch) = self.launch.as_mut() {
+                launch.detector.on_app_spawned(&id, pid, fb, Instant::now());
+            }
+        }
+        self.dirty = true;
+    }
+
     fn control_line(&mut self, conn: u64, line: ControlLine) {
-        let launcher = matches!(line, ControlLine::Launcher { .. });
         match line {
-            ControlLine::Run { id, pid } | ControlLine::Launcher { id, pid } => {
-                self.next_conn += 1;
-                let order = self.next_conn;
-                if let Some(control) = self.controls.get_mut(&conn) {
-                    control.supervises = Some((id.clone(), pid, order));
-                    control.launcher = launcher;
-                }
-                // An app started afresh while an older copy waits in the background.
-                if self.background.as_ref().is_some_and(|b| b.id == id && b.pid != pid) {
-                    let old = self.background.take().unwrap();
-                    self.stop_app(&old.id, old.pid);
-                }
-                let owns = self.menu_capable();
-                self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
-                self.identify_late(&id, pid);
-                if self.launch.is_some() {
-                    let fb = self.poll_drm_fb();
-                    if let Some(launch) = self.launch.as_mut() {
-                        launch.detector.on_app_spawned(&id, pid, fb, Instant::now());
-                    }
-                }
-                self.dirty = true;
+            ControlLine::Run { id, pid } => self.control_register(conn, id, pid, false, false),
+            ControlLine::Launcher { id, pid } => self.control_register(conn, id, pid, true, false),
+            ControlLine::Desktop { id, pid, launcher } => {
+                self.control_register(conn, id, pid, launcher, true);
             }
             ControlLine::Done => {
-                self.end_xfce_ui(conn);
+                self.end_desktop_ui(conn);
                 let ended = self.controls.get_mut(&conn).and_then(|control| {
                     control.launcher = false;
+                    control.desktop = false;
                     control.supervises.take()
                 });
                 if let Some((id, pid, _)) = ended {
@@ -1184,6 +1206,16 @@ impl Service {
         self.supervisors().last().is_some_and(|(conn, _, _)| self.is_launcher(*conn))
     }
 
+    /// The supervisor on connection `conn` runs a guarded desktop session.
+    fn is_desktop(&self, conn: u64) -> bool {
+        self.controls.get(&conn).is_some_and(|c| c.desktop && c.supervises.is_some())
+    }
+
+    /// A guarded desktop session is the innermost program in front.
+    fn desktop_in_front(&self) -> bool {
+        self.supervisors().last().is_some_and(|(conn, _, _)| self.is_desktop(*conn))
+    }
+
     /// The apps in front over the launcher, outermost first: what a download switch may end.
     /// The profile's launcher is left out, as the built-in Launcher is.
     fn app_stack(&self) -> Vec<(u64, String, u32)> {
@@ -1206,9 +1238,9 @@ impl Service {
     fn can_go_home(&self) -> bool {
         let supervisors = self.supervisors();
         let [(conn, id, _)] = supervisors.as_slice() else { return false };
-        // The profile's launcher is home itself.
+        // The profile's launcher is home itself, and desktop sessions never detach.
         !self.is_launcher(*conn)
-            && id != XFCE_ID
+            && !self.is_desktop(*conn)
             && !self.kids
             && self.handoff.is_none()
             && declares_background_audio(id)
@@ -1502,9 +1534,9 @@ impl Service {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        if now >= self.xfce_check {
-            self.xfce_check = now + Duration::from_millis(200);
-            self.show_xfce_warning();
+        if now >= self.desktop_check {
+            self.desktop_check = now + Duration::from_millis(200);
+            self.show_desktop_warning();
         }
         let deadline = match &self.handoff {
             Some(Handoff::ToBackground { deadline, .. } | Handoff::ToForeground { deadline, .. }) => Some(*deadline),
@@ -1943,11 +1975,11 @@ impl Service {
         self.osd.as_ref().and_then(OsdController::full_screen).is_some()
     }
 
-    fn end_xfce_ui(&mut self, conn: u64) {
-        if self.controls.get(&conn).and_then(|c| c.supervises.as_ref()).is_some_and(|(id, _, _)| id == XFCE_ID) {
+    fn end_desktop_ui(&mut self, conn: u64) {
+        if self.is_desktop(conn) {
             // Automatic recovery from pressure can happen with the menu open.
             self.close_menu();
-            if self.xfce_warning.take().is_some() {
+            if self.desktop_warning.take().is_some() {
                 if let Some(osd) = &self.osd {
                     osd.menu(None);
                 }
@@ -1955,22 +1987,22 @@ impl Service {
         }
     }
 
-    fn show_xfce_warning(&mut self) {
+    fn show_desktop_warning(&mut self) {
         if self.menu.is_some() || self.launch.is_some() {
             return;
         }
-        let active = self.controls.values().any(|c| c.supervises.as_ref().is_some_and(|(id, _, _)| id == XFCE_ID));
-        if !active && self.xfce_warning.is_none() {
+        let active = self.controls.values().any(|c| c.desktop && c.supervises.is_some());
+        if !active && self.desktop_warning.is_none() {
             return;
         }
-        let state = active.then(|| fs::read_to_string(XFCE_PRESSURE).ok()).flatten();
+        let state = active.then(|| fs::read_to_string(DESKTOP_PRESSURE).ok()).flatten();
         let warning = match state.as_deref().map(str::trim) {
             Some("high") => Some("high"),
             Some("reclaimed") => Some("reclaimed"),
             Some("exiting") => Some("exiting"),
             _ => None,
         };
-        if self.xfce_warning == warning {
+        if self.desktop_warning == warning {
             return;
         }
         let Some(osd) = &self.osd else { return };
@@ -1982,8 +2014,8 @@ impl Service {
                 ("high", false) => "Low memory. Save your work and close extra windows.",
                 ("reclaimed", true) => "内存不足，系统已关闭高占用程序",
                 ("reclaimed", false) => "An app was closed to free memory.",
-                (_, true) => "正在关闭质子桌面…",
-                (_, false) => "Closing XFCE…",
+                (_, true) => "正在关闭桌面会话…",
+                (_, false) => "Closing desktop session…",
             };
             let mut canvas = Canvas::new(w, h);
             self.renderer.memory_warning(&mut canvas, message);
@@ -1991,7 +2023,7 @@ impl Service {
         } else {
             osd.menu(None);
         }
-        self.xfce_warning = warning;
+        self.desktop_warning = warning;
     }
 
     fn open_menu(&mut self) {
@@ -2007,12 +2039,12 @@ impl Service {
         self.ensure_osd();
         if !self.menu_capable() {
             // The display mode may have changed since registration.
-            if let Some((conn, _, _)) = self.supervisors().pop().filter(|(_, id, _)| id == XFCE_ID) {
+            if let Some((conn, _, _)) = self.supervisors().pop().filter(|(conn, _, _)| self.is_desktop(*conn)) {
                 self.send_control(conn, "exit");
             }
             return;
         }
-        self.xfce_warning = None;
+        self.desktop_warning = None;
         self.config = input_config();
         let ctx = self.context();
         let menu = Menu::open(&ctx);
@@ -2315,6 +2347,7 @@ impl Service {
         let zh = lang.starts_with("zh");
         let foreground = self.supervisors().last().map(|(_, id, _)| display_name(id, lang));
         let launcher = self.launcher_in_front();
+        let desktop = self.desktop_in_front();
         let supervisors = self.app_stack();
         let now_playing = if self.kids {
             None
@@ -2365,6 +2398,7 @@ impl Service {
         Context {
             foreground,
             launcher,
+            desktop,
             supervisors,
             download: self.menu.as_ref().and_then(|open| open.ctx.download.clone()),
             can_home: self.can_go_home(),
@@ -2474,7 +2508,7 @@ impl Service {
             self.send_control(conn, "ok");
             return;
         }
-        if self.menu.is_some() || self.xfce_warning.is_some() {
+        if self.menu.is_some() || self.desktop_warning.is_some() {
             self.send_control(conn, "no");
             return;
         }
@@ -3186,14 +3220,15 @@ fn unit_of(pid: u32) -> Option<(String, Source)> {
     parse_cgroup(&fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)
 }
 
-/// Finds `gizlet-app-<id>.scope` or `gizlet-service-<id>.service` in a
-/// `/proc/<pid>/cgroup`.
+/// Finds `gizlet-app-<id>.scope`, `gizlet-desktop-<id>.scope` or
+/// `gizlet-service-<id>.service` in a `/proc/<pid>/cgroup`.
 pub(crate) fn parse_cgroup(text: &str) -> Option<(String, Source)> {
     for line in text.lines() {
         let Some(path) = line.splitn(3, ':').nth(2) else { continue };
         for part in path.rsplit('/') {
             let found = part
                 .strip_prefix("gizlet-app-")
+                .or_else(|| part.strip_prefix("gizlet-desktop-"))
                 .and_then(|r| r.strip_suffix(".scope"))
                 .map(|id| (id, Source::App))
                 .or_else(|| part.strip_prefix("gizlet-service-").and_then(|r| r.strip_suffix(".service")).map(|id| (id, Source::Service)));
@@ -3766,8 +3801,8 @@ mod tests {
         let app = "0::/system.slice/gizlet-app-io.gizlet.live.scope\n";
         assert_eq!(parse_cgroup(app), Some(("io.gizlet.live".into(), Source::App)));
         for leaf in ["desktop", "work-123"] {
-            let line = format!("0::/system.slice/gizlet-app-{XFCE_ID}.scope/{leaf}\n");
-            assert_eq!(parse_cgroup(&line), Some((XFCE_ID.into(), Source::App)));
+            let line = format!("0::/system.slice/gizlet-desktop-dev.example.desktop.scope/{leaf}\n");
+            assert_eq!(parse_cgroup(&line), Some(("dev.example.desktop".into(), Source::App)));
         }
         let service = "0::/system.slice/gizlet-service-io.gizlet.dlna.service\n";
         assert_eq!(parse_cgroup(service), Some(("io.gizlet.dlna".into(), Source::Service)));

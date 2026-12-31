@@ -1,19 +1,26 @@
-//! A private, pre-mapped user namespace for the desktop. No setuid binary,
-//! arbitrary-PID mapping API, host root mapping or caller-selected ID ranges.
-//! The application enters this namespace only for the Debian process tree.
+//! A private, pre-mapped user namespace for `desktop_session = "container"`
+//! apps. No setuid binary, arbitrary-PID mapping API, host root mapping or
+//! caller-selected ID ranges. The application enters this namespace only for
+//! its container process tree.
 
-pub const APP: &str = crate::names::XFCE_ID;
-// Reserved in Gizlet OS for this app only. The same offset is applied to the
-// UID/GID table of the distributed read-only SquashFS. It must stay stable.
+// Reserved in Gizlet OS for container desktop sessions. The same offset is
+// applied to the UID/GID table of distributed read-only container SquashFS
+// images. It must stay stable.
 const BASE: u32 = 1 << 20;
 const LOGIN: u32 = 1000;
 const COUNT: u32 = 1 << 16;
 
-/// Preserve the ownership of Debian files across a boot-time ownership repair.
+/// True when `id` falls in the reserved subordinate container range (excluding
+/// the login slot, which maps to the app's own host UID/GID).
+pub fn is_subordinate(id: u32) -> bool {
+    (BASE..BASE + COUNT).contains(&id) && id != BASE + LOGIN
+}
+
+/// Preserve the ownership of container files across a boot-time ownership repair.
 /// Only a previously assigned subordinate ID is preserved. Everything else is
 /// brought back to the app user, including files copied from other installations.
 pub(crate) fn owner(id: u32, app_uid: u32) -> u32 {
-    if (BASE..BASE + COUNT).contains(&id) && id != BASE + LOGIN {
+    if is_subordinate(id) {
         id
     } else {
         app_uid
@@ -49,7 +56,7 @@ mod linux {
         if !(FIRST_UID..=LAST_UID).contains(&user.uid)
             || user.uid != user.gid
             || user.capabilities.is_some()
-            || std::env::var("GIZLET_XFCE_GUARD").as_deref() != Ok("1")
+            || std::env::var(crate::names::DESKTOP_GUARD_ENV).as_deref() != Ok("1")
         {
             return Err(io::Error::other("desktop requires a protected app scope"));
         }

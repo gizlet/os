@@ -34,6 +34,171 @@ pub const READY: &str = "/run/gizlet/unprivileged.ready";
 pub const CLI_DIR: &str = "/run/gizlet/bin";
 /// Each app's own root filesystem is mounted at `<ROOTFS_DIR>/<id>` while it runs.
 pub const ROOTFS_DIR: &str = "/run/gizlet-rootfs";
+/// Root-owned list of app IDs whose retained saves may contain subordinate-UID
+/// container `overlay/` trees, preserved even across uninstall and reboot.
+const CONTAINER_DESKTOPS_FILE: &str = "desktop-containers";
+
+fn container_desktops_path(prefix: &Path) -> PathBuf {
+    prefix.join("device/settings").join(CONTAINER_DESKTOPS_FILE)
+}
+
+pub fn read_container_desktops(prefix: &Path) -> BTreeSet<String> {
+    let Ok(text) = fs::read_to_string(container_desktops_path(prefix)) else {
+        return BTreeSet::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|id| gizlet_base::names::is_valid_id(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn write_container_desktops(prefix: &Path, ids: &BTreeSet<String>) -> io::Result<()> {
+    let mut body = String::new();
+    for id in ids {
+        body.push_str(id);
+        body.push('\n');
+    }
+    crate::permissions::write_private(&container_desktops_path(prefix), body.as_bytes())
+}
+
+pub fn record_container_desktop(prefix: &Path, id: &str) -> io::Result<()> {
+    if !gizlet_base::names::is_valid_id(id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid app id"));
+    }
+    let mut ids = read_container_desktops(prefix);
+    if ids.insert(id.to_owned()) {
+        write_container_desktops(prefix, &ids)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayScan {
+    NotFound,
+    Found,
+    Truncated,
+}
+
+/// Inspect `save_dir/overlay` for subordinate-UID/GID entries from a container
+/// user namespace. Bounded and symlink-safe; returns `Truncated` if the entry
+/// or depth bound is hit before confirming absence so boot repair preserves
+/// subordinate ownership conservatively without guessing.
+fn scan_subordinate_overlay(save_dir: &Path, max_depth: usize, max_entries: usize) -> OverlayScan {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let overlay = save_dir.join("overlay");
+        let Ok(root_meta) = fs::symlink_metadata(&overlay) else {
+            return OverlayScan::NotFound;
+        };
+        if !root_meta.is_dir() {
+            return OverlayScan::NotFound;
+        }
+        let root_dev = root_meta.dev();
+        if gizlet_base::desktop_userns::is_subordinate(root_meta.uid())
+            || gizlet_base::desktop_userns::is_subordinate(root_meta.gid())
+        {
+            return OverlayScan::Found;
+        }
+        let mut queue = VecDeque::from([(overlay, 0usize)]);
+        let mut seen = 0usize;
+        let mut truncated = false;
+        while let Some((dir, depth)) = queue.pop_front() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                truncated = true;
+                continue;
+            };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > max_entries {
+                    return OverlayScan::Truncated;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || meta.dev() != root_dev {
+                    continue;
+                }
+                if gizlet_base::desktop_userns::is_subordinate(meta.uid())
+                    || gizlet_base::desktop_userns::is_subordinate(meta.gid())
+                {
+                    return OverlayScan::Found;
+                }
+                if meta.is_dir() {
+                    if depth < max_depth {
+                        queue.push_back((path, depth + 1));
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        if truncated {
+            OverlayScan::Truncated
+        } else {
+            OverlayScan::NotFound
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (save_dir, max_depth, max_entries);
+        OverlayScan::NotFound
+    }
+}
+
+fn has_subordinate_overlay(save_dir: &Path) -> OverlayScan {
+    scan_subordinate_overlay(save_dir, 6, 2048)
+}
+
+/// True when `id` is recorded as a container desktop app or already has a
+/// retained subordinate-UID `overlay/` tree under any profile's saves.
+pub fn has_container_overlay_state(prefix: &Path, id: &str) -> bool {
+    if !gizlet_base::names::is_valid_id(id) {
+        return false;
+    }
+    if read_container_desktops(prefix).contains(id) {
+        return true;
+    }
+    for profile in subfolders(&prefix.join("profiles")) {
+        if has_subordinate_overlay(&profile.join("apps").join(id)) == OverlayScan::Found {
+            return true;
+        }
+    }
+    false
+}
+
+fn app_save_rule(
+    library: &Library,
+    recorded: &mut BTreeSet<String>,
+    id: &str,
+    dir: &Path,
+    uid: u32,
+) -> Rule {
+    let mut rule = Rule::private(uid);
+    let declared = library
+        .lookup(id)
+        .is_ok_and(|app| app.manifest.desktop_session == Some(apps::DesktopSession::Container));
+    if recorded.contains(id) || declared {
+        recorded.insert(id.to_owned());
+        rule.modes = Modes::Desktop;
+        return rule;
+    }
+    match has_subordinate_overlay(dir) {
+        OverlayScan::Found => {
+            recorded.insert(id.to_owned());
+            rule.modes = Modes::Desktop;
+        }
+        OverlayScan::Truncated => {
+            // Preserve any subordinate UIDs under `overlay/` conservatively
+            // without polluting the permanent registry on a non-container app.
+            rule.modes = Modes::Desktop;
+        }
+        OverlayScan::NotFound => {}
+    }
+    rule
+}
 
 /// Makes the data partition and `/run` ready for apps and services without
 /// root, whatever left them otherwise: UIDs for the installed packages,
@@ -97,6 +262,16 @@ pub fn prepare(library: &Library) {
             note(&dir, fix_tree(&dir, &Rule::private(uid)));
         }
     }
+    let mut container_desktops = read_container_desktops(prefix);
+    let initial_container_count = container_desktops.len();
+    for id in &installed {
+        if library
+            .lookup(id)
+            .is_ok_and(|app| app.manifest.desktop_session == Some(apps::DesktopSession::Container))
+        {
+            container_desktops.insert(id.clone());
+        }
+    }
     let profiles = prefix.join("profiles");
     note(&profiles, fix_dir(&profiles, 0, 0, 0o700));
     for profile in subfolders(&profiles) {
@@ -106,13 +281,24 @@ pub fn prepare(library: &Library) {
         for kind in ["apps", "services"] {
             for dir in subfolders(&profile.join(kind)) {
                 if let Some(uid) = dir.file_name().and_then(|n| table.get(&n.to_string_lossy())) {
-                    let mut rule = Rule::private(uid);
-                    if kind == "apps" && dir.file_name().and_then(|n| n.to_str()) == Some(gizlet_base::desktop_userns::APP) {
-                        rule.modes = Modes::Desktop;
-                    }
+                    let rule = if kind == "apps" {
+                        dir.file_name()
+                            .and_then(|n| n.to_str())
+                            .map_or_else(
+                                || Rule::private(uid),
+                                |id| app_save_rule(library, &mut container_desktops, id, &dir, uid),
+                            )
+                    } else {
+                        Rule::private(uid)
+                    };
                     note(&dir, fix_tree(&dir, &rule));
                 }
             }
+        }
+    }
+    if container_desktops.len() > initial_container_count {
+        if let Err(e) = write_container_desktops(prefix, &container_desktops) {
+            problems.push(format!("{}: {e}", container_desktops_path(prefix).display()));
         }
     }
     // The Runtime apps and services run with, which SuperTux also binds into its own tree.
@@ -1514,6 +1700,69 @@ mod tests {
         assert!(verify_readable_mount(bun_mounts.path_for("io.gizlet.runtime-bunjs")).is_ok());
 
         drop((mounts, bun_mounts));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_overlay_ownership_survives_uninstall_reboot_reinstall() {
+        let dir = temp("container-overlay-persist");
+        let lib = Library::new(dir.clone());
+        let id = "dev.example.container-desktop";
+        let other = "dev.example.regular-app";
+        let app_dir = lib.legacy_apps_dir().join(id);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3, "kind": "app", "id": id, "name": "Container Desktop",
+                "category": "app", "version": "1.0.0", "runtime": 1,
+                "target": apps::device_target(), "tier": "lite",
+                "entry": "bin/launch", "rootfs": "desktop.sqfs",
+                "desktop_session": "container"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(app_dir.join("desktop.sqfs"), b"hsqs").unwrap();
+        let save_dir = dir.join("profiles/default/apps").join(id);
+        fs::create_dir_all(save_dir.join("overlay/base/upper")).unwrap();
+        let regular_save = dir.join("profiles/default/apps").join(other);
+        fs::create_dir_all(regular_save.join("overlay")).unwrap();
+
+        // First boot while installed records the container desktop ID.
+        let mut recorded = read_container_desktops(&dir);
+        let rule = app_save_rule(&lib, &mut recorded, id, &save_dir, 20100);
+        assert_eq!(rule.modes, Modes::Desktop);
+        write_container_desktops(&dir, &recorded).unwrap();
+        assert_eq!(mode(&container_desktops_path(&dir)), 0o600);
+
+        // Simulate uninstall: package directory is gone, saves remain on disk.
+        fs::remove_dir_all(&app_dir).unwrap();
+        assert!(lib.lookup(id).is_err());
+        assert!(has_container_overlay_state(&dir, id));
+
+        // Simulate reboot while uninstalled: container overlay must keep Modes::Desktop.
+        let mut after_reboot = read_container_desktops(&dir);
+        let retained_rule = app_save_rule(&lib, &mut after_reboot, id, &save_dir, 20100);
+        assert_eq!(retained_rule.modes, Modes::Desktop);
+        // Ordinary apps stay on Modes::Keep even if they have an `overlay/` folder.
+        let regular_rule = app_save_rule(&lib, &mut after_reboot, other, &regular_save, 20101);
+        assert_eq!(regular_rule.modes, Modes::Keep);
+        assert!(!has_container_overlay_state(&dir, other));
+
+        // Simulate reinstall: state remains valid.
+        record_container_desktop(&dir, id).unwrap();
+        assert!(read_container_desktops(&dir).contains(id));
+
+        // Bounded scan truncation (by entry cap or depth cap) reports Truncated so
+        // boot repair preserves subordinate ownership conservatively.
+        let deep = dir.join("profiles/default/apps/dev.example.deep");
+        fs::create_dir_all(deep.join("overlay/a/b/c")).unwrap();
+        fs::write(deep.join("overlay/a/b/c/file"), b"x").unwrap();
+        assert_eq!(scan_subordinate_overlay(&deep, 1, 100), OverlayScan::Truncated);
+        assert_eq!(scan_subordinate_overlay(&deep, 6, 1), OverlayScan::Truncated);
+        assert_eq!(scan_subordinate_overlay(&deep, 6, 100), OverlayScan::NotFound);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

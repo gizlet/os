@@ -2,8 +2,9 @@
 //! changes. Only its filtered tmpfs is shared downstream. Closing the launcher
 //! tears the namespace down even on an interrupted startup or forced exit.
 
-use super::{mounts, Access, Mount, APP, TREE};
+use super::{mounts, Access, Mount, TREE};
 use crate::host_broker::{code, files, Error, Volume};
+use gizlet_base::names::{DESKTOP_GUARD_ENV, DESKTOP_MEDIA_ENV};
 use gizlet_packages::apps::AssetKind;
 use gizlet_packages::local_assets::{self, MountPlan};
 use gizlet_packages::storage_v2::{TF1_PUBLIC_ROOT, TF1_READY_MARKER};
@@ -18,7 +19,7 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
-const HANDOFF: &str = "GIZLET_INTERNAL_XFCE_MEDIA";
+const HANDOFF: &str = "GIZLET_INTERNAL_DESKTOP_MEDIA";
 const EXCHANGE_GROUP: u32 = 19999;
 const USB_STATE: &str = "/run/gizlet-usb";
 const USB_EJECT: &str = "/usr/lib/gizlet/gizlet-usb-eject";
@@ -134,7 +135,7 @@ fn static_views(access: Access) -> io::Result<()> {
 /// actually exported to this session. Keep only the selected file or subtree
 /// live while the mount plan runs. No original volume mount enters the app.
 fn apply_assets(plan: &mut MountPlan, original: &str) -> io::Result<()> {
-    let stage = Path::new("/media/.xfce-assets");
+    let stage = Path::new("/media/.desktop-assets");
     let mut temporary = Vec::new();
     let mut pin = |source: &mut PathBuf, kind: AssetKind| -> io::Result<()> {
         if source
@@ -226,10 +227,15 @@ pub(crate) fn enter(
     unsafe {
         std::env::remove_var(HANDOFF);
     }
-    if !gizlet_base::users::enforced() || std::env::var("GIZLET_APP_ID").as_deref() != Ok(APP) {
+    let guarded = std::env::var(DESKTOP_GUARD_ENV).as_deref() == Ok("1");
+    if !gizlet_base::users::enforced() || (!guarded && handoff.is_err()) {
         return Ok(false);
     }
     let invalid = || io::Error::other("missing or stale desktop media namespace");
+    let app_id = std::env::var("GIZLET_APP_ID")
+        .ok()
+        .filter(|id| gizlet_base::names::is_valid_id(id))
+        .ok_or_else(invalid)?;
     let handoff = handoff.map_err(|_| invalid())?;
     let mut fields = handoff.split(':');
     let tid = fields
@@ -266,9 +272,9 @@ pub(crate) fn enter(
     let mut plan = pending.take();
     let pkg_dir = match &plan {
         Some(p) => {
-            if p.app_id != APP
+            if p.app_id != app_id
                 || p.overlay_view_dir.as_ref().is_some_and(|view| {
-                    view != &app_dir || view != &Path::new(local_assets::APP_VIEW_ROOT).join(APP)
+                    view != &app_dir || view != &Path::new(local_assets::APP_VIEW_ROOT).join(&app_id)
                 })
             {
                 return Err(invalid());
@@ -296,7 +302,8 @@ pub(crate) fn enter(
         return Err(io::Error::other("desktop media propagation check failed"));
     }
     if Path::new(TF1_READY_MARKER).exists() {
-        for dir in ["tf1", "tf1/apps", "tf1/shared", "tf1/shared/io.gizlet.xfce"] {
+        let own_shared = format!("tf1/shared/{app_id}");
+        for dir in ["tf1", "tf1/apps", "tf1/shared", own_shared.as_str()] {
             mounts::directory(&raw.join(dir))?;
         }
         if let Some(package) = package {
@@ -571,12 +578,13 @@ impl Session {
         let (ready, receive) = mpsc::sync_channel(1);
         let (release, requests) = mpsc::sync_channel(1);
         std::thread::Builder::new()
-            .name("xfce-media".into())
+            .name("desktop-media".into())
             .spawn(move || worker(access, ready, requests))?;
         cmd.env(
             HANDOFF,
             receive.recv_timeout(TIMEOUT).map_err(io::Error::other)??,
-        );
+        )
+        .env(DESKTOP_MEDIA_ENV, TREE);
         Ok(Self { release })
     }
 
