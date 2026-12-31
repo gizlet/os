@@ -5445,6 +5445,7 @@ pub fn runner_command(
         library,
         app,
         None,
+        None,
         runner,
         runner_mount,
         runtimes,
@@ -5457,12 +5458,15 @@ pub fn runner_command(
 }
 
 /// Like [`runner_command`], optionally overriding the visible app directory (e.g.
-/// `/run/gizlet-app-view/<id>` when a non-`runtime-pm` Schema 5 app overlays `mount == ""`).
+/// `/run/gizlet-app-view/<id>` when a non-`runtime-pm` Schema 5 app overlays `mount == ""`)
+/// and/or the relative `--entry` path (when a bound local ROM resolves to a dynamic mount
+/// extension or arcade ROMset filename).
 #[allow(clippy::too_many_arguments)]
 pub fn runner_command_in(
     library: &Library,
     app: &App,
     effective_app_dir: Option<&Path>,
+    effective_entry: Option<&str>,
     runner: &App,
     runner_mount: &Path,
     runtimes: &[MountedRuntime<'_>],
@@ -5501,11 +5505,21 @@ pub fn runner_command_in(
     let app_or_payload_dir = payload_mount.unwrap_or(visible_app_dir);
     let runtime_1 = runtime_1_root(library);
 
+    let entry = effective_entry
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&app.manifest.entry);
+    if let Some(problem) = name_problem(entry) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("runner entry {:?} {problem}", entry),
+        ));
+    }
     let mut cmd = entry_command(library, &entry_path)?;
     let mut dir_arg = std::ffi::OsString::from("--dir=");
     dir_arg.push(app_or_payload_dir);
     let mut entry_arg = std::ffi::OsString::from("--entry=");
-    entry_arg.push(&app.manifest.entry);
+    entry_arg.push(entry);
     let mut save_arg = std::ffi::OsString::from("--save=");
     save_arg.push(&saves);
     cmd.arg("run").arg(dir_arg).arg(entry_arg).arg(save_arg);
@@ -6184,6 +6198,43 @@ pub(crate) mod tests {
         assert_eq!(argv[2], "--entry=main.pck");
         assert_eq!(argv[3], format!("--save={}", lib.saves(app.id()).display()));
         assert_eq!(&argv[4..], ["--", "--verbose", "--main-pack=main.pck"]);
+
+        // runner_command_in honors dynamic effective_entry overrides and rejects traversal paths.
+        let cmd_override = runner_command_in(
+            &lib,
+            &app,
+            None,
+            Some("rom/game.pbp"),
+            &res_runner,
+            &runner_mnt,
+            &mounted,
+            None,
+            "en",
+            false,
+            &[],
+            None,
+        )
+        .unwrap();
+        let argv_override: Vec<String> = cmd_override
+            .get_args()
+            .map(|a| String::from_utf8_lossy(a.as_bytes()).into_owned())
+            .collect();
+        assert_eq!(argv_override[2], "--entry=rom/game.pbp");
+        let bad_entry = runner_command_in(
+            &lib,
+            &app,
+            None,
+            Some("../escape.pbp"),
+            &res_runner,
+            &runner_mnt,
+            &mounted,
+            None,
+            "en",
+            false,
+            &[],
+            None,
+        );
+        assert!(bad_entry.is_err(), "runner_command_in must reject traversal --entry overrides");
         let envs: BTreeMap<String, String> = cmd
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))

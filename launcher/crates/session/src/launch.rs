@@ -280,10 +280,12 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
         let runner_mount = mounts.path_for(runner.id());
         let rt_entries = mounts.runtime_entries(&deps);
         let dir_override = (prepared.effective_app_dir != package.dir).then_some(prepared.effective_app_dir.as_path());
+        let entry_override = prepared.effective_entry.as_deref();
         let cmd = apps::runner_command_in(
             library,
             &package,
             dir_override,
+            entry_override,
             &runner,
             runner_mount,
             &rt_entries,

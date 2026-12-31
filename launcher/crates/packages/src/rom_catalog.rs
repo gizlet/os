@@ -3159,11 +3159,22 @@ pub fn provision_direct_launch_shell(
         None
     };
 
+    let preserve_stem = game
+        .platform
+        .as_deref()
+        .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
+    let resolved_entry = if let Some(src) = &game.generic_source {
+        let source_name = src.zip_entry.as_deref().unwrap_or(src.display_path.as_str());
+        local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
+    } else {
+        entry.to_string()
+    };
+
     let assets_json: Vec<serde_json::Value> = if let Some(src) = &game.generic_source {
         vec![serde_json::json!({
             "name": src.asset,
             "kind": AssetKind::File,
-            "mount": entry,
+            "mount": &resolved_entry,
             "download": false,
             "required": true,
         })]
@@ -3195,7 +3206,7 @@ pub fn provision_direct_launch_shell(
         "version": DIRECT_LAUNCH_VERSION,
         "tier": "lite",
         "target": apps::device_target(),
-        "entry": entry,
+        "entry": &resolved_entry,
         "runner": runner,
         "args": game.args,
         "assets": assets_json,
