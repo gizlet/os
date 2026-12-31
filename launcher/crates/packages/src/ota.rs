@@ -216,7 +216,13 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Cancelled => f.write_str(CANCELLED),
-            Error::Network { detail } => f.write_str(detail),
+            Error::Network { detail } => {
+                if detail.is_empty() || detail.eq_ignore_ascii_case("download failed") {
+                    f.write_str("Download failed")
+                } else {
+                    write!(f, "Download failed: {detail}")
+                }
+            }
             Error::LowBattery => f.write_str("Charge battery to at least 20% or connect power before a system update"),
             Error::NoSpace { partition: Some(SpacePartition::Boot), detail } => {
                 write!(f, "Not enough space on boot partition ({detail})")
@@ -736,7 +742,7 @@ fn classify_curl_failure(code: Option<i32>, stderr: &str) -> Error {
             }
         }
         Some(63) => "file exceeds size limit (curl 63)".into(),
-        Some(c) if c > 0 => format!("download failed (curl {c})"),
+        Some(c) if c > 0 => format!("transfer error (curl {c})"),
         _ => "download failed".into(),
     };
     Error::Network { detail }
@@ -2627,6 +2633,15 @@ mod tests {
             classify_curl_failure(Some(56), "curl: (56) Recv failure: Connection reset by peer"),
             Error::Network { detail: "connection interrupted (curl 56)".into() }
         );
+        assert_eq!(
+            classify_curl_failure(Some(56), "curl: (56) Recv failure: Connection reset by peer").to_string(),
+            "Download failed: connection interrupted (curl 56)"
+        );
+        assert_eq!(
+            classify_curl_failure(Some(99), "curl: (99) weird").to_string(),
+            "Download failed: transfer error (curl 99)"
+        );
+        assert_eq!(classify_curl_failure(None, "").to_string(), "Download failed");
         assert_eq!(
             classify_curl_failure(
                 Some(22),
