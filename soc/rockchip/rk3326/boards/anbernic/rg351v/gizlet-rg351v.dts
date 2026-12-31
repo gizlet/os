@@ -35,6 +35,14 @@
 
 	/delete-node/ vibrator;
 
+	/*
+	 * RG351V pulls GPIO2_PC6 physically HIGH when no 3.5 mm plug is
+	 * inserted and grounds it LOW on plug-in (opposite of rk3326-odroid-go.dtsi).
+	 */
+	rk817-sound {
+		simple-audio-card,hp-det-gpios = <&gpio2 RK_PC6 GPIO_ACTIVE_LOW>;
+	};
+
 	rg351v-oshpb-joypad {
 		compatible = "anbernic,rg351v-oshpb-joypad";
 		pwms = <&pwm0 0 1000000 0>;
@@ -48,12 +56,19 @@
 
 /*
  * Keep usb20_otg permanently in host mode so the internal USB hub (gamepad +
- * RTL8188FTV Wi-Fi) never detaches. Match upstream rk3326-anbernic-rg351v.dts
- * by keeping u2phy_otg disabled while removing rk3326.dtsi's usb-role-switch.
+ * RTL8188FTV Wi-Fi + external OTG port) never detaches. Enable u2phy_otg so
+ * DWC2 power-manages its PHY cleanly (host-only dr_mode skips OTG/BC1.2 work),
+ * and bind RK817's OTG_SWITCH as vbus-supply so DWC2 defers until RK817 is
+ * ready and drives the hub's downstream 5 V rail.
  */
+&u2phy_otg {
+	status = "okay";
+};
+
 &usb20_otg {
 	status = "okay";
 	dr_mode = "host";
+	vbus-supply = <&otg_switch>;
 	/delete-property/ usb-role-switch;
 	/delete-property/ role-switch-default-mode;
 };
@@ -61,6 +76,17 @@
 &rk817 {
 	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
 	vcc9-supply = <&usb_midu>;
+
+	regulators {
+		otg_switch: OTG_SWITCH {
+			regulator-name = "otg_switch";
+			regulator-boot-on;
+
+			regulator-state-mem {
+				regulator-off-in-suspend;
+			};
+		};
+	};
 };
 
 &rk817_charger {
