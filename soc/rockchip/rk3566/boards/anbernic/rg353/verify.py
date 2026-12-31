@@ -131,3 +131,18 @@ def check(dtb, fdt, check_device_tree):
     # CMD19 360-degree sample-phase tuning at 50 MHz on fixed 1.8 V VCCIO6
     # (no-1-8-v and higher UHS modes must stay absent).
     tree.absent("/mmc@fe000000", "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr104", "sd-uhs-ddr50", "no-1-8-v")
+    # Verify PSCI CPU_SLEEP idle state is wired to all four cores and bogus
+    # regulator-boot-on flags are absent on rails not enabled by RK817 OTP.
+    assert fdt(dtb, "/cpus/idle-states/cpu-sleep", "compatible") == "arm,idle-state"
+    assert fdt(dtb, "/cpus/idle-states/cpu-sleep", "arm,psci-suspend-param", "x") == "10000"
+    cpu_sleep_phandle = fdt(dtb, "/cpus/idle-states/cpu-sleep", "phandle", "u")
+    for cpu in ("cpu@0", "cpu@100", "cpu@200", "cpu@300"):
+        assert fdt(dtb, f"/cpus/{cpu}", "cpu-idle-states", "u") == cpu_sleep_phandle, cpu
+    for reg in (
+        "/regulator-vcc3v3-lcd0",
+        "/regulator-vcc-wifi",
+        "/i2c@fdd40000/pmic@20/regulators/LDO_REG4",
+        "/i2c@fdd40000/pmic@20/regulators/LDO_REG8",
+        "/i2c@fdd40000/pmic@20/regulators/BOOST",
+    ):
+        tree.absent(reg, "regulator-boot-on")
