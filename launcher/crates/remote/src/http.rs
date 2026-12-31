@@ -18,7 +18,7 @@ use super::lan::{self, ClientKind, Nonces, Refused, Sessions, TrustedKeys};
 use super::upload::{Uploads, WriteError, ABANDONED, CHUNK};
 use super::{logs, programs, system, Notice, NoticeEvent, Status};
 use bytes::Bytes;
-use gizlet_account::wifi_access::{Identity, RemoteSettings};
+use gizlet_account::wifi_access::{Identity, LanSnapshot, RemoteSettings};
 use gizlet_account::Device;
 use gizlet_base::network::BootInstant;
 use gizlet_device::awake::Awake;
@@ -79,33 +79,33 @@ const REPORT_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct ReportState {
-    /// The LAN addresses gizlet.io last confirmed receiving.
-    reported: Option<Vec<String>>,
-    /// When the last report attempt finished and the addresses it attempted.
-    last_attempt: Option<(BootInstant, Vec<String>)>,
+    /// The LAN hostname and addresses gizlet.io last confirmed receiving.
+    reported: Option<LanSnapshot>,
+    /// When the last report attempt finished and the snapshot it attempted.
+    last_attempt: Option<(BootInstant, LanSnapshot)>,
 }
 
 impl ReportState {
-    fn should_report(&self, now: BootInstant, current: &[String]) -> bool {
-        if self.reported.as_deref() == Some(current) {
+    fn should_report(&self, now: BootInstant, current: &LanSnapshot) -> bool {
+        if self.reported.as_ref() == Some(current) {
             return false;
         }
         let Some((attempted_at, attempted)) = &self.last_attempt else {
             return true;
         };
-        if attempted.as_slice() != current {
+        if attempted != current {
             return true;
         }
-        if current.is_empty() {
+        if current.addresses.is_empty() {
             return false;
         }
         now.saturating_duration_since(*attempted_at) >= REPORT_RETRY
     }
 
-    fn finish(&mut self, finished_at: BootInstant, attempted: Vec<String>, reported: Option<Vec<String>>) {
-        if let Some(addresses) = reported {
-            self.reported = Some(addresses.clone());
-            self.last_attempt = Some((finished_at, addresses));
+    fn finish(&mut self, finished_at: BootInstant, attempted: LanSnapshot, reported: Option<LanSnapshot>) {
+        if let Some(snapshot) = reported {
+            self.reported = Some(snapshot.clone());
+            self.last_attempt = Some((finished_at, snapshot));
         } else {
             self.last_attempt = Some((finished_at, attempted));
         }
@@ -469,10 +469,10 @@ impl Server {
         if !self.lan.online {
             return;
         }
-        self.spawn_report(gizlet_account::wifi_access::lan_addresses(), true);
+        self.spawn_report(LanSnapshot::current(), true);
     }
 
-    fn spawn_report(self: &Arc<Self>, attempted: Vec<String>, refresh_keys: bool) {
+    fn spawn_report(self: &Arc<Self>, attempted: LanSnapshot, refresh_keys: bool) {
         if self.lan.reporting.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -565,13 +565,14 @@ impl Server {
         if !lan.online {
             return None;
         }
-        // A new network, or a previous report that failed (e.g. transient DNS timeout):
-        // retry until gizlet.io confirms the current addresses.
-        let addresses = gizlet_account::wifi_access::lan_addresses();
+        // A new network, a hostname update (e.g. gizlet-hostname.service after boot/USB),
+        // or a previous report that failed (e.g. transient DNS timeout or waiting for usb-relay):
+        // retry until gizlet.io confirms the current hostname and addresses.
+        let current = LanSnapshot::current();
         let should_report = !lan.reporting.load(Ordering::Acquire)
-            && lan.report.lock().unwrap().should_report(now, &addresses);
+            && lan.report.lock().unwrap().should_report(now, &current);
         if should_report {
-            self.spawn_report(addresses, false);
+            self.spawn_report(current, false);
         }
         let since = now.saturating_duration_since(*lan.checked.lock().unwrap());
         let unknown = lan.account.lock().unwrap().user_id.is_empty();
@@ -2248,29 +2249,45 @@ mod tests {
     }
 
     #[test]
-    fn report_state_retries_failed_reports_and_reacts_to_address_changes() {
+    fn report_state_retries_failed_reports_and_reacts_to_address_and_host_changes() {
         let mut state = ReportState::default();
         let t0 = BootInstant::now();
-        let ip1 = vec!["192.168.1.33".to_string()];
-        let ip2 = vec!["192.168.4.131".to_string()];
-        let empty: Vec<String> = Vec::new();
+        let snap = |host: &str, addrs: &[&str]| LanSnapshot {
+            host: host.to_string(),
+            addresses: addrs.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let empty = snap("gizlet", &[]);
+        let usb = snap("gizlet", &["169.254.10.137"]);
+        let usb_named = snap("gizlet-a101", &["169.254.10.137"]);
+        let ip1 = snap("gizlet-a101", &["192.168.1.33"]);
+        let ip2 = snap("gizlet-a101", &["192.168.4.131"]);
 
-        // First boot before Wi-Fi: initial attempt with no addresses fails -> no offline spin.
+        // First boot before Wi-Fi/USB: initial attempt with no addresses fails -> no offline spin.
         assert!(state.should_report(t0, &empty));
         state.finish(t0, empty.clone(), None);
         assert!(!state.should_report(t0 + REPORT_RETRY * 4, &empty));
 
-        // Wi-Fi connects: address change triggers immediately without waiting REPORT_RETRY.
+        // USB AutoIP comes up: address change triggers immediately and retries until usb-relay connects.
         let t1 = t0 + Duration::from_secs(2);
-        assert!(state.should_report(t1, &ip1));
+        assert!(state.should_report(t1, &usb));
+        state.finish(t1, usb.clone(), None);
+        assert!(!state.should_report(t1 + REPORT_RETRY - Duration::from_secs(1), &usb));
+        assert!(state.should_report(t1 + REPORT_RETRY, &usb));
+        let t1_ok = t1 + REPORT_RETRY;
+        state.finish(t1_ok, usb.clone(), Some(usb.clone()));
+        assert!(!state.should_report(t1_ok + Duration::from_secs(3600), &usb));
 
-        // Initial report fails (e.g. DNS timeout): paces retry to REPORT_RETRY.
-        let t2 = t1 + Duration::from_secs(30);
+        // Hostname changes (gizlet-hostname.service) with the same USB IP -> triggers immediately.
+        assert!(state.should_report(t1_ok + Duration::from_secs(1), &usb_named));
+        state.finish(t1_ok + Duration::from_secs(2), usb_named.clone(), Some(usb_named.clone()));
+        assert!(!state.should_report(t1_ok + Duration::from_secs(3600), &usb_named));
+
+        // Switching networks before REPORT_RETRY elapsed triggers immediately.
+        let t2 = t1_ok + Duration::from_secs(30);
+        assert!(state.should_report(t2, &ip1));
         state.finish(t2, ip1.clone(), None);
         assert!(!state.should_report(t2 + REPORT_RETRY - Duration::from_secs(1), &ip1));
         assert!(state.should_report(t2 + REPORT_RETRY, &ip1));
-
-        // Switching networks before REPORT_RETRY elapsed triggers immediately.
         assert!(state.should_report(t2 + Duration::from_secs(1), &ip2));
 
         // Stale report finishes with ip1 after device already moved to ip2 -> immediately re-reports ip2.
@@ -2278,7 +2295,7 @@ mod tests {
         state.finish(t3, ip1.clone(), Some(ip1.clone()));
         assert!(state.should_report(t3, &ip2));
 
-        // Confirmed ip2 stops further reports until addresses change again.
+        // Confirmed ip2 stops further reports until host or addresses change again.
         let t4 = t3 + Duration::from_secs(1);
         state.finish(t4, ip2.clone(), Some(ip2.clone()));
         assert!(!state.should_report(t4 + Duration::from_secs(3600), &ip2));

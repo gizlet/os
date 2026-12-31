@@ -466,8 +466,8 @@ impl Device {
 
     /// Tells the account what the device is now, as after its hostname
     /// changed: only while it is signed in, and only the official site.
-    /// Returns the LAN addresses reported when the request succeeded.
-    pub fn report(&self) -> Option<Vec<String>> {
+    /// Returns the LAN hostname and addresses reported when the request succeeded.
+    pub fn report(&self) -> Option<wifi_access::LanSnapshot> {
         self.account()?;
         self.report_with(&self.official(), &self.session_path())
     }
@@ -475,12 +475,15 @@ impl Device {
     /// Tells `origin` what this device is, with the session in `header_file`.
     /// The site lists the device by it; a failure only waits for the next
     /// time, so it is noted on stderr and nothing more.
-    fn report_with(&self, origin: &str, header_file: &Path) -> Option<Vec<String>> {
+    fn report_with(&self, origin: &str, header_file: &Path) -> Option<wifi_access::LanSnapshot> {
         let lan = wifi_access::lan_report(&self.prefix);
-        let reported = lan.as_ref().map(|r| r.addresses.clone());
+        let reported = lan.as_ref().map(|r| wifi_access::LanSnapshot {
+            host: r.host.clone(),
+            addresses: r.addresses.clone(),
+        });
         let info = DeviceInfo { lan, ..DeviceInfo::detect() };
         match self.put_device(origin, header_file, &info) {
-            Ok(()) => Some(reported.unwrap_or_else(wifi_access::lan_addresses)),
+            Ok(()) => Some(reported.unwrap_or_else(wifi_access::LanSnapshot::current)),
             Err(error) => {
                 if !matches!(error, Error::Offline) {
                     eprintln!("gizlet store: telling {origin} what this device is: {error}");

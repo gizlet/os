@@ -231,12 +231,17 @@ impl Link {
     /// The address to show: routable IPv4 first, then IPv4 link-local (such as
     /// direct-cable `usb0`), then IPv6.
     pub fn address(&self) -> Option<IpAddr> {
-        self.addresses
-            .iter()
-            .find(|address| matches!(address, IpAddr::V4(v4) if !v4.is_link_local()))
-            .or_else(|| self.addresses.iter().find(|address| address.is_ipv4()))
-            .or(self.addresses.first())
-            .copied()
+        self.addresses.iter().copied().min_by_key(address_rank)
+    }
+}
+
+/// Reachability priority for LAN reporting and UI display: routable IPv4 first (0),
+/// IPv4 link-local such as direct-cable `usb0` next (1), and IPv6 last (2).
+pub fn address_rank(address: &IpAddr) -> u8 {
+    match address {
+        IpAddr::V4(v4) if !v4.is_link_local() => 0,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 2,
     }
 }
 
@@ -252,9 +257,9 @@ pub fn key(links: &[Link]) -> u64 {
 /// Whether [`links`] can see this system's interfaces.
 pub const SUPPORTED: bool = cfg!(unix);
 
-/// The connected interfaces, physical ones first, in a stable order. Loopback,
-/// tunnels such as Tailscale's, container and VM bridges and link-local
-/// addresses are left out.
+/// The connected interfaces, physical routable ones first, in a stable order.
+/// Loopback, tunnels such as Tailscale's, container and VM bridges and link-local
+/// addresses (except IPv4 link-local on USB gadget links such as `usb0`) are left out.
 #[cfg(unix)]
 pub fn links() -> Vec<Link> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -286,11 +291,19 @@ pub fn links() -> Vec<Link> {
         }
     }
     unsafe { libc::freeifaddrs(list) };
-    for link in &mut links {
+    sort_links(&mut links);
+    links
+}
+
+#[cfg(any(unix, test))]
+fn sort_links(links: &mut [Link]) {
+    for link in links.iter_mut() {
         link.addresses.sort();
     }
-    links.sort_by(|a, b| (a.kind == Kind::Other, &a.name).cmp(&(b.kind == Kind::Other, &b.name)));
-    links
+    links.sort_by(|a, b| {
+        (a.kind == Kind::Other, !a.addresses.iter().any(is_routable), &a.name)
+            .cmp(&(b.kind == Kind::Other, !b.addresses.iter().any(is_routable), &b.name))
+    });
 }
 
 #[cfg(not(unix))]
@@ -323,7 +336,14 @@ pub fn is_usb_gadget(link: &Link) -> bool {
 /// plain connection to Gizlet Desktop has. Gizlet Desktop's relay is the other way
 /// (`gizlet_usb_link::usb_relay`).
 pub fn usb_routable(links: &[Link]) -> bool {
-    links.iter().any(|link| is_usb_gadget(link) && link.addresses.iter().any(routable))
+    links.iter().any(|link| is_usb_gadget(link) && link.addresses.iter().any(is_routable))
+}
+
+/// Whether `address` on `link` is reachable by peers: any routable IPv4 or
+/// global IPv6 address, plus IPv4 link-local (`169.254.0.0/16`) on a USB
+/// gadget link (`usb0`).
+pub fn is_reachable_for(link: &Link, address: &IpAddr) -> bool {
+    routable_for(&link.name, address)
 }
 
 fn is_usb_gadget_iface(name: &str) -> bool {
@@ -340,13 +360,14 @@ fn is_usb_gadget_iface(name: &str) -> bool {
 }
 
 fn routable_for(name: &str, address: &IpAddr) -> bool {
-    if routable(address) {
+    if is_routable(address) {
         return true;
     }
     matches!(address, IpAddr::V4(v4) if v4.is_link_local() && is_usb_gadget_iface(name))
 }
 
-fn routable(address: &IpAddr) -> bool {
+/// Whether `address` is routable (not loopback, unspecified, or link-local).
+pub fn is_routable(address: &IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => !address.is_loopback() && !address.is_link_local() && !address.is_unspecified(),
         IpAddr::V6(address) => {
@@ -436,9 +457,9 @@ mod tests {
             connection: 0,
         };
         assert_eq!(link.address(), "192.0.2.4".parse().ok());
-        assert!(!routable(&"169.254.3.1".parse().unwrap()));
-        assert!(!routable(&"fe80::1".parse().unwrap()));
-        assert!(routable(&"2001:db8::2".parse().unwrap()));
+        assert!(!is_routable(&"169.254.3.1".parse().unwrap()));
+        assert!(!is_routable(&"fe80::1".parse().unwrap()));
+        assert!(is_routable(&"2001:db8::2".parse().unwrap()));
         assert!(routable_for("usb0", &"169.254.42.10".parse().unwrap()));
         assert!(!routable_for("eth0", &"169.254.42.10".parse().unwrap()));
 
@@ -449,6 +470,12 @@ mod tests {
             connection: 1,
         };
         assert_eq!(usb.address(), "192.168.2.5".parse().ok());
+        assert!(is_reachable_for(&usb, &"169.254.42.10".parse().unwrap()));
+        assert!(!is_reachable_for(&link, &"169.254.42.10".parse().unwrap()));
+        assert_eq!(address_rank(&"192.168.2.5".parse().unwrap()), 0);
+        assert_eq!(address_rank(&"169.254.42.10".parse().unwrap()), 1);
+        assert_eq!(address_rank(&"2001:db8::2".parse().unwrap()), 2);
+
         let usb_ll_only = Link {
             name: "usb0".into(),
             kind: Kind::Ethernet,
@@ -456,6 +483,26 @@ mod tests {
             connection: 1,
         };
         assert_eq!(usb_ll_only.address(), "169.254.42.10".parse().ok());
+
+        // When both Wi-Fi and link-local-only USB are up, routable Wi-Fi sorts first.
+        let mut both = vec![
+            usb_ll_only.clone(),
+            Link {
+                name: "wlan0".into(),
+                kind: Kind::Wifi,
+                addresses: vec!["192.168.1.50".parse().unwrap()],
+                connection: 1,
+            },
+        ];
+        sort_links(&mut both);
+        assert_eq!(both[0].name, "wlan0");
+        assert_eq!(both[1].name, "usb0");
+
+        // When USB is the only active link, it remains first with its AutoIP.
+        let mut usb_only = vec![usb_ll_only];
+        sort_links(&mut usb_only);
+        assert_eq!(usb_only[0].name, "usb0");
+        assert_eq!(usb_only[0].address(), "169.254.42.10".parse().ok());
     }
 
     #[test]

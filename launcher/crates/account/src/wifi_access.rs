@@ -263,29 +263,47 @@ pub struct LanReport {
     pub access: bool,
 }
 
+/// The hostname and reachable LAN addresses a handheld reports to gizlet.io
+/// in `PUT /api/v1/me/device`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LanSnapshot {
+    pub host: String,
+    pub addresses: Vec<String>,
+}
+
+impl LanSnapshot {
+    pub fn current() -> Self {
+        Self { host: lan_host(), addresses: lan_addresses() }
+    }
+}
+
 /// The addresses computers may reach the handheld at: each Wi-Fi and
-/// Ethernet connection's IPv4 and global IPv6 addresses, at most 8.
+/// Ethernet connection's routable IPv4, direct-cable USB gadget (`usb0`)
+/// IPv4 link-local (`169.254.0.0/16`), and global IPv6 addresses, ordered
+/// routable IPv4 first, USB link-local IPv4 next, then IPv6, at most 8.
 pub fn lan_addresses() -> Vec<String> {
-    let mut out = Vec::new();
-    for link in gizlet_base::network::links() {
+    lan_addresses_from(&gizlet_base::network::links())
+}
+
+fn lan_addresses_from(links: &[gizlet_base::network::Link]) -> Vec<String> {
+    let mut picked: Vec<(u8, String)> = Vec::new();
+    for link in links {
         if matches!(link.kind, gizlet_base::network::Kind::Cellular) {
             continue;
         }
-        for ip in link.addresses {
-            let usable = match ip {
-                std::net::IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
-                std::net::IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && ip.segments()[0] & 0xffc0 != 0xfe80,
-            };
-            let ip = ip.to_string();
-            if usable && !out.contains(&ip) {
-                out.push(ip);
+        for ip in &link.addresses {
+            if !gizlet_base::network::is_reachable_for(link, ip) {
+                continue;
+            }
+            let text = ip.to_string();
+            if !picked.iter().any(|(_, seen)| seen == &text) {
+                picked.push((gizlet_base::network::address_rank(ip), text));
             }
         }
     }
-    // IPv4 first: it is what most networks route between devices.
-    out.sort_by_key(|ip| ip.contains(':'));
-    out.truncate(8);
-    out
+    // Routable IPv4 first, then direct-cable USB link-local IPv4, then global IPv6.
+    picked.sort_by_key(|(rank, _)| *rank);
+    picked.into_iter().map(|(_, ip)| ip).take(8).collect()
 }
 
 #[cfg(test)]
@@ -348,5 +366,48 @@ mod tests {
         let addresses = lan_addresses();
         assert!(addresses.len() <= 8);
         assert!(addresses.iter().all(|a| a.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_loopback())), "{addresses:?}");
+    }
+
+    #[test]
+    fn lan_addresses_include_usb_autoip_and_rank_routable_ipv4_first() {
+        use gizlet_base::network::{Kind, Link};
+        let make = |name: &str, kind: Kind, addrs: &[&str]| Link {
+            name: name.into(),
+            kind,
+            addresses: addrs.iter().map(|s| s.parse().unwrap()).collect(),
+            connection: 1,
+        };
+
+        // Direct USB gadget AutoIP is reported; non-USB link-local, loopback,
+        // IPv6 link-local and cellular interfaces are excluded.
+        let links = vec![
+            make("usb0", Kind::Ethernet, &["169.254.10.137", "fe80::2"]),
+            make("eth0", Kind::Ethernet, &["169.254.99.1", "127.0.0.1", "0.0.0.0"]),
+            make("wlan0", Kind::Wifi, &["2001:db8::23", "192.168.1.50", "169.254.88.1"]),
+            make("wwan0", Kind::Cellular, &["10.99.0.2"]),
+        ];
+        assert_eq!(lan_addresses_from(&links), ["192.168.1.50", "169.254.10.137", "2001:db8::23"]);
+
+        // USB-only device mode still reports its AutoIP.
+        let usb_only = vec![make("usb0", Kind::Ethernet, &["169.254.10.137"])];
+        assert_eq!(lan_addresses_from(&usb_only), ["169.254.10.137"]);
+
+        // Deduplicates and caps at 8 addresses without evicting routable IPv4.
+        let many = vec![
+            make("usb0", Kind::Ethernet, &["169.254.10.137"]),
+            make(
+                "wlan0",
+                Kind::Wifi,
+                &[
+                    "192.168.1.1", "192.168.1.1", "192.168.1.2", "192.168.1.3", "192.168.1.4",
+                    "192.168.1.5", "192.168.1.6", "192.168.1.7", "2001:db8::1", "2001:db8::2",
+                ],
+            ),
+        ];
+        let capped = lan_addresses_from(&many);
+        assert_eq!(capped.len(), 8);
+        assert_eq!(capped[0], "192.168.1.1");
+        assert_eq!(capped[6], "192.168.1.7");
+        assert_eq!(capped[7], "169.254.10.137");
     }
 }
