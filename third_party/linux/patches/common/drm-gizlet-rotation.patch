@@ -73,7 +73,7 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  		if (mode_status != MODE_OK)
 --- /dev/null
 +++ b/drivers/gpu/drm/drm_gizlet_rot.c
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,757 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Transparent kernel-level DRM panel rotation helper.
@@ -88,9 +88,14 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +#include <drm/drm_crtc.h>
 +#include <drm/drm_device.h>
 +#include <drm/drm_encoder.h>
++#include <drm/drm_fourcc.h>
 +#include <drm/drm_gizlet_rot.h>
++#include <drm/drm_mode_object.h>
 +#include <drm/drm_modes.h>
++#include <drm/drm_plane.h>
 +#include <drm/drm_print.h>
++#include <drm/drm_property.h>
++#include <uapi/drm/drm_mode.h>
 +
 +/* GIZLET_ROT_PURE_BEGIN */
 +#define GIZLET_ROT_TILE 16U
@@ -374,6 +379,28 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +					 src_x, src_y, src_w, src_h, angle);
 +}
 +
++static bool drm_gizlet_rot_can_rotate_fmt_pure(bool is_yuv, u8 num_planes,
++					       u8 cpp0)
++{
++	return !is_yuv && num_planes == 1 && (cpp0 == 2 || cpp0 == 4);
++}
++
++static unsigned int drm_gizlet_rot_filter_mods_pure(u64 *mods,
++						    unsigned int count,
++						    u64 linear_mod)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		if (mods[i] == linear_mod) {
++			mods[0] = linear_mod;
++			return 1;
++		}
++	}
++
++	return 0;
++}
++
 +static int drm_gizlet_rot_dispatch_pure(drm_gizlet_hw_rotate_fn hw_rotate,
 +					const struct drm_gizlet_rot_job *job)
 +{
@@ -492,6 +519,123 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +}
 +EXPORT_SYMBOL(drm_gizlet_rot_cleanup_crtc);
 +
++static void drm_gizlet_rot_rebuild_in_formats(struct drm_device *drm,
++					      struct drm_plane *plane,
++					      struct drm_property *prop,
++					      bool (*mod_ok)(struct drm_plane *,
++							     u32, u64))
++{
++	struct drm_property_blob *blob, *old_blob;
++	struct drm_format_modifier_blob *blob_data;
++	struct drm_format_modifier *mod;
++	size_t formats_size, modifiers_size, blob_size;
++	uint64_t old_blob_id = 0;
++	unsigned int i, j, chunk, num_chunks;
++
++	if (!prop || !plane->format_count || !plane->modifier_count)
++		return;
++
++	if (drm_object_immutable_property_get_value(&plane->base, prop,
++						    &old_blob_id) != 0)
++		return;
++
++	num_chunks = DIV_ROUND_UP(plane->format_count, 64U);
++	formats_size = sizeof(__u32) * plane->format_count;
++	modifiers_size = sizeof(struct drm_format_modifier) *
++			 plane->modifier_count * num_chunks;
++	blob_size = sizeof(struct drm_format_modifier_blob) +
++		    ALIGN(formats_size, 8) + modifiers_size;
++
++	blob = drm_property_create_blob(drm, blob_size, NULL);
++	if (IS_ERR(blob))
++		return;
++
++	blob_data = blob->data;
++	blob_data->version = FORMAT_BLOB_CURRENT;
++	blob_data->count_formats = plane->format_count;
++	blob_data->formats_offset = sizeof(struct drm_format_modifier_blob);
++	blob_data->count_modifiers = plane->modifier_count * num_chunks;
++	blob_data->modifiers_offset =
++		ALIGN(blob_data->formats_offset + formats_size, 8);
++
++	memcpy((char *)blob_data + blob_data->formats_offset,
++	       plane->format_types, formats_size);
++
++	mod = (struct drm_format_modifier *)
++	      ((char *)blob_data + blob_data->modifiers_offset);
++	for (chunk = 0; chunk < num_chunks; chunk++) {
++		unsigned int base = chunk * 64U;
++		unsigned int end = min(plane->format_count, base + 64U);
++
++		for (i = 0; i < plane->modifier_count; i++) {
++			u64 mask = 0;
++
++			for (j = base; j < end; j++) {
++				if (!mod_ok ||
++				    mod_ok(plane, plane->format_types[j],
++					   plane->modifiers[i]))
++					mask |= 1ULL << (j - base);
++			}
++			mod->formats = mask;
++			mod->offset = base;
++			mod->pad = 0;
++			mod->modifier = plane->modifiers[i];
++			mod++;
++		}
++	}
++
++	if (drm_object_property_set_value(&plane->base, prop,
++					  blob->base.id) != 0) {
++		drm_property_blob_put(blob);
++		return;
++	}
++
++	if (old_blob_id) {
++		old_blob = drm_property_lookup_blob(drm, old_blob_id);
++		if (old_blob) {
++			drm_property_blob_put(old_blob);
++			drm_property_blob_put(old_blob);
++		}
++	}
++}
++
++static void drm_gizlet_rot_restrict_plane_caps(struct drm_device *drm,
++					       struct drm_plane *plane)
++{
++	unsigned int i, kept = 0;
++
++	for (i = 0; i < plane->format_count; i++) {
++		const struct drm_format_info *info =
++			drm_format_info(plane->format_types[i]);
++
++		if (info && drm_gizlet_rot_can_rotate_fmt_pure(info->is_yuv,
++							       info->num_planes,
++							       info->cpp[0]))
++			plane->format_types[kept++] = plane->format_types[i];
++	}
++	if (kept)
++		plane->format_count = kept;
++
++	if (plane->modifier_count) {
++		unsigned int new_mc = drm_gizlet_rot_filter_mods_pure(
++			plane->modifiers, plane->modifier_count,
++			DRM_FORMAT_MOD_LINEAR);
++
++		if (new_mc)
++			plane->modifier_count = new_mc;
++	}
++
++	drm_gizlet_rot_rebuild_in_formats(drm, plane,
++					  drm->mode_config.modifiers_property,
++					  plane->funcs ?
++					  plane->funcs->format_mod_supported :
++					  NULL);
++	if (plane->funcs && plane->funcs->format_mod_supported_async)
++		drm_gizlet_rot_rebuild_in_formats(
++			drm, plane, drm->mode_config.async_modifiers_property,
++			plane->funcs->format_mod_supported_async);
++}
++
 +bool drm_gizlet_rot_prepare_device(struct drm_device *drm)
 +{
 +	struct drm_connector_list_iter conn_iter;
@@ -537,6 +681,22 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +		}
 +	}
 +	drm_connector_list_iter_end(&conn_iter);
++
++	if (any_active) {
++		struct drm_crtc *crtc;
++		struct drm_plane *plane;
++		u32 rotated_crtc_mask = 0;
++
++		drm_for_each_crtc(crtc, drm) {
++			if (drm_gizlet_rot_crtc_active(crtc))
++				rotated_crtc_mask |= drm_crtc_mask(crtc);
++		}
++		drm_for_each_plane(plane, drm) {
++			if (plane->possible_crtcs &&
++			    (plane->possible_crtcs & ~rotated_crtc_mask) == 0)
++				drm_gizlet_rot_restrict_plane_caps(drm, plane);
++		}
++	}
 +
 +	return any_active;
 +}

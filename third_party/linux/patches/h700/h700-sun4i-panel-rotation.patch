@@ -1000,18 +1000,19 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  	DRM_DEBUG_DRIVER("Setting buffer address to %pad\n", &dma_addr);
  
  	regmap_write(layer->regs,
-@@ -171,6 +204,10 @@
+@@ -171,6 +204,11 @@
  		return -EINVAL;
  	}
  
 +	if (drm_gizlet_rot_crtc_active(crtc) &&
-+	    (fmt->num_planes != 1 || (fmt->cpp[0] != 2 && fmt->cpp[0] != 4)))
++	    (new_plane_state->fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++	     fmt->num_planes != 1 || (fmt->cpp[0] != 2 && fmt->cpp[0] != 4)))
 +		return -EINVAL;
 +
  	min_scale = DRM_PLANE_NO_SCALING;
  	max_scale = DRM_PLANE_NO_SCALING;
  
-@@ -193,7 +230,9 @@
+@@ -193,7 +231,9 @@
  									   plane);
  	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
  
@@ -1022,7 +1023,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  		sun8i_ui_layer_disable(layer);
  		return;
  	}
-@@ -208,10 +247,16 @@
+@@ -208,10 +248,16 @@
  	.atomic_update	= sun8i_ui_layer_atomic_update,
  };
  
@@ -1040,7 +1041,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  	.disable_plane		= drm_atomic_helper_disable_plane,
  	.reset			= drm_atomic_helper_plane_reset,
  	.update_plane		= drm_atomic_helper_update_plane,
-@@ -265,6 +310,7 @@
+@@ -265,6 +311,7 @@
  	layer->overlay = 0;
  	layer->regs = regs;
  	layer->cfg = cfg;
@@ -1101,11 +1102,10 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  		fps = (mode->clock * 1000) / (mode->vtotal * mode->htotal);
  		ability = clk_get_rate(mixer->mod_clk);
  		/* BSP algorithm assumes 80% efficiency of VI scaler unit */
-@@ -202,6 +217,21 @@
- 	int i;
+@@ -203,6 +218,21 @@
  
  	ch_base = sun8i_channel_base(layer);
-+
+ 
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +	if (layer->rot_active) {
 +		dma_addr = layer->rot_dma_addr;
@@ -1120,22 +1120,24 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +		return;
 +	}
 +#endif
- 
++
  	for (i = 0; i < format->num_planes; i++) {
  		/* Get the start of the displayed memory */
-@@ -250,6 +280,11 @@
- 		DRM_DEBUG_DRIVER("Invalid plane format\n");
+ 		dma_addr = drm_fb_dma_get_gem_addr(fb, state, i);
+@@ -251,6 +281,12 @@
  		return ret;
  	}
-+
+ 
 +	if (drm_gizlet_rot_crtc_active(crtc) &&
-+	    (fmt->is_yuv || fmt->num_planes != 1 ||
++	    (new_plane_state->fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++	     fmt->is_yuv || fmt->num_planes != 1 ||
 +	     (fmt->cpp[0] != 2 && fmt->cpp[0] != 4)))
 +		return -EINVAL;
- 
++
  	min_scale = DRM_PLANE_NO_SCALING;
  	max_scale = DRM_PLANE_NO_SCALING;
-@@ -272,7 +307,9 @@
+ 
+@@ -272,7 +308,9 @@
  									   plane);
  	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
  
@@ -1146,7 +1148,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  		sun8i_vi_layer_disable(layer);
  		return;
  	}
-@@ -288,10 +325,16 @@
+@@ -288,10 +326,16 @@
  	.atomic_update	= sun8i_vi_layer_atomic_update,
  };
  
@@ -1164,7 +1166,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  	.disable_plane		= drm_atomic_helper_disable_plane,
  	.reset			= drm_atomic_helper_plane_reset,
  	.update_plane		= drm_atomic_helper_update_plane,
-@@ -439,6 +482,7 @@
+@@ -439,6 +483,7 @@
  	layer->overlay = 0;
  	layer->regs = regs;
  	layer->cfg = cfg;

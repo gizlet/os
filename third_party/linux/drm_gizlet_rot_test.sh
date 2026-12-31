@@ -32,6 +32,7 @@ cat > "$FIXTURE/test.c" <<'EOF'
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int32_t s32;
 typedef uint64_t phys_addr_t;
 
@@ -323,6 +324,29 @@ int main(void)
 		if (drm_gizlet_rot_dispatch_pure(NULL, &job) != 0 ||
 		    dst_buf[0] != 4 || dst_buf[7] != 5)
 			fail("dispatch NULL hook SW fallback");
+	}
+
+	/* Plane capability filtering for rotated CRTCs (strip AFBC / YUV / multi-plane) */
+	{
+		const u64 mod_linear = 0ULL;
+		const u64 mod_afbc_1 = 0x0800000000000011ULL;
+		const u64 mod_afbc_2 = 0x0800000000000051ULL;
+		u64 mods_mixed[3] = { mod_afbc_1, mod_linear, mod_afbc_2 };
+		u64 mods_afbc_only[2] = { mod_afbc_1, mod_afbc_2 };
+
+		if (drm_gizlet_rot_filter_mods_pure(mods_mixed, 3, mod_linear) != 1 ||
+		    mods_mixed[0] != mod_linear)
+			fail("filter_mods mixed -> linear only");
+		if (drm_gizlet_rot_filter_mods_pure(mods_afbc_only, 2, mod_linear) != 0)
+			fail("filter_mods afbc only -> 0");
+
+		if (!drm_gizlet_rot_can_rotate_fmt_pure(false, 1, 2) ||
+		    !drm_gizlet_rot_can_rotate_fmt_pure(false, 1, 4) ||
+		    drm_gizlet_rot_can_rotate_fmt_pure(true, 1, 2) ||
+		    drm_gizlet_rot_can_rotate_fmt_pure(false, 2, 4) ||
+		    drm_gizlet_rot_can_rotate_fmt_pure(false, 1, 3) ||
+		    drm_gizlet_rot_can_rotate_fmt_pure(false, 1, 1))
+			fail("can_rotate_fmt");
 	}
 
 	printf("drm_gizlet_rot_test: all cases passed\n");
