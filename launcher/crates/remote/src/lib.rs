@@ -279,20 +279,19 @@ pub fn stop_local(prefix: &Path) {
 }
 
 /// The addresses the page is reached at: `http://ADDRESS[:PORT]` for each
-/// Wi-Fi and Ethernet connection's IPv4 address (IPv6 where a network has
-/// none), then `http://NAME.local[:PORT]`.
+/// reachable Wi-Fi, Ethernet and USB gadget IPv4 address (global IPv6 where
+/// a network has no IPv4), then `http://NAME.local[:PORT]`.
 pub fn urls(status: &Status, hostname: &str) -> (Vec<String>, Option<String>) {
+    urls_from(status, &gizlet_account::wifi_access::lan_addresses(), hostname)
+}
+
+fn urls_from(status: &Status, addresses: &[String], hostname: &str) -> (Vec<String>, Option<String>) {
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
-    for link in gizlet_base::network::links() {
-        if matches!(link.kind, gizlet_base::network::Kind::Cellular) {
-            continue;
-        }
-        for ip in link.addresses {
-            match ip {
-                std::net::IpAddr::V4(ip) if !ip.is_loopback() => v4.push(status.url(&ip.to_string())),
-                std::net::IpAddr::V6(ip) if !ip.is_loopback() && ip.segments()[0] & 0xffc0 != 0xfe80 => v6.push(status.url(&ip.to_string())),
-                _ => {}
-            }
+    for ip in addresses {
+        if ip.contains(':') {
+            v6.push(status.url(ip));
+        } else {
+            v4.push(status.url(ip));
         }
     }
     let name = hostname.to_ascii_lowercase();
@@ -411,5 +410,24 @@ mod tests {
     fn notices_read_as_written() {
         let notice: Notice = serde_json::from_str(r#"{"seq":3,"event":"updated","name":"Overeaten"}"#).unwrap();
         assert_eq!(notice, Notice { seq: 3, event: NoticeEvent::Updated, name: "Overeaten".into() });
+    }
+
+    #[test]
+    fn urls_follow_reported_lan_addresses_and_local_hostname() {
+        let status = Status { port: 80, tls_port: Some(443), pid: 1 };
+        let (dual, local) = urls_from(
+            &status,
+            &["192.168.1.50".into(), "169.254.10.137".into(), "2001:db8::23".into()],
+            "Gizlet-A1B2",
+        );
+        assert_eq!(dual, ["http://192.168.1.50", "http://169.254.10.137"]);
+        assert_eq!(local.as_deref(), Some("http://gizlet-a1b2.local"));
+
+        let (usb_only, _) = urls_from(&status, &["169.254.10.137".into()], "gizlet-a1b2");
+        assert_eq!(usb_only, ["http://169.254.10.137"]);
+
+        let (v6_only, bad_local) = urls_from(&status, &["2001:db8::23".into()], "bad.host");
+        assert_eq!(v6_only, ["http://[2001:db8::23]"]);
+        assert_eq!(bad_local, None);
     }
 }
