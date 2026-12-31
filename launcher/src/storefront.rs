@@ -846,6 +846,7 @@ enum Done {
     LikesList { seq: u64, like_seq: u64, result: Result<Vec<String>, Error> },
     /// Result of an optimistic like/unlike toggle, carrying rollback state.
     Liked {
+        community_seq: u64,
         seq: u64,
         repo: String,
         prev_liked: bool,
@@ -1109,6 +1110,9 @@ pub struct Storefront {
     /// Monotonic generation bumped on account change / sign-out / site change so stale community replies drop.
     community_seq: u64,
     like_seq: u64,
+    /// Per-repo in-flight like mutation generation (`lowercase(repo) -> seq`) so toggling
+    /// gizlet B never discards gizlet A's pending rollback or count reconciliation.
+    like_seqs: HashMap<String, u64>,
     rating_seq: u64,
     comments_seq: u64,
     /// The link lookup waited for; an older one finishing is dropped.
@@ -1406,6 +1410,7 @@ impl Storefront {
             likes_loading: false,
             community_seq: 0,
             like_seq: 0,
+            like_seqs: HashMap::new(),
             rating_seq: 0,
             comments_seq: 0,
             resolving: None,
@@ -1577,6 +1582,7 @@ impl Storefront {
     fn reset_account_community(&mut self) {
         self.community_seq = self.community_seq.wrapping_add(1);
         self.like_seq = self.like_seq.wrapping_add(1);
+        self.like_seqs.clear();
         self.rating_seq = self.rating_seq.wrapping_add(1);
         self.liked_repos = None;
         self.likes_loading = false;
@@ -2914,7 +2920,11 @@ impl Storefront {
                     }
                 }
                 Done::LikesList { .. } => {}
-                Done::Liked { seq, repo, prev_liked, prev_likes, result } if seq == self.like_seq => {
+                Done::Liked { community_seq, seq, repo, prev_liked, prev_likes, result }
+                    if community_seq == self.community_seq
+                        && self.like_seqs.get(&repo.to_ascii_lowercase()) == Some(&seq) =>
+                {
+                    self.like_seqs.remove(&repo.to_ascii_lowercase());
                     if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
                         detail.like_pending = false;
                     }
@@ -4121,6 +4131,10 @@ impl Storefront {
             }
             (detail.repo.clone(), detail.summary().map_or(0, |s| s.likes))
         };
+        let repo_key = repo.to_ascii_lowercase();
+        if self.like_seqs.contains_key(&repo_key) {
+            return None;
+        }
         let prev_liked = self.is_liked(&repo);
         let want = !prev_liked;
         let next_likes = if want { prev_likes.saturating_add(1) } else { prev_likes.saturating_sub(1) };
@@ -4130,7 +4144,10 @@ impl Storefront {
         }
         self.like_seq = self.like_seq.wrapping_add(1);
         let seq = self.like_seq;
+        let community_seq = self.community_seq;
+        self.like_seqs.insert(repo_key, seq);
         self.spawn(move |store| Done::Liked {
+            community_seq,
             seq,
             repo: repo.clone(),
             prev_liked,
@@ -4354,10 +4371,15 @@ impl Storefront {
     }
 
     fn insert_posted_comment(&mut self, repo: &str, parent_id: Option<u64>, comment: store::Comment) {
+        // Invalidate any older in-flight comments GET so it cannot overwrite the newly posted comment.
+        self.comments_seq = self.comments_seq.wrapping_add(1);
         let new_id = comment.id;
         let resolved_parent = comment.parent_id.or(parent_id);
         let mut updated_count = None;
+        let mut refetch_initial = false;
         if let Some(view) = self.comments.as_mut().filter(|c| c.repo.eq_ignore_ascii_case(repo)) {
+            refetch_initial = !matches!(view.comments, Load::Ready(_));
+            view.loading_more = false;
             view.my_ids.insert(new_id);
             view.total_count = view.total_count.saturating_add(1);
             updated_count = Some(view.total_count);
@@ -4407,9 +4429,22 @@ impl Storefront {
         if let Some(count) = updated_count {
             self.sync_comment_count(repo, count);
         }
+        // If posting finished before the initial GET returned, fetch a fresh full page now
+        // so prior comments appear alongside the newly posted one.
+        if refetch_initial {
+            let seq = self.comments_seq;
+            let repo_c = repo.to_string();
+            self.spawn(move |store| Done::CommentsPage {
+                seq,
+                repo: repo_c.clone(),
+                append: false,
+                result: store.comments(&repo_c, None),
+            });
+        }
     }
 
     fn remove_deleted_comment(&mut self, repo: &str, id: u64) {
+        self.comments_seq = self.comments_seq.wrapping_add(1);
         fn remove_from(threads: &mut Vec<store::Comment>, id: u64) {
             if let Some(pos) = threads.iter().position(|t| t.id == id) {
                 if threads[pos].replies.is_empty() {
@@ -8006,6 +8041,7 @@ mod tests {
         // Non-401 error rolls back optimistic like and count.
         s.send
             .send(Done::Liked {
+                community_seq: s.community_seq,
                 seq: s.like_seq,
                 repo: "github.com/o/a".into(),
                 prev_liked: false,
@@ -8023,6 +8059,7 @@ mod tests {
         assert_eq!(s.toggle_like(), Some(true));
         s.send
             .send(Done::Liked {
+                community_seq: s.community_seq,
                 seq: s.like_seq,
                 repo: "github.com/o/a".into(),
                 prev_liked: false,
@@ -8034,6 +8071,113 @@ mod tests {
         assert!(s.account.is_none());
         assert!(!s.is_liked("github.com/o/a"));
         assert!(matches!(notes.as_slice(), [Note::SessionExpired]));
+    }
+
+    #[test]
+    fn concurrent_like_toggles_across_repos_preserve_independent_rollback() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            user_id: "u1".into(),
+            name: "Mae".into(),
+            email: String::new(),
+            expires_at: None,
+        });
+        s.liked_repos = Some(HashSet::new());
+
+        let mut a = card("github.com/o/a");
+        a.likes = 3;
+        s.open("github.com/o/a", Some(a));
+        assert_eq!(s.toggle_like(), Some(true));
+        let seq_a = s.like_seq;
+        let cseq = s.community_seq;
+
+        let mut b = card("github.com/o/b");
+        b.likes = 7;
+        s.open("github.com/o/b", Some(b));
+        assert_eq!(s.toggle_like(), Some(true));
+        let seq_b = s.like_seq;
+        assert_ne!(seq_a, seq_b);
+
+        // Repo A fails after Repo B was toggled -> Repo A MUST still roll back cleanly.
+        s.send
+            .send(Done::Liked {
+                community_seq: cseq,
+                seq: seq_a,
+                repo: "github.com/o/a".into(),
+                prev_liked: false,
+                prev_likes: 3,
+                result: Err(Error::Offline),
+            })
+            .unwrap();
+        s.send
+            .send(Done::Liked {
+                community_seq: cseq,
+                seq: seq_b,
+                repo: "github.com/o/b".into(),
+                prev_liked: false,
+                prev_likes: 7,
+                result: Ok(store::LikeState { repo: "github.com/o/b".into(), liked: true, likes: 8 }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(!s.is_liked("github.com/o/a"), "repo A must roll back even after repo B toggled");
+        assert!(s.is_liked("github.com/o/b"), "repo B remains liked");
+    }
+
+    #[test]
+    fn older_comments_get_cannot_overwrite_newly_posted_comment() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            user_id: "u1".into(),
+            name: "Mae".into(),
+            email: String::new(),
+            expires_at: None,
+        });
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("Demo".into(), false));
+        let stale_get_seq = s.comments_seq;
+
+        let posted = store::Comment {
+            id: 500,
+            parent_id: None,
+            author: store::CommentAuthor { name: "Mae".into(), ..Default::default() },
+            body: Some("Brand new".into()),
+            deleted: false,
+            created_at: "2026-12-31T01:00:00Z".into(),
+            replies: Vec::new(),
+        };
+        s.send
+            .send(Done::CommentPosted {
+                seq: s.community_seq,
+                repo: "github.com/o/a".into(),
+                parent_id: None,
+                result: Ok(posted),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap()[0].id, 500);
+
+        // Older GET returning empty list arrives after POST -> must be discarded!
+        s.send
+            .send(Done::CommentsPage {
+                seq: stale_get_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
+                    count: 0,
+                    comments: Vec::new(),
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap().len(), 1);
+        assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap()[0].id, 500);
     }
 
     #[test]

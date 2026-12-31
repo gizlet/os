@@ -340,6 +340,30 @@ impl App {
         }
     }
 
+    /// Ensures comment submission keyboards and signed-in sheets never stay stuck
+    /// if the account is invalidated, signed out, or switched mid-request.
+    pub(super) fn reconcile_community_modals(&mut self) {
+        let signed_in = self.store.account.is_some();
+        if !signed_in
+            && matches!(
+                self.community_sheet,
+                Some(CommunitySheet::Rate { .. } | CommunitySheet::DeleteComment { .. })
+            )
+        {
+            self.community_sheet = None;
+        }
+        let still_posting = signed_in && self.store.comments.as_ref().is_some_and(|c| c.posting);
+        if self.keyboard.as_ref().is_some_and(|k| k.is_comment() && k.submitting) && !still_posting {
+            let msg = (!signed_in).then(|| self.t(T::StoreSessionExpired).to_string());
+            if let Some(kb) = self.keyboard.as_mut() {
+                kb.submitting = false;
+                if kb.feedback.is_none() {
+                    kb.feedback = msg;
+                }
+            }
+        }
+    }
+
     /// True if the active detail focus sits on the Community strip or Comments teaser.
     #[allow(dead_code)]
     pub(super) fn detail_on_community(&self) -> bool {
@@ -562,6 +586,31 @@ mod tests {
         assert_eq!(app.store.comments.as_ref().unwrap().focus, 2);
         app.store_comments_input(&press(Action::X));
         assert_eq!(app.community_sheet, None);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn account_invalidation_while_posting_unlocks_comment_editor_and_keeps_draft() {
+        let (mut app, dir) = test_app("invalidation-unlocks-editor");
+        app.store.account = Some(fake_account());
+        let repo = "github.com/o/demo".to_string();
+        let mut kb = Keyboard::comment("Comment".into(), repo.clone());
+        kb.text = "Draft text".into();
+        kb.submitting = true;
+        app.keyboard = Some(kb);
+        app.community_sheet = Some(CommunitySheet::Rate { stars: 4 });
+
+        // Account check / Wi-Fi Access invalidates account without Note::SessionExpired.
+        app.store.forget_account();
+        app.reconcile_community_modals();
+
+        assert_eq!(app.community_sheet, None);
+        let kb = app.keyboard.as_ref().expect("draft keyboard preserved");
+        assert!(!kb.submitting, "editor must not stay frozen");
+        assert_eq!(kb.text, "Draft text");
+        assert_eq!(kb.feedback.as_deref(), Some(app.t(T::StoreSessionExpired)));
 
         drop(app);
         let _ = std::fs::remove_dir_all(dir);

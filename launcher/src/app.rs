@@ -7781,6 +7781,7 @@ impl App {
         if self.store.has_art_poll_work() && self.store.poll_art() {
             self.revision += 1;
         }
+        self.reconcile_community_modals();
         if !self.store.has_state_poll_work() {
             return;
         }
@@ -7956,6 +7957,7 @@ impl App {
                 | Note::CommentDeleted) => self.handle_community_note(note),
             }
         }
+        self.reconcile_community_modals();
         if installed_any {
             if let Some(id) = focused_downloading.filter(|id| self.store.job_for_id(id).is_none()) {
                 self.pending_install_focus = Some(id);
