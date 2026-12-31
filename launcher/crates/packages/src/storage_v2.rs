@@ -2182,27 +2182,61 @@ pub fn take_migrate_done_summary(prefix: &Path) -> Option<MigrateSummary> {
 
 /// Where the TF2 card is mounted unless the disk settings say otherwise.
 const TF2: &str = "/media/tf2";
+/// Where internal eMMC partitions are mounted unless the disk settings say otherwise.
+const EMMC: &str = "/media/emmc";
 
-/// Where the TF2 card is mounted: `/media/tf2`, or where the disk settings
-/// put it; None when the settings mount nothing there.
-pub fn tf2_mount(prefix: &Path) -> Option<PathBuf> {
+/// Disk mount configuration filenames under `<prefix>/device/settings/`, checked
+/// in priority order (matching `gizlet-disk@.service` / `gizlet-mount-disk`).
+pub const DISK_CONFIG_NAMES: &[&str] = &[
+    "disks.conf",
+    "r36-disks.conf",
+    "r36s-disks.conf",
+    "rk3566-disks.conf",
+    "sunxi-disks.conf",
+];
+
+/// Configured `(tf2, emmc)` mount roots from `<prefix>/device/settings/`.
+/// Returns the defaults `(/media/tf2, /media/emmc)` when no config file exists,
+/// or `None` when the selected config file is invalid or maps both roles to the
+/// same path (matching `gizlet-mount-disk`).
+pub fn configured_disk_mounts(prefix: &Path) -> Option<(PathBuf, PathBuf)> {
     let settings = prefix.join("device/settings");
-    let config = ["r36-disks.conf", "r36s-disks.conf"].iter().map(|name| settings.join(name)).find(|path| path.exists());
-    let Some(config) = config else { return Some(PathBuf::from(TF2)) };
-    let Ok(text) = std::fs::read_to_string(&config) else { return Some(PathBuf::from(TF2)) };
-    let (mut tf2, mut emmc) = (TF2.to_string(), "/media/emmc".to_string());
+    let config = DISK_CONFIG_NAMES
+        .iter()
+        .map(|name| settings.join(name))
+        .find(|path| path.is_file());
+    let Some(config) = config else {
+        return Some((PathBuf::from(TF2), PathBuf::from(EMMC)));
+    };
+    let Ok(text) = std::fs::read_to_string(&config) else {
+        return Some((PathBuf::from(TF2), PathBuf::from(EMMC)));
+    };
+    let (mut tf2, mut emmc) = (TF2.to_string(), EMMC.to_string());
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         if key != "tf2" && key != "emmc" {
             continue;
         }
         let name = value.strip_prefix("/media/")?;
-        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
             return None;
         }
-        if key == "tf2" { tf2 = value.to_string() } else { emmc = value.to_string() }
+        if key == "tf2" {
+            tf2 = value.to_string();
+        } else {
+            emmc = value.to_string();
+        }
     }
-    (tf2 != emmc).then(|| PathBuf::from(tf2))
+    (tf2 != emmc).then(|| (PathBuf::from(tf2), PathBuf::from(emmc)))
+}
+
+/// Where the TF2 card is mounted: `/media/tf2`, or where the disk settings
+/// put it; None when the settings mount nothing there.
+pub fn tf2_mount(prefix: &Path) -> Option<PathBuf> {
+    configured_disk_mounts(prefix).map(|(tf2, _)| tf2)
 }
 
 #[cfg(test)]
@@ -2214,14 +2248,34 @@ mod tests {
         let prefix = gizlet_base::testing::temp("tf2");
         let settings = prefix.join("device/settings");
         std::fs::create_dir_all(&settings).unwrap();
+        assert_eq!(configured_disk_mounts(&prefix), Some((PathBuf::from("/media/tf2"), PathBuf::from("/media/emmc"))));
         assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/tf2")));
+
+        std::fs::write(settings.join("sunxi-disks.conf"), "tf2=/media/sunxi_games\nemmc=/media/sunxi_in\n").unwrap();
+        assert_eq!(
+            configured_disk_mounts(&prefix),
+            Some((PathBuf::from("/media/sunxi_games"), PathBuf::from("/media/sunxi_in"))),
+            "Allwinner H700/A133 legacy config"
+        );
+        std::fs::write(settings.join("rk3566-disks.conf"), "tf2=/media/rk3566_games\n").unwrap();
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/rk3566_games")), "RK3566 legacy config");
         std::fs::write(settings.join("r36s-disks.conf"), "tf2=/media/games\n").unwrap();
-        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/games")), "the older name");
+        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/games")), "the older RK3326 name");
         std::fs::write(settings.join("r36-disks.conf"), "# cards\nemmc=/media/inside\ntf2=/media/roms_2\n").unwrap();
-        assert_eq!(tf2_mount(&prefix), Some(PathBuf::from("/media/roms_2")), "the newer name wins");
-        std::fs::write(settings.join("r36-disks.conf"), "emmc=/media/tf2\n").unwrap();
+        assert_eq!(
+            configured_disk_mounts(&prefix),
+            Some((PathBuf::from("/media/roms_2"), PathBuf::from("/media/inside"))),
+            "r36-disks.conf wins over older names"
+        );
+        std::fs::write(settings.join("disks.conf"), "emmc=/media/internal\ntf2=/media/unified\n").unwrap();
+        assert_eq!(
+            configured_disk_mounts(&prefix),
+            Some((PathBuf::from("/media/unified"), PathBuf::from("/media/internal"))),
+            "unified disks.conf wins over every legacy SoC config"
+        );
+        std::fs::write(settings.join("disks.conf"), "emmc=/media/tf2\n").unwrap();
         assert_eq!(tf2_mount(&prefix), None, "the internal card took its place");
-        std::fs::write(settings.join("r36-disks.conf"), "tf2=/etc\n").unwrap();
+        std::fs::write(settings.join("disks.conf"), "tf2=/etc\n").unwrap();
         assert_eq!(tf2_mount(&prefix), None);
         let _ = std::fs::remove_dir_all(&prefix);
     }

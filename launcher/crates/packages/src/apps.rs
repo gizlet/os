@@ -2948,15 +2948,16 @@ impl Library {
     }
 
     /// Holds an exclusive lock on `<prefix>/device/packages/apps/.lock` until dropped
-    /// (`flock` on Unix, `LockFileEx` on Windows): installs, removals and
-    /// recovery each take it, for services too, so none sees another half
-    /// done. Without `wait`, `None` when another process holds it.
+    /// (`flock` on Unix, `LockFileEx` on Windows), unlocking explicitly before closing:
+    /// installs, removals and recovery each take it, for services too, so none sees
+    /// another half done. Without `wait`, `None` when another process holds it.
     fn lock(&self, wait: bool) -> Option<Lock> {
-        let lock_dir = self.apps_lock_dir();
-        let _ = fs::create_dir_all(&lock_dir);
-        let file = File::options().create(true).truncate(false).write(true).open(lock_dir.join(".lock")).ok()?;
-        let locked = if wait { file.lock().is_ok() } else { file.try_lock().is_ok() };
-        locked.then_some(Lock(file))
+        let path = self.apps_lock_dir().join(".lock");
+        if wait {
+            gizlet_base::FileLock::lock(&path).ok()
+        } else {
+            gizlet_base::FileLock::try_lock(&path).ok().flatten()
+        }
     }
 
     /// Non-blocking exclusive lock on `<prefix>/device/packages/apps/.lock`.
@@ -3315,7 +3316,7 @@ impl Library {
 
     /// Excludes runs of `id` in `root` until dropped, or says it is running:
     /// an update or removal must not change files a running program still reads.
-    pub fn not_running(&self, root: &Path, id: &str) -> Result<File, String> {
+    pub fn not_running(&self, root: &Path, id: &str) -> Result<gizlet_base::FileLock, String> {
         lock_exclusive(&self.running_in(root, id), || format!("{id} is running; quit it first"))
     }
 
@@ -3934,8 +3935,8 @@ impl Library {
     }
 }
 
-/// The apps lock; released when dropped.
-pub(crate) struct Lock(#[allow(dead_code)] File);
+/// The apps lock; explicitly unlocked when dropped.
+pub(crate) type Lock = gizlet_base::FileLock;
 
 struct Entry {
     name: String,
@@ -5516,10 +5517,10 @@ pub(crate) fn lock_shared(path: &Path) -> io::Result<File> {
 
 /// Holds the lock file at `path` exclusively until dropped, or says `busy`
 /// while something holds it.
-pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Result<File, String> {
+pub(crate) fn lock_exclusive(path: &Path, busy: impl FnOnce() -> String) -> Result<gizlet_base::FileLock, String> {
     let file = File::options().create(true).truncate(false).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(gizlet_base::FileLock::from_locked(file)),
         Err(fs::TryLockError::WouldBlock) => Err(busy()),
         Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
     }

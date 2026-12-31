@@ -6,6 +6,8 @@ pub mod clock;
 #[cfg(unix)]
 pub mod dbus;
 pub mod desktop_userns;
+pub mod file_lock;
+pub use file_lock::FileLock;
 pub mod http;
 pub mod image_size;
 pub mod machine;

@@ -232,11 +232,8 @@ pub fn allow_plain_http(url: &str) -> bool {
     env_override().is_some_and(|origin| origin.starts_with("http://") && origin_of(url) == origin)
 }
 
-fn lock_file(path: &Path) -> io::Result<fs::File> {
-    fs::create_dir_all(path.parent().unwrap())?;
-    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-    file.lock()?;
-    Ok(file)
+fn lock_file(path: &Path) -> io::Result<crate::FileLock> {
+    crate::FileLock::lock(path)
 }
 
 /// A Gizlet site origin usable by first-party clients.

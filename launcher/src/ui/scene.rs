@@ -3316,7 +3316,7 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             if !app.roms.in_content {
                 match app.roms.focused_sidebar_item() {
                     RomsSidebarItem::AllCards => {
-                        let n = app.roms.playable_games_count();
+                        let n = app.roms.all_cards_games_count();
                         Some(Caption {
                             title: T::RomsAllCards.get(l).into(),
                             kind: T::NavRoms.get(l).into(),
@@ -3336,13 +3336,14 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         } else {
                             (T::RomsCardOffline.get(l).into(), ORANGE)
                         };
-                        let meta = if card.online && !card.indexed {
+                        let card_count = app.roms.card_games_count(&card.volume_key);
+                        let meta = if card.online && !card.indexed && card_count == 0 {
                             T::RomsEmptyUnindexedHint.get(l).into()
                         } else if !card.online {
-                            let cnt = T::ShelfCount.fmt(l, &[&card.matched_games.to_string()]);
+                            let cnt = T::ShelfCount.fmt(l, &[&card_count.to_string()]);
                             T::RomsCardOfflineMeta.fmt(l, &[&cnt, super::chrome::glyph(app, "Y")])
                         } else {
-                            T::ShelfCount.fmt(l, &[&card.matched_games.to_string()])
+                            T::ShelfCount.fmt(l, &[&card_count.to_string()])
                         };
                         Some(Caption {
                             title: card.display_name.clone(),

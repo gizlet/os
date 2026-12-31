@@ -16,7 +16,6 @@ LEGACY_LOGS = (
 
 def check(rootfs):
     rockchip_rootfs.check(rootfs, drop_in="r36s.conf")
-    rootfs.has_disk_mounter("r36")
     rootfs.has_programs(
         "usr/lib/gizlet/r36-route-audio",
         "usr/lib/gizlet/audio-jack.d/R36MAX2",

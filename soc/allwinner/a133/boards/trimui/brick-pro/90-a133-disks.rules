@@ -3,5 +3,5 @@
 ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", \
     ENV{ID_FS_USAGE}=="filesystem", \
     ENV{DEVPATH}=="*/4022000.mmc/*", \
-    ENV{SUNXI_DISK_ROLE}="emmc", \
-    TAG+="systemd", ENV{SYSTEMD_WANTS}+="sunxi-disk@%k.service"
+    ENV{GIZLET_DISK_ROLE}="emmc", \
+    TAG+="systemd", ENV{SYSTEMD_WANTS}+="gizlet-disk@%k.service"

@@ -32,11 +32,6 @@ class Rootfs:
         for link in wants:
             assert (self.path / "etc/systemd/system" / link).is_symlink(), f"{link} is enabled"
 
-    def has_disk_mounter(self, prefix):
-        """Asserts the parts that mount a second card and the internal storage."""
-        self.has_programs(f"usr/lib/gizlet/{prefix}-mount-disk", "usr/bin/systemd-mount")
-        self.has_files("usr/bin/grep", f"usr/lib/systemd/system/{prefix}-disk@.service", "usr/lib/systemd/system/media.mount")
-
     # --- The kernel's drivers
 
     def has_builtin(self, *drivers):

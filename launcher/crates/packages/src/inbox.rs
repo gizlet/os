@@ -981,19 +981,22 @@ fn read_names(prefix: &Path) -> Names {
 }
 
 /// Holds the apply lock until dropped, waiting for another apply.
-fn lock(prefix: &Path) -> Result<File, String> {
-    let dir = runtime_dir(prefix);
-    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join("lock");
-    let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(file)
+fn lock(prefix: &Path) -> Result<gizlet_base::FileLock, String> {
+    let path = runtime_dir(prefix).join("lock");
+    gizlet_base::FileLock::lock(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether an apply runs now.
 pub fn applying(prefix: &Path) -> bool {
     let Ok(file) = File::open(runtime_dir(prefix).join("lock")) else { return false };
-    matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(_)) => false,
+    }
 }
 
 /// The plan this boot applied, if any.

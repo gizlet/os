@@ -43,7 +43,7 @@ fitted capacity from it.
 | ff390000 | Internal flash if fitted | MMC type, sector count, read-only partition mounts |
 
 There is no TF2 storage rule on the radio bus. The eMMC rule delegates to
-the [shared mount helper](../../../storage/r36-mount-disk), which uses
+the [shared mount helper](../../../../../../rootfs/usr/lib/gizlet/gizlet-mount-disk), which uses
 `ro` and also `noload` on ext3/4. The three controllers are independent.
 The device tree alone cannot establish which chips were populated.
 

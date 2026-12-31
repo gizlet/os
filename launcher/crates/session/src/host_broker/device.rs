@@ -811,7 +811,7 @@ impl Backend for Device {
         self.library().in_use(id)
     }
 
-    fn exclude_runs(&self, id: &str) -> Result<Option<std::fs::File>, Error> {
+    fn exclude_runs(&self, id: &str) -> Result<Option<gizlet_base::FileLock>, Error> {
         let library = self.library();
         library.not_running(&library.apps_lock_dir(), id).map(Some).map_err(|e| Error::new(code::BUSY, e))
     }

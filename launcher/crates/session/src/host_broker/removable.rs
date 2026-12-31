@@ -176,6 +176,7 @@ impl Mount {
         };
         if self.disk.starts_with("mmcblk")
             && [
+                "GIZLET_DISK_ROLE=tf2",
                 "R36_DISK_ROLE=tf2",
                 "RK3566_DISK_ROLE=tf2",
                 "SUNXI_DISK_ROLE=tf2",
@@ -266,12 +267,13 @@ mod tests {
         );
         assert!(!Mount::parse(&fat.replace("rw,", "ro,")).unwrap().exchange);
         let tf2 = Mount::parse(TF2).unwrap();
-        for driver in ["R36", "RK3566", "SUNXI"] {
+        for driver in ["GIZLET", "R36", "RK3566", "SUNXI"] {
             assert_eq!(
                 tf2.slot(&format!("E:{driver}_DISK_ROLE=tf2"), 1).as_deref(),
                 Some("tf2")
             );
         }
+        assert_eq!(tf2.slot("E:GIZLET_DISK_ROLE=emmc", 1), None);
         assert_eq!(tf2.slot("E:R36_DISK_ROLE=emmc", 1), None);
         assert_eq!(tf2.slot("E:OTHER_DISK_ROLE=tf2", 1), None);
         assert!(!tf2.exchange);

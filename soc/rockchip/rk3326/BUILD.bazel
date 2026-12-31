@@ -34,9 +34,6 @@ exports_files([
     "config/route-audio",
     "config/gizlet-cpufreq.conf",
     "rootfs_checks.py",
-    "storage/media.mount",
-    "storage/r36-disk@.service",
-    "storage/r36-mount-disk",
 ] + [board_file(p, filename) for p in BOARDS for filename in p.disk_rules + ["verify.py"] + getattr(p, "files", {}).keys() + getattr(p, "executables", {}).keys()])
 
 image_templates(BOARDS, RK3326_UBOOT_DTB_NAMES)
@@ -139,14 +136,12 @@ genrule(
         -e 's/^CONFIG_CMD_MEMTESTER=y$$/# CONFIG_CMD_MEMTESTER is not set/' $< > $@""",
 )
 
-sh_test(
+# Compatibility aliases for tests that moved to shared directories or next to their patches.
+alias(
     name = "storage_test",
-    srcs = ["storage/mount_test.sh"],
-    args = ["$(rootpath storage/r36-mount-disk)"],
-    data = ["storage/r36-mount-disk"],
+    actual = "//devops/bazel/soc/tests:storage_test",
 )
 
-# Compatibility aliases for tests that moved next to their third_party patches.
 alias(
     name = "diag_parser_test",
     actual = "//third_party/u-boot:diag_parser_test",

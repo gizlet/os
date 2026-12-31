@@ -90,6 +90,7 @@ fn disk(node: &str) -> Option<&str> {
 #[cfg(any(test, all(target_os = "linux", feature = "gizlet-os")))]
 fn driver(properties: &str) -> Option<&'static str> {
     properties.lines().find_map(|line| match line {
+        "GIZLET_DISK_ROLE=tf2" => Some("gizlet"),
         "R36_DISK_ROLE=tf2" => Some("r36"),
         "RK3566_DISK_ROLE=tf2" => Some("rk3566"),
         "SUNXI_DISK_ROLE=tf2" => Some("sunxi"),
@@ -382,13 +383,16 @@ mod tests {
 
     #[test]
     fn tf2_slot_is_identified_by_the_board_not_the_mmc_number() {
+        assert_eq!(driver("DEVNAME=/dev/mmcblk0p2\nGIZLET_DISK_ROLE=tf2\n"), Some("gizlet"));
         assert_eq!(driver("DEVNAME=/dev/mmcblk0p2\nR36_DISK_ROLE=tf2\n"), Some("r36"));
         assert_eq!(driver("RK3566_DISK_ROLE=tf2"), Some("rk3566"));
         assert_eq!(driver("SUNXI_DISK_ROLE=tf2"), Some("sunxi"));
         for other in [
+            "GIZLET_DISK_ROLE=emmc",
             "R36_DISK_ROLE=emmc",
             "ID_FS_LABEL=tf2",
             "OTHER_DISK_ROLE=tf2",
+            "GIZLET_DISK_ROLE=tf21",
             "R36_DISK_ROLE=tf21",
         ] {
             assert_eq!(driver(other), None);

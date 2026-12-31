@@ -27,12 +27,9 @@ gizlet_soc_image(
     extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
         _SOC + "config/route-audio": "usr/lib/gizlet/r36-route-audio",
-        _SOC + "storage/r36-mount-disk": "usr/lib/gizlet/r36-mount-disk",
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
     },
     extra_files = {
-        _SOC + "storage/media.mount": "usr/lib/systemd/system/media.mount",
-        _SOC + "storage/r36-disk@.service": "usr/lib/systemd/system/r36-disk@.service",
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
         _COMMON + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
         _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
@@ -112,6 +109,7 @@ test_suite(
         ":rootfs_test",
         ":xfce_guard_test",
         "//devops/bazel/soc:runner_test",
+        "//devops/bazel/soc/tests:storage_test",
         "//devops/scripts:doc_links_test",
         "//devops/scripts:flash_test",
         "//devops/scripts:release_test",
@@ -131,7 +129,6 @@ test_suite(
         "//services/splash:boot_guard_test",
         "//services/splash:render_test",
         "//services/splash:timeline_test",
-        "//soc/rockchip/rk3326:storage_test",
         "//soc/rockchip/rk3326:wifi_power_test",
         "//third_party/linux:adc_keys_test",
         "//third_party/linux:hci_h5_retry_test",

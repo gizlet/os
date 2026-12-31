@@ -1615,13 +1615,7 @@ fn origin_reconciliation_skips_while_store_lock_is_held_and_prunes_once_free() {
 
     // Delete app externally while a concurrent Store operation holds `device/store/.lock`.
     fs::remove_dir_all(tf1.apps_rw_dir().join("dev.example.locked")).unwrap();
-    let lock_file = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(store_dir.join(".lock"))
-        .unwrap();
-    lock_file.lock().unwrap();
+    let lock_file = gizlet_base::FileLock::lock(&store_dir.join(".lock")).unwrap();
 
     // Scan while Store lock is held must NOT overwrite/prune origins.json!
     assert_eq!(lib.scan().len(), 0);
