@@ -72,6 +72,7 @@ impl Drop for VideoWorker {
 pub struct VideoPlayer {
     active_path: Option<PathBuf>,
     failed_path: Option<PathBuf>,
+    missing_path: Option<PathBuf>,
     worker: Option<VideoWorker>,
     texture: ffi::Texture2D,
     tex_size: (i32, i32),
@@ -82,6 +83,7 @@ impl Default for VideoPlayer {
         Self {
             active_path: None,
             failed_path: None,
+            missing_path: None,
             worker: None,
             texture: super::art::empty_texture(),
             tex_size: (0, 0),
@@ -101,6 +103,10 @@ impl VideoPlayer {
             return;
         }
         self.stop();
+        if !path.is_file() {
+            self.missing_path = Some(path.to_path_buf());
+            return;
+        }
         if !backend::available() {
             self.failed_path = Some(path.to_path_buf());
             return;
@@ -161,6 +167,11 @@ impl VideoPlayer {
     /// True while a background decode worker is running so the UI keeps pumping frames.
     pub fn is_active(&self) -> bool {
         self.worker.is_some()
+    }
+
+    /// Returns a video path that was missing on disk so Storefront can evict and re-queue it.
+    pub fn take_missing_path(&mut self) -> Option<PathBuf> {
+        self.missing_path.take()
     }
 
     fn upload_frame(&mut self, frame: DecodedFrame) {

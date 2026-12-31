@@ -736,6 +736,9 @@ impl Ui {
             self.video.stop();
         } else {
             self.video.prepare_frame();
+            if let Some(missing) = self.video.take_missing_path() {
+                app.store.evict_missing_video(&missing);
+            }
         }
         let missing = self.art.take_missing_paths();
         if !missing.is_empty() && app.store.evict_missing(&missing) && app.page() == Page::Roms {

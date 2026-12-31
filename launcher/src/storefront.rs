@@ -3850,19 +3850,44 @@ impl Storefront {
                 }
                 return;
             }
-            Some(Art::Ready(path)) if self.video_disk_cache.contains(path) || path.is_file() => return,
+            Some(Art::Ready(path)) if path.is_file() => {
+                self.video_disk_cache.insert(path.clone());
+                return;
+            }
+            Some(Art::Ready(path)) => {
+                let evicted = path.clone();
+                self.video_disk_cache.remove(&evicted);
+            }
             _ => {}
         }
         let cached = self.store.video_cache_path(url);
-        if self.video_disk_cache.contains(&cached) || cached.is_file() {
+        if cached.is_file() {
             self.video_disk_cache.insert(cached.clone());
             self.videos.insert(url.to_string(), Art::Ready(cached));
             return;
         }
+        self.video_disk_cache.remove(&cached);
         self.videos.insert(url.to_string(), Art::Loading);
         if !self.video_queue.iter().any(|u| u == url) {
             self.video_queue.push_back(url.to_string());
         }
+    }
+
+    /// Drops a cached preview video entry whose on-disk file was evicted by LRU pruning
+    /// and re-queues it if still visible in the open detail view.
+    pub fn evict_missing_video(&mut self, path: &std::path::Path) -> bool {
+        let mut affected = self.video_disk_cache.remove(path);
+        self.videos.retain(|_, state| {
+            let stale = matches!(state, Art::Ready(existing) if existing == path);
+            if stale {
+                affected = true;
+            }
+            !stale
+        });
+        if affected {
+            self.sync_video_queue();
+        }
+        affected
     }
 
     fn pump_videos(&mut self) {
@@ -9235,5 +9260,60 @@ mod tests {
         // Closing detail drops queued unstarted video downloads cleanly.
         s.close_detail();
         assert!(!s.video_loading(v2));
+    }
+
+    #[test]
+    fn evicted_cached_video_requeues_when_reopened() {
+        let mut s = front();
+        s.disable_network_for_test();
+        let v1 = "https://dl.gizway.com/assets/github.com/o/a/~videos/1-aaaa.mp4";
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/o/a",
+            "id": "dev.o.a",
+            "name": "Demo",
+            "videos": [{
+                "id": "1",
+                "content_type": "video/mp4",
+                "url": v1
+            }]
+        }))
+        .unwrap();
+
+        let cached = s.store.video_cache_path(v1);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+
+        // First open finds the cached MP4 on disk and marks it Ready.
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        s.send
+            .send(Done::Detail {
+                seq: s.detail_seq,
+                community_rev: s.community_summary_rev,
+                repo: "github.com/o/a".into(),
+                result: Ok(Box::new(detail.clone())),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.video_path(v1), Some(&cached));
+        assert!(!s.video_loading(v1));
+
+        // Simulate LRU prune deleting the cached MP4 file from disk after closing detail.
+        s.close_detail();
+        std::fs::remove_file(&cached).unwrap();
+
+        // Reopening must invalidate the evicted entry and re-queue a fresh download.
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.video_path(v1).is_none());
+        assert!(s.video_loading(v1), "evicted video must be re-queued on reopen");
+
+        // Also test live eviction while open (reported by VideoPlayer).
+        std::fs::write(&cached, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+        s.send.send(Done::Video(v1.into(), Ok(cached.clone()))).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.video_path(v1), Some(&cached));
+        std::fs::remove_file(&cached).unwrap();
+        assert!(s.evict_missing_video(&cached));
+        assert!(s.video_path(v1).is_none());
+        assert!(s.video_loading(v1));
     }
 }
