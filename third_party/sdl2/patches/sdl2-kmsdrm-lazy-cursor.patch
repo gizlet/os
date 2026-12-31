@@ -1,0 +1,196 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] kmsdrm: defer hardware cursor realization until real pointer motion
+
+SDL2's KMSDRM backend binds the default arrow cursor to the CRTC cursor plane
+immediately inside KMSDRM_CreateWindow() -> SDL_SetMouseFocus(), lighting up a
+white pointer at (0, 0) on gamepad-only handhelds whenever an application does
+not manually call SDL_ShowCursor(SDL_DISABLE).
+
+Decouple logical cursor visibility (mouse->cursor_shown) from physical pointer
+activation in the KMSDRM cursor driver:
+- Keep the DRM cursor plane detached until genuine pointer motion arrives in
+  KMSDRM_MoveCursor(), ignoring programmatic warps (KMSDRM_WarpMouseGlobal,
+  including SDL_SetRelativeMouseMode(SDL_FALSE)) and touch-synthesized mouse
+  motion (SDL_TOUCH_MOUSEID).
+- Position the CRTC cursor at (mouse->x, mouse->y) before attaching the cursor
+  BO in KMSDRM_DumpCursorToBO() so first realization never flashes at (0, 0).
+- Detach any active DRM cursor plane in KMSDRM_DestroyCursorBO() before freeing
+  the GBM cursor BO.
+
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.h
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.h
+@@ -119,6 +119,9 @@ typedef struct SDL_DisplayData
+     uint64_t cursor_w, cursor_h;
+ 
+     SDL_bool default_cursor_init;
++    SDL_bool cursor_activated;
++    SDL_bool cursor_shown;
++    SDL_bool warping_cursor;
+ } SDL_DisplayData;
+ 
+ typedef struct SDL_WindowData
+--- a/src/video/kmsdrm/SDL_kmsdrmmouse.c
++++ b/src/video/kmsdrm/SDL_kmsdrmmouse.c
+@@ -34,6 +34,7 @@ static SDL_Cursor *KMSDRM_CreateCursor(SDL_Surface *su
+ 
+ static SDL_Cursor *KMSDRM_CreateDefaultCursor(void);
+ static SDL_Cursor *KMSDRM_CreateCursor(SDL_Surface *surface, int hot_x, int hot_y);
++static int KMSDRM_RemoveCursorFromBO(SDL_VideoDisplay *display);
+ static int KMSDRM_ShowCursor(SDL_Cursor *cursor);
+ static void KMSDRM_MoveCursor(SDL_Cursor *cursor);
+ static void KMSDRM_FreeCursor(SDL_Cursor *cursor);
+@@ -69,10 +70,14 @@ void KMSDRM_DestroyCursorBO(_THIS, SDL_VideoDisplay *d
+ 
+     /* Destroy the curso GBM BO. */
+     if (dispdata->cursor_bo) {
++        if (dispdata->cursor_shown) {
++            KMSDRM_RemoveCursorFromBO(display);
++        }
+         KMSDRM_gbm_bo_destroy(dispdata->cursor_bo);
+         dispdata->cursor_bo = NULL;
+         dispdata->cursor_bo_drm_fd = -1;
+     }
++    dispdata->cursor_shown = SDL_FALSE;
+ }
+ 
+ /* Given a display's driverdata, create the cursor BO for it.
+@@ -115,21 +120,28 @@ void KMSDRM_CreateCursorBO(SDL_VideoDisplay *display)
+     }
+ 
+     dispdata->cursor_bo_drm_fd = viddata->drm_fd;
++    dispdata->cursor_shown = SDL_FALSE;
+ }
+ 
+ /* Remove a cursor buffer from a display's DRM cursor BO. */
+ static int KMSDRM_RemoveCursorFromBO(SDL_VideoDisplay *display)
+ {
+     int ret = 0;
+-    SDL_DisplayData *dispdata = (SDL_DisplayData *)display->driverdata;
++    SDL_DisplayData *dispdata = display ? (SDL_DisplayData *)display->driverdata : NULL;
+     SDL_VideoDevice *video_device = SDL_GetVideoDevice();
+     SDL_VideoData *viddata = ((SDL_VideoData *)video_device->driverdata);
+ 
++    if (!dispdata || !dispdata->cursor_shown) {
++        return 0;
++    }
++
+     ret = KMSDRM_drmModeSetCursor(viddata->drm_fd,
+                                   dispdata->crtc->crtc_id, 0, 0, 0);
+ 
+     if (ret) {
+         ret = SDL_SetError("Could not hide current cursor with drmModeSetCursor().");
++    } else {
++        dispdata->cursor_shown = SDL_FALSE;
+     }
+ 
+     return ret;
+@@ -178,6 +190,16 @@ static int KMSDRM_DumpCursorToBO(SDL_VideoDisplay *dis
+     if (KMSDRM_gbm_bo_write(dispdata->cursor_bo, ready_buffer, bufsize)) {
+         ret = SDL_SetError("Could not write to GBM cursor BO");
+         goto cleanup;
++    }
++
++    /* Position the hardware cursor before attaching the BO so first
++       realization never flashes at (0, 0). */
++    {
++        SDL_Mouse *mouse = SDL_GetMouse();
++        if (mouse) {
++            KMSDRM_drmModeMoveCursor(viddata->drm_fd, dispdata->crtc->crtc_id,
++                                     mouse->x, mouse->y);
++        }
+     }
+ 
+     /* Put the GBM BO buffer on screen using the DRM interface. */
+@@ -200,6 +222,8 @@ static int KMSDRM_DumpCursorToBO(SDL_VideoDisplay *dis
+         goto cleanup;
+     }
+ 
++    dispdata->cursor_shown = SDL_TRUE;
++
+ cleanup:
+ 
+     if (ready_buffer) {
+@@ -338,14 +362,16 @@ static int KMSDRM_ShowCursor(SDL_Cursor *cursor)
+         display = SDL_GetDisplayForWindow(window);
+ 
+         if (display) {
++            SDL_DisplayData *dispdata = (SDL_DisplayData *)display->driverdata;
+ 
+-            if (cursor) {
++            if (cursor && dispdata->cursor_activated) {
+                 /* Dump the cursor to the display DRM cursor BO so it becomes visible
+                    on that display. */
+                 ret = KMSDRM_DumpCursorToBO(display, cursor);
+ 
+             } else {
+-                /* Hide the cursor on that display. */
++                /* Hide the cursor on that display, or defer realization until
++                   real pointer motion activates it. */
+                 ret = KMSDRM_RemoveCursorFromBO(display);
+             }
+         }
+@@ -369,11 +395,23 @@ static int KMSDRM_WarpMouseGlobal(int x, int y)
+     if (mouse && mouse->cur_cursor && mouse->focus) {
+ 
+         SDL_Window *window = mouse->focus;
+-        SDL_DisplayData *dispdata = (SDL_DisplayData *)SDL_GetDisplayForWindow(window)->driverdata;
++        SDL_VideoDisplay *display = SDL_GetDisplayForWindow(window);
++        SDL_DisplayData *dispdata = display ? (SDL_DisplayData *)display->driverdata : NULL;
+ 
+-        /* Update internal mouse position. */
++        if (!dispdata) {
++            return SDL_SetError("Cursor not initialized properly.");
++        }
++
++        /* Update internal mouse position without counting a programmatic warp
++           as physical pointer activity. */
++        dispdata->warping_cursor = SDL_TRUE;
+         SDL_SendMouseMotion(mouse->focus, mouse->mouseID, 0, x, y);
++        dispdata->warping_cursor = SDL_FALSE;
+ 
++        if (!dispdata->cursor_shown) {
++            return 0;
++        }
++
+         /* And now update the cursor graphic position on screen. */
+         if (dispdata->cursor_bo) {
+             int ret = 0;
+@@ -431,13 +469,26 @@ static void KMSDRM_MoveCursor(SDL_Cursor *cursor)
+     if (mouse && mouse->cur_cursor && mouse->focus) {
+ 
+         SDL_Window *window = mouse->focus;
+-        SDL_DisplayData *dispdata = (SDL_DisplayData *)SDL_GetDisplayForWindow(window)->driverdata;
++        SDL_VideoDisplay *display = SDL_GetDisplayForWindow(window);
++        SDL_DisplayData *dispdata = display ? (SDL_DisplayData *)display->driverdata : NULL;
+ 
++        if (!dispdata || dispdata->warping_cursor) {
++            return;
++        }
++
++        dispdata->cursor_activated = SDL_TRUE;
++
+         if (!dispdata->cursor_bo) {
+             SDL_SetError("Cursor not initialized properly.");
+             return;
+         }
+ 
++        if (!dispdata->cursor_shown) {
++            if (KMSDRM_DumpCursorToBO(display, cursor ? cursor : mouse->cur_cursor) != 0) {
++                return;
++            }
++        }
++
+         ret = KMSDRM_drmModeMoveCursor(dispdata->cursor_bo_drm_fd, dispdata->crtc->crtc_id, mouse->x, mouse->y);
+ 
+         if (ret) {
+--- a/src/events/SDL_mouse.c
++++ b/src/events/SDL_mouse.c
+@@ -661,7 +661,7 @@ static int SDL_PrivateSendMouseMotion(SDL_Window *wind
+     mouse->ydelta += yrel;
+ 
+     /* Move the mouse cursor, if needed */
+-    if (mouse->cursor_shown && !mouse->relative_mode &&
++    if (mouseID != SDL_TOUCH_MOUSEID && mouse->cursor_shown && !mouse->relative_mode &&
+         mouse->MoveCursor && mouse->cur_cursor) {
+         mouse->MoveCursor(mouse->cur_cursor);
+     }

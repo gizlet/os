@@ -210,6 +210,31 @@ filegroup(
     output_group = "copyright",
 )
 
+# Both SDL2 and SDL3 KMSDRM patch series apply with --fuzz=0, guard MoveCursor
+# against SDL_TOUCH_MOUSEID, and keep the DRM cursor plane detached until real
+# pointer motion arrives.
+sh_test(
+    name = "sdl_kmsdrm_cursor_test",
+    size = "small",
+    srcs = ["sdl/sdl_kmsdrm_cursor_test.sh"],
+    args = [
+        "$(rootpath @sdl2//:SDL2-2.32.10.tar.gz)",
+        "$(rootpath //third_party/sdl2:patches/sdl2-kmsdrm-xrgb8888-fb.patch)",
+        "$(rootpath //third_party/sdl2:patches/sdl2-kmsdrm-lazy-cursor.patch)",
+        "$(rootpath @sdl3//:SDL3-3.4.22.tar.gz)",
+        "$(rootpath //third_party/sdl3:patches/sdl3-kmsdrm-opaque-scanout.patch)",
+        "$(rootpath //third_party/sdl3:patches/sdl3-kmsdrm-lazy-cursor.patch)",
+    ],
+    data = [
+        "//third_party/sdl2:patches/sdl2-kmsdrm-lazy-cursor.patch",
+        "//third_party/sdl2:patches/sdl2-kmsdrm-xrgb8888-fb.patch",
+        "//third_party/sdl3:patches/sdl3-kmsdrm-lazy-cursor.patch",
+        "//third_party/sdl3:patches/sdl3-kmsdrm-opaque-scanout.patch",
+        "@sdl2//:SDL2-2.32.10.tar.gz",
+        "@sdl3//:SDL3-3.4.22.tar.gz",
+    ],
+)
+
 runtime_library(
     name = "jpeg8",
     archive = "@libjpeg_turbo//:libjpeg-turbo-3.1.3.tar.gz",
