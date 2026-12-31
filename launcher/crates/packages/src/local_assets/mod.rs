@@ -3470,7 +3470,7 @@ pub fn manual_bind(
 
     let canonical = validate_manual_path(path, asset.kind)?;
     let (zip_entry, zip_entry_b64) =
-        resolve_manual_zip_entry(&canonical, asset, pkg.manifest.platform.as_deref())?;
+        resolve_manual_zip_entry(&canonical, &pkg.manifest, asset)?;
 
     let vol = mounted.volume_for_path(&canonical);
     let binding = SlotBinding {
@@ -3499,8 +3499,8 @@ pub fn manual_bind(
 
 fn resolve_manual_zip_entry(
     canonical: &Path,
+    manifest: &Manifest,
     asset: &ManifestAsset,
-    platform: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
     if asset.kind != AssetKind::File {
         return Ok((None, None));
@@ -3517,14 +3517,20 @@ fn resolve_manual_zip_entry(
         .flat_map(|r| r.extensions.iter())
         .map(|e| e.to_ascii_lowercase())
         .collect();
-    // If the slot explicitly expects `.zip` archives directly (e.g. arcade ROMset zips,
-    // or a `.zip`-mounted slot without `detect` rules), bind the archive as-is.
-    let arcade_zip_platform = platform
-        .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
-    if allowed_exts.contains(".zip")
-        || asset.mount.to_ascii_lowercase().ends_with(".zip")
-        || arcade_zip_platform
-    {
+    // If the slot explicitly expects `.zip` archives directly, bind the archive as-is.
+    // When `detect` omits extensions, fall back to the declared mount extension or
+    // (for the entry ROM slot only) arcade ROMset platforms where `.zip` is a native
+    // multi-file ROMset rather than a single-ROM wrapper.
+    let is_entry_rom_slot = manifest.runner.is_some() && asset.mount == manifest.entry;
+    let keeps_zip_intact = allowed_exts.contains(".zip")
+        || (allowed_exts.is_empty()
+            && (asset.mount.to_ascii_lowercase().ends_with(".zip")
+                || (is_entry_rom_slot
+                    && manifest
+                        .platform
+                        .as_deref()
+                        .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p)))));
+    if keeps_zip_intact {
         return Ok((None, None));
     }
     let mut file = crate::apps::open_nofollow(canonical)

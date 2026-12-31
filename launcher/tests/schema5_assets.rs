@@ -3896,7 +3896,76 @@ fn prepare_launch_dynamically_preserves_entry_extension_and_arcade_stem() {
     let prep_kof = local_assets::prepare_launch(&lib, &kof_app, &mounted, false).unwrap();
     assert_eq!(prep_kof.effective_entry.as_deref(), Some("rom/kof98.7z"));
 
-    // 5) Native binary app (`runner = None`, `entry = "bin/run"`, `mount = "rom.gba"`) bound to
+    // 5) Arcade app with a zipped non-ROM BIOS slot (`bios/boot.bin` expecting `.bin`) and a
+    //    CHD-only entry slot (`detect: [".chd"]`) must still extract the single inner file from
+    //    a manually bound `.zip`, while a `.zip`-mounted BIOS (`bios/neogeo.zip`) stays intact.
+    let bios_zip = card.join("BIOS/boot.zip");
+    fs::write(
+        &bios_zip,
+        make_raw_zip(&[(b"boot.bin", b"ARCADE_BIOS_DATA", 0x800, 0, 0o100644, None)]),
+    )
+    .unwrap();
+    let neogeo_zip = card.join("BIOS/neogeo.zip");
+    fs::write(
+        &neogeo_zip,
+        make_raw_zip(&[
+            (b"sp-s2.sp1", b"NEOGEO_SP1", 0x800, 0, 0o100644, None),
+            (b"sfix.sfix", b"NEOGEO_SFIX", 0x800, 0, 0o100644, None),
+        ]),
+    )
+    .unwrap();
+    let chd_zip = card.join("Roms/fbneo/game-chd.zip");
+    fs::write(
+        &chd_zip,
+        make_raw_zip(&[(b"game.chd", b"MComprHD_INNER", 0x800, 0, 0o100644, None)]),
+    )
+    .unwrap();
+    let arcade_bios_id = "io.gizlet.s.arcade-bios-zip";
+    let arcade_bios_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": arcade_bios_id, "name": "Arcade Zipped BIOS",
+        "platform": "fbneo", "version": "1.0.0", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-fbneo",
+        "args": ["--core", "fbneo"],
+        "entry": "rom/game.chd",
+        "assets": [
+            {
+                "name": "rom", "kind": "file", "mount": "rom/game.chd",
+                "download": false, "required": true,
+                "detect": [{ "extensions": [".chd"] }]
+            },
+            {
+                "name": "bios_detect", "kind": "file", "mount": "bios/boot.bin",
+                "download": false, "required": false,
+                "detect": [{ "extensions": [".bin"] }]
+            },
+            {
+                "name": "bios_nodetect", "kind": "file", "mount": "bios/boot2.bin",
+                "download": false, "required": false
+            },
+            {
+                "name": "bios_zip", "kind": "file", "mount": "bios/neogeo.zip",
+                "download": false, "required": false
+            }
+        ]
+    }));
+    let arcade_bios_gzl_path = tmp.0.join("arcade-bios-zip.gzl");
+    fs::write(&arcade_bios_gzl_path, &arcade_bios_gzl).unwrap();
+    lib.install(&arcade_bios_gzl_path).unwrap();
+
+    let rom_bind = local_assets::manual_bind(&lib, arcade_bios_id, "rom", &chd_zip, &mounted).unwrap();
+    assert_eq!(rom_bind.zip_entry.as_deref(), Some("game.chd"));
+    let bios_detect_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_detect", &bios_zip, &mounted).unwrap();
+    assert_eq!(bios_detect_bind.zip_entry.as_deref(), Some("boot.bin"));
+    let bios_nodetect_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_nodetect", &bios_zip, &mounted).unwrap();
+    assert_eq!(bios_nodetect_bind.zip_entry.as_deref(), Some("boot.bin"));
+    let bios_zip_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_zip", &neogeo_zip, &mounted).unwrap();
+    assert_eq!(bios_zip_bind.zip_entry, None);
+
+    // 6) Native binary app (`runner = None`, `entry = "bin/run"`, `mount = "rom.gba"`) bound to
     //    `custom.bin`: must NEVER rewrite non-runner slot mount paths.
     let native_id = "io.gizlet.native.extcheck";
     let native_gzl = make_schema5_gzl(serde_json::json!({
