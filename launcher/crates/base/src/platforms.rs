@@ -32,6 +32,16 @@ pub struct PlatformEntry {
     pub enabled: bool,
     #[serde(default)]
     pub system: bool,
+    /// When true, emulator cores for this platform identify the arcade ROMset
+    /// driver by archive filename stem (e.g. `sfiii3.zip`, `kof97.7z`), so
+    /// generic placeholder mounts (`rom/game.zip`) must preserve the bound
+    /// source's original stem in addition to its extension.
+    ///
+    /// Stored as `Option<bool>` so older `GET /api/v1/platforms` responses that
+    /// omit this field fall back to the compiled-in default instead of resetting
+    /// known arcade platforms to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserves_rom_stem: Option<bool>,
 }
 
 fn default_sort_order() -> i32 {
@@ -140,6 +150,32 @@ impl PlatformRegistry {
         self.resolve(key).and_then(PlatformEntry::color_hex)
     }
 
+    /// Whether emulator cores for `key` identify arcade ROMset drivers from the
+    /// archive filename stem (e.g. `sfiii3.zip`, `kof97.7z`).
+    ///
+    /// Honors explicit server metadata when present and falls back to the
+    /// compiled-in default for known platforms when an older `/api/v1/platforms`
+    /// payload omits `preserves_rom_stem` or lists only a subset of platforms.
+    pub fn preserves_rom_stem(&self, key: &str) -> bool {
+        if let Some(entry) = self.resolve(key) {
+            if let Some(explicit) = entry.preserves_rom_stem {
+                return explicit;
+            }
+            return Self::builtin_preserves_rom_stem(&entry.id);
+        }
+        Self::default_builtin()
+            .resolve(key)
+            .and_then(|e| e.preserves_rom_stem)
+            .unwrap_or(false)
+    }
+
+    fn builtin_preserves_rom_stem(canonical_id: &str) -> bool {
+        matches!(
+            canonical_id,
+            "fbneo" | "neogeo" | "mame" | "naomi" | "atomiswave"
+        )
+    }
+
     /// Canonical sort rank (`usize`) for My ROMs and search platform groupings.
     /// Known platforms sort in DB `(sort_order, id)` order; unknown platforms (e.g. `"other"`) sort last.
     pub fn sort_order(&self, key: &str) -> usize {
@@ -225,6 +261,7 @@ impl PlatformRegistry {
                 sort_order,
                 enabled,
                 system,
+                preserves_rom_stem: PlatformRegistry::builtin_preserves_rom_stem(id).then_some(true),
             }
         }
         Self::from_entries(
@@ -341,6 +378,7 @@ mod tests {
             sort_order: 370,
             enabled: true,
             system: false,
+            preserves_rom_stem: None,
         });
         let reg = PlatformRegistry::from_entries(entries, Some("W/\"etag-1\"".into()));
         reg.save(&dir).unwrap();
@@ -355,5 +393,63 @@ mod tests {
         assert!(loaded.folder_plausible(Some("c64"), "roms/c64/maniac.zip"));
         assert!(!loaded.folder_plausible(Some("c64"), "roms/nes/mario.zip"));
         assert!(loaded.sort_order("c64") < loaded.sort_order("other"));
+    }
+
+    #[test]
+    fn preserves_rom_stem_covers_arcade_platforms_and_survives_legacy_server_payloads() {
+        let builtin = PlatformRegistry::default_builtin();
+        for plat in ["fbneo", "neogeo", "mame", "naomi", "atomiswave", "CPS2", "MAME2003Plus"] {
+            assert!(builtin.preserves_rom_stem(plat), "{plat} must preserve ROMset stem");
+        }
+        for plat in ["psx", "PS1", "psp", "dc", "nes", "gba", "pico8", "dos", "j2me", "native"] {
+            assert!(!builtin.preserves_rom_stem(plat), "{plat} must keep placeholder stem");
+        }
+
+        // Simulate a legacy `/api/v1/platforms` payload omitting `preserves_rom_stem`:
+        // known arcade platforms fall back to builtin true, while explicit server flags win.
+        let payload = serde_json::json!({
+            "schema": 1,
+            "platforms": [
+                {
+                    "id": "fbneo",
+                    "name": "FBNeo",
+                    "color": "#d9534f",
+                    "aliases": ["cps2"],
+                    "sort_order": 140,
+                    "enabled": true
+                },
+                {
+                    "id": "psx",
+                    "name": "PSX",
+                    "color": "#4568c7",
+                    "sort_order": 230,
+                    "enabled": true
+                },
+                {
+                    "id": "cps_custom",
+                    "name": "Custom Arcade",
+                    "color": "#112233",
+                    "sort_order": 400,
+                    "enabled": true,
+                    "preserves_rom_stem": true
+                },
+                {
+                    "id": "mame",
+                    "name": "MAME",
+                    "color": "#2b85c9",
+                    "sort_order": 160,
+                    "enabled": true,
+                    "preserves_rom_stem": false
+                }
+            ]
+        });
+        let cache: PlatformsCache = serde_json::from_value(payload).unwrap();
+        let reg = PlatformRegistry::from_entries(cache.platforms, None);
+        assert!(reg.preserves_rom_stem("fbneo"));
+        assert!(reg.preserves_rom_stem("cps2"));
+        assert!(reg.preserves_rom_stem("neogeo"), "unlisted builtin arcade still falls back");
+        assert!(!reg.preserves_rom_stem("psx"));
+        assert!(reg.preserves_rom_stem("cps_custom"), "explicit server true honored");
+        assert!(!reg.preserves_rom_stem("mame"), "explicit server false honored");
     }
 }

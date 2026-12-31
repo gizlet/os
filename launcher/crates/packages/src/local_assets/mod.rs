@@ -3469,7 +3469,8 @@ pub fn manual_bind(
         .ok_or_else(|| format!("app {app_id:?} has no asset slot {slot_name:?}"))?;
 
     let canonical = validate_manual_path(path, asset.kind)?;
-    let (zip_entry, zip_entry_b64) = resolve_manual_zip_entry(&canonical, asset)?;
+    let (zip_entry, zip_entry_b64) =
+        resolve_manual_zip_entry(&canonical, asset, pkg.manifest.platform.as_deref())?;
 
     let vol = mounted.volume_for_path(&canonical);
     let binding = SlotBinding {
@@ -3499,6 +3500,7 @@ pub fn manual_bind(
 fn resolve_manual_zip_entry(
     canonical: &Path,
     asset: &ManifestAsset,
+    platform: Option<&str>,
 ) -> Result<(Option<String>, Option<String>), String> {
     if asset.kind != AssetKind::File {
         return Ok((None, None));
@@ -3515,8 +3517,14 @@ fn resolve_manual_zip_entry(
         .flat_map(|r| r.extensions.iter())
         .map(|e| e.to_ascii_lowercase())
         .collect();
-    // If the slot explicitly expects `.zip` archives directly (e.g. arcade ROM zips), bind as-is.
-    if allowed_exts.contains(".zip") {
+    // If the slot explicitly expects `.zip` archives directly (e.g. arcade ROMset zips,
+    // or a `.zip`-mounted slot without `detect` rules), bind the archive as-is.
+    let arcade_zip_platform = platform
+        .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
+    if allowed_exts.contains(".zip")
+        || asset.mount.to_ascii_lowercase().ends_with(".zip")
+        || arcade_zip_platform
+    {
         return Ok((None, None));
     }
     let mut file = crate::apps::open_nofollow(canonical)
@@ -4160,7 +4168,7 @@ pub fn rom_cache_entry_path(
     hasher.update(mtime.subsec_nanos().to_le_bytes());
     let key_hex = crate::apps::hex(&hasher.finalize());
 
-    let ext = extract_ascii_ext(zip_entry).unwrap_or_else(|| ".rom".to_string());
+    let ext = extract_file_ext_lower(zip_entry).unwrap_or_else(|| ".rom".to_string());
     let file_name = format!("{slot_name}--{key_hex}{ext}");
     let dest = library.rom_cache_dir(app_id).join(&file_name);
     Ok((dest, file_name))
@@ -4280,9 +4288,22 @@ fn prune_slot_rom_cache(library: &Library, app_id: &str, slot_name: &str, keep: 
     }
 }
 
-fn extract_ascii_ext(name: &str) -> Option<String> {
+/// Extracts a normalized lowercase ASCII extension from a filename or path,
+/// recognizing PICO-8's compound `.p8.png` extension before single-dot fallback.
+/// Requires a non-empty stem (`dot > 0`) so hidden dotfiles are never treated as extensions.
+fn extract_file_ext_lower(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    if lower == ".p8.png" {
+        return None;
+    }
+    if lower.ends_with(".p8.png") && base.len() > ".p8.png".len() {
+        return Some(".p8.png".to_string());
+    }
     let dot = base.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
     let ext = &base[dot..];
     if ext.len() >= 2
         && ext.len() <= 16
@@ -4291,6 +4312,84 @@ fn extract_ascii_ext(name: &str) -> Option<String> {
         Some(ext.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+/// Extracts a safe relative filename stem from `source_name` (after stripping `source_ext`)
+/// for platforms whose cores look up arcade ROMset drivers by archive basename (`sfiii3.zip`,
+/// `kof97.7z`). Normalizes ASCII letters to lowercase so FAT32/exFAT uppercase dumps match
+/// case-sensitive Linux driver tables, and returns `None` if the stem contains unsafe path
+/// characters or exceeds safe length bounds.
+fn extract_safe_rom_stem(source_name: &str, source_ext: &str) -> Option<String> {
+    let base = source_name.rsplit(['/', '\\']).next().unwrap_or(source_name);
+    let stem_len = base.len().checked_sub(source_ext.len())?;
+    if stem_len == 0 || stem_len > 128 || !base.is_char_boundary(stem_len) {
+        return None;
+    }
+    let stem = &base[..stem_len];
+    if stem.starts_with('.') || stem == "." || stem == ".." {
+        return None;
+    }
+    if stem
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | b':' | 0 | 0x7f) || b < 0x20)
+    {
+        return None;
+    }
+    Some(stem.to_ascii_lowercase())
+}
+
+/// Derives the effective relative mount path for an entry-backing `AssetKind::File` slot
+/// from its static `declared_mount` and bound `source_name`:
+/// - Always preserves the bound source's normalized lowercase extension (including `.p8.png`),
+///   keeping `declared_mount`'s directory prefix and stem intact by default.
+/// - When `preserve_stem` is `true` (arcade ROMset platforms whose cores look up drivers by
+///   archive basename) and `declared_mount` uses a generic placeholder stem (`game`, `rom`,
+///   etc.), also preserves the bound source's safe lowercase-ASCII stem (`rom/game.zip` +
+///   `SFIII3.7Z` -> `rom/sfiii3.7z`), while keeping non-generic exact-match stems intact
+///   (`rom/kof98.zip` + `拳皇98.7z` -> `rom/kof98.7z`).
+pub fn resolve_file_mount_for_source(
+    declared_mount: &str,
+    source_name: &str,
+    preserve_stem: bool,
+) -> String {
+    if declared_mount.is_empty() {
+        return String::new();
+    }
+    let Some(source_ext) = extract_file_ext_lower(source_name) else {
+        return declared_mount.to_string();
+    };
+    let (dir_prefix, base) = match declared_mount.rfind('/') {
+        Some(pos) => (&declared_mount[..=pos], &declared_mount[pos + 1..]),
+        None => ("", declared_mount),
+    };
+    let Some(declared_ext) = extract_file_ext_lower(base) else {
+        return declared_mount.to_string();
+    };
+    let declared_stem = &base[..base.len() - declared_ext.len()];
+    let resolved_stem: std::borrow::Cow<'_, str> = if preserve_stem
+        && rule_tree::is_generic_mount_stem(&declared_stem.to_ascii_lowercase())
+    {
+        match extract_safe_rom_stem(source_name, &source_ext) {
+            Some(src_stem) => std::borrow::Cow::Owned(src_stem),
+            None => std::borrow::Cow::Borrowed(declared_stem),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(declared_stem)
+    };
+    if declared_ext == source_ext && resolved_stem.as_ref() == declared_stem {
+        return declared_mount.to_string();
+    }
+    let candidate = format!("{dir_prefix}{resolved_stem}{source_ext}");
+    let hits_package_meta = dir_prefix.is_empty()
+        && matches!(
+            candidate.to_ascii_lowercase().as_str(),
+            "manifest.json" | "checksums" | "icon.png"
+        );
+    if !hits_package_meta && crate::apps::is_valid_asset_mount(&candidate) {
+        candidate
+    } else {
+        declared_mount.to_string()
     }
 }
 
@@ -4399,6 +4498,11 @@ pub struct PreparedLaunch {
     pub envs: Vec<(String, String)>,
     pub mount_plan: Option<MountPlan>,
     pub effective_app_dir: PathBuf,
+    /// Optional launch-time `--entry` override when a runner app's entry-backing
+    /// `AssetKind::File` slot resolves to a different mount filename than the static
+    /// `manifest.entry` (e.g. `rom/game.chd` -> `rom/game.pbp`, or arcade
+    /// `rom/game.zip` -> `rom/sfiii3.zip`).
+    pub effective_entry: Option<String>,
 }
 
 impl PreparedLaunch {
@@ -4408,6 +4512,7 @@ impl PreparedLaunch {
             envs: Vec::new(),
             mount_plan: None,
             effective_app_dir: app_dir.to_path_buf(),
+            effective_entry: None,
         }
     }
 }
@@ -4474,10 +4579,22 @@ pub fn prepare_with_media(
         binds: Vec::new(),
     };
     let mut effective_app_dir = pkg.dir.clone();
+    let mut effective_entry: Option<String> = None;
+    let mut dynamic_mount_remap = false;
     let pkg_on_ro_tf1 = library
         .tf1()
         .is_some_and(|tf1| pkg.dir.starts_with(&tf1.public_root))
         || pkg.dir.starts_with(crate::storage_v2::TF1_PUBLIC_ROOT);
+    let runner_entry_file_eligible = !runtime_pm
+        && pkg.manifest.runner.is_some()
+        && pkg.manifest.payload.is_none()
+        && !pkg.manifest.entry.is_empty();
+    let preserve_rom_stem = runner_entry_file_eligible
+        && pkg
+            .manifest
+            .platform
+            .as_deref()
+            .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
 
     for slot in &resolved_slots {
         match &slot.status {
@@ -4531,7 +4648,35 @@ pub fn prepare_with_media(
                     });
                 } else {
                     // Non-`runtime-pm`: on Linux, kernel mounts it read-only in child's namespace.
-                    let visible_path = if slot.mount.is_empty() {
+                    let is_runner_entry_slot = runner_entry_file_eligible
+                        && slot.kind == AssetKind::File
+                        && slot.mount == pkg.manifest.entry;
+                    let effective_mount = if is_runner_entry_slot {
+                        let source_name = zip_entry.as_deref().unwrap_or(path.as_str());
+                        let candidate = resolve_file_mount_for_source(
+                            &slot.mount,
+                            source_name,
+                            preserve_rom_stem,
+                        );
+                        let collides = candidate != slot.mount
+                            && pkg.manifest.assets.iter().any(|other| {
+                                other.name != slot.name
+                                    && !other.mount.is_empty()
+                                    && crate::apps::mounts_overlap(&other.mount, &candidate)
+                            });
+                        if collides {
+                            slot.mount.clone()
+                        } else {
+                            candidate
+                        }
+                    } else {
+                        slot.mount.clone()
+                    };
+                    if is_runner_entry_slot && effective_mount != slot.mount {
+                        effective_entry = Some(effective_mount.clone());
+                        dynamic_mount_remap = true;
+                    }
+                    let visible_path = if effective_mount.is_empty() {
                         let view_dir = PathBuf::from(APP_VIEW_ROOT).join(pkg.id());
                         mount_plan.root_overlay_lower = Some(source_path.clone());
                         mount_plan.overlay_view_dir = Some(view_dir.clone());
@@ -4542,7 +4687,7 @@ pub fn prepare_with_media(
                             source_path.clone()
                         }
                     } else {
-                        let target = pkg.dir.join(&slot.mount);
+                        let target = pkg.dir.join(&effective_mount);
                         mount_plan.binds.push(BindMountSpec {
                             source: source_path.clone(),
                             target: target.clone(),
@@ -4551,7 +4696,7 @@ pub fn prepare_with_media(
                         if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.manifest.desktop_session.is_some() {
                             // A local TF1 slot is bound into the mounted view, never the
                             // raw package. Both exported asset variables must agree.
-                            PathBuf::from(APP_VIEW_ROOT).join(pkg.id()).join(&slot.mount)
+                            PathBuf::from(APP_VIEW_ROOT).join(pkg.id()).join(&effective_mount)
                         } else if cfg!(target_os = "linux") {
                             target
                         } else {
@@ -4563,7 +4708,7 @@ pub fn prepare_with_media(
                     all_assets_env.push(RuntimeAssetEnvEntry {
                         name: slot.name.clone(),
                         kind: slot.kind,
-                        mount: slot.mount.clone(),
+                        mount: effective_mount,
                         path: visible_str,
                         mode: mode.as_str().into(),
                         required: slot.required,
@@ -4572,6 +4717,41 @@ pub fn prepare_with_media(
                 }
             }
             SlotStatus::Offline { .. } | SlotStatus::Missing | SlotStatus::OptionalUninstalled => {}
+        }
+    }
+
+    // On read-only `/media/tf1/apps/<id>/`, whenever a root overlay view is already used,
+    // or when an entry-backing file slot resolved to a dynamic mount path, remap bind targets
+    // into `/run/gizlet-app-view/<id>` so mounting never creates stray placeholder stubs in
+    // `pkg.dir` (read-only exFAT or writable ext4 alike).
+    if !runtime_pm
+        && !mount_plan.binds.is_empty()
+        && (pkg_on_ro_tf1 || mount_plan.overlay_view_dir.is_some() || dynamic_mount_remap)
+    {
+        let view_dir = mount_plan
+            .overlay_view_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(APP_VIEW_ROOT).join(pkg.id()));
+        mount_plan.overlay_view_dir = Some(view_dir.clone());
+        for bind in &mut mount_plan.binds {
+            if let Ok(rel) = bind.target.strip_prefix(&pkg.dir) {
+                bind.target = view_dir.join(rel);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            if dynamic_mount_remap {
+                for (_, val) in &mut envs {
+                    if let Ok(rel) = Path::new(val.as_str()).strip_prefix(&pkg.dir) {
+                        *val = view_dir.join(rel).to_string_lossy().into_owned();
+                    }
+                }
+                for entry in &mut all_assets_env {
+                    if let Ok(rel) = Path::new(entry.path.as_str()).strip_prefix(&pkg.dir) {
+                        entry.path = view_dir.join(rel).to_string_lossy().into_owned();
+                    }
+                }
+            }
+            effective_app_dir = view_dir;
         }
     }
 
@@ -4586,32 +4766,18 @@ pub fn prepare_with_media(
         envs.push((ENV_LOCAL_ASSETS_JSON.into(), json));
     }
 
-    // On read-only `/media/tf1/apps/<id>/` (or whenever a root overlay view is already used),
-    // remap bind targets into `/run/gizlet-app-view/<id>` so mounting never attempts to create
-    // placeholder files/directories on read-only exFAT.
-    if !runtime_pm && !mount_plan.binds.is_empty() && (pkg_on_ro_tf1 || mount_plan.overlay_view_dir.is_some()) {
-        let view_dir = mount_plan
-            .overlay_view_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(APP_VIEW_ROOT).join(pkg.id()));
-        mount_plan.overlay_view_dir = Some(view_dir.clone());
-        for bind in &mut mount_plan.binds {
-            if let Ok(rel) = bind.target.strip_prefix(&pkg.dir) {
-                bind.target = view_dir.join(rel);
-            }
-        }
-        if cfg!(target_os = "linux") {
-            effective_app_dir = view_dir;
-        }
-    }
-
     let final_plan = if !runtime_pm && !mount_plan.is_empty() {
         Some(mount_plan)
     } else {
         None
     };
 
-    Ok(PreparedLaunch { envs, mount_plan: final_plan, effective_app_dir })
+    Ok(PreparedLaunch {
+        envs,
+        mount_plan: final_plan,
+        effective_app_dir,
+        effective_entry,
+    })
 }
 
 // ── Linux Private Mount Namespace & Read-Only Kernel Mounts ──────────────────
@@ -7016,5 +7182,100 @@ mod rules_v2_tests {
                 "{mode:?} must preserve Deep-discovered hash-only ROM match in asset-index.json"
             );
         }
+    }
+
+    #[test]
+    fn resolve_file_mount_for_source_handles_multi_ext_double_ext_and_arcade_stems() {
+        // Console/handheld platforms: replace extension only, preserve ASCII stem.
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.chd", "Roms/PS/放浪冒险谭.PBP", false),
+            "rom/game.pbp"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.chd", "Roms/PS/FF7.CHD", false),
+            "rom/game.chd"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.cso", "Roms/psp/CrisisCore.ISO", false),
+            "rom/game.iso"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.pce", "Roms/pcecd/DraculaX.CHD", false),
+            "rom/game.chd"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.nes", "Zelda.FDS", false),
+            "rom/game.fds"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.p8.png", "Roms/pico8/celeste.p8", false),
+            "rom/game.p8"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.p8.png", "Roms/pico8/CELESTE.P8.PNG", false),
+            "rom/game.p8.png"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.p8", "celeste.P8.PNG", false),
+            "rom/game.p8.png"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.rom", "Roms/msx/MetalGear.DSK", false),
+            "rom/game.dsk"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.dosz", "Roms/dos/doom.ZIP", false),
+            "rom/game.zip"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.jar", "Roms/j2me/bounce.JAD", false),
+            "rom/game.jad"
+        );
+
+        // Arcade platforms (`preserve_stem = true`): preserve safe lowercase stem for
+        // generic placeholder mounts, but keep explicit exact-match stems intact.
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.zip", "Roms/fbneo/SFIII3.ZIP", true),
+            "rom/sfiii3.zip"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.zip", "Roms/neogeo/kof97.7z", true),
+            "rom/kof97.7z"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.zip", "Roms/naomi/mvsc2.zip", true),
+            "rom/mvsc2.zip"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/kof98.zip", "Roms/fbneo/拳皇98.7Z", true),
+            "rom/kof98.7z"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/kof98.zip", "Roms/fbneo/拳皇98.zip", true),
+            "rom/kof98.zip"
+        );
+        // Unsafe source stem falls back to placeholder stem while still preserving extension.
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.zip", "Roms/fbneo/bad:name.7z", true),
+            "rom/game.7z"
+        );
+        assert_eq!(
+            resolve_file_mount_for_source("rom/game.zip", "Roms/fbneo/.hidden.7z", true),
+            "rom/game.7z"
+        );
+
+        // Fallbacks & safety guards.
+        assert_eq!(resolve_file_mount_for_source("rom/game.chd", "noext", false), "rom/game.chd");
+        assert_eq!(resolve_file_mount_for_source("rom/game.chd", ".pbp", false), "rom/game.chd");
+        assert_eq!(resolve_file_mount_for_source("rom/game", "foo.pbp", false), "rom/game");
+        assert_eq!(resolve_file_mount_for_source("", "foo.pbp", false), "");
+        assert_eq!(
+            resolve_file_mount_for_source("game.json", "manifest.json", true),
+            "game.json"
+        );
+
+        // Compound `.p8.png` extension preserved in rom-cache filename generation.
+        assert_eq!(extract_file_ext_lower("cart/Celeste.P8.PNG").as_deref(), Some(".p8.png"));
+        assert_eq!(extract_file_ext_lower(".p8.png"), None);
     }
 }

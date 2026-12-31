@@ -1592,6 +1592,7 @@ mod tests {
                 sort_order: 410,
                 enabled: true,
                 system: false,
+                preserves_rom_stem: None,
             }],
             Some("W/\"test\"".into()),
         );

@@ -1312,3 +1312,157 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn generic_direct_launch_preserves_multi_ext_and_arcade_romset_stems() {
+    let base = temp_dir("generic-multi-ext-arcade");
+    let card = base.join("tf2");
+    for dir in [
+        "Roms/PS",
+        "Roms/psp",
+        "Roms/dc",
+        "Roms/pcecd",
+        "Roms/nes",
+        "Roms/pico8",
+        "Roms/fbneo",
+        "Roms/naomi",
+    ] {
+        fs::create_dir_all(card.join(dir)).unwrap();
+    }
+
+    // Real-world multi-extension & arcade ROM files across platforms:
+    fs::write(card.join("Roms/PS/放浪冒险谭.PBP"), b"\x00PBPFAKE_PSX_EBOOT").unwrap();
+    fs::write(card.join("Roms/psp/CrisisCore.ISO"), b"FAKE_PSP_ISO_DATA").unwrap();
+    fs::write(card.join("Roms/dc/Sonic.CDI"), b"FAKE_DC_CDI_DATA").unwrap();
+    fs::write(card.join("Roms/pcecd/DraculaX.CHD"), b"MComprHD_PCECD").unwrap();
+    fs::write(card.join("Roms/nes/Zelda.FDS"), b"FDS\x1aFAKE_DISK").unwrap();
+    fs::write(card.join("Roms/pico8/celeste.p8"), b"pico-8 cartridge // http://www.pico-8.com\n").unwrap();
+    fs::write(card.join("Roms/fbneo/SFIII3.ZIP"), b"PK\x03\x04FAKE_CPS3").unwrap();
+    fs::write(card.join("Roms/fbneo/kof97.7z"), b"7z\xbc\xaf\x27\x1cFAKE_7Z").unwrap();
+    fs::write(card.join("Roms/naomi/mvsc2.zip"), b"PK\x03\x04FAKE_NAOMI").unwrap();
+
+    // Zipped compound `.p8.png` cartridge to verify double-extension retention through rom-cache.
+    {
+        let zip_path = card.join("Roms/pico8/packed.zip");
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = gizlet_packages::zip::ZipWriter::new(f);
+        let payload = b"\x89PNG\r\n\x1a\nFAKE_P8_PNG";
+        zw.add_file(
+            "Jelpi.P8.PNG",
+            std::time::SystemTime::UNIX_EPOCH,
+            payload.len() as u64,
+            &mut &payload[..],
+            &mut |_| {},
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:MULTI-EXT-TF2".into(),
+        label: "GIZLETDATA".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    for (rt_id, rt_repo) in [
+        ("io.gizlet.runtime-psx", "github.com/gizlet/runtime-psx"),
+        ("io.gizlet.runtime-ppsspp", "github.com/gizlet/runtime-ppsspp"),
+        ("io.gizlet.runtime-flycast", "github.com/gizlet/runtime-flycast"),
+        ("io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag"),
+        ("io.gizlet.runtime-fbneo", "github.com/gizlet/runtime-fbneo"),
+    ] {
+        install_mock_runtime(&base, rt_id, rt_repo);
+    }
+
+    let empty_rules = RomRulesCache::default();
+    let mc = match_mounted_volume_and_save(&base, &empty_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("offline match cache");
+    assert_eq!(mc.generic_matches.len(), 10, "expected all 10 multi-ext & arcade ROMs: {:?}", mc.generic_matches);
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let games = build_rom_games(
+        &empty_rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    assert_eq!(games.len(), 10);
+
+    let expectations: &[(&str, &str)] = &[
+        ("放浪冒险谭.PBP", "rom/game.pbp"),
+        ("CrisisCore.ISO", "rom/game.iso"),
+        ("Sonic.CDI", "rom/game.cdi"),
+        ("DraculaX.CHD", "rom/game.chd"),
+        ("Zelda.FDS", "rom/game.fds"),
+        ("celeste.p8", "rom/game.p8"),
+        ("packed.zip", "rom/game.p8.png"),
+        ("SFIII3.ZIP", "rom/sfiii3.zip"),
+        ("kof97.7z", "rom/kof97.7z"),
+        ("mvsc2.zip", "rom/mvsc2.zip"),
+    ];
+
+    for &(file_suffix, expected_entry) in expectations {
+        let row = games
+            .iter()
+            .find(|g| g.primary_path.ends_with(file_suffix))
+            .unwrap_or_else(|| panic!("missing game row for {file_suffix}"));
+        let shell_id = provision_direct_launch_shell(&base, &lib, &store, row, None, &mounted)
+            .unwrap_or_else(|e| panic!("provision failed for {file_suffix}: {e}"));
+        let installed = lib.get(&shell_id).unwrap();
+        assert_eq!(
+            installed.manifest.entry, expected_entry,
+            "synthesized manifest.entry mismatch for {file_suffix}"
+        );
+        assert_eq!(
+            installed.manifest.assets[0].mount, expected_entry,
+            "synthesized asset mount mismatch for {file_suffix}"
+        );
+        assert!(
+            installed.dir.join(expected_entry).is_file(),
+            "placeholder file {expected_entry} must exist for {file_suffix}"
+        );
+
+        let prepared = local_assets::prepare_launch(&lib, &installed, &mounted, false)
+            .unwrap_or_else(|e| panic!("prepare_launch failed for {file_suffix}: {e}"));
+        assert_eq!(
+            prepared.effective_entry, None,
+            "freshly provisioned shell for {file_suffix} already has matching entry"
+        );
+        let plan = prepared.mount_plan.expect("mount_plan");
+        assert_eq!(plan.binds.len(), 1);
+        assert!(
+            plan.binds[0].target.ends_with(expected_entry),
+            "bind target {} must end with {expected_entry}",
+            plan.binds[0].target.display()
+        );
+        if file_suffix == "packed.zip" {
+            assert!(
+                plan.binds[0].source.to_string_lossy().ends_with(".p8.png"),
+                "extracted rom-cache file must keep .p8.png double extension: {}",
+                plan.binds[0].source.display()
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
