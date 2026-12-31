@@ -1,0 +1,83 @@
+Keep DWC2 host vbus-supply enabled across bus suspend when no power-down runs.
+
+On Rockchip SoCs (dwc2_set_rk_params), power_down is DWC2_POWER_DOWN_PARAM_NONE
+and no_clock_gating is true. When the host root hub autosuspends with a device
+or internal hub attached (HPRT0_CONNSTS set):
+
+- dwc2_port_suspend() skips clock gating and leaves hsotg->bus_suspended false;
+- _dwc2_hcd_suspend() enters case DWC2_POWER_DOWN_PARAM_NONE, does not enter
+  clock gating or any lower power state, and still falls through to
+  dwc2_vbus_supply_exit(), cutting external 5 V VBUS while the bus is only
+  suspended;
+- on subsequent resume, _dwc2_hcd_resume() sees HPRT0_CONNSTS still set (e.g.
+  a 3.3 V-powered internal hub keeping its pull-up asserted) and jumps to
+  unlock before dwc2_vbus_supply_init(), leaving vbus-supply permanently off.
+
+Match the adjacent default branch in _dwc2_hcd_suspend() by jumping to
+skip_power_saving when neither power-down nor clock gating is active, and
+restore vbus-supply on _dwc2_hcd_resume()'s HPRT0_CONNSTS fast path if port
+power (HPRT0_PWR) is set while vbus_supply_enabled is false.
+
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -168,6 +168,21 @@
+ 	dwc2_vbus_supply_exit(hsotg);
+ }
+ 
++/* GIZLET_DWC2_HOST_VBUS_BEGIN */
++static inline bool dwc2_hcd_suspend_skip_power_saving(int power_down,
++						      bool no_clock_gating)
++{
++	return power_down == DWC2_POWER_DOWN_PARAM_NONE && no_clock_gating;
++}
++
++static inline bool dwc2_hcd_resume_restore_vbus(bool has_vbus_supply,
++						bool vbus_supply_enabled,
++						bool port_powered)
++{
++	return has_vbus_supply && !vbus_supply_enabled && port_powered;
++}
++/* GIZLET_DWC2_HOST_VBUS_END */
++
+ /**
+  * dwc2_enable_host_interrupts() - Enables the Host mode interrupts
+  *
+@@ -4409,14 +4424,18 @@
+ 	case DWC2_POWER_DOWN_PARAM_NONE:
+ 		/*
+ 		 * If not hibernation nor partial power down are supported,
+-		 * clock gating is used to save power.
+-		 */
+-		if (!hsotg->params.no_clock_gating) {
+-			dwc2_host_enter_clock_gating(hsotg);
++		 * clock gating is used to save power. When clock gating is
++		 * disabled too, no hardware power saving was entered, so
++		 * keep VBUS and the PHY active across bus suspend.
++		 */
++		if (dwc2_hcd_suspend_skip_power_saving(hsotg->params.power_down,
++						       hsotg->params.no_clock_gating))
++			goto skip_power_saving;
+ 
+-			/* After entering suspend, hardware is not accessible */
+-			clear_bit(HCD_FLAG_HW_ACCESSIBLE, &hcd->flags);
+-		}
++		dwc2_host_enter_clock_gating(hsotg);
++
++		/* After entering suspend, hardware is not accessible */
++		clear_bit(HCD_FLAG_HW_ACCESSIBLE, &hcd->flags);
+ 		break;
+ 	default:
+ 		goto skip_power_saving;
+@@ -4466,6 +4485,12 @@
+ 	if (hprt0 & HPRT0_CONNSTS) {
+ 		set_bit(HCD_FLAG_HW_ACCESSIBLE, &hcd->flags);
+ 		hsotg->lx_state = DWC2_L0;
++		if (dwc2_hcd_resume_restore_vbus(hsotg->vbus_supply != NULL,
++						 hsotg->vbus_supply_enabled,
++						 !!(hprt0 & HPRT0_PWR))) {
++			spin_unlock_irqrestore(&hsotg->lock, flags);
++			return dwc2_vbus_supply_init(hsotg);
++		}
+ 		goto unlock;
+ 	}
+ 

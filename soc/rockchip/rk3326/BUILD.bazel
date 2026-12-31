@@ -159,6 +159,11 @@ alias(
     actual = "//third_party/linux:rk915_sdio_test",
 )
 
+alias(
+    name = "dwc2_vbus_suspend_test",
+    actual = "//third_party/linux:dwc2_vbus_suspend_test",
+)
+
 sh_test(
     name = "wifi_power_test",
     srcs = ["boards/r36/r36s-v30/wifi_power_test.sh"],

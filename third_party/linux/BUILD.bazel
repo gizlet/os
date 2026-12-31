@@ -88,6 +88,7 @@ _RK3326_PATCHES = [
     "patches/rk3326/display-probe.patch",
     "patches/rk3326/dw-mipi-dsi-wakeup-timing.patch",
     "patches/rk3326/dwc2-role-switch-fix.patch",
+    "patches/rk3326/dwc2-host-suspend-preserve-vbus.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
     "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
@@ -277,4 +278,11 @@ sh_test(
     srcs = ["rk915_sdio_test.sh"],
     args = ["$(rootpath patches/rk3326/rk915-sdio.patch)"],
     data = ["patches/rk3326/rk915-sdio.patch"],
+)
+
+sh_test(
+    name = "dwc2_vbus_suspend_test",
+    srcs = ["dwc2_vbus_suspend_test.sh"],
+    args = ["$(rootpath patches/rk3326/dwc2-host-suspend-preserve-vbus.patch)"],
+    data = ["patches/rk3326/dwc2-host-suspend-preserve-vbus.patch"],
 )
