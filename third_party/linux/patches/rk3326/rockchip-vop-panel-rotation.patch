@@ -1,0 +1,781 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/rockchip: wire CONFIG_DRM_GIZLET_ROTATION with RGA2 acceleration
+
+Hook Rockchip VOP and /dev/gizlet-osd into CONFIG_DRM_GIZLET_ROTATION using
+rockchip_rga_gizlet_rotate() as the SoC hardware acceleration callback (with
+automatic cache-blocked software fallback).
+
+On rotated panels (DT rotation = 90/180/270), VOP allocates triple-buffered
+physical scanout objects lazily on first commit, rotates DRM planes before
+vop_plane_atomic_update() (using crtc->state->adjusted_mode for physical
+display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
+0-degree panels all paths remain zero-overhead direct passthrough.
+
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
+@@ -83,6 +83,15 @@
+ void rockchip_drm_dma_init_device(struct drm_device *drm_dev,
+ 				  struct device *dev);
+ int rockchip_drm_wait_vact_end(struct drm_crtc *crtc, unsigned int mstimeout);
++#if defined(CONFIG_ROCKCHIP_VOP) && defined(CONFIG_DRM_GIZLET_ROTATION)
++void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
++				     struct drm_atomic_state *state);
++#else
++static inline void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
++						   struct drm_atomic_state *state)
++{
++}
++#endif
+ int rockchip_drm_encoder_set_crtc_endpoint_id(struct rockchip_encoder *rencoder,
+ 					      struct device_node *np, int port, int reg);
+ int rockchip_drm_endpoint_is_subdriver(struct device_node *ep);
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.c
+@@ -21,6 +21,7 @@
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+@@ -190,6 +191,8 @@
+ 	if (ret)
+ 		goto err_iommu_cleanup;
+ 
++	drm_gizlet_rot_prepare_device(drm_dev);
++
+ 	drm_mode_config_reset(drm_dev);
+ 
+ 	/* init kms poll for handling hpd */
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
+@@ -24,8 +24,26 @@
+ 	.dirty	       = drm_atomic_helper_dirtyfb,
+ };
+ 
++static void rockchip_atomic_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++
++	rockchip_vop_rot_prepare_commit(dev, state);
++
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
++
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_vblanks(dev, state);
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
+ static const struct drm_mode_config_helper_funcs rockchip_mode_config_helpers = {
+-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail = rockchip_atomic_commit_tail,
+ };
+ 
+ static struct drm_framebuffer *
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+@@ -11,6 +11,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/fs.h>
+ #include <linux/iopoll.h>
++#include <linux/iosys-map.h>
+ #include <linux/kref.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+@@ -34,7 +35,10 @@
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gem.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_gizlet_rot.h>
++#include <media/rockchip-rga-rot.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_self_refresh_helper.h>
+@@ -137,17 +141,30 @@
+ 	VOP_PENDING_FB_UNREF,
+ };
+ 
++#define VOP_ROT_BUF_COUNT		3U
++
+ struct vop_win {
+ 	struct drm_plane base;
+ 	const struct vop_win_data *data;
+ 	const struct vop_win_yuv2yuv_data *yuv2yuv_data;
+ 	struct vop *vop;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct rockchip_gem_object *rot_objs[VOP_ROT_BUF_COUNT];
++	size_t rot_buf_size;
++	u32 rot_slot;
++	bool rot_active;
++	dma_addr_t rot_dma_addr;
++	u32 rot_pitch;
++	u32 rot_src_w;
++	u32 rot_src_h;
++	struct drm_rect rot_dst;
++#endif
+ };
+ 
+ #define GIZLET_OSD_MAGIC		'G'
+ /* The largest panel the overlay covers whole; buffers follow the panel. */
+ #define GIZLET_OSD_MAX_W		1024U
+-#define GIZLET_OSD_MAX_H		768U
++#define GIZLET_OSD_MAX_H		1024U
+ #define GIZLET_OSD_BUF_COUNT		2U
+ #define GIZLET_OSD_MAX_COORD		4096
+ 
+@@ -183,6 +200,12 @@
+ 	struct vop *vop;
+ 	struct file *owner;
+ 	struct rockchip_gem_object *rk_obj;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct rockchip_gem_object *rot_obj;
++	u32 rot_stride;
++	u32 rot_buf_size;
++	u32 rot_slot;
++#endif
+ 	u32 max_w;
+ 	u32 max_h;
+ 	u32 stride;
+@@ -982,6 +1005,15 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (drm_gizlet_rot_crtc_active(crtc)) {
++		if (rockchip_afbc(fb->modifier) || fb->format->is_yuv ||
++		    fb->format->num_planes != 1 ||
++		    (fb->format->cpp[0] != 2 && fb->format->cpp[0] != 4) ||
++		    (new_plane_state->rotation &&
++		     new_plane_state->rotation != DRM_MODE_ROTATE_0))
++			return -EINVAL;
++	}
++
+ 	/*
+ 	 * Src.x1 can be odd when do clip, but yuv plane start point
+ 	 * need align with 2 pixel.
+@@ -1091,61 +1123,84 @@
+ 		return;
+ 	}
+ 
+-	obj = fb->obj[0];
+-	rk_obj = to_rockchip_obj(obj);
++	{
++		u32 yrgb_pitch;
++		const struct drm_display_mode *hw_mode = &crtc->mode;
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		if (drm_gizlet_rot_crtc_active(crtc)) {
++			if (!vop_win->rot_active) {
++				vop_plane_atomic_disable(plane, state);
++				return;
++			}
++			actual_w = vop_win->rot_src_w;
++			actual_h = vop_win->rot_src_h;
++			dest = &vop_win->rot_dst;
++			dma_addr = vop_win->rot_dma_addr;
++			yrgb_pitch = vop_win->rot_pitch;
++			hw_mode = &crtc->state->adjusted_mode;
++		} else
++#endif
++		{
++			obj = fb->obj[0];
++			rk_obj = to_rockchip_obj(obj);
+ 
+-	actual_w = drm_rect_width(src) >> 16;
+-	actual_h = drm_rect_height(src) >> 16;
+-	act_info = (actual_h - 1) << 16 | ((actual_w - 1) & 0xffff);
++			actual_w = drm_rect_width(src) >> 16;
++			actual_h = drm_rect_height(src) >> 16;
++			yrgb_pitch = fb->pitches[0];
+ 
+-	dsp_info = (drm_rect_height(dest) - 1) << 16;
+-	dsp_info |= (drm_rect_width(dest) - 1) & 0xffff;
+-
+-	dsp_stx = dest->x1 + crtc->mode.htotal - crtc->mode.hsync_start;
+-	dsp_sty = dest->y1 + crtc->mode.vtotal - crtc->mode.vsync_start;
+-	dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
+-
+-	if (fb->format->char_per_block[0])
+-		offset = drm_format_info_min_pitch(fb->format, 0,
+-						   src->x1 >> 16);
+-	else
+-		offset = (src->x1 >> 16) * fb->format->cpp[0];
++			if (fb->format->char_per_block[0])
++				offset = drm_format_info_min_pitch(fb->format, 0,
++								   src->x1 >> 16);
++			else
++				offset = (src->x1 >> 16) * fb->format->cpp[0];
+ 
+-	offset += (src->y1 >> 16) * fb->pitches[0];
+-	dma_addr = rk_obj->dma_addr + offset + fb->offsets[0];
++			offset += (src->y1 >> 16) * fb->pitches[0];
++			dma_addr = rk_obj->dma_addr + offset + fb->offsets[0];
+ 
+-	/*
+-	 * For y-mirroring we need to move address
+-	 * to the beginning of the last line.
+-	 */
+-	if (new_state->rotation & DRM_MODE_REFLECT_Y)
+-		dma_addr += (actual_h - 1) * fb->pitches[0];
++			/*
++			 * For y-mirroring we need to move address
++			 * to the beginning of the last line.
++			 */
++			if (new_state->rotation & DRM_MODE_REFLECT_Y)
++				dma_addr += (actual_h - 1) * fb->pitches[0];
++		}
+ 
+-	format = vop_convert_format(fb->format->format);
++		act_info = (actual_h - 1) << 16 | ((actual_w - 1) & 0xffff);
+ 
+-	spin_lock(&vop->reg_lock);
++		dsp_info = (drm_rect_height(dest) - 1) << 16;
++		dsp_info |= (drm_rect_width(dest) - 1) & 0xffff;
+ 
+-	if (rockchip_afbc(fb->modifier)) {
+-		int afbc_format = vop_convert_afbc_format(fb->format->format);
++		dsp_stx = dest->x1 + hw_mode->htotal - hw_mode->hsync_start;
++		dsp_sty = dest->y1 + hw_mode->vtotal - hw_mode->vsync_start;
++		dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
+ 
+-		VOP_AFBC_SET(vop, format, afbc_format | AFBC_TILE_16x16);
+-		VOP_AFBC_SET(vop, hreg_block_split, 0);
+-		VOP_AFBC_SET(vop, win_sel, VOP_WIN_TO_INDEX(vop_win));
+-		VOP_AFBC_SET(vop, hdr_ptr, dma_addr);
+-		if (vop->data->afbc->pic_vir_width.mask) {
+-			VOP_AFBC_SET(vop, pic_vir_width, fb->width);
+-			VOP_AFBC_SET(vop, pic_offset, 0);
+-			VOP_AFBC_SET(vop, pic_size,
+-				     (ALIGN(actual_h, 16) - 1) << 16 |
+-				     (ALIGN(actual_w, 16) - 1));
+-		} else {
+-			VOP_AFBC_SET(vop, pic_size, act_info);
++		format = vop_convert_format(fb->format->format);
++
++		spin_lock(&vop->reg_lock);
++
++		if (rockchip_afbc(fb->modifier)) {
++			int afbc_format = vop_convert_afbc_format(fb->format->format);
++
++			VOP_AFBC_SET(vop, format, afbc_format | AFBC_TILE_16x16);
++			VOP_AFBC_SET(vop, hreg_block_split, 0);
++			VOP_AFBC_SET(vop, win_sel, VOP_WIN_TO_INDEX(vop_win));
++			VOP_AFBC_SET(vop, hdr_ptr, dma_addr);
++			if (vop->data->afbc->pic_vir_width.mask) {
++				VOP_AFBC_SET(vop, pic_vir_width, fb->width);
++				VOP_AFBC_SET(vop, pic_offset, 0);
++				VOP_AFBC_SET(vop, pic_size,
++					     (ALIGN(actual_h, 16) - 1) << 16 |
++					     (ALIGN(actual_w, 16) - 1));
++			} else {
++				VOP_AFBC_SET(vop, pic_size, act_info);
++			}
+ 		}
+-	}
+ 
+-	VOP_WIN_SET(vop, win, format, format);
+-	VOP_WIN_SET(vop, win, fmt_10, is_fmt_10(fb->format->format));
+-	VOP_WIN_SET(vop, win, yrgb_vir, DIV_ROUND_UP(fb->pitches[0], 4));
++		VOP_WIN_SET(vop, win, format, format);
++		VOP_WIN_SET(vop, win, fmt_10, is_fmt_10(fb->format->format));
++		VOP_WIN_SET(vop, win, yrgb_vir, DIV_ROUND_UP(yrgb_pitch, 4));
++	}
+ 	VOP_WIN_SET(vop, win, yrgb_mst, dma_addr);
+ 	VOP_WIN_YUV2YUV_SET(vop, win_yuv2yuv, y2r_en, is_yuv);
+ 	VOP_WIN_SET(vop, win, y_mir_en,
+@@ -1235,6 +1290,9 @@
+ 					DRM_PLANE_NO_SCALING;
+ 	struct drm_crtc_state *crtc_state;
+ 
++	if (drm_gizlet_rot_crtc_active(new_plane_state->crtc))
++		return -EINVAL;
++
+ 	if (plane != new_plane_state->crtc->cursor)
+ 		return -EINVAL;
+ 
+@@ -2130,6 +2188,10 @@
+ 			"Failed to init %s with SR helpers %d, ignoring\n",
+ 			crtc->name, ret);
+ 
++	ret = drm_gizlet_rot_enable_crtc(crtc, rockchip_rga_gizlet_rotate);
++	if (ret)
++		dev_warn(vop->dev, "gizlet-rot init failed: %d\n", ret);
++
+ 	return 0;
+ 
+ err_cleanup_crtc:
+@@ -2150,7 +2212,25 @@
+ 	struct drm_crtc *crtc = &vop->crtc;
+ 	struct drm_device *drm_dev = vop->drm_dev;
+ 	struct drm_plane *plane, *tmp;
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	{
++		int i, j;
++
++		for (i = 0; i < vop->data->win_size; i++) {
++			struct vop_win *vop_win = &vop->win[i];
+ 
++			for (j = 0; j < VOP_ROT_BUF_COUNT; j++) {
++				if (vop_win->rot_objs[j]) {
++					drm_gem_object_put(&vop_win->rot_objs[j]->base);
++					vop_win->rot_objs[j] = NULL;
++				}
++			}
++			vop_win->rot_buf_size = 0;
++		}
++	}
++#endif
++	drm_gizlet_rot_cleanup_crtc(crtc);
+ 	drm_self_refresh_helper_cleanup(crtc);
+ 
+ 	of_node_put(crtc->port);
+@@ -2356,6 +2436,189 @@
+ 	return ret;
+ }
+ EXPORT_SYMBOL(rockchip_drm_wait_vact_end);
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static int vop_win_rot_ensure_bufs(struct vop *vop, struct vop_win *vop_win,
++				   size_t need_size)
++{
++	struct rockchip_gem_object *new_objs[VOP_ROT_BUF_COUNT] = { };
++	int i;
++
++	if (vop_win->rot_buf_size >= need_size && vop_win->rot_objs[0])
++		return 0;
++
++	/* Pre-size at least to the full physical panel so mode/game swaps never reallocate. */
++	if (vop->crtc.gizlet_rot && vop->crtc.gizlet_rot->has_phys_mode) {
++		u32 pw = vop->crtc.gizlet_rot->phys_mode.hdisplay;
++		u32 ph = vop->crtc.gizlet_rot->phys_mode.vdisplay;
++		size_t panel_sz = PAGE_ALIGN((size_t)ALIGN(pw * 4U, 64) * ph);
++
++		if (need_size < panel_sz)
++			need_size = panel_sz;
++	}
++
++	for (i = 0; i < VOP_ROT_BUF_COUNT; i++) {
++		new_objs[i] = rockchip_gem_create_object(vop->drm_dev,
++							 need_size, true);
++		if (IS_ERR(new_objs[i])) {
++			int err = PTR_ERR(new_objs[i]);
++
++			while (--i >= 0)
++				drm_gem_object_put(&new_objs[i]->base);
++			return err;
++		}
++	}
++
++	if (vop_win->rot_objs[0] && vop->is_enabled)
++		drm_crtc_wait_one_vblank(&vop->crtc);
++
++	for (i = 0; i < VOP_ROT_BUF_COUNT; i++) {
++		if (vop_win->rot_objs[i])
++			drm_gem_object_put(&vop_win->rot_objs[i]->base);
++		vop_win->rot_objs[i] = new_objs[i];
++	}
++	vop_win->rot_buf_size = need_size;
++	vop_win->rot_slot = 0;
++	return 0;
++}
++
++void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
++				     struct drm_atomic_state *state)
++{
++	struct drm_plane *plane;
++	struct drm_plane_state *new_plane_state;
++	int i;
++
++	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		struct vop_win *vop_win = to_vop_win(plane);
++		struct drm_crtc *crtc = new_plane_state->crtc;
++		struct drm_crtc_state *crtc_state;
++		struct vop *vop;
++		struct drm_gizlet_rot *rot;
++		struct drm_framebuffer *fb;
++		struct drm_gem_object *obj;
++		struct rockchip_gem_object *src_rk, *dst_rk;
++		struct drm_gizlet_rot_rect in_dst, phys_dst;
++		struct drm_gizlet_rot_job job = { };
++		u32 src_x, src_y, src_w, src_h;
++		u32 phys_src_w, phys_src_h, phys_pitch;
++		size_t need_size;
++		u8 cpp;
++		u16 angle;
++		int ret;
++
++		vop_win->rot_active = false;
++		if (!crtc || !new_plane_state->visible)
++			continue;
++
++		angle = drm_gizlet_rot_crtc_angle(crtc);
++		if (!angle)
++			continue;
++
++		crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++		if (!crtc_state || !crtc_state->active)
++			continue;
++
++		vop = to_vop(crtc);
++		rot = crtc->gizlet_rot;
++		fb = new_plane_state->fb;
++		if (!fb || !fb->obj[0])
++			continue;
++
++		cpp = fb->format->cpp[0];
++		src_x = new_plane_state->src.x1 >> 16;
++		src_y = new_plane_state->src.y1 >> 16;
++		src_w = drm_rect_width(&new_plane_state->src) >> 16;
++		src_h = drm_rect_height(&new_plane_state->src) >> 16;
++		if (!src_w || !src_h)
++			continue;
++
++		if (drm_gizlet_rot_swaps_axes(angle)) {
++			phys_src_w = src_h;
++			phys_src_h = src_w;
++		} else {
++			phys_src_w = src_w;
++			phys_src_h = src_h;
++		}
++		phys_pitch = ALIGN(phys_src_w * cpp, 64);
++		need_size = PAGE_ALIGN((size_t)phys_pitch * phys_src_h);
++
++		if (vop_win_rot_ensure_bufs(vop, vop_win, need_size))
++			continue;
++
++		vop_win->rot_slot = (vop_win->rot_slot + 1) % VOP_ROT_BUF_COUNT;
++		dst_rk = vop_win->rot_objs[vop_win->rot_slot];
++		obj = fb->obj[0];
++		src_rk = to_rockchip_obj(obj);
++
++		job.angle = angle;
++		job.cpp = cpp;
++		job.fourcc = fb->format->format;
++		job.src_w = src_w;
++		job.src_h = src_h;
++		job.src_x = src_x;
++		job.src_y = src_y;
++		job.src_stride = fb->pitches[0];
++		job.dst_stride = phys_pitch;
++		job.src_offset = fb->offsets[0];
++		job.dst_offset = 0;
++		job.src_size = obj->size;
++		job.dst_size = dst_rk->base.size;
++		job.src_sgt = src_rk->sgt;
++		job.dst_sgt = dst_rk->sgt;
++		if (!src_rk->sgt)
++			job.src_phys = src_rk->dma_addr;
++		if (!dst_rk->sgt)
++			job.dst_phys = dst_rk->dma_addr;
++
++		ret = drm_gizlet_rot_try_hw(rot, &job);
++		if (ret) {
++			struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
++			bool vmapped = false;
++			const void *src_vaddr = src_rk->kvaddr;
++
++			drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
++			if (!src_vaddr) {
++				if (drm_gem_vmap(obj, &map) == 0 &&
++				    !iosys_map_is_null(&map)) {
++					src_vaddr = map.vaddr;
++					vmapped = true;
++				}
++			}
++			if (src_vaddr && dst_rk->kvaddr) {
++				drm_gizlet_rot_sw_blit(
++					(const u8 *)src_vaddr + fb->offsets[0],
++					fb->pitches[0], dst_rk->kvaddr,
++					phys_pitch, src_x, src_y,
++					src_w, src_h, cpp, angle);
++				wmb();
++			}
++			if (vmapped)
++				drm_gem_vunmap(obj, &map);
++			drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
++		}
++
++		in_dst.x = new_plane_state->dst.x1;
++		in_dst.y = new_plane_state->dst.y1;
++		in_dst.w = drm_rect_width(&new_plane_state->dst);
++		in_dst.h = drm_rect_height(&new_plane_state->dst);
++		drm_gizlet_rot_rect_to_phys(angle,
++					    crtc_state->mode.hdisplay,
++					    crtc_state->mode.vdisplay,
++					    &in_dst, &phys_dst);
++
++		vop_win->rot_dma_addr = dst_rk->dma_addr;
++		vop_win->rot_pitch = phys_pitch;
++		vop_win->rot_src_w = phys_src_w;
++		vop_win->rot_src_h = phys_src_h;
++		vop_win->rot_dst.x1 = phys_dst.x;
++		vop_win->rot_dst.y1 = phys_dst.y;
++		vop_win->rot_dst.x2 = phys_dst.x + phys_dst.w;
++		vop_win->rot_dst.y2 = phys_dst.y + phys_dst.h;
++		vop_win->rot_active = true;
++	}
++}
++#endif
+ 
+ static void vop_osd_free(struct kref *ref)
+ {
+@@ -2364,6 +2627,52 @@
+ 	kfree(osd);
+ }
+ 
++static void vop_osd_logical_dims(struct vop *vop, u16 phys_w, u16 phys_h,
++				 u32 *log_w, u32 *log_h)
++{
++	if (drm_gizlet_rot_swaps_axes(drm_gizlet_rot_crtc_angle(&vop->crtc))) {
++		*log_w = phys_h;
++		*log_h = phys_w;
++	} else {
++		*log_w = phys_w;
++		*log_h = phys_h;
++	}
++}
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static int vop_osd_ensure_rot_buf(struct vop_osd *osd, struct vop *vop)
++{
++	u16 phys_w, phys_h;
++	u32 rot_w, rot_h, rot_stride, rot_buf_size;
++	struct rockchip_gem_object *rot_obj;
++
++	if (osd->rot_obj)
++		return 0;
++
++	spin_lock(&vop->reg_lock);
++	phys_w = vop->osd_hdisplay;
++	phys_h = vop->osd_vdisplay;
++	spin_unlock(&vop->reg_lock);
++
++	rot_w = phys_w ? min_t(u32, ALIGN(phys_w, 4), GIZLET_OSD_MAX_W) : GIZLET_OSD_MAX_W;
++	rot_h = phys_h ? min_t(u32, ALIGN(phys_h, 4), GIZLET_OSD_MAX_H) : GIZLET_OSD_MAX_H;
++	rot_stride = ALIGN(rot_w * 4U, 64);
++	rot_buf_size = PAGE_ALIGN(rot_stride * rot_h);
++
++	rot_obj = rockchip_gem_create_object(vop->drm_dev,
++					     GIZLET_OSD_BUF_COUNT * rot_buf_size,
++					     true);
++	if (IS_ERR(rot_obj))
++		return PTR_ERR(rot_obj);
++
++	osd->rot_obj = rot_obj;
++	osd->rot_stride = rot_stride;
++	osd->rot_buf_size = rot_buf_size;
++	osd->rot_slot = 0;
++	return 0;
++}
++#endif
++
+ static int vop_osd_open(struct inode *inode, struct file *filp)
+ {
+ 	struct vop_osd *osd = container_of(filp->private_data,
+@@ -2398,11 +2707,15 @@
+ 		u32 w = GIZLET_OSD_MAX_W, h = GIZLET_OSD_MAX_H;
+ 		u32 stride, buf_size;
+ 
+-		/* As large as the panel, once its mode is known. */
++		/* As large as the logical panel, once its mode is known. */
+ 		spin_lock(&vop->reg_lock);
+ 		if (vop->osd_hdisplay && vop->osd_vdisplay) {
+-			w = min_t(u32, ALIGN(vop->osd_hdisplay, 4), GIZLET_OSD_MAX_W);
+-			h = min_t(u32, ALIGN(vop->osd_vdisplay, 4), GIZLET_OSD_MAX_H);
++			u32 lw, lh;
++
++			vop_osd_logical_dims(vop, vop->osd_hdisplay,
++					     vop->osd_vdisplay, &lw, &lh);
++			w = min_t(u32, ALIGN(lw, 4), GIZLET_OSD_MAX_W);
++			h = min_t(u32, ALIGN(lh, 4), GIZLET_OSD_MAX_H);
+ 		}
+ 		spin_unlock(&vop->reg_lock);
+ 		stride = w * 4;
+@@ -2559,8 +2872,9 @@
+ 		info.stride = osd->stride;
+ 		info.buf_size = osd->buf_size;
+ 		mutex_lock(&vop->vop_lock);
+-		info.crtc_w = vop->osd_hdisplay;
+-		info.crtc_h = vop->osd_vdisplay;
++		vop_osd_logical_dims(vop, vop->osd_hdisplay,
++				     vop->osd_vdisplay,
++				     &info.crtc_w, &info.crtc_h);
+ 		mutex_unlock(&vop->vop_lock);
+ 		mutex_unlock(&osd->lock);
+ 
+@@ -2588,40 +2902,113 @@
+ 			goto out_commit;
+ 		}
+ 
+-		mutex_lock(&vop->vop_lock);
+-		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
+-		    req.w == 0 || req.h == 0 ||
+-		    req.w > osd->max_w || req.h > osd->max_h ||
+-		    (req.w & 3) || (req.h & 3) ||
+-		    req.x < 0 || req.y < 0 ||
+-		    req.x > GIZLET_OSD_MAX_COORD || req.y > GIZLET_OSD_MAX_COORD ||
+-		    (vop->osd_hdisplay &&
+-		     ((u64)req.x + req.w > vop->osd_hdisplay ||
+-		      (u64)req.y + req.h > vop->osd_vdisplay))) {
+-			mutex_unlock(&vop->vop_lock);
+-			ret = -EINVAL;
+-			goto out_commit;
+-		}
+-
+-		/* Ensure write-combining pixels reach RAM before VOP scanout. */
+-		wmb();
+-
+ 		{
++			u32 log_w = 0, log_h = 0;
++			dma_addr_t scan_dma;
++			u32 scan_stride;
++			struct drm_gizlet_rot_rect phys_rect = {
++				.x = req.x, .y = req.y, .w = req.w, .h = req.h,
++			};
++			u16 angle = drm_gizlet_rot_crtc_angle(&vop->crtc);
+ 			bool vblank_armed = false;
+ 			u64 frame_seq = 0;
+ 
++			mutex_lock(&vop->vop_lock);
++			vop_osd_logical_dims(vop, vop->osd_hdisplay,
++					     vop->osd_vdisplay, &log_w, &log_h);
++			if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
++			    req.w == 0 || req.h == 0 ||
++			    req.w > osd->max_w || req.h > osd->max_h ||
++			    (req.w & 1) || (req.h & 1) ||
++			    req.x < 0 || req.y < 0 ||
++			    req.x > GIZLET_OSD_MAX_COORD || req.y > GIZLET_OSD_MAX_COORD ||
++			    (log_w &&
++			     ((u64)req.x + req.w > log_w ||
++			      (u64)req.y + req.h > log_h))) {
++				mutex_unlock(&vop->vop_lock);
++				ret = -EINVAL;
++				goto out_commit;
++			}
++
++			/* Ensure write-combining pixels reach RAM before VOP/RGA scanout. */
++			wmb();
++
++			scan_dma = rk_obj->dma_addr +
++				   (dma_addr_t)req.buf_idx * osd->buf_size;
++			scan_stride = osd->stride;
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++			if (angle) {
++				struct drm_gizlet_rot_rect in_rect = phys_rect;
++				struct drm_gizlet_rot_job job = { };
++				u32 rot_slot;
++
++				if (!log_w || !log_h) {
++					mutex_unlock(&vop->vop_lock);
++					ret = -ENODEV;
++					goto out_commit;
++				}
++				ret = vop_osd_ensure_rot_buf(osd, vop);
++				if (ret) {
++					mutex_unlock(&vop->vop_lock);
++					goto out_commit;
++				}
++				drm_gizlet_rot_rect_to_phys(angle, log_w, log_h,
++							    &in_rect, &phys_rect);
++				if ((u64)phys_rect.w * 4U > osd->rot_stride ||
++				    (u64)phys_rect.h * osd->rot_stride > osd->rot_buf_size) {
++					mutex_unlock(&vop->vop_lock);
++					ret = -EINVAL;
++					goto out_commit;
++				}
++				rot_slot = osd->rot_slot ^ 1U;
++				osd->rot_slot = rot_slot;
++
++				job.angle = angle;
++				job.cpp = 4;
++				job.fourcc = DRM_FORMAT_ARGB8888;
++				job.src_w = req.w;
++				job.src_h = req.h;
++				job.src_x = 0;
++				job.src_y = 0;
++				job.src_stride = osd->stride;
++				job.dst_stride = osd->rot_stride;
++				job.src_offset = req.buf_idx * osd->buf_size;
++				job.dst_offset = rot_slot * osd->rot_buf_size;
++				job.src_size = rk_obj->base.size;
++				job.dst_size = osd->rot_obj->base.size;
++				job.src_sgt = rk_obj->sgt;
++				job.dst_sgt = osd->rot_obj->sgt;
++				if (!rk_obj->sgt)
++					job.src_phys = rk_obj->dma_addr;
++				if (!osd->rot_obj->sgt)
++					job.dst_phys = osd->rot_obj->dma_addr;
++				job.src_vaddr = rk_obj->kvaddr;
++				job.dst_vaddr = osd->rot_obj->kvaddr;
++
++				ret = drm_gizlet_rot_blit(vop->crtc.gizlet_rot, &job);
++				if (ret) {
++					mutex_unlock(&vop->vop_lock);
++					goto out_commit;
++				}
++				wmb();
++				scan_dma = osd->rot_obj->dma_addr +
++					   (dma_addr_t)rot_slot * osd->rot_buf_size;
++				scan_stride = osd->rot_stride;
++			}
++#endif
++
+ 			if (vop->is_enabled)
+ 				vblank_armed = (drm_crtc_vblank_get(&vop->crtc) == 0);
+ 
+ 			spin_lock(&vop->reg_lock);
+ 			vop->osd_visible = true;
+-			vop->osd_dma_addr = rk_obj->dma_addr +
+-					    (dma_addr_t)req.buf_idx * osd->buf_size;
+-			vop->osd_stride = osd->stride;
+-			vop->osd_x = req.x;
+-			vop->osd_y = req.y;
+-			vop->osd_w = req.w;
+-			vop->osd_h = req.h;
++			vop->osd_dma_addr = scan_dma;
++			vop->osd_stride = scan_stride;
++			vop->osd_x = phys_rect.x;
++			vop->osd_y = phys_rect.y;
++			vop->osd_w = phys_rect.w;
++			vop->osd_h = phys_rect.h;
+ 			vop_osd_apply_locked(vop, true);
+ 			spin_unlock(&vop->reg_lock);
+ 
+@@ -2688,6 +3075,9 @@
+ 
+ 	if (osd) {
+ 		struct rockchip_gem_object *rk_obj = NULL;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		struct rockchip_gem_object *rot_obj = NULL;
++#endif
+ 
+ 		if (osd->registered) {
+ 			misc_deregister(&osd->miscdev);
+@@ -2697,10 +3087,18 @@
+ 		osd->vop = NULL;
+ 		rk_obj = osd->rk_obj;
+ 		osd->rk_obj = NULL;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		rot_obj = osd->rot_obj;
++		osd->rot_obj = NULL;
++#endif
+ 		mutex_unlock(&osd->lock);
+ 
+ 		if (rk_obj)
+ 			drm_gem_object_put(&rk_obj->base);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		if (rot_obj)
++			drm_gem_object_put(&rot_obj->base);
++#endif
+ 		vop->osd = NULL;
+ 		kref_put(&osd->ref, vop_osd_free);
+ 	}

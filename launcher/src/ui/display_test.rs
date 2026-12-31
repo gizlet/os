@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn grayscale_and_color_bars_span_r36_and_max2_widths_without_gaps() {
-        for &(w, h) in &[(640, 480), (1024, 768)] {
+        for &(w, h) in &[(640, 480), (854, 480), (1024, 768)] {
             let grays = grayscale_16_rects(w, h);
             assert_eq!(grays.len(), 16);
             assert_eq!(grays[0].color, (0, 0, 0));
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn pixel_grid_aligns_outer_1px_borders_on_640x480_and_1024x768() {
-        for &(w, h) in &[(640, 480), (1024, 768)] {
+        for &(w, h) in &[(640, 480), (854, 480), (1024, 768)] {
             let rects = pixel_grid_rects(w, h, GRID_STEP_PX);
             assert!(rects.contains(&PixelRect {
                 x: 0,
