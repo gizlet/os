@@ -4718,6 +4718,7 @@ impl App {
     fn refresh_store_site(&mut self) {
         let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch));
         self.store.site_changed(browsing.then_some(self.boot_time()));
+        self.reconcile_community_modals();
         self.redesign.runtimes_page_open = false;
         self.redesign.downloads_page_open = false;
     }

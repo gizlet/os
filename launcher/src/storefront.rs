@@ -1705,7 +1705,7 @@ impl Storefront {
         self.detail_seq = self.detail_seq.wrapping_add(1);
         self.detail_cache.clear();
         self.detail_in_flight.clear();
-        self.comments = None;
+        let comments = self.comments.take();
         self.comments_seq = self.comments_seq.wrapping_add(1);
         self.reset_account_community();
         self.app_update_cards.clear();
@@ -1749,6 +1749,37 @@ impl Storefront {
             }
             if let Some(detail) = detail {
                 self.open(&detail.repo, None);
+            }
+            if let Some(prev) = comments {
+                let repo = prev.repo;
+                self.comments = Some(CommentsView {
+                    repo: repo.clone(),
+                    title: prev.title,
+                    icon_url: None,
+                    comments: Load::Loading,
+                    total_count: 0,
+                    next_cursor: None,
+                    loading_more: false,
+                    my_ids: HashSet::new(),
+                    expanded_threads: HashSet::new(),
+                    focus: 0,
+                    body_step: 0,
+                    body_steps: std::cell::Cell::new(0),
+                    from_teaser: prev.from_teaser,
+                    posting: false,
+                });
+                self.comments_seq = self.comments_seq.wrapping_add(1);
+                let seq = self.comments_seq;
+                let repo_c = repo.clone();
+                self.spawn(move |store| Done::CommentsPage {
+                    seq,
+                    repo: repo_c.clone(),
+                    append: false,
+                    result: store.comments(&repo_c, None),
+                });
+                if self.account.is_some() {
+                    self.fetch_my_comments(&repo);
+                }
             }
         }
     }
@@ -2321,6 +2352,8 @@ impl Storefront {
         self.browsing = false;
         self.manual_refresh = None;
         self.detail = None;
+        self.comments = None;
+        self.comments_seq = self.comments_seq.wrapping_add(1);
         self.search = None;
         self.resolving = None;
         self.want_shown();
@@ -8280,6 +8313,73 @@ mod tests {
                 append: false,
                 result: Ok(store::CommentsPage {
                     repo: "github.com/o/b".into(),
+                    count: 0,
+                    comments: Vec::new(),
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.comments.as_ref().unwrap().comments, Load::Ready(_)));
+    }
+
+    #[test]
+    fn leave_clears_comments_state_and_stops_loading_flag() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("A".into(), false));
+        let stale_seq = s.comments_seq;
+        assert!(s.loading(), "comments initial fetch marks Storefront loading");
+
+        s.leave();
+        assert!(s.comments.is_none());
+        assert_ne!(s.comments_seq, stale_seq, "leave must invalidate outstanding comments requests");
+        assert!(!s.loading(), "abandoned comments fetch must not keep Store pages repainting");
+
+        // Stale response arriving after leave is discarded cleanly.
+        s.send
+            .send(Done::CommentsPage {
+                seq: stale_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
+                    count: 1,
+                    comments: Vec::new(),
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(s.comments.is_none());
+        assert!(!s.loading());
+    }
+
+    #[test]
+    fn site_change_while_browsing_comments_reloads_comments_view() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("Demo".into(), true));
+        let old_seq = s.comments_seq;
+
+        s.site_changed(Some(10.0));
+        let view = s.comments.as_ref().expect("comments view must be recreated for the new site");
+        assert_eq!(view.repo, "github.com/o/a");
+        assert_eq!(view.title, "Demo");
+        assert!(view.from_teaser);
+        assert!(matches!(view.comments, Load::Loading));
+        assert_ne!(s.comments_seq, old_seq, "old site responses must be invalidated");
+
+        // New site response populates the recreated comments view.
+        s.send
+            .send(Done::CommentsPage {
+                seq: s.comments_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
                     count: 0,
                     comments: Vec::new(),
                     next_cursor: None,

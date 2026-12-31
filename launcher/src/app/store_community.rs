@@ -340,9 +340,12 @@ impl App {
         }
     }
 
-    /// Ensures comment submission keyboards and signed-in sheets never stay stuck
-    /// if the account is invalidated, signed out, or switched mid-request.
+    /// Ensures comment submission keyboards, signed-in sheets, and `Page::StoreComments`
+    /// stay consistent if the account is invalidated, signed out, or the Store is left.
     pub(super) fn reconcile_community_modals(&mut self) {
+        if self.page() == Page::StoreComments && self.store.comments.is_none() {
+            self.pages.pop();
+        }
         let signed_in = self.store.account.is_some();
         if !signed_in
             && matches!(
