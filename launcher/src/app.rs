@@ -13566,8 +13566,12 @@ impl App {
                     T::LanPeersCount.fmt(l, &[&self.lan.status.peers.len().to_string()]),
                     ItemValue::Button,
                 ));
+            } else if let Some((title, detail)) = lan_status_error(&self.lan.status, l) {
+                items.push(Item::notice(title, detail));
             }
             items.push(Item::new(ItemId::LanDisconnect, t(T::LanDisconnect), ItemValue::Button));
+        } else if let Some((title, detail)) = lan_status_error(&self.lan.status, l) {
+            items.push(Item::notice(title, detail));
         }
 
         if let Some(err) = &self.lan.error {
@@ -13589,7 +13593,11 @@ impl App {
                 let badge = if is_busy {
                     t(T::LanConnecting)
                 } else if is_current {
-                    self.lan.status.ipv4.clone().unwrap_or_else(|| t(T::WifiConnected))
+                    match self.lan.status.state.as_str() {
+                        "connected" => self.lan.status.ipv4.clone().unwrap_or_else(|| t(T::WifiConnected)),
+                        "reconnecting" => t(T::LanReconnecting),
+                        _ => t(T::LanConnecting),
+                    }
                 } else if gw.host_online {
                     format!("{} · {}/{}", t(T::LanHostOnline), gw.online_count, gw.max_devices)
                 } else {
@@ -13935,6 +13943,58 @@ pub fn format_count(n: usize) -> String {
         out.push(b as char);
     }
     out
+}
+
+fn sanitize_lan_error_detail(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= 140 {
+            out.push('…');
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn lan_status_error(status: &gizlet_device::lan::DaemonStatus, l: Language) -> Option<(String, String)> {
+    if status.is_connected() {
+        return None;
+    }
+    if status.error_code.is_none() && status.last_error.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return None;
+    }
+    let key = match status.error_code.as_deref() {
+        Some("control_plane_dns_loopback") => T::LanErrControlPlaneDnsLoopback,
+        Some("control_plane_tls") => T::LanErrControlPlaneTls,
+        Some("control_plane_dns") => T::LanErrControlPlaneDns,
+        Some("control_plane_timeout") => T::LanErrControlPlaneTimeout,
+        Some("control_plane_network") => T::LanErrControlPlaneNetwork,
+        Some("gateway_offline") => T::LanErrGatewayOffline,
+        Some("unauthorized") => T::LanErrUnauthorized,
+        Some("not_found") => T::LanErrNotFound,
+        Some("kicked") => T::LanErrKicked,
+        Some("direct_dial_timeout") => T::LanErrDirectDialTimeout,
+        Some("direct_dial_failed") => T::LanErrDirectDialFailed,
+        Some("tun_failed") => T::LanErrTunFailed,
+        _ => T::LanErrGeneric,
+    };
+    let detail = status
+        .last_error
+        .as_deref()
+        .map(sanitize_lan_error_detail)
+        .unwrap_or_default();
+    Some((key.get(l).to_string(), detail))
 }
 
 #[cfg(test)]
@@ -22827,6 +22887,82 @@ mod tests {
         assert!(
             matches!(app.store.browse_status(), storefront::CatalogStatus::Loading),
             "expected failed Store browse to retry automatically on reconnect"
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn lan_items_surfaces_typed_error_code_and_accurate_reconnecting_badge() {
+        use gizlet_account::LanGateway;
+        use gizlet_device::lan::DaemonStatus;
+
+        let prefix = test_prefix("lan-error-notice");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.account = Some(gizlet_account::Account {
+            origin: "https://gizlet.cc".into(),
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            user_id: "u_1".into(),
+            expires_at: None,
+        });
+        app.lan.binary_available = true;
+        app.lan.gateways = Some(vec![LanGateway {
+            id: "gw_1".into(),
+            name: "Weekend".into(),
+            owner_user_id: "u_1".into(),
+            owner_handle: Some("alice".into()),
+            owner_name: Some("Alice".into()),
+            role: "admin".into(),
+            status: "active".into(),
+            host_online: true,
+            shared: false,
+            online_count: 1,
+            max_devices: 8,
+            rev: 1,
+        }]);
+        app.lan.status = DaemonStatus {
+            mode: "client".into(),
+            state: "reconnecting".into(),
+            gateway_id: Some("gw_1".into()),
+            gateway_name: Some("Weekend".into()),
+            error_code: Some("control_plane_dns_loopback".into()),
+            last_error: Some("control plane DNS blocked (loopback): gizlet.cc -> 127.0.0.1".into()),
+            ..DaemonStatus::default()
+        };
+
+        let mut items = Vec::new();
+        app.lan_items(&mut items);
+
+        // Error notice must surface the typed DNS loopback headline and sanitized detail.
+        let notice = items
+            .iter()
+            .find(|i| i.label == T::LanErrControlPlaneDnsLoopback.get(app.lang()))
+            .expect("expected control_plane_dns_loopback notice in lan_items");
+        assert!(matches!(&notice.value, ItemValue::Notice { body, .. } if body.contains("127.0.0.1")));
+
+        // Gateway list row must show Reconnecting instead of falsely displaying Connected.
+        let gw_row = items
+            .iter()
+            .find(|i| matches!(&i.id, ItemId::LanConnect(id, _) if id == "gw_1"))
+            .expect("expected gateway row");
+        assert!(
+            matches!(&gw_row.value, ItemValue::Info(text) if text == T::LanReconnecting.get(app.lang())),
+            "unexpected badge: {:?}",
+            gw_row.value
+        );
+
+        // Disconnected fatal auth error (is_active() == false) still shows its notice.
+        app.lan.status.state = "disconnected".into();
+        app.lan.status.error_code = Some("unauthorized".into());
+        app.lan.status.last_error = Some("401 unauthorized".into());
+        let mut items2 = Vec::new();
+        app.lan_items(&mut items2);
+        assert!(
+            items2
+                .iter()
+                .any(|i| i.label == T::LanErrUnauthorized.get(app.lang())),
+            "fatal disconnected error must remain visible"
         );
 
         let _ = std::fs::remove_dir_all(prefix);

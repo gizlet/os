@@ -273,11 +273,14 @@ impl LanUi {
             else {
                 return;
             };
-            let api_base = sites::current(&prefix).origin();
+            let site = sites::current(&prefix);
+            let api_base = site.origin();
+            let fallback_api_base = site.canonical_fallback();
             let lan_key = Identity::load(&prefix).map(|id| id.key());
             let res = lan::connect(
                 &gateway_id,
                 &api_base,
+                fallback_api_base,
                 &token,
                 hostname.as_deref(),
                 lan_key.as_deref(),
@@ -514,8 +517,20 @@ impl LanUi {
                         self.status_poll_error = false;
                         let active = st.is_active();
                         if st != self.status {
+                            let was_connecting = matches!(
+                                self.status.state.as_str(),
+                                "connecting" | "reconnecting"
+                            );
                             if !st.is_connected() {
                                 self.show_peers = false;
+                            } else if was_connecting {
+                                let name = st
+                                    .gateway_name
+                                    .as_deref()
+                                    .or(st.gateway_id.as_deref())
+                                    .unwrap_or("LAN")
+                                    .to_string();
+                                out.toast = Some(LanToast::Connected(name));
                             }
                             self.status = st;
                             out.changed = true;
@@ -569,10 +584,13 @@ impl LanUi {
                         out.changed = true;
                         match res {
                             Ok(st) => {
+                                let connected_now = st.is_connected();
                                 self.lan_lease_held = st.is_active();
                                 self.status = st;
                                 self.error = None;
-                                out.toast = Some(LanToast::Connected(name));
+                                if connected_now {
+                                    out.toast = Some(LanToast::Connected(name));
+                                }
                             }
                             Err(e) => {
                                 self.lan_lease_held = false;
@@ -823,6 +841,63 @@ mod tests {
         assert!(lan.status.is_connected());
         assert!(lan.lan_lease_held);
         assert!(wifi_power_save::is_reason_active_at(&prefix, &run_dir, LeaseReason::Lan));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connected_toast_waits_for_connected_state_instead_of_connecting() {
+        let dir = std::env::temp_dir().join(format!("gizlet-lan-ui-toast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let backend = Arc::new(MockBackend::default());
+
+        let mut lan = LanUi::new(prefix.clone());
+        lan.binary_available = true;
+        lan.set_wifi_ps_for_test(run_dir, backend);
+
+        // Initial IPC connect returns state="connecting" -> must NOT emit Connected toast yet.
+        let (op_tx, op_rx) = mpsc::channel();
+        lan.op_rx = Some(op_rx);
+        op_tx
+            .send(OpResult::Connected {
+                epoch: lan.generation,
+                name: "Weekend".into(),
+                res: Ok(DaemonStatus {
+                    mode: "client".into(),
+                    state: "connecting".into(),
+                    gateway_id: Some("gw_1".into()),
+                    ..DaemonStatus::default()
+                }),
+                wifi_ps: None,
+            })
+            .unwrap();
+        let p = lan.poll(1.0, true, true);
+        assert!(p.changed);
+        assert_eq!(p.toast, None);
+
+        // Once status transitions from connecting -> connected, emit Connected toast.
+        let (st_tx, st_rx) = mpsc::channel();
+        lan.status_rx = Some(st_rx);
+        st_tx
+            .send(OpResult::Status {
+                epoch: lan.status_epoch,
+                res: Ok(DaemonStatus {
+                    mode: "client".into(),
+                    state: "connected".into(),
+                    gateway_id: Some("gw_1".into()),
+                    gateway_name: Some("Weekend".into()),
+                    ipv4: Some("10.199.1.4/24".into()),
+                    ..DaemonStatus::default()
+                }),
+            })
+            .unwrap();
+        let p2 = lan.poll(1.5, true, true);
+        assert!(p2.changed);
+        assert_eq!(p2.toast, Some(LanToast::Connected("Weekend".into())));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

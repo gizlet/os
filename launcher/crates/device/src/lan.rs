@@ -116,6 +116,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub rx_bps: u64,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]
     pub peers: Vec<LanPeer>,
@@ -418,23 +420,25 @@ pub fn query_status_quick() -> Result<DaemonStatus, String> {
 pub fn connect(
     gateway_id: &str,
     api_base: &str,
+    fallback_api_base: Option<&str>,
     token: &str,
     hostname: Option<&str>,
     lan_key: Option<&str>,
 ) -> Result<DaemonStatus, String> {
     ensure_service_started()?;
     let sock = socket_path();
-    ipc_call_at(
-        &sock,
-        &serde_json::json!({
-            "op": "connect",
-            "gateway_id": gateway_id,
-            "api_base": api_base,
-            "token": token,
-            "hostname": hostname,
-            "lan_key": lan_key,
-        }),
-    )
+    let mut payload = serde_json::json!({
+        "op": "connect",
+        "gateway_id": gateway_id,
+        "api_base": api_base,
+        "token": token,
+        "hostname": hostname,
+        "lan_key": lan_key,
+    });
+    if let Some(fb) = fallback_api_base.filter(|s| !s.is_empty()) {
+        payload["fallback_api_base"] = serde_json::Value::String(fb.to_string());
+    }
+    ipc_call_at(&sock, &payload)
 }
 
 /// Disconnects from the active Gateway and stops `gizlet-lan.service` to free resources.
@@ -561,6 +565,28 @@ mod tests {
         let mut none = status;
         none.version = None;
         assert!(!none.shared_blocks_ssh());
+
+        let err_raw = serde_json::json!({
+            "ok": true,
+            "version": "0.3.2",
+            "mode": "client",
+            "state": "reconnecting",
+            "gateway_id": "gw_abc",
+            "error_code": "control_plane_dns_loopback",
+            "last_error": "control plane DNS blocked (loopback): gizlet.cc -> 127.0.0.1"
+        });
+        let err_reply: RawIpcReply = serde_json::from_value(err_raw).unwrap();
+        assert_eq!(
+            err_reply.status.error_code.as_deref(),
+            Some("control_plane_dns_loopback")
+        );
+        assert!(
+            err_reply
+                .status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("127.0.0.1"))
+        );
     }
 
     #[cfg(unix)]

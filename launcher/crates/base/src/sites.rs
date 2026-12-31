@@ -255,6 +255,19 @@ impl OfficialSite {
         self.origin.clone()
     }
 
+    /// Returns the canonical origin (`https://gizlet.io`) when this site is a
+    /// non-canonical official mirror and no explicit `GIZLET_MIRROR` override is active.
+    pub fn canonical_fallback(&self) -> Option<&'static str> {
+        if env_override().is_some() {
+            return None;
+        }
+        if self.origin.starts_with("https://") && self.origin != CANONICAL {
+            Some(CANONICAL)
+        } else {
+            None
+        }
+    }
+
     /// Whether `origin` is this official site, `https://gizlet.io`, or a listed official mirror.
     pub fn is_official_origin(&self, origin: &str) -> bool {
         if origin == self.origin || origin == CANONICAL {
@@ -1034,6 +1047,15 @@ mod tests {
         assert_eq!(origin_of("https://gizlet.io/assets/github.com/a/b/v1/x.gzl"), "https://gizlet.io");
         assert_eq!(origin_of("http://127.0.0.1:8787?x=1"), "http://127.0.0.1:8787");
         assert_ne!(origin_of("https://gizlet.io.example/api"), origin_of("https://gizlet.io/api"));
+
+        let mirror_site = OfficialSite { origin: "https://gizlet.cc".into(), mirrors: mirrors("cn: gizlet.cc") };
+        let canonical_site = OfficialSite { origin: CANONICAL.into(), mirrors: mirrors("cn: gizlet.cc") };
+        let plain_site = OfficialSite { origin: "http://127.0.0.1:8787".into(), mirrors: MirrorTable::default() };
+        if env_override().is_none() {
+            assert_eq!(mirror_site.canonical_fallback(), Some(CANONICAL));
+            assert_eq!(canonical_site.canonical_fallback(), None);
+            assert_eq!(plain_site.canonical_fallback(), None);
+        }
     }
 
     #[test]

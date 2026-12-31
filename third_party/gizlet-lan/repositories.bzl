@@ -1,13 +1,13 @@
 """gizlet-lan's headless Linux arm64 release for Gizlet OS Virtual LAN."""
 
-_VERSION = "v0.3.1"
+_VERSION = "v0.3.2"
 _BASE = "https://github.com/gizlet/lan/releases/download/%s" % _VERSION
 
 def _gizlet_lan_impl(ctx):
     ctx.download(
         url = "%s/gizlet-lan-linux-aarch64" % _BASE,
         output = "gizlet-lan",
-        sha256 = "2a8a5a28b2cb8d8167327956bdb66a9919ec82c32100211e6bc93bbb276561cf",
+        sha256 = "3acda38e7d61693188afc27dff0080de93711bddc623661632f75060389b6d61",
         executable = True,
     )
     ctx.download(
