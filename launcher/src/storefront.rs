@@ -797,6 +797,7 @@ enum Done {
     Preloaded {
         featured: Option<Vec<Summary>>,
         cache: HashSet<PathBuf>,
+        video_cache: HashSet<PathBuf>,
         browse_featured: Option<store::CatalogPage>,
         hero_items: Option<Vec<Summary>>,
         platform_counts: Option<BTreeMap<String, usize>>,
@@ -890,6 +891,8 @@ enum Done {
     /// A link looked up: which lookup, and the repository it leads to.
     Resolved(u64, Result<String, Error>),
     Art(String, Result<PathBuf, Error>),
+    /// A Store preview MP4 video finished downloading.
+    Video(String, Result<PathBuf, Error>),
     /// The site was asked whether the session is still good, with the updated account snapshot.
     AccountChecked(u64, Option<Account>),
     /// The account was told what the device is now.
@@ -1164,6 +1167,12 @@ pub struct Storefront {
     external_art: bool,
     /// In-memory index of PNG files currently cached under `<prefix>/device/store/cache`.
     disk_cache: HashSet<PathBuf>,
+    /// Cached Store preview MP4 clips by URL (`Loading` / `Ready(PathBuf)` / `Failed`).
+    videos: HashMap<String, Art>,
+    video_queue: VecDeque<String>,
+    video_in_flight: HashSet<String>,
+    video_retry: HashMap<String, (f64, u8)>,
+    video_disk_cache: HashSet<PathBuf>,
     /// Cached `featured-list.json` (or legacy cache) loaded in the background at startup
     /// so opening Store never reads disk.
     saved_featured: Option<Vec<Summary>>,
@@ -1456,6 +1465,11 @@ impl Storefront {
             art_urgent_streak: 0,
             external_art: false,
             disk_cache: HashSet::new(),
+            videos: HashMap::new(),
+            video_queue: VecDeque::new(),
+            video_in_flight: HashSet::new(),
+            video_retry: HashMap::new(),
+            video_disk_cache: HashSet::new(),
             saved_featured: None,
             browsing: false,
             signing_in: None,
@@ -1497,6 +1511,7 @@ impl Storefront {
             Done::Preloaded {
                 featured: store.featured_saved(),
                 cache: store.scan_cache(),
+                video_cache: store.scan_video_cache(),
                 browse_featured,
                 hero_items,
                 platform_counts,
@@ -1749,6 +1764,10 @@ impl Storefront {
         self.next_art_order = 0;
         self.art_urgent_streak = 0;
         self.external_art = false;
+        self.videos.clear();
+        self.video_queue.clear();
+        self.video_in_flight.clear();
+        self.video_retry.clear();
         let active_job_icons: Vec<String> = self
             .jobs()
             .into_iter()
@@ -2266,6 +2285,7 @@ impl Storefront {
                     || self.likes_loading()
                     || d.data.ready().is_some_and(|data| {
                         data.device_screenshots.iter().any(|url| matches!(self.art.get(url), Some(Art::Loading)))
+                            || data.mp4_videos().iter().any(|v| matches!(self.videos.get(&v.url), Some(Art::Loading)))
                     })
             })
             || self.comments.as_ref().is_some_and(|c| {
@@ -2392,6 +2412,7 @@ impl Storefront {
     pub fn has_art_poll_work(&self) -> bool {
         self.art_ready.load(Ordering::Acquire) > 0
             || (!self.art_queue.is_empty() && self.art_running < ART_AT_ONCE)
+            || (!self.video_queue.is_empty() && self.video_in_flight.is_empty())
     }
 
     /// True if non-artwork Store worker messages, manual refresh, or job-status polls are due.
@@ -2417,6 +2438,7 @@ impl Storefront {
             self.apply_art_done(url, result);
         }
         self.pump_art();
+        self.pump_videos();
         changed
     }
 
@@ -2485,6 +2507,7 @@ impl Storefront {
                 Done::Preloaded {
                     featured,
                     cache,
+                    video_cache,
                     browse_featured,
                     hero_items,
                     platform_counts,
@@ -2493,6 +2516,7 @@ impl Storefront {
                 } => {
                     self.preload_pending = false;
                     self.disk_cache.extend(cache);
+                    self.video_disk_cache.extend(video_cache);
                     if let Some(saved) = featured {
                         if self.saved_featured.is_none() {
                             self.saved_featured = Some(saved.clone());
@@ -2934,7 +2958,7 @@ impl Storefront {
                         match result {
                             Ok(data) => {
                                 self.detail_revision = self.detail_revision.wrapping_add(1);
-                                let shots = data.device_screenshots.len();
+                                let shots = data.media_count();
                                 let links = data.follow_links().len();
                                 let web_hidden = data.summary.is_web_hidden();
                                 detail.viewer = detail.viewer.filter(|&i| i < shots);
@@ -3178,6 +3202,27 @@ impl Storefront {
                 }
                 Done::Resolved(..) => {}
                 Done::Art(..) => unreachable!("handled above"),
+                Done::Video(url, result) => {
+                    self.video_in_flight.remove(&url);
+                    match result {
+                        Ok(path) => {
+                            self.video_disk_cache.insert(path.clone());
+                            self.video_retry.remove(&url);
+                            self.videos.insert(url, Art::Ready(path));
+                        }
+                        Err(_) => {
+                            let failures = self
+                                .video_retry
+                                .get(&url)
+                                .map_or(1, |&(_, f)| f.saturating_add(1));
+                            let delay = (ART_RETRY_DELAY * f64::from(1u32 << (failures - 1).min(5)))
+                                .min(ART_RETRY_MAX_DELAY);
+                            self.video_retry.insert(url.clone(), (self.clock + delay, failures));
+                            self.videos.insert(url, Art::Failed);
+                        }
+                    }
+                    self.pump_videos();
+                }
                 Done::SignInCode(seq, code) => {
                     if let Some(signing_in) = self.signing_in.as_mut().filter(|s| s.seq == seq) {
                         signing_in.code = Some(code);
@@ -3579,6 +3624,7 @@ impl Storefront {
                 push(s.device_cover_url.as_ref(), 0);
             }
             if let Some(d) = detail.data.ready() {
+                let video_count = d.mp4_videos().len();
                 let current = detail
                     .viewer
                     .or(match detail.focus {
@@ -3586,19 +3632,24 @@ impl Storefront {
                         _ => None,
                     })
                     .unwrap_or(0);
+                // Always keep screenshot 0 available as a crisp poster fallback for videos.
+                if video_count > 0 {
+                    push(d.device_screenshots.first(), 1);
+                }
+                let shot_current = current.saturating_sub(video_count);
                 let mut indices = Vec::with_capacity(3);
-                if let Some(index) = current.checked_sub(1) {
+                if let Some(index) = shot_current.checked_sub(1) {
                     indices.push(index);
                 }
-                indices.push(current);
-                if current + 1 < d.device_screenshots.len() {
-                    indices.push(current + 1);
+                indices.push(shot_current);
+                if shot_current + 1 < d.device_screenshots.len() {
+                    indices.push(shot_current + 1);
                 }
                 // The viewed image wins over its neighbors even though the
                 // neighbors are inserted first for a stable left-to-right order.
                 for index in indices {
                     if let Some(shot) = d.device_screenshots.get(index) {
-                        push(Some(shot), if index == current { 0 } else { 1 });
+                        push(Some(shot), if index == shot_current && current >= video_count { 0 } else { 1 });
                     }
                 }
                 if let Some(dev) = &d.developer {
@@ -3732,6 +3783,117 @@ impl Storefront {
         self.external_art = false;
         let requests = self.visible_art_requests();
         self.sync_art_queue(requests);
+        self.sync_video_queue();
+    }
+
+    fn sync_video_queue(&mut self) {
+        let wanted: Vec<String> = self
+            .detail
+            .as_ref()
+            .and_then(|detail| {
+                let d = detail.data.ready()?;
+                let clips = d.mp4_videos();
+                if clips.is_empty() {
+                    return None;
+                }
+                let focus_idx = detail
+                    .viewer
+                    .or(match detail.focus {
+                        DetailFocus::Shots(i) => Some(i),
+                        _ => None,
+                    })
+                    .filter(|&i| i < clips.len())
+                    .unwrap_or(0);
+                let mut out = Vec::with_capacity(2);
+                out.push(clips[focus_idx].url.clone());
+                if focus_idx + 1 < clips.len() {
+                    out.push(clips[focus_idx + 1].url.clone());
+                } else if focus_idx > 0 {
+                    out.push(clips[focus_idx - 1].url.clone());
+                }
+                Some(out)
+            })
+            .unwrap_or_default();
+
+        let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+        let mut stale = Vec::new();
+        self.video_queue.retain(|url| {
+            let keep = wanted_set.contains(url.as_str());
+            if !keep {
+                stale.push(url.clone());
+            }
+            keep
+        });
+        for url in stale {
+            if !self.video_in_flight.contains(&url) && matches!(self.videos.get(&url), Some(Art::Loading)) {
+                self.videos.remove(&url);
+            }
+        }
+        for url in wanted {
+            self.want_video(&url);
+        }
+        self.pump_videos();
+    }
+
+    fn want_video(&mut self, url: &str) {
+        if self
+            .video_retry
+            .get(url)
+            .is_some_and(|&(until, _)| self.clock < until)
+        {
+            return;
+        }
+        match self.videos.get(url) {
+            Some(Art::Loading) => {
+                if !self.video_in_flight.contains(url) && !self.video_queue.iter().any(|u| u == url) {
+                    self.video_queue.push_back(url.to_string());
+                }
+                return;
+            }
+            Some(Art::Ready(path)) if self.video_disk_cache.contains(path) || path.is_file() => return,
+            _ => {}
+        }
+        let cached = self.store.video_cache_path(url);
+        if self.video_disk_cache.contains(&cached) || cached.is_file() {
+            self.video_disk_cache.insert(cached.clone());
+            self.videos.insert(url.to_string(), Art::Ready(cached));
+            return;
+        }
+        self.videos.insert(url.to_string(), Art::Loading);
+        if !self.video_queue.iter().any(|u| u == url) {
+            self.video_queue.push_back(url.to_string());
+        }
+    }
+
+    fn pump_videos(&mut self) {
+        #[cfg(test)]
+        if self.network_disabled {
+            return;
+        }
+        while self.video_in_flight.is_empty() {
+            let Some(url) = self.video_queue.pop_front() else { break };
+            if self.video_in_flight.contains(&url) {
+                continue;
+            }
+            self.video_in_flight.insert(url.clone());
+            self.spawn(move |store| {
+                let got = store.video(&url);
+                Done::Video(url, got)
+            });
+        }
+    }
+
+    /// Cached local MP4 file path for a Store preview video URL, once downloaded.
+    pub fn video_path(&self, url: &str) -> Option<&PathBuf> {
+        match self.videos.get(url) {
+            Some(Art::Ready(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// True while the Store preview MP4 at `url` is queued or downloading.
+    pub fn video_loading(&self, url: &str) -> bool {
+        matches!(self.videos.get(url), Some(Art::Loading))
     }
 
     /// Replaces the pending artwork download queue with prioritized requests for an
@@ -4780,7 +4942,7 @@ impl Storefront {
 
     pub fn move_detail(&mut self, action: Action, offers: usize) {
         let Some(detail) = self.detail.as_mut() else { return };
-        let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
+        let shots = detail.data.ready().map_or(0, |d| d.media_count());
         let links = detail.data.ready().map_or(0, |d| d.follow_links().len());
         let community = detail.community_enabled();
         let has_teaser = community && detail.data.ready().is_some();
@@ -6778,6 +6940,7 @@ mod tests {
             .send(Done::Preloaded {
                 featured: Some(saved.clone()),
                 cache: HashSet::new(),
+                video_cache: HashSet::new(),
                 browse_featured: None,
                 hero_items: None,
                 platform_counts: None,
@@ -6798,6 +6961,7 @@ mod tests {
             .send(Done::Preloaded {
                 featured: Some(saved),
                 cache: HashSet::new(),
+                video_cache: HashSet::new(),
                 browse_featured: None,
                 hero_items: None,
                 platform_counts: None,
@@ -7390,6 +7554,7 @@ mod tests {
             .send(Done::Preloaded {
                 featured: None,
                 cache: HashSet::new(),
+                video_cache: HashSet::new(),
                 browse_featured: Some(featured_page),
                 hero_items: Some(vec![Summary { hero: true, ..card("cached-hero") }]),
                 platform_counts: Some(counts.clone()),
@@ -8996,5 +9161,79 @@ mod tests {
         assert_eq!(preview_page.count, 2);
         let preview_ids: Vec<u64> = preview_page.comments.iter().map(|c| c.id).collect();
         assert_eq!(preview_ids, vec![42, 1], "must not duplicate comment in detail preview");
+    }
+
+    #[test]
+    fn detail_mp4_videos_queue_navigate_and_clear_on_close() {
+        let mut s = front();
+        s.disable_network_for_test();
+        let v1 = "https://dl.gizway.com/assets/github.com/o/a/~videos/1-aaaa.mp4";
+        let v2 = "https://dl.gizway.com/assets/github.com/o/a/~videos/2-bbbb.mp4";
+        let webm = "https://dl.gizway.com/assets/github.com/o/a/~videos/3-cccc.webm";
+        let mut detail: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/o/a",
+            "id": "dev.o.a",
+            "name": "Demo"
+        }))
+        .unwrap();
+        detail.device_screenshots = vec![
+            "https://gizlet.io/shot-1.png".into(),
+            "https://gizlet.io/shot-2.png".into(),
+        ];
+        detail.videos = vec![
+            store::StoreVideo {
+                id: "1".into(),
+                content_type: Some("video/mp4".into()),
+                url: v1.into(),
+                ..Default::default()
+            },
+            store::StoreVideo {
+                id: "2".into(),
+                content_type: Some("video/mp4".into()),
+                url: v2.into(),
+                ..Default::default()
+            },
+            store::StoreVideo {
+                id: "3".into(),
+                content_type: Some("video/webm".into()),
+                url: webm.into(),
+                ..Default::default()
+            },
+        ];
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        s.send
+            .send(Done::Detail {
+                seq: s.detail_seq,
+                community_rev: s.community_summary_rev,
+                repo: "github.com/o/a".into(),
+                result: Ok(Box::new(detail)),
+            })
+            .unwrap();
+        let _ = s.poll();
+
+        assert!(s.video_loading(v1));
+        assert!(s.video_loading(v2));
+        assert!(!s.video_loading(webm), "WebM clips must never be queued");
+
+        // Navigate across unified media strip: 2 MP4 videos + 2 screenshots = 4 slots (0..=3).
+        s.move_detail(Action::Down, 1); // Community
+        s.move_detail(Action::Down, 1); // Shots(0)
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Shots(0));
+        for expected in 1..=3 {
+            s.move_detail(Action::Right, 1);
+            assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Shots(expected));
+        }
+        s.move_detail(Action::Right, 1); // clamped at index 3
+        assert_eq!(s.detail.as_ref().unwrap().focus, DetailFocus::Shots(3));
+
+        // Delivering Done::Video exposes video_path().
+        let cached = s.store.video_cache_path(v1);
+        s.send.send(Done::Video(v1.into(), Ok(cached.clone()))).unwrap();
+        let _ = s.poll();
+        assert_eq!(s.video_path(v1), Some(&cached));
+
+        // Closing detail drops queued unstarted video downloads cleanly.
+        s.close_detail();
+        assert!(!s.video_loading(v2));
     }
 }
