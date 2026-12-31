@@ -1,0 +1,470 @@
+pan/bi: store spilled phi results along incoming edges
+
+Backport of upstream Mesa MR !46781 (commit 578230f6) for Mesa 26.3.2.
+
+When a phi result is spilled to memory, bi_out_of_ssa() previously loaded
+or moved each incoming value into one temporary shared across all
+predecessors and stored that register to TLS in the successor block.
+Because LCRA models a node as a single variable, the shared temporary
+unioned the interference sets of every mutually exclusive predecessor path,
+exceeding the 64-register file on complex shaders (such as Godot 4's
+lighting/shadow ubershaders) and trapping bi_register_allocate() in
+dozens to hundreds of spill-and-rebuild iterations.
+
+Store each incoming value directly to the phi's TLS slot along its own
+edge using an edge-local temporary instead, preloading any memory source
+whose byte range overlaps a spilled destination on the same edge so
+backedge swaps and partial multi-word overlaps remain safe.
+
+Upstream-MR: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46781
+Signed-off-by: Yang Siyuan <hsyysy@163.com>
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index abcc2f8..033fac9 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -1024,66 +1024,50 @@ bi_mov_words_to(bi_builder *b, bi_index dst, bi_index src, unsigned words)
+  * coalesce implicitly with biased colouring in a tree scan allocator. For now,
+  * this should be good enough for LCRA.
+  */
+-static unsigned
++unsigned
+ bi_out_of_ssa(bi_context *ctx)
+ {
+    bi_index zero = bi_fau(BIR_FAU_IMMEDIATE | 0, false);
+    unsigned first_reg = ctx->ssa_alloc;
+-   bool allow_propagate;
+ 
+    /* Trivially lower phis */
+    bi_foreach_block(ctx, block) {
+-      bi_foreach_instr_in_block_safe(block, I) {
+-         if (I->op != BI_OPCODE_PHI)
+-            break;
++      unsigned nphis = 0;
++
++      bi_foreach_phi_in_block(block, phi)
++         nphis++;
++
++      if (!nphis)
++         continue;
++
++      bi_instr **phis = malloc(nphis * sizeof(*phis));
++      bi_index *regs = calloc(nphis, sizeof(*regs));
++      unsigned *words = calloc(nphis, sizeof(*words));
++
++      unsigned idx = 0;
++      bi_foreach_phi_in_block(block, phi)
++         phis[idx++] = phi;
++
++      /* Assign a register to every non-spilled phi and replace it with a move
++       * in the block.  Spilled phi results are written along the incoming
++       * edges below.
++       */
++      for (idx = 0; idx < nphis; ++idx) {
++         bi_instr *I = phis[idx];
++
++         words[idx] = I->table ? I->table : 1;
++         assert(words[idx] >= 1 && words[idx] <= 4);
+ 
+-         unsigned words = I->table ? I->table : 1;
+-         assert(words >= 1 && words <= 4);
++         if (I->dest[0].memory)
++            continue;
+ 
+-         /* Assign a register for the phi */
+          bi_index reg = bi_temp(ctx);
+          assert(reg.value >= first_reg);
+-
+-         /* Lower to a move in each predecessor. The destinations
+-          * cannot interfere so these can be sequentialized
+-          * in arbitrary order.
+-          */
+-         bi_foreach_predecessor(block, pred) {
+-            bi_builder b = bi_init_builder(ctx, bi_after_block_logical(*pred));
+-            unsigned i = bi_predecessor_index(block, *pred);
+-
+-            assert(!I->src[i].abs);
+-            assert(!I->src[i].neg);
+-            assert(I->src[i].swizzle == BI_SWIZZLE_H01);
+-
+-            if (I->src[i].memory)
+-               /* spilled register, need to un-spill */
+-               bi_load_tl(&b, words * 32, reg, I->src[i].value);
+-            else if (ctx->arch >= 9 && I->src[i].type == BI_INDEX_CONSTANT) {
+-               /* MOV of immediate needs lowering on Valhall */
+-               for (unsigned w = 0; w < words; ++w) {
+-                  bi_index word_reg = reg;
+-                  word_reg.offset += w;
+-                  bi_iadd_imm_i32_to(&b, word_reg, zero,
+-                                     w == 0 ? I->src[i].value : 0);
+-               }
+-            } else
+-               bi_mov_words_to(&b, reg, I->src[i], words);
+-         }
++         regs[idx] = reg;
+ 
+          /* Replace the phi with a move */
+-         allow_propagate = true;
+          bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+-         if (I->dest[0].memory) {
+-            /* dest was spilled to memory */
+-            bi_store_tl(&b, words * 32, reg, I->dest[0].value);
+-            allow_propagate = false;
+-         } else if (ctx->arch >= 9 && reg.type == BI_INDEX_CONSTANT)
+-            /* MOV of immediate needs lowering on Valhall */
+-            bi_iadd_imm_i32_to(&b, I->dest[0], zero, reg.value);
+-         else
+-            bi_mov_words_to(&b, I->dest[0], reg, words);
+-         bi_remove_instruction(I);
++         bi_mov_words_to(&b, I->dest[0], reg, words[idx]);
+ 
+          /* Propagate that move within the block. The destination
+           * is SSA and the source is not written in this block,
+@@ -1091,16 +1075,111 @@ bi_out_of_ssa(bi_context *ctx)
+           * possible in the next pass.
+           */
+          bi_foreach_instr_in_block_rev(block, prop) {
+-            if (prop->op == BI_OPCODE_PHI || !allow_propagate)
++            if (prop->op == BI_OPCODE_PHI)
+                break;
+ 
+             bi_foreach_src(prop, s) {
+-               if (bi_is_equiv(prop->src[s], I->dest[0])) {
++               if (bi_is_equiv(prop->src[s], I->dest[0]))
+                   bi_replace_src(prop, s, reg);
++            }
++         }
++      }
++
++      /* Emit the incoming copies.  A spilled phi store can overwrite a slot
++       * that another phi reads on the same edge (a loop backedge swapping two
++       * values, for example), so preload any such source before the stores.
++       * Independent phis are still lowered as a load/store pair, which keeps
++       * the transient register pressure low.
++       */
++      bi_foreach_predecessor(block, pred) {
++         unsigned i = bi_predecessor_index(block, *pred);
++         bi_builder b = bi_init_builder(ctx, bi_after_block_logical(*pred));
++         bi_index *vals = calloc(nphis, sizeof(*vals));
++         bool *loaded = calloc(nphis, sizeof(*loaded));
++
++         for (idx = 0; idx < nphis; ++idx) {
++            bi_instr *I = phis[idx];
++            bi_index src = I->src[i];
++            bool clobbered = false;
++
++            if (!src.memory)
++               continue;
++
++            for (unsigned j = 0; j < nphis; ++j) {
++               bi_instr *J = phis[j];
++               unsigned dst = J->dest[0].value;
++
++               if (j == idx || !J->dest[0].memory)
++                  continue;
++
++               /* Spills are word-granular, so a wide source can partially
++                * overlap a destination even when the base offsets differ.
++                */
++               if (src.value < dst + words[j] * 4 &&
++                   dst < src.value + words[idx] * 4) {
++                  clobbered = true;
++                  break;
+                }
+             }
++
++            if (!clobbered)
++               continue;
++
++            bi_index dst = regs[idx];
++            if (bi_is_null(dst))
++               dst = bi_temp(ctx);
++
++            bi_load_tl(&b, words[idx] * 32, dst, src.value);
++            vals[idx] = dst;
++            loaded[idx] = true;
+          }
++
++         for (idx = 0; idx < nphis; ++idx) {
++            bi_instr *I = phis[idx];
++            bi_index src = I->src[i];
++
++            assert(!src.abs);
++            assert(!src.neg);
++            assert(src.swizzle == BI_SWIZZLE_H01);
++
++            if (!loaded[idx]) {
++               bi_index dst = regs[idx];
++               if (bi_is_null(dst))
++                  dst = bi_temp(ctx);
++
++               if (src.memory) {
++                  /* spilled register, need to un-spill */
++                  bi_load_tl(&b, words[idx] * 32, dst, src.value);
++               } else if (ctx->arch >= 9 && src.type == BI_INDEX_CONSTANT) {
++                  /* MOV of immediate needs lowering on Valhall */
++                  for (unsigned w = 0; w < words[idx]; ++w) {
++                     bi_index word_reg = dst;
++                     word_reg.offset += w;
++                     bi_iadd_imm_i32_to(&b, word_reg, zero,
++                                        w == 0 ? src.value : 0);
++                  }
++               } else {
++                  bi_mov_words_to(&b, dst, src, words[idx]);
++               }
++
++               vals[idx] = dst;
++            }
++
++            if (I->dest[0].memory) {
++               bi_store_tl(&b, words[idx] * 32, vals[idx], I->dest[0].value);
++            }
++         }
++
++         free(loaded);
++         free(vals);
+       }
++
++      for (idx = 0; idx < nphis; ++idx)
++         bi_remove_instruction(phis[idx]);
++
++      free(phis);
++      free(regs);
++      free(words);
+    }
+ 
+    /* Try to locally propagate the moves we created. We need to be extra
+diff --git a/src/panfrost/compiler/bifrost/compiler.h b/src/panfrost/compiler/bifrost/compiler.h
+index 0c82ece..6ca6c52 100644
+--- a/src/panfrost/compiler/bifrost/compiler.h
++++ b/src/panfrost/compiler/bifrost/compiler.h
+@@ -1669,6 +1669,7 @@ void bi_lower_fau(bi_context *ctx);
+ uint64_t bi_instr_read_mask(bi_instr *I, bool staging_only);
+ uint64_t bi_instr_write_mask(bi_instr *I);
+ void bi_assign_scoreboard(bi_context *ctx);
++unsigned bi_out_of_ssa(bi_context *ctx);
+ void bi_register_allocate(bi_context *ctx);
+ void va_optimize(bi_context *ctx);
+ void va_lower_split_64bit(bi_context *ctx);
+diff --git a/src/panfrost/compiler/bifrost/test/meson.build b/src/panfrost/compiler/bifrost/test/meson.build
+index b29936a..c17a592 100644
+--- a/src/panfrost/compiler/bifrost/test/meson.build
++++ b/src/panfrost/compiler/bifrost/test/meson.build
+@@ -11,6 +11,7 @@ test(
+       'test-lower-swizzle.cpp',
+       'test-message-preload.cpp',
+       'test-optimizer.cpp',
++      'test-out-of-ssa.cpp',
+       'test-pack-formats.cpp',
+       'test-packing.cpp',
+       'test-scheduler-predicates.cpp',
+diff --git a/src/panfrost/compiler/bifrost/test/test-out-of-ssa.cpp b/src/panfrost/compiler/bifrost/test/test-out-of-ssa.cpp
+new file mode 100644
+index 0000000..0584fad
+--- /dev/null
++++ b/src/panfrost/compiler/bifrost/test/test-out-of-ssa.cpp
+@@ -0,0 +1,204 @@
++/*
++ * Copyright (C) 2026 Yang Siyuan
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "bi_builder.h"
++#include "bi_test.h"
++#include "compiler.h"
++
++#include <gtest/gtest.h>
++
++/* Tests for bi_out_of_ssa()'s handling of phis that were spilled to memory. */
++class OutOfSSA : public testing::Test {
++ protected:
++   OutOfSSA()
++   {
++      mem_ctx = ralloc_context(NULL);
++      b = bit_builder(mem_ctx);
++      ctx = b->shader;
++   }
++
++   ~OutOfSSA()
++   {
++      ralloc_free(mem_ctx);
++   }
++
++   bi_index memory_slot(unsigned offset)
++   {
++      bi_index idx = bi_temp(ctx);
++      idx.memory = true;
++      idx.value = offset;
++      return idx;
++   }
++
++   void *mem_ctx;
++   bi_builder *b;
++   bi_context *ctx;
++};
++
++TEST_F(OutOfSSA, SpilledPhiParallelCopy)
++{
++   /* entry -> merge <- back, with a swap of two spilled phis on the
++    * backedge.  Lowering each phi as an independent load/store pair would
++    * store the new A before loading the old A.
++    */
++   bi_block *back = bit_block(ctx);
++   bi_block *merge = bit_block(ctx);
++   bi_block *entry = bi_entry_block(ctx);
++
++   bi_block_add_successor(entry, merge);
++   bi_block_add_successor(back, merge);
++   bi_block_add_successor(merge, back);
++
++   bi_index slot_a = memory_slot(0);
++   bi_index slot_b = memory_slot(4);
++   bi_index slot_c = memory_slot(8);
++
++   bi_builder mb = bi_init_builder(ctx, bi_after_block(merge));
++
++   /* Independent phi: its source does not alias any destination, so it must
++    * stay a materialize+store pair rather than being preloaded.
++    */
++   bi_instr *phi_c = bi_phi_to(&mb, slot_c, 2);
++   phi_c->src[0] = bi_imm_u32(30);
++   phi_c->src[1] = memory_slot(64);
++   phi_c->table = 1;
++
++   bi_instr *phi_a = bi_phi_to(&mb, slot_a, 2);
++   phi_a->src[0] = bi_imm_u32(10);
++   phi_a->src[1] = slot_b;
++   phi_a->table = 1;
++
++   bi_instr *phi_b = bi_phi_to(&mb, slot_b, 2);
++   phi_b->src[0] = bi_imm_u32(20);
++   phi_b->src[1] = slot_a;
++   phi_b->table = 1;
++
++   bi_out_of_ssa(ctx);
++
++   unsigned blocks_with_loads = 0;
++
++   bi_foreach_block(ctx, blk) {
++      unsigned loads = 0, stores = 0;
++      bool seen_store = false;
++      bool independent_adjacent = false;
++      unsigned prev_op = ~0u;
++      unsigned prev_load_off = ~0u;
++
++      bi_foreach_instr_in_block(blk, I) {
++         if (I->op == BI_OPCODE_LOAD_I32 && I->seg == BI_SEG_TL) {
++            /* All aliasing sources must be materialized before any
++             * destination is clobbered.
++             */
++            EXPECT_FALSE(seen_store) << "spilled phi load after store";
++            prev_load_off = I->src[0].value;
++            loads++;
++         } else if (I->op == BI_OPCODE_STORE_I32 && I->seg == BI_SEG_TL) {
++            stores++;
++            seen_store = true;
++
++            /* slot_c is the independent phi: its source (slot 64) does not
++             * alias any destination, so it must be loaded immediately before
++             * its store instead of in the preload phase.
++             */
++            if (I->src[1].type == BI_INDEX_CONSTANT && I->src[1].value == 8) {
++               independent_adjacent =
++                  (prev_op == BI_OPCODE_LOAD_I32 && prev_load_off == 64);
++            }
++         }
++
++         prev_op = I->op;
++      }
++
++      if (loads) {
++         EXPECT_EQ(loads, 3);
++         EXPECT_EQ(stores, 3);
++         EXPECT_TRUE(independent_adjacent);
++         blocks_with_loads++;
++      }
++   }
++
++   EXPECT_EQ(blocks_with_loads, 1);
++}
++
++TEST_F(OutOfSSA, SpilledPhiPartialOverlap)
++{
++   /* A two-word phi at slot 0 and a one-word phi at slot 16.  On the loop
++    * backedge, the two-word source starts before the one-word destination
++    * and partially overlaps it, while the one-word source starts inside the
++    * two-word destination.  Both sources must be loaded before either
++    * destination is stored.
++    */
++   bi_block *back = bit_block(ctx);
++   bi_block *merge = bit_block(ctx);
++   bi_block *entry = bi_entry_block(ctx);
++
++   bi_block_add_successor(entry, merge);
++   bi_block_add_successor(back, merge);
++   bi_block_add_successor(merge, back);
++
++   bi_builder mb = bi_init_builder(ctx, bi_after_block(merge));
++
++   bi_instr *phi_wide = bi_phi_to(&mb, memory_slot(0), 2);
++   phi_wide->src[0] = bi_imm_u32(10);
++   phi_wide->src[1] = memory_slot(12);
++   phi_wide->table = 2;
++
++   bi_instr *phi_narrow = bi_phi_to(&mb, memory_slot(16), 2);
++   phi_narrow->src[0] = bi_imm_u32(20);
++   phi_narrow->src[1] = memory_slot(4);
++   phi_narrow->table = 1;
++
++   bi_out_of_ssa(ctx);
++
++   unsigned blocks_with_loads = 0;
++
++   bi_foreach_block(ctx, blk) {
++      unsigned loads = 0, stores = 0;
++      bool seen_store = false;
++      bool loaded_wide = false, loaded_narrow = false;
++      bool stored_wide = false, stored_narrow = false;
++
++      bi_foreach_instr_in_block(blk, I) {
++         if (I->seg != BI_SEG_TL)
++            continue;
++
++         if (I->op == BI_OPCODE_LOAD_I64 || I->op == BI_OPCODE_LOAD_I32) {
++            EXPECT_FALSE(seen_store) << "spilled phi load after store";
++
++            if (I->op == BI_OPCODE_LOAD_I64 && I->src[0].value == 12)
++               loaded_wide = true;
++            else if (I->op == BI_OPCODE_LOAD_I32 && I->src[0].value == 4)
++               loaded_narrow = true;
++            else
++               ADD_FAILURE() << "unexpected spilled phi load";
++
++            loads++;
++         } else if (I->op == BI_OPCODE_STORE_I64 ||
++                    I->op == BI_OPCODE_STORE_I32) {
++            if (I->op == BI_OPCODE_STORE_I64 && I->src[1].value == 0)
++               stored_wide = true;
++            else if (I->op == BI_OPCODE_STORE_I32 && I->src[1].value == 16)
++               stored_narrow = true;
++            else
++               ADD_FAILURE() << "unexpected spilled phi store";
++
++            stores++;
++            seen_store = true;
++         }
++      }
++
++      if (loads) {
++         EXPECT_EQ(loads, 2);
++         EXPECT_EQ(stores, 2);
++         EXPECT_TRUE(loaded_wide);
++         EXPECT_TRUE(loaded_narrow);
++         EXPECT_TRUE(stored_wide);
++         EXPECT_TRUE(stored_narrow);
++         blocks_with_loads++;
++      }
++   }
++
++   EXPECT_EQ(blocks_with_loads, 1);
++}
