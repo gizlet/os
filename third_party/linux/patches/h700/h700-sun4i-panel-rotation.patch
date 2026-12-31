@@ -61,7 +61,42 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  #include <drm/drm_gem_dma_helper.h>
  #include <drm/drm_module.h>
  #include <drm/drm_of.h>
-@@ -106,6 +107,8 @@
+@@ -41,6 +42,24 @@
+ 	args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 2);
+ 
+ 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
++}
++
++static struct drm_gem_object *
++sun4i_prime_import_sg_table(struct drm_device *drm,
++			    struct dma_buf_attachment *attach,
++			    struct sg_table *sgt)
++{
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, drm) {
++		if (drm_gizlet_rot_crtc_active(crtc))
++			return drm_gem_dma_prime_import_sg_table_vmap(drm,
++								      attach,
++								      sgt);
++	}
++#endif
++	return drm_gem_dma_prime_import_sg_table(drm, attach, sgt);
+ }
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(sun4i_drv_fops);
+@@ -56,7 +75,8 @@
+ 	.minor			= 0,
+ 
+ 	/* GEM Operations */
+-	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(drm_sun4i_gem_dumb_create),
++	.dumb_create		   = drm_sun4i_gem_dumb_create,
++	.gem_prime_import_sg_table = sun4i_prime_import_sg_table,
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ };
+ 
+@@ -106,6 +126,8 @@
  	if (ret)
  		goto unbind_all;
  
@@ -254,7 +289,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  
  		DRM_DEBUG_DRIVER("  plane %d: chan=%d ovl=%d en=%d zpos=%d x=%d y=%d w=%d h=%d\n",
  				 plane->base.id, layer->index, layer->overlay,
-@@ -389,8 +414,293 @@
+@@ -389,8 +414,295 @@
  			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
  
  	mutex_unlock(&mixer->osd_hw_lock);
@@ -298,8 +333,8 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +	layer->rot_buf_size = 0;
 +	layer->rot_active = false;
 +#endif
- }
- 
++}
++
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +static int sun8i_layer_rot_ensure_bufs(struct sun8i_mixer *mixer,
 +				       struct drm_crtc *crtc,
@@ -367,8 +402,8 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +	layer->rot_buf_size = need_size;
 +	layer->rot_slot = 0;
 +	return 0;
-+}
-+
+ }
+ 
 +static void sun8i_mixer_rot_cleanup_commit(struct sunxi_engine *engine,
 +					   struct drm_crtc *crtc,
 +					   struct drm_atomic_state *state)
@@ -441,6 +476,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +		struct drm_gizlet_rot_job job = { };
 +		const void *src_vaddr;
 +		bool vmapped = false;
++		bool from_dmabuf = false;
 +		u32 src_x, src_y, src_w, src_h;
 +		u32 phys_src_w, phys_src_h, phys_pitch;
 +		size_t need_size;
@@ -488,8 +524,8 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +
 +		drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
 +		if (!src_vaddr) {
-+			if (drm_gem_vmap(fb->obj[0], &map) == 0 &&
-+			    !iosys_map_is_null(&map)) {
++			if (drm_gizlet_rot_gem_vmap(fb->obj[0], &map,
++						    &from_dmabuf) == 0) {
 +				src_vaddr = map.vaddr;
 +				vmapped = true;
 +			}
@@ -517,7 +553,8 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +		}
 +
 +		if (vmapped)
-+			drm_gem_vunmap(fb->obj[0], &map);
++			drm_gizlet_rot_gem_vunmap(fb->obj[0], &map,
++						  from_dmabuf);
 +		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 +
 +		if (!src_vaddr)
@@ -548,7 +585,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  static struct drm_plane **sun8i_layers_init(struct drm_device *drm,
  					    struct sunxi_engine *engine)
  {
-@@ -634,6 +944,11 @@
+@@ -634,6 +946,11 @@
  	if (osd->vaddr)
  		dma_free_wc(osd->dma_dev, osd->total_size,
  			    osd->vaddr, osd->dma_addr);
@@ -560,11 +597,10 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  	put_device(osd->dma_dev);
  	kfree(osd);
  }
-@@ -656,6 +971,50 @@
- 	.open	= sun8i_osd_vm_open,
+@@ -657,6 +974,50 @@
  	.close	= sun8i_osd_vm_close,
  };
-+
+ 
 +static void sun8i_osd_logical_dims(struct sun8i_mixer *mixer,
 +				   u16 phys_w, u16 phys_h,
 +				   u32 *log_w, u32 *log_h)
@@ -608,10 +644,11 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +	return 0;
 +}
 +#endif
- 
++
  static int sun8i_osd_open(struct inode *inode, struct file *filp)
  {
-@@ -683,13 +1042,18 @@
+ 	struct sun8i_osd *osd = container_of(filp->private_data,
+@@ -683,13 +1044,18 @@
  		vdisplay = mixer->osd_vdisplay;
  		mutex_unlock(&mixer->osd_hw_lock);
  
@@ -636,7 +673,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  		osd->max_w = alloc_w;
  		osd->max_h = alloc_h;
  		osd->stride = alloc_w * 4U;
-@@ -781,8 +1145,9 @@
+@@ -781,8 +1147,9 @@
  			return -ENODEV;
  		}
  		mutex_lock(&mixer->osd_hw_lock);
@@ -648,7 +685,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  		mutex_unlock(&mixer->osd_hw_lock);
  
  		info.max_w = osd->max_w;
-@@ -821,55 +1186,135 @@
+@@ -821,55 +1188,135 @@
  			return 0;
  		}
  
@@ -825,7 +862,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  	}
  	default:
  		return -ENOTTY;
-@@ -1075,6 +1520,10 @@
+@@ -1075,6 +1522,10 @@
  	.crtc_init	= sun50i_mixer_crtc_init,
  	.crtc_enable	= sun50i_mixer_crtc_enable,
  	.crtc_disable	= sun50i_mixer_crtc_disable,

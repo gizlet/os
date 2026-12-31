@@ -73,14 +73,16 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  		if (mode_status != MODE_OK)
 --- /dev/null
 +++ b/drivers/gpu/drm/drm_gizlet_rot.c
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,810 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Transparent kernel-level DRM panel rotation helper.
 + */
 +
++#include <linux/dma-buf.h>
 +#include <linux/errno.h>
 +#include <linux/export.h>
++#include <linux/iosys-map.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
 +
@@ -89,6 +91,7 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +#include <drm/drm_device.h>
 +#include <drm/drm_encoder.h>
 +#include <drm/drm_fourcc.h>
++#include <drm/drm_gem.h>
 +#include <drm/drm_gizlet_rot.h>
 +#include <drm/drm_mode_object.h>
 +#include <drm/drm_modes.h>
@@ -831,6 +834,56 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +	return drm_gizlet_rot_dispatch_pure(rot ? rot->hw_rotate : NULL, job);
 +}
 +EXPORT_SYMBOL(drm_gizlet_rot_blit);
++
++int drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			    struct iosys_map *map, bool *from_dmabuf)
++{
++	int ret;
++
++	*from_dmabuf = false;
++	iosys_map_clear(map);
++
++	if (!obj)
++		return -EINVAL;
++
++	if (drm_gem_is_imported(obj) && obj->import_attach &&
++	    obj->import_attach->dmabuf) {
++		ret = dma_buf_vmap_unlocked(obj->import_attach->dmabuf, map);
++		if (ret)
++			return ret;
++		if (iosys_map_is_null(map) || map->is_iomem) {
++			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, map);
++			return -EOPNOTSUPP;
++		}
++		*from_dmabuf = true;
++		return 0;
++	}
++
++	ret = drm_gem_vmap(obj, map);
++	if (ret)
++		return ret;
++	if (iosys_map_is_null(map) || map->is_iomem) {
++		drm_gem_vunmap(obj, map);
++		return -EOPNOTSUPP;
++	}
++	return 0;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_gem_vmap);
++
++void drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			       struct iosys_map *map, bool from_dmabuf)
++{
++	if (!obj || iosys_map_is_null(map))
++		return;
++
++	if (from_dmabuf) {
++		if (obj->import_attach && obj->import_attach->dmabuf)
++			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, map);
++	} else {
++		drm_gem_vunmap(obj, map);
++	}
++}
++EXPORT_SYMBOL(drm_gizlet_rot_gem_vunmap);
 --- a/drivers/gpu/drm/drm_probe_helper.c
 +++ b/drivers/gpu/drm/drm_probe_helper.c
 @@ -37,6 +37,7 @@
@@ -875,7 +928,7 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  /**
 --- /dev/null
 +++ b/include/drm/drm_gizlet_rot.h
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,221 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Transparent kernel-level DRM panel rotation helper.
@@ -899,6 +952,8 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +#include <drm/drm_modes.h>
 +
 +struct drm_device;
++struct drm_gem_object;
++struct iosys_map;
 +struct sg_table;
 +
 +struct drm_gizlet_rot_rect {
@@ -975,6 +1030,10 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +			  const struct drm_gizlet_rot_job *job);
 +int drm_gizlet_rot_blit(struct drm_gizlet_rot *rot,
 +			const struct drm_gizlet_rot_job *job);
++int drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			    struct iosys_map *map, bool *from_dmabuf);
++void drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			       struct iosys_map *map, bool from_dmabuf);
 +
 +static inline u16 drm_gizlet_rot_crtc_angle(const struct drm_crtc *crtc)
 +{
@@ -1063,6 +1122,20 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +		    const struct drm_gizlet_rot_job *job)
 +{
 +	return -EOPNOTSUPP;
++}
++
++static inline int
++drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			struct iosys_map *map, bool *from_dmabuf)
++{
++	*from_dmabuf = false;
++	return -EOPNOTSUPP;
++}
++
++static inline void
++drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			  struct iosys_map *map, bool from_dmabuf)
++{
 +}
 +
 +static inline u16 drm_gizlet_rot_crtc_angle(const struct drm_crtc *crtc)
