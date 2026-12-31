@@ -995,6 +995,10 @@ impl Item {
         Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Info })
     }
 
+    fn warn_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
+        Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Warn })
+    }
+
     fn danger_notice(label: impl Into<String>, body: impl Into<String>) -> Item {
         Item::new(ItemId::None, label, ItemValue::Notice { body: body.into(), tone: NoticeTone::Danger })
     }
@@ -1328,11 +1332,11 @@ enum UpdateState {
     Current,
     Available(ota::Offer),
     NeedsReflash { tag: String },
-    Failed(bool),
+    Failed { install: bool, error: ota::Error },
 }
 
 enum UpdateEvent {
-    Checked(Result<ota::CheckOutcome, String>),
+    Checked(Result<ota::CheckOutcome, ota::Error>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1343,7 +1347,7 @@ enum UpdateAction {
 }
 
 enum UpdateActionDone {
-    Started(Result<jobs::Job, String>),
+    Started(Result<jobs::Job, ota::Error>),
     Cancelled(Result<bool, String>),
     ChannelSwitched(Result<ota::Channel, String>),
 }
@@ -1485,8 +1489,18 @@ impl Updates {
                 }
                 self.state = UpdateState::Idle;
             }
-            Some(jobs::State::Failed(_)) => self.state = UpdateState::Failed(true),
-            None if self.installing() => self.state = UpdateState::Failed(true),
+            Some(jobs::State::Failed(ota::Error::NeedsReflash { tag, .. })) => {
+                self.state = UpdateState::NeedsReflash { tag: tag.clone() };
+            }
+            Some(jobs::State::Failed(error)) => {
+                self.state = UpdateState::Failed { install: true, error: error.clone() };
+            }
+            None if self.installing() => {
+                self.state = UpdateState::Failed {
+                    install: true,
+                    error: ota::Error::Other("update service exited unexpectedly".into()),
+                };
+            }
             _ => {}
         }
         self.job = job;
@@ -1539,9 +1553,12 @@ impl Updates {
                             self.apply_job(Some(job));
                             self.next_job_poll = 0.0;
                         }
-                        UpdateActionDone::Started(Err(message)) => {
-                            eprintln!("Gizlet OTA: {message}");
-                            self.state = UpdateState::Failed(true);
+                        UpdateActionDone::Started(Err(error)) => {
+                            eprintln!("Gizlet OTA: {error}");
+                            self.state = match error {
+                                ota::Error::NeedsReflash { tag, .. } => UpdateState::NeedsReflash { tag },
+                                error => UpdateState::Failed { install: true, error },
+                            };
                         }
                         UpdateActionDone::Cancelled(Ok(true)) => {
                             if let Some(jobs::Job { state: jobs::State::Working { cancelling, .. }, .. }) = &mut self.job {
@@ -1584,7 +1601,10 @@ impl Updates {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Empty) => return out,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.state = UpdateState::Failed(false);
+                self.state = UpdateState::Failed {
+                    install: false,
+                    error: ota::Error::Other("update check interrupted".into()),
+                };
                 self.work = None;
                 out.changed = true;
                 return out;
@@ -1596,9 +1616,12 @@ impl Updates {
             UpdateEvent::Checked(Ok(ota::CheckOutcome::NeedsReflash { tag, .. })) => {
                 UpdateState::NeedsReflash { tag }
             }
-            UpdateEvent::Checked(Err(message)) => {
-                eprintln!("Gizlet OTA: {message}");
-                UpdateState::Failed(false)
+            UpdateEvent::Checked(Err(ota::Error::NeedsReflash { tag, .. })) => {
+                UpdateState::NeedsReflash { tag }
+            }
+            UpdateEvent::Checked(Err(error)) => {
+                eprintln!("Gizlet OTA: {error}");
+                UpdateState::Failed { install: false, error }
             }
         };
         self.work = None;
@@ -2922,16 +2945,23 @@ impl App {
         self.perf_saving.is_some()
     }
 
+    pub(super) fn perf_freq_supported(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.freq.as_ref())
+            .is_some_and(crate::system::FreqState::has_any_supported)
+    }
+
     pub(super) fn perf_freq_dirty(&self) -> bool {
         let Some(f) = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()) else {
             return false;
         };
         f.cpu.as_ref().is_some_and(|d| {
-            self.perf_draft.cpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+            d.is_supported() && self.perf_draft.cpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
         }) || f.gpu.as_ref().is_some_and(|d| {
-            self.perf_draft.gpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+            d.is_supported() && self.perf_draft.gpu.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
         }) || f.ram.as_ref().is_some_and(|d| {
-            self.perf_draft.ram.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
+            d.is_supported() && self.perf_draft.ram.is_some_and(|r| d.is_valid_range(r) && r != d.configured)
         })
     }
 
@@ -9406,11 +9436,11 @@ impl App {
     fn perf_staged_needs_reboot(&self, freq: Option<&crate::system::FreqState>) -> bool {
         let freq_reboot = freq.is_some_and(|f| {
             f.cpu.as_ref().is_some_and(|d| {
-                self.displayed_freq_range(crate::system::FreqDomain::Cpu, d) != d.active
+                d.active.is_some_and(|a| self.displayed_freq_range(crate::system::FreqDomain::Cpu, d) != a)
             }) || f.gpu.as_ref().is_some_and(|d| {
-                self.displayed_freq_range(crate::system::FreqDomain::Gpu, d) != d.active
+                d.active.is_some_and(|a| self.displayed_freq_range(crate::system::FreqDomain::Gpu, d) != a)
             }) || f.ram.as_ref().is_some_and(|d| {
-                self.displayed_freq_range(crate::system::FreqDomain::Ram, d) != d.active
+                d.active.is_some_and(|a| self.displayed_freq_range(crate::system::FreqDomain::Ram, d) != a)
             })
         });
         let zram_reboot = self.zram.supported && self.displayed_zram() != self.zram.active;
@@ -9422,11 +9452,11 @@ impl App {
     fn perf_staged_overclock(&self, freq: Option<&crate::system::FreqState>) -> bool {
         freq.is_some_and(|f| {
             f.cpu.as_ref().is_some_and(|d| {
-                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Cpu, d))
+                d.is_supported() && d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Cpu, d))
             }) || f.gpu.as_ref().is_some_and(|d| {
-                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Gpu, d))
+                d.is_supported() && d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Gpu, d))
             }) || f.ram.as_ref().is_some_and(|d| {
-                d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Ram, d))
+                d.is_supported() && d.is_overclock(self.displayed_freq_range(crate::system::FreqDomain::Ram, d))
             })
         })
     }
@@ -9465,6 +9495,7 @@ impl App {
             .as_ref()
             .and_then(|s| s.freq.as_ref())
             .and_then(|f| f.domain(domain))
+            .filter(|d| d.is_supported())
         else {
             return false;
         };
@@ -9489,13 +9520,13 @@ impl App {
         let Some(f) = self.snapshot.as_ref().and_then(|s| s.freq.as_ref()) else {
             return;
         };
-        if let Some(cpu) = &f.cpu {
+        if let Some(cpu) = f.cpu.as_ref().filter(|d| d.is_supported()) {
             self.perf_draft.cpu = (cpu.default_range != cpu.configured).then_some(cpu.default_range);
         }
-        if let Some(gpu) = &f.gpu {
+        if let Some(gpu) = f.gpu.as_ref().filter(|d| d.is_supported()) {
             self.perf_draft.gpu = (gpu.default_range != gpu.configured).then_some(gpu.default_range);
         }
-        if let Some(ram) = &f.ram {
+        if let Some(ram) = f.ram.as_ref().filter(|d| d.is_supported()) {
             self.perf_draft.ram = (ram.default_range != ram.configured).then_some(ram.default_range);
         }
         self.revision += 1;
@@ -9598,14 +9629,17 @@ impl App {
             cpu: f
                 .cpu
                 .as_ref()
+                .filter(|d| d.is_supported())
                 .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Cpu, d)),
             gpu: f
                 .gpu
                 .as_ref()
+                .filter(|d| d.is_supported())
                 .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Gpu, d)),
             ram: f
                 .ram
                 .as_ref()
+                .filter(|d| d.is_supported())
                 .map(|d| self.displayed_freq_range(crate::system::FreqDomain::Ram, d)),
         };
         self.perf_saving = Some(PerfSaving {
@@ -11769,7 +11803,7 @@ impl App {
                 }
                 if let Some(f) = freq {
                     let mut any_non_default = false;
-                    if let Some(cpu) = &f.cpu {
+                    if let Some(cpu) = f.cpu.as_ref().filter(|d| d.is_supported()) {
                         let range = self.displayed_freq_range(crate::system::FreqDomain::Cpu, cpu);
                         any_non_default |= range != cpu.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqCpuRange), cpu, range));
@@ -11784,7 +11818,7 @@ impl App {
                             ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
-                    if let Some(gpu) = &f.gpu {
+                    if let Some(gpu) = f.gpu.as_ref().filter(|d| d.is_supported()) {
                         let range = self.displayed_freq_range(crate::system::FreqDomain::Gpu, gpu);
                         any_non_default |= range != gpu.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqGpuRange), gpu, range));
@@ -11799,7 +11833,7 @@ impl App {
                             ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
-                    if let Some(ram) = &f.ram {
+                    if let Some(ram) = f.ram.as_ref().filter(|d| d.is_supported()) {
                         let range = self.displayed_freq_range(crate::system::FreqDomain::Ram, ram);
                         any_non_default |= range != ram.default_range;
                         items.push(Self::freq_range_bar_item(l, &t(T::FreqRamRange), ram, range));
@@ -11814,12 +11848,22 @@ impl App {
                             ItemValue::Choice(format!("{} MHz", range.max_mhz)),
                         ));
                     }
+                    if f.has_any_unsupported() {
+                        let core_unsupported = f.cpu.as_ref().is_some_and(|d| !d.is_supported())
+                            || f.gpu.as_ref().is_some_and(|d| !d.is_supported());
+                        let (title, body) = if core_unsupported {
+                            (T::FreqBootloaderTitle, T::FreqBootloaderBody)
+                        } else {
+                            (T::FreqRamBootloaderTitle, T::FreqRamBootloaderBody)
+                        };
+                        items.push(Item::notice(t(title), t(body)));
+                    }
                     if !self.freq_saving() && any_non_default {
                         items.push(Item::new(ItemId::FreqReset, t(T::FreqReset), ItemValue::Button));
                     }
                     if f.any_active_overclock() {
                         items.push(Item::danger_notice(t(T::FreqActiveOverclockTitle), t(T::FreqActiveOverclockBody)));
-                    } else {
+                    } else if f.has_any_supported() {
                         items.push(Item::notice(t(T::FreqAbout), ""));
                     }
                 }
@@ -13403,9 +13447,9 @@ impl App {
                     t(T::OtaNeedsReflashBody),
                 ));
             }
-            UpdateState::Failed(install) => items.push(Item::notice(
+            UpdateState::Failed { install, error } => items.push(Item::warn_notice(
                 t(if *install { T::OtaInstallFailed } else { T::OtaCheckFailed }),
-                t(T::OtaRetry),
+                ota_failure_body(lang, error),
             )),
         }
         if !self.waiting_for_site() {
@@ -13892,6 +13936,47 @@ fn compact_store_error_detail(raw: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Compacts a single-line diagnostic reason so notice boxes stay within 640×480 height bounds.
+fn compact_ota_detail(raw: &str) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single.chars();
+    let head: String = chars.by_ref().take(120).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Formats a structured [`ota::Error`] into a localized, actionable Settings notice body.
+pub(crate) fn ota_failure_body(lang: Language, error: &ota::Error) -> String {
+    match error {
+        ota::Error::LowBattery => T::OtaErrLowBattery.get(lang).to_string(),
+        ota::Error::NoSpace { partition: Some(ota::SpacePartition::Boot), detail } => {
+            T::OtaErrNoSpaceBoot.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::NoSpace { partition: Some(ota::SpacePartition::System), detail } => {
+            T::OtaErrNoSpaceSystem.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::NoSpace { partition: None, detail } => {
+            T::OtaErrNoSpace.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::Network { detail } => {
+            T::OtaErrNetwork.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::Verification { detail, .. } => {
+            T::OtaErrVerification.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::Busy { detail } => {
+            T::OtaErrBusy.fmt(lang, &[&compact_ota_detail(detail)])
+        }
+        ota::Error::NeedsReflash { .. } => T::OtaNeedsReflashBody.get(lang).to_string(),
+        ota::Error::Cancelled | ota::Error::Other(_) => {
+            T::OtaErrOther.fmt(lang, &[&compact_ota_detail(&error.to_string())])
+        }
+    }
 }
 
 /// What went wrong with the Store, as the launcher says it.
@@ -15608,7 +15693,9 @@ mod tests {
             next_job_poll: f64::INFINITY,
             ..Updates::default()
         });
-        tx.send(UpdateActionDone::Started(Err("Restart to finish the pending update".into()))).unwrap();
+        tx.send(UpdateActionDone::Started(Err(ota::Error::Busy {
+            detail: "Restart to finish the pending update".into(),
+        }))).unwrap();
         app.update(&Input::default(), 0.01);
         let items = app.settings_items(Category::System);
         assert!(!items.iter().any(|item| item.label == app.t(T::OtaInstallFailed)));
@@ -18131,6 +18218,63 @@ mod tests {
     }
 
     #[test]
+    fn ota_failed_ui_surfaces_structured_reason_and_worker_needs_reflash() {
+        let prefix = test_prefix("ota-failed-structured");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        app.settings.language = Language::ZhCn;
+
+        // 1. Worker failure with NoSpace surfaces partition + MiB detail in a warn notice.
+        let space_err = ota::Error::NoSpace {
+            partition: Some(ota::SpacePartition::System),
+            detail: "need 280 MiB, 112 MiB free".into(),
+        };
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+        assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Failed(space_err.clone())))));
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::warn_notice(
+            app.t(T::OtaInstallFailed),
+            ota_failure_body(Language::ZhCn, &space_err),
+        )));
+        assert!(items.iter().any(|i| matches!(&i.value, ItemValue::Notice { body, .. } if body.contains("need 280 MiB, 112 MiB free"))));
+
+        // 2. Worker discovering NeedsReflash transitions directly to the dedicated reflash card.
+        assert!(app.updates.as_mut().unwrap().apply_job(Some(ota_job(jobs::State::Failed(
+            ota::Error::NeedsReflash { tag: "v0.40.0".into(), required_protocol: 4 },
+        )))));
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::notice(
+            T::OtaNeedsReflash.fmt(Language::ZhCn, &["v0.40.0"]),
+            app.t(T::OtaNeedsReflashBody),
+        )));
+        assert!(!items.iter().any(|i| i.label == app.t(T::OtaInstallFailed)));
+
+        // 3. Check failure preserves specific network reason instead of generic copy.
+        let (send, work) = mpsc::channel();
+        app.updates = Some(Updates {
+            installed: Some(installed()),
+            work: Some(work),
+            state: UpdateState::Checking,
+            next_job_poll: f64::INFINITY,
+            ..Updates::default()
+        });
+        let net_err = ota::Error::Network { detail: "HTTP 502 (curl 22)".into() };
+        send.send(UpdateEvent::Checked(Err(net_err.clone()))).unwrap();
+        assert!(app.updates.as_mut().unwrap().poll().changed);
+        let items = app.settings_items(Category::System);
+        assert!(items.contains(&Item::warn_notice(
+            app.t(T::OtaCheckFailed),
+            ota_failure_body(Language::ZhCn, &net_err),
+        )));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn usb_settings_displays_route_and_vbus_rows() {
         use gizlet_diagnostics::{
             BoardModel,
@@ -20137,21 +20281,21 @@ mod tests {
                 default_range: default_cpu,
                 stock_max_mhz: 1296,
                 configured: default_cpu,
-                active: default_cpu,
+                active: Some(default_cpu),
             }),
             gpu: Some(FreqDomainState {
                 opps_mhz: vec![200, 300, 400, 480, 560, 600],
                 default_range: default_gpu,
                 stock_max_mhz: 480,
                 configured: default_gpu,
-                active: default_gpu,
+                active: Some(default_gpu),
             }),
             ram: Some(FreqDomainState {
                 opps_mhz: vec![328, 450, 528, 666, 768],
                 default_range: default_ram,
                 stock_max_mhz: 666,
                 configured: default_ram,
-                active: default_ram,
+                active: Some(default_ram),
             }),
         });
         app.snapshot = Some(snap.clone());
@@ -20332,9 +20476,9 @@ mod tests {
 
         // Active overclock (already booted at overclocked clocks) shows red active overclock recovery notice.
         let mut booted_oc_snap = snap.clone();
-        booted_oc_snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().active = r_gpu;
-        booted_oc_snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().active = r_cpu;
-        booted_oc_snap.freq.as_mut().unwrap().ram.as_mut().unwrap().active = r_ram;
+        booted_oc_snap.freq.as_mut().unwrap().gpu.as_mut().unwrap().active = Some(r_gpu);
+        booted_oc_snap.freq.as_mut().unwrap().cpu.as_mut().unwrap().active = Some(r_cpu);
+        booted_oc_snap.freq.as_mut().unwrap().ram.as_mut().unwrap().active = Some(r_ram);
         app.on_event(Event::Snapshot(Box::new(booted_oc_snap)));
         assert!(app.settings_items(Category::Performance).contains(&Item::danger_notice(
             app.t(T::FreqActiveOverclockTitle),
@@ -20438,6 +20582,102 @@ mod tests {
     }
 
     #[test]
+    fn performance_locks_unsupported_freq_domains_for_old_uboot_without_reboot_loop() {
+        use crate::system::{FreqDomainState, FreqRange, FreqRanges, FreqState};
+
+        let prefix = test_prefix("freq-old-uboot");
+        let (system, requests) = System::for_test();
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.system = system;
+        app.settings.language = Language::ZhCn;
+
+        let cpu_active = FreqRange { min_mhz: 1296, max_mhz: 1296 };
+        let gpu_active = FreqRange { min_mhz: 480, max_mhz: 560 };
+        let ram_default = FreqRange { min_mhz: 328, max_mhz: 328 };
+        let mut snap = crate::system::probe(prefix.clone());
+        snap.power = vec![PowerAction::Reboot];
+        // Case 1: v0.17–v0.31 U-Boot (CPU & GPU active, RAM missing active-*).
+        snap.freq = Some(FreqState {
+            cpu: Some(FreqDomainState {
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                stock_max_mhz: 1296,
+                configured: cpu_active,
+                active: Some(cpu_active),
+            }),
+            gpu: Some(FreqDomainState {
+                opps_mhz: vec![200, 300, 400, 480, 560, 600],
+                default_range: FreqRange { min_mhz: 480, max_mhz: 480 },
+                stock_max_mhz: 480,
+                configured: gpu_active,
+                active: Some(gpu_active),
+            }),
+            ram: Some(FreqDomainState {
+                opps_mhz: vec![328, 450, 528, 666, 768],
+                default_range: ram_default,
+                stock_max_mhz: 666,
+                configured: ram_default,
+                active: None,
+            }),
+        });
+        app.snapshot = Some(snap.clone());
+        app.pages = vec![Page::Home, Page::Settings];
+        app.focus.category = app.categories().iter().position(|&c| c == Category::Performance).unwrap();
+        app.focus.in_content = true;
+
+        assert!(app.perf_freq_supported());
+        assert!(!app.perf_freq_pending_reboot());
+        let items = app.settings_items(Category::Performance);
+        assert!(items.iter().any(|i| i.id == ItemId::FreqCpuMin));
+        assert!(items.iter().any(|i| i.id == ItemId::FreqGpuMax));
+        assert!(!items.iter().any(|i| matches!(i.id, ItemId::FreqRamMin | ItemId::FreqRamMax)));
+        assert!(items.contains(&Item::notice(
+            app.t(T::FreqRamBootloaderTitle),
+            app.t(T::FreqRamBootloaderBody),
+        )));
+
+        // Saving a CPU change sends ram: None (never writes unsupported RAM).
+        app.focus.item = items.iter().position(|i| i.id == ItemId::FreqCpuMin).unwrap();
+        app.settings_input(&Input { pressed: vec![Action::Left], ..Input::default() });
+        app.settings_input(&Input { pressed: vec![Action::Y], ..Input::default() });
+        let req = requests.try_recv().ok();
+        assert!(matches!(
+            req,
+            Some(Request::SaveFreq(FreqRanges { cpu: Some(_), gpu: Some(_), ram: None }))
+        ), "expected SaveFreq with ram: None, got {req:?}");
+
+        // Case 2: pre-v0.16 U-Boot (all domains lack active-*).
+        snap.freq = Some(FreqState {
+            cpu: Some(FreqDomainState {
+                opps_mhz: vec![600, 816, 1008, 1200, 1296, 1416],
+                default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                stock_max_mhz: 1296,
+                configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                active: None,
+            }),
+            gpu: None,
+            ram: None,
+        });
+        app.perf_saving = None;
+        app.perf_draft = PerfDraft::default();
+        app.snapshot = Some(snap);
+        assert!(!app.perf_freq_supported());
+        assert!(!app.perf_freq_pending_reboot());
+        let ancient_items = app.settings_items(Category::Performance);
+        assert!(!ancient_items.iter().any(|i| matches!(
+            i.id,
+            ItemId::FreqCpuMin | ItemId::FreqCpuMax | ItemId::FreqReset
+        )));
+        assert!(ancient_items.contains(&Item::notice(
+            app.t(T::FreqBootloaderTitle),
+            app.t(T::FreqBootloaderBody),
+        )));
+        assert!(!ancient_items.iter().any(|i| i.label == app.t(T::FreqAbout)));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn performance_zram_toggle_persists_and_prompts_reboot() {
         use crate::system::{FreqDomainState, FreqRange, FreqRanges, FreqState};
 
@@ -20457,7 +20697,7 @@ mod tests {
                 default_range: default_cpu,
                 stock_max_mhz: 1296,
                 configured: default_cpu,
-                active: default_cpu,
+                active: Some(default_cpu),
             }),
             gpu: None,
             ram: None,
@@ -20802,7 +21042,7 @@ mod tests {
                 default_range: base_cpu,
                 stock_max_mhz: 1296,
                 configured: oc_cpu,
-                active: base_cpu,
+                active: Some(base_cpu),
             }),
             gpu: None,
             ram: None,

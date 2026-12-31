@@ -223,22 +223,32 @@ def check_freq_tree(dtb):
         ("cpu-default-min-mhz", "1008"),
         ("cpu-default-max-mhz", "1008"),
         ("cpu-stock-max-mhz", "1296"),
-        ("cpu-active-min-mhz", "1008"),
-        ("cpu-active-max-mhz", "1008"),
         ("gpu-opps-mhz", "200 300 400 480 560 600"),
         ("gpu-default-min-mhz", "480"),
         ("gpu-default-max-mhz", "480"),
         ("gpu-stock-max-mhz", "480"),
-        ("gpu-active-min-mhz", "480"),
-        ("gpu-active-max-mhz", "480"),
         ("ram-opps-mhz", "328 450 528 666 768"),
         ("ram-default-min-mhz", "328"),
         ("ram-default-max-mhz", "328"),
         ("ram-stock-max-mhz", "666"),
-        ("ram-active-min-mhz", "328"),
-        ("ram-active-max-mhz", "328"),
     ]:
         assert fdt(dtb, "/gizlet-freq", prop, "u") == expected, f"{dtb}: /gizlet-freq/{prop}"
+    # *-active-{min,max}-mhz must only be injected at boot by U-Boot's gizlet_freq
+    # so Launcher reliably detects older bootloaders that lack a domain.
+    for prop in [
+        "cpu-active-min-mhz",
+        "cpu-active-max-mhz",
+        "gpu-active-min-mhz",
+        "gpu-active-max-mhz",
+        "ram-active-min-mhz",
+        "ram-active-max-mhz",
+    ]:
+        try:
+            fdt(dtb, "/gizlet-freq", prop, "u")
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError(f"{dtb}: /gizlet-freq/{prop} must not be statically pre-populated")
     try:
         fdt(dtb, "/gizlet-overclock", "cpu-default-mhz", "u")
     except subprocess.CalledProcessError:

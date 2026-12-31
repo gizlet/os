@@ -2897,7 +2897,7 @@ mod tests {
                     default_range: FreqRange { min_mhz: 1008, max_mhz: 1008 },
                     stock_max_mhz: 1296,
                     configured: FreqRange { min_mhz: 1008, max_mhz: 1008 },
-                    active: FreqRange { min_mhz: 1008, max_mhz: 1008 },
+                    active: Some(FreqRange { min_mhz: 1008, max_mhz: 1008 }),
                 }),
                 gpu: None,
                 ram: None,
