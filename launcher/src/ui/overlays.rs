@@ -556,6 +556,8 @@ fn is_danger_action(action: &DialogAction) -> bool {
 }
 
 const IPV4_FEEDBACK_H: f32 = 28.0;
+const REPLY_QUOTE_H_COMPACT: f32 = 24.0;
+const REPLY_QUOTE_H_REGULAR: f32 = 26.0;
 
 struct KeyboardLayout {
     compact: bool,
@@ -564,6 +566,7 @@ struct KeyboardLayout {
     title_step: f32,
     title: Vec<String>,
     header_h: f32,
+    reply_quote_h: f32,
     field_h: f32,
     key_h: f32,
     gap: f32,
@@ -591,9 +594,14 @@ fn keyboard_layout(p: &mut Painter, kb: &Keyboard, voice: bool) -> KeyboardLayou
     let title_w = if kb.allows_ime() { (fw - 226.0).max(120.0) } else { fw };
 
     // A title too long for one line takes two, in smaller type.
-    let mut title_size = 24.0;
-    let mut title = vec![kb.title.clone()];
-    if p.measure(&kb.title, title_size, Weight::Display) > title_w {
+    // Comment/reply keyboards stay single-line so the multi-line text area has room.
+    let mut title_size = if kb.is_comment() && compact { 21.0 } else { 24.0 };
+    let mut title = if kb.is_comment() {
+        vec![p.fit(&kb.title, title_w, title_size, Weight::Display)]
+    } else {
+        vec![kb.title.clone()]
+    };
+    if !kb.is_comment() && p.measure(&kb.title, title_size, Weight::Display) > title_w {
         title_size = if compact { 20.0 } else { 21.0 };
         title = p.wrap(&kb.title, title_w, title_size, Weight::Display);
         if title.len() > 2 {
@@ -603,16 +611,29 @@ fn keyboard_layout(p: &mut Painter, kb: &Keyboard, voice: bool) -> KeyboardLayou
         }
     }
     let title_step = if compact { 24.0 } else { 28.0 };
-    let header_h = if title.len() > 1 {
+    let base_header_h = if title.len() > 1 {
         if compact { 58.0 } else { 98.0 }
     } else if compact {
-        38.0
+        if kb.is_comment() { 36.0 } else { 38.0 }
+    } else if kb.is_comment() {
+        56.0
     } else {
         70.0
     };
+    let reply_quote_h = if kb.reply_context().is_some() {
+        if compact { REPLY_QUOTE_H_COMPACT } else { REPLY_QUOTE_H_REGULAR }
+    } else {
+        0.0
+    };
     // Keep the number pad still when the validation message appears below the field name.
-    let header_h = header_h + if kb.is_ipv4() { IPV4_FEEDBACK_H } else { 0.0 };
-    let field_h = if compact { 44.0 } else { 58.0 };
+    let header_h = base_header_h + reply_quote_h + if kb.is_ipv4() { IPV4_FEEDBACK_H } else { 0.0 };
+    let field_h = if kb.is_comment() {
+        if compact { 68.0 } else { 122.0 }
+    } else if compact {
+        44.0
+    } else {
+        58.0
+    };
     // Keep the grid stationary when typing the first or last letter in Pinyin/Romaji.
     let show_ime = kb.allows_ime() && ime::hint(&kb.ime).is_some();
     let field_gap = if show_ime {
@@ -642,6 +663,7 @@ fn keyboard_layout(p: &mut Painter, kb: &Keyboard, voice: bool) -> KeyboardLayou
         title_step,
         title,
         header_h,
+        reply_quote_h,
         field_h,
         key_h,
         gap,
@@ -765,24 +787,47 @@ pub fn keyboard(p: &mut Painter, app: &App) {
                     p.text_center(if kb.symbols { "ABC" } else { "#+=" }, center, cy, 22.0, Weight::Bold, fg);
                 }
                 Key::Done => {
-                    p.text_center(app.t(if composing { T::KbCommit } else { T::KbDone }), center, cy, 23.0, Weight::Bold, fg);
+                    if kb.submitting {
+                        icons::spinner(p, center, cy, 10.0, 2.5, fg);
+                    } else {
+                        let tok = if composing {
+                            T::KbCommit
+                        } else if kb.is_comment() {
+                            T::StoreSend
+                        } else {
+                            T::KbDone
+                        };
+                        p.text_center(app.t(tok), center, cy, 23.0, Weight::Bold, fg);
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    // Title, input field text, blinking cursor, and hide toggle.
+    // Title, optional reply quote strip, input field text, blinking cursor, and hide toggle.
     let title_h = if kb.is_ipv4() && kb.invalid_ipv4 {
         let message = p.fit(app.t(T::WifiIpBadInput), fw, 21.0, Weight::Bold);
         p.text_mid(&message, fx, fy - IPV4_FEEDBACK_H * 0.5, 21.0, Weight::Bold, pal.error);
         kl.header_h - IPV4_FEEDBACK_H
     } else {
-        kl.header_h
+        kl.header_h - kl.reply_quote_h
     };
     let title_first_cy = top + title_h * 0.5 - (kl.title.len().saturating_sub(1) as f32) * (kl.title_step * 0.5);
     for (index, line) in kl.title.iter().enumerate() {
         p.text_mid(line, fx, title_first_cy + index as f32 * kl.title_step, kl.title_size, Weight::Display, pal.on_surface);
+    }
+    if let Some((author, quote)) = kb.reply_context() {
+        let qy = top + title_h + kl.reply_quote_h * 0.5 - 2.0;
+        p.rect(fx + 2.0, qy - 8.0, 2.5, 16.0, 1.0, pal.primary);
+        let one_line = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let snippet = if one_line.is_empty() {
+            author.to_string()
+        } else {
+            format!("{author}：{one_line}")
+        };
+        let fitted = p.fit(&snippet, (fw - 16.0).max(40.0), 16.0, Weight::Regular);
+        p.text_mid(&fitted, fx + 11.0, qy, 16.0, Weight::Regular, pal.on_surface_variant);
     }
     if kb.allows_ime() {
         let title_y = top + title_h * 0.5;
@@ -813,44 +858,89 @@ pub fn keyboard(p: &mut Painter, app: &App) {
             );
         }
     }
-    let field_cy = fy + kl.field_h * 0.5;
-    let toggle_reserve = if composing || kb.hideable() || kb.is_ipv4() {
-        let toggle = app.t(if composing {
-            T::Cancel
-        } else if kb.is_ipv4() {
-            T::WifiIpClear
-        } else if kb.masked {
-            T::KbShow
+    if kb.is_comment() {
+        let pad_x = 14.0;
+        let pad_top = if kl.compact { 5.0 } else { 8.0 };
+        let meta_h = if kl.compact { 18.0 } else { 22.0 };
+        let max_lines = if kl.compact { 2 } else { 4 };
+        let line_h = ((kl.field_h - pad_top - meta_h - 4.0) / max_lines as f32).floor().max(18.0);
+        let font_sz = if kl.compact { 18.0 } else { 20.0 };
+        let text_rect = rayui::geom::Rect::new(fx + pad_x, fy + pad_top, (fw - pad_x * 2.0).max(40.0), line_h * max_lines as f32);
+        let show_caret = !kb.submitting && (app.time * 2.0) as i64 % 2 == 0;
+        if kb.text.is_empty() && !composing {
+            let ph = match kb.reply_context() {
+                Some((author, _)) => T::StoreReplyPlaceholder.fmt(app.lang(), &[author]),
+                None => app.t(T::StoreCommentPlaceholder).to_string(),
+            };
+            let fitted = p.fit(&ph, text_rect.w, font_sz, Weight::Regular);
+            p.text_mid(&fitted, text_rect.x, text_rect.y + line_h * 0.5, font_sz, Weight::Regular, alpha(pal.on_surface_variant, 0.72));
+            if show_caret {
+                let cur_h = (line_h - 4.0).clamp(16.0, 22.0);
+                p.rect(text_rect.x, text_rect.y + line_h * 0.5 - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
+            }
         } else {
-            T::KbHide
-        });
-        let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
-        p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
-        icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
-        toggle_w + 56.0
-    } else {
-        18.0
-    };
-    let field_font = if kl.compact { 23.0 } else { 26.0 };
-    let text_x = fx + 18.0;
-    let field_w = (fw - 18.0 - toggle_reserve).max(0.0);
-    if composing {
-        ime::draft(p, &kb.text, &kb.ime, text_x, field_cy, field_w, field_font);
-    } else {
-        let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
-        let tw = p.measure(&shown, field_font, Weight::Regular);
-        // Input is append-only. Only scroll and clip when the caret would leave the field.
-        let scroll = (tw + 6.0 - field_w).max(0.0);
-        if scroll > 0.0 {
-            p.push_clip(rayui::geom::Rect::new(text_x, fy, field_w, kl.field_h));
+            ime::draft_multiline(p, &kb.text, &kb.ime, text_rect, line_h, max_lines, font_sz, composing, show_caret);
         }
-        p.text_mid(&shown, text_x - scroll, field_cy, field_font, Weight::Regular, pal.on_surface);
-        if (app.time * 2.0) as i64 % 2 == 0 {
-            let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
-            p.rect(text_x + tw - scroll + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
+        // Bottom metadata bar inside the text area: inline error on the left, live `N / 500` counter on the right.
+        let meta_cy = fy + kl.field_h - meta_h * 0.5 - 2.0;
+        let chars = kb.text.chars().count();
+        let count_str = format!("{chars} / {}", kb.max_len);
+        let count_sz = 15.0;
+        let count_w = p.measure(&count_str, count_sz, Weight::Regular);
+        let count_c = if chars > kb.max_len { pal.error } else { pal.on_surface_variant };
+        p.text_right(&count_str, fx + fw - pad_x, meta_cy, count_sz, Weight::Regular, count_c);
+        if let Some(err) = &kb.feedback {
+            let err_room = (fw - pad_x * 2.0 - count_w - 14.0).max(40.0);
+            let fitted = p.fit(err, err_room, count_sz, Weight::Bold);
+            p.text_mid(&fitted, fx + pad_x, meta_cy, count_sz, Weight::Bold, pal.error);
+        } else if composing {
+            let cancel_lbl = app.t(T::Cancel);
+            let cancel_w = p.measure(cancel_lbl, count_sz, Weight::Regular);
+            let cx = fx + pad_x;
+            icons::button_glyph(p, "X", cx + 9.0, meta_cy, 8.5, pal.on_surface_variant, pal.surface_variant);
+            p.text_mid(cancel_lbl, cx + 22.0, meta_cy, count_sz, Weight::Regular, pal.on_surface_variant);
+            let _ = cancel_w;
         }
-        if scroll > 0.0 {
-            p.pop_clip();
+    } else {
+        let field_cy = fy + kl.field_h * 0.5;
+        let toggle_reserve = if composing || kb.hideable() || kb.is_ipv4() {
+            let toggle = app.t(if composing {
+                T::Cancel
+            } else if kb.is_ipv4() {
+                T::WifiIpClear
+            } else if kb.masked {
+                T::KbShow
+            } else {
+                T::KbHide
+            });
+            let toggle_w = p.measure(toggle, 21.0, Weight::Regular);
+            p.text_right(toggle, fx + fw - 18.0, field_cy, 21.0, Weight::Regular, pal.on_surface_variant);
+            icons::button_glyph(p, "X", fx + fw - 36.0 - toggle_w, field_cy, 11.0, pal.on_surface_variant, pal.surface_variant);
+            toggle_w + 56.0
+        } else {
+            18.0
+        };
+        let field_font = if kl.compact { 23.0 } else { 26.0 };
+        let text_x = fx + 18.0;
+        let field_w = (fw - 18.0 - toggle_reserve).max(0.0);
+        if composing {
+            ime::draft(p, &kb.text, &kb.ime, text_x, field_cy, field_w, field_font);
+        } else {
+            let shown = if kb.masked { "•".repeat(kb.text.chars().count()) } else { kb.text.clone() };
+            let tw = p.measure(&shown, field_font, Weight::Regular);
+            // Input is append-only. Only scroll and clip when the caret would leave the field.
+            let scroll = (tw + 6.0 - field_w).max(0.0);
+            if scroll > 0.0 {
+                p.push_clip(rayui::geom::Rect::new(text_x, fy, field_w, kl.field_h));
+            }
+            p.text_mid(&shown, text_x - scroll, field_cy, field_font, Weight::Regular, pal.on_surface);
+            if (app.time * 2.0) as i64 % 2 == 0 {
+                let cur_h = (kl.field_h - 18.0).clamp(20.0, 30.0);
+                p.rect(text_x + tw - scroll + 2.0, field_cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
+            }
+            if scroll > 0.0 {
+                p.pop_clip();
+            }
         }
     }
 
@@ -1432,6 +1522,40 @@ mod tests {
                 assert!(layout.top >= 27.99 && (32.0..=58.0).contains(&layout.key_h));
                 assert!(layout.grid_top - (layout.fy + layout.field_h) >= IME_ROW + 6.0);
                 assert!((grid_end + layout.foot_h - h).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn comment_and_reply_keyboard_fits_all_handheld_canvases() {
+        let mut p = Painter::new(Fonts::new(std::iter::empty()), Theme::default());
+        for (w, h) in [(640.0, 480.0), (720.0, 480.0), (853.33, 480.0), (640.0, 640.0), (960.0, 720.0)] {
+            p.w = w;
+            p.h = h;
+            let mut comment_kb = Keyboard::comment("评论《超级长名字的掌机游戏合集》".into(), "github.com/o/a".into());
+            let mut reply_kb = Keyboard::reply(
+                "回复 很长的玩家名字".into(),
+                "github.com/o/a".into(),
+                42,
+                "Alice".into(),
+                "This is a quoted parent comment that should ellipsize onto one line".into(),
+            );
+            for ime_on in [false, true] {
+                if ime_on {
+                    comment_kb.ime.control(crate::ime::ImeAction::CycleLanguage);
+                    reply_kb.ime.control(crate::ime::ImeAction::CycleLanguage);
+                }
+                for voice in [false, true] {
+                    for (is_reply, kb) in [(false, &comment_kb), (true, &reply_kb)] {
+                        let lay = keyboard_layout(&mut p, kb, voice);
+                        let grid_end = lay.grid_top + 5.0 * lay.key_h + 4.0 * lay.gap;
+                        assert!(lay.top >= 27.99, "{w}x{h} reply={is_reply} ime={ime_on} voice={voice}: top={}", lay.top);
+                        assert!((32.0..=58.0).contains(&lay.key_h), "{w}x{h}: key_h={}", lay.key_h);
+                        assert!(lay.field_h >= 68.0, "{w}x{h}: field_h={}", lay.field_h);
+                        assert_eq!(lay.reply_quote_h > 0.0, is_reply);
+                        assert!((grid_end + lay.foot_h - h).abs() < 0.01);
+                    }
+                }
             }
         }
     }

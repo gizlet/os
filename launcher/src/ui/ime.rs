@@ -49,6 +49,92 @@ pub fn draft(p: &mut Painter, text: &str, ime: &Ime, x: f32, cy: f32, width: f32
     }
 }
 
+/// Wraps committed `text` and any active IME `reading` across up to `max_lines` visible
+/// lines inside `rect`, showing the trailing lines so the caret/composition always stays visible.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_multiline(
+    p: &mut Painter,
+    text: &str,
+    ime: &Ime,
+    rect: Rect,
+    line_h: f32,
+    max_lines: usize,
+    size: f32,
+    composing: bool,
+    show_caret: bool,
+) {
+    let pal = p.colors();
+    let max_w = (rect.w - 4.0).max(20.0);
+    let mut lines: Vec<String> = vec![String::new()];
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(String::new());
+            continue;
+        }
+        let cur = lines.last_mut().unwrap();
+        let mut candidate = cur.clone();
+        candidate.push(ch);
+        if !cur.is_empty() && p.measure(&candidate, size, Weight::Regular) > max_w {
+            // Prefer breaking at the last ASCII space inside the current line so English words stay intact.
+            if let Some(split_at) = cur.rfind(' ').filter(|&pos| pos + 1 < cur.len()) {
+                let tail = cur[split_at + 1..].to_string();
+                cur.truncate(split_at + 1);
+                let mut next = tail;
+                next.push(ch);
+                lines.push(next);
+            } else {
+                lines.push(ch.to_string());
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+
+    let raw = if composing { ime.reading() } else { "" };
+    let consumed = if composing { ime.choices()[ime.selected()].consumed } else { 0 };
+    let pending_w = if composing { p.measure(raw, size, Weight::Bold) } else { 0.0 };
+    let mut pending_on_new_line = false;
+    if composing {
+        let last_w = p.measure(lines.last().map(String::as_str).unwrap_or(""), size, Weight::Regular);
+        let gap = if last_w > 0.0 { 5.0 } else { 0.0 };
+        if last_w > 0.0 && last_w + gap + pending_w > max_w {
+            pending_on_new_line = true;
+            lines.push(String::new());
+        }
+    }
+
+    let total = lines.len();
+    let start = total.saturating_sub(max_lines.max(1));
+    p.push_clip(rect);
+    for (vis_idx, line) in lines[start..].iter().enumerate() {
+        let is_last = start + vis_idx + 1 == total;
+        let cy = rect.y + (vis_idx as f32 + 0.5) * line_h;
+        if !(is_last && pending_on_new_line) && !line.is_empty() {
+            p.text_mid(line, rect.x, cy, size, Weight::Regular, pal.on_surface);
+        }
+        if is_last {
+            let committed_w = if pending_on_new_line {
+                0.0
+            } else {
+                p.measure(line, size, Weight::Regular)
+            };
+            if composing {
+                let gap = if committed_w > 0.0 { 5.0 } else { 0.0 };
+                let scroll = (committed_w + gap + pending_w + 4.0 - rect.w).max(0.0);
+                let px = rect.x + committed_w + gap - scroll;
+                let underline = p.measure(&raw[..consumed], size, Weight::Bold);
+                p.text_mid(raw, px, cy, size, Weight::Bold, pal.primary);
+                p.rect(px, cy + size * 0.48, underline, 2.0, 1.0, pal.primary);
+            } else if show_caret {
+                let cur_h = (line_h - 4.0).clamp(16.0, 24.0);
+                let cx = (rect.x + committed_w + 2.0).min(rect.x + rect.w - 3.0);
+                p.rect(cx, cy - cur_h * 0.5, 2.5, cur_h, 1.0, pal.primary);
+            }
+        }
+    }
+    p.pop_clip();
+}
+
 /// A five-word page for L2/R2. When a long kana spelling needs the room,
 /// slide earlier neighbours out so the selected word always stays visible.
 pub fn candidates(p: &mut Painter, app: &App, ime: &Ime, x: f32, cy: f32, width: f32, compact: bool) {

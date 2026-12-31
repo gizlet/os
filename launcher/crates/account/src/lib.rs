@@ -146,7 +146,7 @@ fn unix_now() -> u64 {
 }
 
 /// Unix seconds of an ISO 8601 time in UTC, as the site writes them: `2026-12-10T08:00:00.000Z`.
-fn unix_time(iso: &str) -> Option<u64> {
+pub fn unix_time(iso: &str) -> Option<u64> {
     let b = iso.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || !iso.ends_with('Z') {
         return None;
@@ -308,7 +308,12 @@ impl Device {
 
     /// Reads the `authorization: Bearer ...` header stored privately in `header_file`.
     fn read_header_file(header_file: &Path) -> Result<(String, String), Error> {
-        let text = fs::read_to_string(header_file).map_err(other)?;
+        let bytes = fs::read(header_file).map_err(other)?;
+        Self::parse_header_bytes(&bytes)
+    }
+
+    fn parse_header_bytes(bytes: &[u8]) -> Result<(String, String), Error> {
+        let text = std::str::from_utf8(bytes).map_err(|_| Error::Other("invalid session header file".into()))?;
         let line = text.lines().next().unwrap_or("").trim();
         let (name, value) = line
             .split_once(':')
@@ -318,6 +323,44 @@ impl Device {
             return Err(Error::Other("empty session header".into()));
         }
         Ok((name.to_string(), value.to_string()))
+    }
+
+    /// Sends an authenticated JSON request to `path` on the official site without following
+    /// redirects. If the site answers 401 for the session that was sent, removes the expired
+    /// session and account files under `account_lock` so a concurrent re-sign-in is preserved.
+    pub fn authorized(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        if !path.starts_with('/') {
+            return Err(Error::Other("authorized request path must start with '/'".into()));
+        }
+        if self.account().is_none() {
+            return Err(Error::Api {
+                status: 401,
+                code: "unauthorized".into(),
+                message: "sign in first".into(),
+            });
+        }
+        let session = self.session_path();
+        let used = fs::read(&session).map_err(|_| Error::Api {
+            status: 401,
+            code: "unauthorized".into(),
+            message: "sign in first".into(),
+        })?;
+        let auth = Self::parse_header_bytes(&used)?;
+        let url = format!("{}{path}", self.official());
+        let result = Self::official_request(method, &url, vec![auth], body);
+        if matches!(&result, Err(Error::Api { status: 401, .. })) {
+            if let Ok(_lock) = self.account_lock() {
+                if fs::read(&session).is_ok_and(|now| now == used) {
+                    self.forget();
+                }
+            }
+        }
+        result
     }
 
     /// Asks the official site for a code to sign this device in with.

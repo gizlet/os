@@ -19,6 +19,7 @@ mod roms;
 mod scene;
 mod settings;
 mod store;
+mod store_community;
 mod test;
 mod tile;
 mod welcome;
@@ -441,6 +442,9 @@ pub struct Ui {
     button_pop: Pop,
     tile_pop: Pop,
     list_pop: Pop,
+    community_pop: Pop,
+    comments_pop: Pop,
+    sheet_pop: Pop,
     page_key: (Option<Page>, usize),
     page_since: f32,
     /// True when the active page transition moved between two top-bar pages so
@@ -506,6 +510,12 @@ pub struct Ui {
     about_top: f32,
     /// Where the open Store page's description and controls end, unscrolled, as drawn last frame.
     about_end: f32,
+    /// Where the open Store page's interactive community strip begins and ends, unscrolled.
+    community_span: (f32, f32),
+    /// Where the open Store page's comments teaser begins and ends, unscrolled.
+    teaser_span: (f32, f32),
+    /// Vertical scroll offset on `Page::StoreComments`.
+    comments_scroll: f32,
     /// Where the open Store page's screenshots begin and end, unscrolled, as drawn last frame.
     shots_span: (f32, f32),
     /// Where the open Store page's Developer section begins, its QR code ends and its
@@ -797,7 +807,7 @@ impl Ui {
         let page = app.page();
         let active_spinner = matches!(
             page,
-            Page::Home | Page::Library | Page::Roms | Page::Services | Page::Store | Page::StoreDetail
+            Page::Home | Page::Library | Page::Roms | Page::Services | Page::Store | Page::StoreDetail | Page::StoreComments
         ) && (app.store.job_spinning() || app.has_spinning_unpack() || (page == Page::Roms && app.roms.busy()));
         // When no drawer covers the page, let active underlying animations repaint every frame.
         // While a drawer covers the page, still let short underlying filter/scroll transitions,
@@ -810,15 +820,19 @@ impl Ui {
                 || self.art.animating(app.time)
                 || store::expanding(self, app)
                 || store::ken_burns_moving(self, app)
-                || (matches!(page, Page::Store | Page::StoreDetail) && app.store.loading())
+                || (matches!(page, Page::Store | Page::StoreDetail | Page::StoreComments) && app.store.loading())
                 || (page == Page::StoreDetail && app.store_asset_probe_checking())
+                || (page == Page::StoreDetail && app.time - app.like_pop_at < 0.45)
                 || active_spinner
                 || (page == Page::Services && app.services.list.is_none())
                 || self.hero_morph.is_some()
                 || app.launch_progress() > 0.0
                 || self.button_pop.is_active()
                 || self.tile_pop.is_active()
-                || self.list_pop.is_active();
+                || self.list_pop.is_active()
+                || self.community_pop.is_active()
+                || self.comments_pop.is_active()
+                || self.sheet_pop.is_active();
             if animating {
                 return None;
             }
@@ -858,6 +872,7 @@ impl Ui {
             self.roms_ui.list_scroll.to_bits(),
             self.roms_ui.dense_list_y.to_bits(),
             self.detail_y.to_bits(),
+            self.comments_scroll.to_bits(),
             self.store_y.1.to_bits(),
             self.shots_x.to_bits(),
             self.np_list_y.to_bits(),
@@ -957,6 +972,7 @@ impl Ui {
                 settings::details(self, p, app, dt);
             }
             Page::StoreDetail => store::detail(self, p, app, dt),
+            Page::StoreComments => store_community::comments(self, p, app, dt),
             Page::StoreSearch => store::search(self, p, app, dt),
             #[cfg(unix)]
             Page::NowPlaying => now_playing::draw(self, p, app, dt),
@@ -991,6 +1007,7 @@ impl Ui {
                 self.diag_scroll,
             ),
             self.detail_y,
+            self.comments_scroll,
             self.store_y.1,
             self.store_x,
             self.shots_x.to_bits(),
@@ -1049,12 +1066,19 @@ impl Ui {
                 self.tag_drawer_scroll = 0.0;
             }
             if prev_page != Some(new_page)
-                && matches!(prev_page, Some(Page::Roms | Page::Store | Page::StoreDetail | Page::StoreSearch))
+                && matches!(prev_page, Some(Page::Roms | Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch))
+                && !(prev_page == Some(Page::StoreComments) && new_page == Page::StoreDetail)
+                && !(prev_page == Some(Page::StoreDetail) && new_page == Page::StoreComments)
             {
                 self.art.clear_pending_remote();
             }
             self.page_key = key;
-            store::opened(self, app, new_page);
+            if !(prev_page == Some(Page::StoreComments) && new_page == Page::StoreDetail) {
+                store::opened(self, app, new_page);
+            }
+            if new_page == Page::StoreComments {
+                self.comments_scroll = 0.0;
+            }
             if self.expand.is_some() {
                 self.page_since = 1.0;
             }
@@ -1179,6 +1203,9 @@ impl Ui {
         if app.dialog.is_some() {
             overlays::dialog(p, app);
         }
+        if app.community_sheet.is_some() {
+            store_community::sheet(self, p, app, dt);
+        }
         if app.cast_pin.is_some() {
             overlays::cast_pin(p, app);
         }
@@ -1211,6 +1238,7 @@ impl Ui {
                 self.diag_scroll,
             ),
                 self.detail_y,
+                self.comments_scroll,
                 self.store_y.1,
                 self.store_x,
                 self.shots_x.to_bits(),
@@ -1240,6 +1268,10 @@ impl Ui {
             || self.button_pop.moving()
             || self.tile_pop.moving()
             || self.list_pop.moving()
+            || self.community_pop.moving()
+            || self.comments_pop.moving()
+            || self.sheet_pop.moving()
+            || (app.page() == Page::StoreDetail && app.time - app.like_pop_at < 0.45)
             || (app.tag_drawer_open && app.store.checking)
     }
 }
@@ -1260,6 +1292,7 @@ fn uses_top_bar(page: Page) -> bool {
             | Page::AppDetails
             | Page::ServiceDetails
             | Page::StoreDetail
+            | Page::StoreComments
             | Page::StoreSearch
             | Page::ProfileDetails
             | Page::BtRemoteConfig
@@ -1764,6 +1797,27 @@ fn prewarm_visible_text(
                 }
             }
         }
+        Page::StoreComments => {
+            if let Some(view) = &app.store.comments {
+                p.prewarm_text(&view.title, 22.0, Weight::Bold);
+                p.prewarm_text(app.t(T::StoreWriteComment), 20.0, Weight::Regular);
+                p.prewarm_text(app.t(T::StoreSignInToComment), 20.0, Weight::Regular);
+                if let Some(threads) = view.comments.ready() {
+                    for c in threads.iter().take(6) {
+                        p.prewarm_text(c.author.display_name(), 20.0, Weight::Bold);
+                        if let Some(body) = &c.body {
+                            p.prewarm_text(body, 20.0, Weight::Regular);
+                        }
+                        for r in c.replies.iter().take(3) {
+                            p.prewarm_text(r.author.display_name(), 19.0, Weight::Bold);
+                            if let Some(body) = &r.body {
+                                p.prewarm_text(body, 19.0, Weight::Regular);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Page::StoreSearch => {
             if let Some(found) = app.store.search.as_ref().and_then(|s| s.results.as_ref()).and_then(crate::storefront::Load::ready) {
                 let focus = app.store.search.as_ref().map_or(0, |s| s.focus);
@@ -1836,8 +1890,37 @@ fn prewarm_visible_text(
     if let Some(kb) = &app.keyboard {
         p.prewarm_text(&kb.title, 24.0, Weight::Display);
         p.prewarm_text(&kb.text, 26.0, Weight::Regular);
+        if kb.is_comment() {
+            p.prewarm_text(&kb.text, 20.0, Weight::Regular);
+            p.prewarm_text(&kb.text, 18.0, Weight::Regular);
+            if let Some(err) = &kb.feedback {
+                p.prewarm_text(err, 15.0, Weight::Bold);
+            }
+            if let Some((author, quote)) = kb.reply_context() {
+                p.prewarm_text(author, 16.0, Weight::Regular);
+                p.prewarm_text(quote, 16.0, Weight::Regular);
+            }
+        }
         if kb.allows_ime() {
             ime::prewarm(p, &kb.ime, false);
+        }
+    }
+    if let Some(sheet) = &app.community_sheet {
+        match sheet {
+            crate::app::CommunitySheet::Rate { .. } => {
+                for tok in [T::StoreStars1, T::StoreStars2, T::StoreStars3, T::StoreStars4, T::StoreStars5] {
+                    p.prewarm_text(app.t(tok), 21.0, Weight::Bold);
+                }
+            }
+            crate::app::CommunitySheet::SignInPrompt { .. } => {
+                p.prewarm_text(app.t(T::StoreSignInToInteract), 24.0, Weight::Display);
+                p.prewarm_text(app.t(T::StoreSignInToInteractBody), 19.0, Weight::Regular);
+                p.prewarm_text(app.t(T::StoreGoSignIn), 20.0, Weight::Bold);
+            }
+            crate::app::CommunitySheet::DeleteComment { excerpt, .. } => {
+                p.prewarm_text(app.t(T::StoreDeleteCommentTitle), 24.0, Weight::Display);
+                p.prewarm_text(excerpt, 18.0, Weight::Regular);
+            }
         }
     }
     if let Some(pin) = &app.cast_pin {
