@@ -3225,9 +3225,11 @@ mod runner_tests {
             qr: None,
             channel: Some(Channel::Stable),
             my_rating: None,
+            my_rating_fetched: false,
             rating_pending: false,
             like_pending: false,
             comments_preview: crate::storefront::Load::Loading,
+            comments_preview_fetched: false,
             community_col: 0,
         }
     }

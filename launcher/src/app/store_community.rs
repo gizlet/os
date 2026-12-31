@@ -418,9 +418,11 @@ mod tests {
             qr: None,
             channel: None,
             my_rating: None,
+            my_rating_fetched: false,
             rating_pending: false,
             like_pending: false,
             comments_preview: Load::Loading,
+            comments_preview_fetched: false,
             community_col: 0,
         });
     }

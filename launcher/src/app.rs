@@ -15277,8 +15277,8 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
-            my_rating: None, rating_pending: false, like_pending: false,
-            comments_preview: storefront::Load::Loading, community_col: 0,
+            my_rating: None, my_rating_fetched: false, rating_pending: false, like_pending: false,
+            comments_preview: storefront::Load::Loading, comments_preview_fetched: false, community_col: 0,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());
@@ -15315,8 +15315,8 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
-            my_rating: None, rating_pending: false, like_pending: false,
-            comments_preview: storefront::Load::Loading, community_col: 0,
+            my_rating: None, my_rating_fetched: false, rating_pending: false, like_pending: false,
+            comments_preview: storefront::Load::Loading, comments_preview_fetched: false, community_col: 0,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());
