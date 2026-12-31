@@ -69,8 +69,8 @@ static void test_zero_db_transparent_and_over_unity_safe_via_ladspa(void) {
     const size_t lookahead = gizlet_boost_lookahead_for_rate(TEST_RATE);
     assert(lookahead == 120);
 
-    const float pat_l[] = {0.0f, 0.001f, -0.001f, 0.5f, -0.5f, 0.9f, -0.9f};
-    const float pat_r[] = {0.0f, -0.25f, 0.25f, 0.75f, -0.75f, -0.9f, 0.9f};
+    const float pat_l[] = {0.0f, 0.001f, -0.001f, 0.25f, -0.25f, 0.5f, -0.5f};
+    const float pat_r[] = {0.0f, -0.25f, 0.25f, 0.5f, -0.5f, -0.5f, 0.5f};
     enum { PAT_N = sizeof(pat_l) / sizeof(pat_l[0]) };
     const size_t total = lookahead + PAT_N;
 
@@ -124,7 +124,11 @@ static void test_zero_db_transparent_and_over_unity_safe_via_ladspa(void) {
         assert(gizlet_boost_fabsf(out_l[i]) <= GIZLET_BOOST_CEIL + 1e-5f);
         assert(gizlet_boost_fabsf(out_r[i]) <= GIZLET_BOOST_CEIL + 1e-5f);
     }
-    assert(out_l[total - 1] > 0.95f);
+    /* A 0 -> 1.8 step has ~1.18x bandlimited Gibbs inter-sample overshoot at
+     * the leading edge, so the 4x true-peak detector pulls the initial 2.6 ms
+     * down to ~0.82 before releasing toward CEIL over the 80 ms release window.
+     */
+    assert(out_l[total - 1] > 0.78f);
 
     free(in_l);
     free(in_r);
@@ -289,7 +293,10 @@ static void test_high_amplitude_sines_and_transients_never_clip(void) {
         assert(a <= GIZLET_BOOST_CEIL + 1e-5f);
         if (a > max_step_peak) max_step_peak = a;
     }
-    assert(max_step_peak > 0.95f);
+    /* Bandlimited 4x true-peak limiting catches the ~1.18x Gibbs overshoot at
+     * the 0 -> 1.8 step edge and releases smoothly across the 10 ms pulse.
+     */
+    assert(max_step_peak > 0.80f);
 }
 
 static void test_two_tone_thd_imd_clean(void) {
@@ -499,6 +506,68 @@ static void test_release_recovery(void) {
     free(tmp_r);
 }
 
+static void test_inter_sample_true_peak_limiting(void) {
+    /* 12 kHz sine at 48 kHz sampled at 45 deg phase offset:
+     *   [+0.95, +0.95, -0.95, -0.95, ...]
+     * Every raw sample is 0.95 (< 0.966 ceiling), yet the continuous-time
+     * reconstructed peak is 0.95 * sqrt(2) ~= 1.3435 (+2.56 dBFS).
+     * The 4x oversampled true-peak detector must catch it and attenuate the
+     * output so its reconstructed 4x true peak stays <= GIZLET_BOOST_CEIL.
+     */
+    enum { FRAMES = 2048 };
+    float in_l[FRAMES], in_r[FRAMES], out_l[FRAMES], out_r[FRAMES];
+    for (size_t i = 0; i < FRAMES; i++) {
+        float s = (i % 4u) < 2u ? 0.95f : -0.95f;
+        in_l[i] = s;
+        in_r[i] = -s;
+    }
+
+    gizlet_boost_state_t state;
+    gizlet_boost_state_reset(&state);
+    gizlet_boost_process_f32_stereo(
+        &state, out_l, out_r, in_l, in_r, FRAMES, 0.0f, TEST_RATE);
+
+    /* Measure reconstructed 4x true peak of the steady-state output. */
+    float ring_l[GIZLET_BOOST_TP_RING] = {0};
+    float ring_r[GIZLET_BOOST_TP_RING] = {0};
+    size_t tp_pos = 0;
+    float max_sample = 0.0f;
+    float max_tp = 0.0f;
+    for (size_t i = 0; i < FRAMES; i++) {
+        tp_pos = (tp_pos + 1u) & GIZLET_BOOST_TP_MASK;
+        ring_l[tp_pos] = out_l[i];
+        ring_r[tp_pos] = out_r[i];
+        if (i >= 512) {
+            float sl = gizlet_boost_fabsf(out_l[i]);
+            float sr = gizlet_boost_fabsf(out_r[i]);
+            float tpl = gizlet_boost_true_peak_mono(ring_l, tp_pos);
+            float tpr = gizlet_boost_true_peak_mono(ring_r, tp_pos);
+            if (sl > max_sample) max_sample = sl;
+            if (sr > max_sample) max_sample = sr;
+            if (tpl > max_tp) max_tp = tpl;
+            if (tpr > max_tp) max_tp = tpr;
+        }
+    }
+    /* Reconstructed true peak must stay strictly below -0.3 dBFS ceiling, and
+     * sample amplitude must be pulled down near 0.966 / sqrt(2) ~= 0.683.
+     */
+    assert(max_tp <= GIZLET_BOOST_CEIL + 1e-3f);
+    assert(max_tp >= 0.955f);
+    assert(max_sample > 0.675f && max_sample < 0.695f);
+
+    /* Meanwhile, a smooth 1 kHz sine at 0.90 (true peak 0.90 < 0.966) still
+     * passes through bit-exact at 0 dB gain.
+     */
+    const size_t lookahead = gizlet_boost_lookahead_for_rate(TEST_RATE);
+    fill_sine_planar(in_l, in_r, FRAMES, 1000.0, 0.90f);
+    gizlet_boost_state_reset(&state);
+    gizlet_boost_process_f32_stereo(
+        &state, out_l, out_r, in_l, in_r, FRAMES, 0.0f, TEST_RATE);
+    for (size_t i = lookahead; i < FRAMES; i++) {
+        assert(gizlet_boost_fabsf(out_l[i] - in_l[i - lookahead]) < 1e-5f);
+    }
+}
+
 int main(void) {
     test_ladspa_descriptor_metadata();
     test_zero_db_transparent_and_over_unity_safe_via_ladspa();
@@ -510,6 +579,7 @@ int main(void) {
     test_gain_ramp_no_step_click();
     test_monotonic_rms_and_stereo_link();
     test_release_recovery();
+    test_inter_sample_true_peak_limiting();
     printf("gizlet_boost_test: all checks passed\n");
     return 0;
 }

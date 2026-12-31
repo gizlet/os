@@ -33,6 +33,9 @@ enum {
     GIZLET_BOOST_LOOKAHEAD_US = 2500,
     GIZLET_BOOST_RAMP_MS = 5,
     GIZLET_BOOST_RELEASE_MS = 80,
+    GIZLET_BOOST_TP_TAPS = 12,
+    GIZLET_BOOST_TP_RING = 16,
+    GIZLET_BOOST_TP_MASK = 15,
 };
 
 #define GIZLET_BOOST_MIN_DB (-12.0f)
@@ -111,6 +114,11 @@ typedef struct gizlet_boost_state {
     float ramp_step;
     size_t ramp_rem;
 
+    /* 4x oversampled polyphase FIR true-peak history ring (stereo). */
+    size_t tp_pos;
+    float tp_hist_l[GIZLET_BOOST_TP_RING];
+    float tp_hist_r[GIZLET_BOOST_TP_RING];
+
     /* Lookahead true-peak limiter ring, max segment tree, and gain smoother. */
     float env;
     double g_sum;
@@ -153,8 +161,11 @@ static inline void gizlet_boost_init_ring(gizlet_boost_state_t *state, unsigned 
     state->lookahead = lookahead;
     state->tree_base = gizlet_boost_next_pow2(lookahead);
     state->pos = 0;
+    state->tp_pos = 0;
     state->env = 0.0f;
     state->g_sum = (double)lookahead;
+    memset(state->tp_hist_l, 0, sizeof(state->tp_hist_l));
+    memset(state->tp_hist_r, 0, sizeof(state->tp_hist_r));
     memset(state->delay_l, 0, sizeof(state->delay_l));
     memset(state->delay_r, 0, sizeof(state->delay_r));
     memset(state->peak_tree, 0, sizeof(state->peak_tree));
@@ -226,6 +237,47 @@ static inline double gizlet_boost_cos_q1(double x) {
         - x2 * (1.0 / 720.0
         - x2 * (1.0 / 40320.0
         - x2 / 3628800.0))));
+}
+
+/* 4x oversampling polyphase sinc FIR (Kaiser beta=6.0, 12 taps/phase, DC gain
+ * normalized to 1.000000000 per phase). Evaluates inter-sample fractions 1/4,
+ * 2/4, and 3/4 between x[n-5] and x[n-6] so phase-offset high-frequency peaks
+ * such as 12 kHz [0.95, 0.95, -0.95, -0.95] at 48 kHz (true peak 1.3435) are
+ * detected within 0.002 dB while sub-ceiling passband sines stay transparent.
+ */
+static const float GIZLET_BOOST_TP_FIR[3][GIZLET_BOOST_TP_TAPS] = {
+    {
+        -0.00288301f, +0.01092228f, -0.02918157f, +0.06721681f,
+        -0.15975425f, +0.89632100f, +0.28758605f, -0.10146075f,
+        +0.04470519f, -0.01836015f, +0.00598369f, -0.00109530f,
+    },
+    {
+        -0.00262147f, +0.01157652f, -0.03292259f, +0.07761063f,
+        -0.17845514f, +0.62481205f, +0.62481205f, -0.17845514f,
+        +0.07761063f, -0.03292259f, +0.01157652f, -0.00262147f,
+    },
+    {
+        -0.00109530f, +0.00598369f, -0.01836015f, +0.04470519f,
+        -0.10146075f, +0.28758605f, +0.89632100f, -0.15975425f,
+        +0.06721681f, -0.02918157f, +0.01092228f, -0.00288301f,
+    },
+};
+
+static inline float gizlet_boost_true_peak_mono(const float *ring, size_t tp_pos) {
+    float p1 = 0.0f;
+    float p2 = 0.0f;
+    float p3 = 0.0f;
+    for (size_t m = 0; m < GIZLET_BOOST_TP_TAPS; m++) {
+        float x = ring[(tp_pos - m) & GIZLET_BOOST_TP_MASK];
+        p1 += GIZLET_BOOST_TP_FIR[0][m] * x;
+        p2 += GIZLET_BOOST_TP_FIR[1][m] * x;
+        p3 += GIZLET_BOOST_TP_FIR[2][m] * x;
+    }
+    float a1 = gizlet_boost_fabsf(p1);
+    float a2 = gizlet_boost_fabsf(p2);
+    float a3 = gizlet_boost_fabsf(p3);
+    float m12 = a1 > a2 ? a1 : a2;
+    return m12 > a3 ? m12 : a3;
 }
 
 static inline void gizlet_boost_update_hpf(
@@ -332,6 +384,7 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
     size_t ramp_rem = state->ramp_rem;
 
     size_t pos = state->pos;
+    size_t tp_pos = state->tp_pos;
     float env = state->env;
     double g_sum = state->g_sum;
 
@@ -358,9 +411,17 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
 
         float gl = xl * gain_cur;
         float gr = xr * gain_cur;
+        tp_pos = (tp_pos + 1u) & GIZLET_BOOST_TP_MASK;
+        state->tp_hist_l[tp_pos] = gl;
+        state->tp_hist_r[tp_pos] = gr;
+
         float al = gizlet_boost_fabsf(gl);
         float ar = gizlet_boost_fabsf(gr);
-        float in_peak = al > ar ? al : ar;
+        float tpl = gizlet_boost_true_peak_mono(state->tp_hist_l, tp_pos);
+        float tpr = gizlet_boost_true_peak_mono(state->tp_hist_r, tp_pos);
+        float sample_peak = al > ar ? al : ar;
+        float tp_peak = tpl > tpr ? tpl : tpr;
+        float in_peak = sample_peak > tp_peak ? sample_peak : tp_peak;
 
         float dl = state->delay_l[pos];
         float dr = state->delay_r[pos];
@@ -431,6 +492,7 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
     state->gain_cur = gain_cur;
     state->ramp_rem = ramp_rem;
     state->pos = pos;
+    state->tp_pos = tp_pos;
     state->env = env;
     state->g_sum = g_sum;
 }
