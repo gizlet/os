@@ -3,6 +3,7 @@ load("//devops/bazel/soc:defs.bzl", "patched_archive")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "patches/sdl2-kmsdrm-lazy-cursor.patch",
     "patches/sdl2-kmsdrm-xrgb8888-fb.patch",
     "repositories.bzl",
 ])
@@ -13,5 +14,6 @@ patched_archive(
     out = "SDL2-2.32.10-patched.tar.gz",
     patches = [
         "patches/sdl2-kmsdrm-xrgb8888-fb.patch",
+        "patches/sdl2-kmsdrm-lazy-cursor.patch",
     ],
 )
