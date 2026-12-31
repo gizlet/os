@@ -422,6 +422,7 @@ strings! {
     LanErrUnauthorized => "账号登录已失效或无权访问该局域网", "Account session expired or access denied";
     LanErrNotFound => "该局域网不存在或已被删除", "This Virtual LAN no longer exists";
     LanErrKicked => "已被房主移出该局域网", "Removed from this Virtual LAN by owner";
+    LanErrAddressFamilyMismatch => "两端公网协议族不匹配（建议主机开启 IPv6 或配置 UDP 转发）", "Public IP family mismatch (enable IPv6 or UDP forwarding on host)";
     LanErrDirectDialTimeout => "直连主机超时（请检查 NAT 或主机 UDP 端口）", "Direct connection timed out (check NAT / host UDP port)";
     LanErrDirectDialFailed => "直连主机失败", "Direct connection to host failed";
     LanErrTunFailed => "无法创建本地虚拟网卡", "Failed to open virtual network interface";

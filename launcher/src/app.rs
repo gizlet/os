@@ -14137,6 +14137,7 @@ fn lan_status_error(status: &gizlet_device::lan::DaemonStatus, l: Language) -> O
         Some("unauthorized") => T::LanErrUnauthorized,
         Some("not_found") => T::LanErrNotFound,
         Some("kicked") => T::LanErrKicked,
+        Some("address_family_mismatch") => T::LanErrAddressFamilyMismatch,
         Some("direct_dial_timeout") => T::LanErrDirectDialTimeout,
         Some("direct_dial_failed") => T::LanErrDirectDialFailed,
         Some("tun_failed") => T::LanErrTunFailed,
@@ -23200,6 +23201,57 @@ mod tests {
             matches!(app.store.browse_status(), storefront::CatalogStatus::Loading),
             "expected failed Store browse to retry automatically on reconnect"
         );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn lan_items_surfaces_address_family_mismatch_notice() {
+        use gizlet_account::LanGateway;
+        use gizlet_device::lan::DaemonStatus;
+
+        let prefix = test_prefix("lan-family-mismatch");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.account = Some(gizlet_account::Account {
+            origin: "https://gizlet.io".into(),
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            user_id: "u_1".into(),
+            expires_at: None,
+        });
+        app.lan.binary_available = true;
+        app.lan.gateways = Some(vec![LanGateway {
+            id: "gw_1".into(),
+            name: "Weekend".into(),
+            owner_user_id: "u_1".into(),
+            owner_handle: Some("alice".into()),
+            owner_name: Some("Alice".into()),
+            role: "admin".into(),
+            status: "active".into(),
+            host_online: true,
+            shared: false,
+            online_count: 1,
+            max_devices: 8,
+            rev: 1,
+        }]);
+        app.lan.status = DaemonStatus {
+            mode: "client".into(),
+            state: "reconnecting".into(),
+            gateway_id: Some("gw_1".into()),
+            gateway_name: Some("Weekend".into()),
+            error_code: Some("address_family_mismatch".into()),
+            last_error: Some("public address family mismatch (local ipv6 only, gateway ipv4 only)".into()),
+            ..DaemonStatus::default()
+        };
+
+        let mut items = Vec::new();
+        app.lan_items(&mut items);
+
+        let notice = items
+            .iter()
+            .find(|i| i.label == T::LanErrAddressFamilyMismatch.get(app.lang()))
+            .expect("expected address_family_mismatch notice in lan_items");
+        assert!(matches!(&notice.value, ItemValue::Notice { body, .. } if body.contains("gateway ipv4 only")));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
