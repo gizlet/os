@@ -2843,7 +2843,7 @@ fn is_cjk_stopword(s: &str) -> bool {
     )
 }
 
-fn is_generic_mount_stem(stem: &str) -> bool {
+pub(crate) fn is_generic_mount_stem(stem: &str) -> bool {
     matches!(
         stem,
         "game" | "rom" | "roms" | "cart" | "disc" | "disk" | "data" | "main" | "index" | "file"

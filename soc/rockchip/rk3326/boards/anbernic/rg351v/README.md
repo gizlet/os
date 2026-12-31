@@ -33,5 +33,5 @@ Both RG351V display revisions share four-lane MIPI DSI, `vcc_lcd` power, `GPIO3_
 
 ## Hardware acceptance
 
-- **Verified on hardware (`v0.39.1`)**: Cold-boot `uboot.log` v2 fingerprint, Panel 1 NV3051D bring-up (`30 52 01`, DRM `640×480@60`, Panfrost Mali-G31 MC1), dual TF1/TF2 50 MHz storage, RK817 PMIC / battery gauge / `gpio-keys-vol`, internal USB hub `05e3:0608` enumeration, and zero failed systemd units.
-- **Pending hardware retest**: Downstream USB hub enumeration after enabling `OTG_SWITCH` + `&u2phy_otg` (`1209:3100` gamepad mapping/rumble, onboard RTL8188FTV Wi-Fi, external OTG port), speaker/headphone jack routing with `GPIO_ACTIVE_LOW`, suspend/resume recovery, and Panel 2 (ST7703).
+- **Verified on hardware (`v0.39.1` / `v0.41.0`)**: Cold-boot `uboot.log` v2 fingerprint, Panel 1 NV3051D bring-up (`30 52 01`, DRM `640×480@60`, Panfrost Mali-G31 MC1), dual TF1/TF2 50 MHz storage, RK817 PMIC / battery gauge / `gpio-keys-vol`, `GPIO_ACTIVE_LOW` headphone jack detection (`Playback Mux=SPK` unplugged), `&u2phy_otg` init without disabled-PHY warnings, internal USB hub `05e3:0608` enumeration, and zero failed systemd units.
+- **Pending hardware retest**: Downstream USB hub enumeration after preserving `vbus-supply` (`otg_switch`) across DWC2 host bus suspend (`1209:3100` gamepad mapping/rumble, onboard RTL8188FTV Wi-Fi, external OTG port), live headphone plug/unplug switching, suspend/resume recovery, and Panel 2 (ST7703).

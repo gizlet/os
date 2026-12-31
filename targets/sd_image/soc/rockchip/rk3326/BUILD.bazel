@@ -133,6 +133,7 @@ test_suite(
         "//soc/rockchip/rk3326:wifi_power_test",
         "//third_party/linux:adc_keys_test",
         "//third_party/linux:drm_gizlet_rot_test",
+        "//third_party/linux:dwc2_vbus_suspend_test",
         "//third_party/linux:hci_h5_retry_test",
         "//third_party/linux:rk817_soc_test",
         "//third_party/linux:rk915_sdio_test",

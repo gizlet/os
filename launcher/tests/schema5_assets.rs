@@ -3752,3 +3752,238 @@ fn deleted_preferred_match_falls_back_to_surviving_copy_for_probe_and_install() 
     assert!(binding.path.ends_with("b-俄罗斯方块.zip"), "install must bind the surviving copy: {}", binding.path);
     assert!(local_assets::check_launch_readiness(&lib, &app, &mounted).is_ok());
 }
+
+#[test]
+fn prepare_launch_dynamically_preserves_entry_extension_and_arcade_stem() {
+    let tmp = TempDir::new("schema5-dynamic-entry");
+    let prefix = tmp.0.join("data");
+    let card = tmp.0.join("tf2");
+    fs::create_dir_all(card.join("Roms/PS")).unwrap();
+    fs::create_dir_all(card.join("Roms/fbneo")).unwrap();
+    fs::create_dir_all(card.join("BIOS")).unwrap();
+
+    let psx_pbp = card.join("Roms/PS/放浪冒险谭.PBP");
+    let psx_chd = card.join("Roms/PS/FF7.CHD");
+    let psx_bios = card.join("BIOS/SCPH-5501.ROM");
+    let arcade_sf = card.join("Roms/fbneo/SFIII3.ZIP");
+    let arcade_kof = card.join("Roms/fbneo/拳皇98.7Z");
+    let native_rom = card.join("Roms/PS/custom.bin");
+    let arcade_zip_bytes = make_raw_zip(&[
+        (b"10", b"CPS3_CHIP_10", 0x800, 0, 0o100644, None),
+        (b"20", b"CPS3_CHIP_20", 0x800, 0, 0o100644, None),
+    ]);
+    fs::write(&psx_pbp, b"\x00PBP_EBOOT").unwrap();
+    fs::write(&psx_chd, b"MComprHD_CHD").unwrap();
+    fs::write(&psx_bios, b"BIOS_BYTES").unwrap();
+    fs::write(&arcade_sf, &arcade_zip_bytes).unwrap();
+    fs::write(&arcade_kof, b"7z\xbc\xaf\x27\x1cKOF98").unwrap();
+    fs::write(&native_rom, b"NATIVE_BIN").unwrap();
+
+    let lib = Library::new(prefix.clone());
+    let mounted = MountedVolumes::from_volumes(vec![VolumeInfo {
+        key: "uuid:DYN-ENTRY".into(),
+        label: "TF2".into(),
+        mount_root: fs::canonicalize(&card).unwrap(),
+    }]);
+
+    // 1) Legacy PSX shell / Store descriptor declaring `rom/game.chd` + non-entry `bios/scph5501.bin`
+    //    bound to a `.PBP` ROM and `.ROM` BIOS: only the entry-backing `rom` slot remaps.
+    let psx_id = "io.gizlet.rom.psx.legacy01";
+    let psx_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": psx_id, "name": "Vagrant Story",
+        "platform": "psx", "version": "0.0.0-direct", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-psx",
+        "entry": "rom/game.chd",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom/game.chd", "download": false, "required": true },
+            { "name": "bios", "kind": "file", "mount": "bios/scph5501.bin", "download": false, "required": false }
+        ]
+    }));
+    let psx_gzl_path = tmp.0.join("psx.gzl");
+    fs::write(&psx_gzl_path, &psx_gzl).unwrap();
+    let psx_app = lib.install(&psx_gzl_path).unwrap();
+    local_assets::manual_bind(&lib, psx_id, "rom", &psx_pbp, &mounted).unwrap();
+    local_assets::manual_bind(&lib, psx_id, "bios", &psx_bios, &mounted).unwrap();
+
+    let prep_pbp = local_assets::prepare_launch(&lib, &psx_app, &mounted, false).unwrap();
+    assert_eq!(prep_pbp.effective_entry.as_deref(), Some("rom/game.pbp"));
+    let plan_pbp = prep_pbp.mount_plan.expect("dynamic PSX remap produces MountPlan");
+    let view_dir = std::path::PathBuf::from(local_assets::APP_VIEW_ROOT).join(psx_id);
+    assert_eq!(plan_pbp.overlay_view_dir.as_deref(), Some(view_dir.as_path()));
+    assert!(
+        plan_pbp.binds.iter().any(|b| b.target == view_dir.join("rom/game.pbp")),
+        "entry ROM must bind to remapped rom/game.pbp inside app view: {:?}",
+        plan_pbp.binds
+    );
+    assert!(
+        plan_pbp.binds.iter().any(|b| b.target == view_dir.join("bios/scph5501.bin")),
+        "non-entry BIOS slot must keep exact declared filename bios/scph5501.bin: {:?}",
+        plan_pbp.binds
+    );
+    let env_map: BTreeMap<String, String> = prep_pbp.envs.into_iter().collect();
+    let assets_json: serde_json::Value =
+        serde_json::from_str(&env_map[local_assets::ENV_ASSETS_JSON]).unwrap();
+    let rom_env = assets_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "rom")
+        .unwrap();
+    assert_eq!(rom_env["mount"], "rom/game.pbp");
+    let bios_env = assets_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "bios")
+        .unwrap();
+    assert_eq!(bios_env["mount"], "bios/scph5501.bin");
+
+    // 2) Same PSX package re-bound to `.CHD` (matching declared extension): zero remap, no view.
+    local_assets::manual_bind(&lib, psx_id, "rom", &psx_chd, &mounted).unwrap();
+    let prep_chd = local_assets::prepare_launch(&lib, &psx_app, &mounted, false).unwrap();
+    assert_eq!(prep_chd.effective_entry, None);
+    let plan_chd = prep_chd.mount_plan.expect("mount plan");
+    assert_eq!(plan_chd.overlay_view_dir, None);
+    assert!(plan_chd.binds.iter().any(|b| b.target == psx_app.dir.join("rom/game.chd")));
+
+    // 3) Legacy broken arcade shell (`platform = "fbneo"`, `entry = "rom/game.zip"`) bound to
+    //    `SFIII3.ZIP`: self-heals dynamically to `rom/sfiii3.zip`.
+    let fbneo_id = "io.gizlet.rom.fbneo.legacy01";
+    let fbneo_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": fbneo_id, "name": "SFIII3",
+        "platform": "fbneo", "version": "0.0.0-direct", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-fbneo",
+        "args": ["--core", "fbneo"],
+        "entry": "rom/game.zip",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom/game.zip", "download": false, "required": true }
+        ]
+    }));
+    let fbneo_gzl_path = tmp.0.join("fbneo.gzl");
+    fs::write(&fbneo_gzl_path, &fbneo_gzl).unwrap();
+    let fbneo_app = lib.install(&fbneo_gzl_path).unwrap();
+    local_assets::manual_bind(&lib, fbneo_id, "rom", &arcade_sf, &mounted).unwrap();
+    let prep_sf = local_assets::prepare_launch(&lib, &fbneo_app, &mounted, false).unwrap();
+    assert_eq!(prep_sf.effective_entry.as_deref(), Some("rom/sfiii3.zip"));
+    let plan_sf = prep_sf.mount_plan.expect("arcade mount plan");
+    assert_eq!(
+        plan_sf.binds[0].target,
+        std::path::PathBuf::from(local_assets::APP_VIEW_ROOT)
+            .join(fbneo_id)
+            .join("rom/sfiii3.zip")
+    );
+
+    // 4) Exact-match Store arcade package (`entry = "rom/kof98.zip"`) bound to renamed `拳皇98.7Z`:
+    //    preserves explicit exact stem `kof98` while adapting extension to `.7z`.
+    let kof_id = "io.gizlet.s.kof98";
+    let kof_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": kof_id, "name": "KOF 98",
+        "platform": "fbneo", "version": "1.0.0", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-fbneo",
+        "args": ["--core", "fbneo"],
+        "entry": "rom/kof98.zip",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom/kof98.zip", "download": false, "required": true }
+        ]
+    }));
+    let kof_gzl_path = tmp.0.join("kof98.gzl");
+    fs::write(&kof_gzl_path, &kof_gzl).unwrap();
+    let kof_app = lib.install(&kof_gzl_path).unwrap();
+    local_assets::manual_bind(&lib, kof_id, "rom", &arcade_kof, &mounted).unwrap();
+    let prep_kof = local_assets::prepare_launch(&lib, &kof_app, &mounted, false).unwrap();
+    assert_eq!(prep_kof.effective_entry.as_deref(), Some("rom/kof98.7z"));
+
+    // 5) Arcade app with a zipped non-ROM BIOS slot (`bios/boot.bin` expecting `.bin`) and a
+    //    CHD-only entry slot (`detect: [".chd"]`) must still extract the single inner file from
+    //    a manually bound `.zip`, while a `.zip`-mounted BIOS (`bios/neogeo.zip`) stays intact.
+    let bios_zip = card.join("BIOS/boot.zip");
+    fs::write(
+        &bios_zip,
+        make_raw_zip(&[(b"boot.bin", b"ARCADE_BIOS_DATA", 0x800, 0, 0o100644, None)]),
+    )
+    .unwrap();
+    let neogeo_zip = card.join("BIOS/neogeo.zip");
+    fs::write(
+        &neogeo_zip,
+        make_raw_zip(&[
+            (b"sp-s2.sp1", b"NEOGEO_SP1", 0x800, 0, 0o100644, None),
+            (b"sfix.sfix", b"NEOGEO_SFIX", 0x800, 0, 0o100644, None),
+        ]),
+    )
+    .unwrap();
+    let chd_zip = card.join("Roms/fbneo/game-chd.zip");
+    fs::write(
+        &chd_zip,
+        make_raw_zip(&[(b"game.chd", b"MComprHD_INNER", 0x800, 0, 0o100644, None)]),
+    )
+    .unwrap();
+    let arcade_bios_id = "io.gizlet.s.arcade-bios-zip";
+    let arcade_bios_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": arcade_bios_id, "name": "Arcade Zipped BIOS",
+        "platform": "fbneo", "version": "1.0.0", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "runner": "github.com/gizlet/runtime-fbneo",
+        "args": ["--core", "fbneo"],
+        "entry": "rom/game.chd",
+        "assets": [
+            {
+                "name": "rom", "kind": "file", "mount": "rom/game.chd",
+                "download": false, "required": true,
+                "detect": [{ "extensions": [".chd"] }]
+            },
+            {
+                "name": "bios_detect", "kind": "file", "mount": "bios/boot.bin",
+                "download": false, "required": false,
+                "detect": [{ "extensions": [".bin"] }]
+            },
+            {
+                "name": "bios_nodetect", "kind": "file", "mount": "bios/boot2.bin",
+                "download": false, "required": false
+            },
+            {
+                "name": "bios_zip", "kind": "file", "mount": "bios/neogeo.zip",
+                "download": false, "required": false
+            }
+        ]
+    }));
+    let arcade_bios_gzl_path = tmp.0.join("arcade-bios-zip.gzl");
+    fs::write(&arcade_bios_gzl_path, &arcade_bios_gzl).unwrap();
+    lib.install(&arcade_bios_gzl_path).unwrap();
+
+    let rom_bind = local_assets::manual_bind(&lib, arcade_bios_id, "rom", &chd_zip, &mounted).unwrap();
+    assert_eq!(rom_bind.zip_entry.as_deref(), Some("game.chd"));
+    let bios_detect_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_detect", &bios_zip, &mounted).unwrap();
+    assert_eq!(bios_detect_bind.zip_entry.as_deref(), Some("boot.bin"));
+    let bios_nodetect_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_nodetect", &bios_zip, &mounted).unwrap();
+    assert_eq!(bios_nodetect_bind.zip_entry.as_deref(), Some("boot.bin"));
+    let bios_zip_bind =
+        local_assets::manual_bind(&lib, arcade_bios_id, "bios_zip", &neogeo_zip, &mounted).unwrap();
+    assert_eq!(bios_zip_bind.zip_entry, None);
+
+    // 6) Native binary app (`runner = None`, `entry = "bin/run"`, `mount = "rom.gba"`) bound to
+    //    `custom.bin`: must NEVER rewrite non-runner slot mount paths.
+    let native_id = "io.gizlet.native.extcheck";
+    let native_gzl = make_schema5_gzl(serde_json::json!({
+        "schema": 5, "kind": "app", "id": native_id, "name": "Native Ext",
+        "version": "1.0.0", "runtime": 1,
+        "target": apps::device_target(), "tier": "lite",
+        "entry": "bin/run",
+        "assets": [
+            { "name": "rom", "kind": "file", "mount": "rom.gba", "download": false, "required": true }
+        ]
+    }));
+    let native_gzl_path = tmp.0.join("native-ext.gzl");
+    fs::write(&native_gzl_path, &native_gzl).unwrap();
+    let native_app = lib.install(&native_gzl_path).unwrap();
+    local_assets::manual_bind(&lib, native_id, "rom", &native_rom, &mounted).unwrap();
+    let prep_native = local_assets::prepare_launch(&lib, &native_app, &mounted, false).unwrap();
+    assert_eq!(prep_native.effective_entry, None);
+    let plan_native = prep_native.mount_plan.expect("native mount plan");
+    assert_eq!(plan_native.overlay_view_dir, None);
+    assert_eq!(plan_native.binds[0].target, native_app.dir.join("rom.gba"));
+}
