@@ -186,9 +186,7 @@
       },
       {
         "extensions": [
-          ".chd",
-          ".cue",
-          ".ccd"
+          ".chd"
         ],
         "dirs": [
           "pce",
@@ -385,7 +383,6 @@
       {
         "extensions": [
           ".chd",
-          ".cue",
           ".iso"
         ],
         "dirs": [
@@ -733,14 +730,12 @@
     "detect": [
       {
         "extensions": [
-          ".cdi",
-          ".gdi"
+          ".cdi"
         ]
       },
       {
         "extensions": [
-          ".chd",
-          ".cue"
+          ".chd"
         ],
         "dirs": [
           "dc",
@@ -1075,9 +1070,7 @@
         "extensions": [
           ".chd",
           ".pbp",
-          ".cue",
-          ".iso",
-          ".m3u"
+          ".iso"
         ],
         "dirs": [
           "psx",

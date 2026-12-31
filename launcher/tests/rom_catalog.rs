@@ -1183,17 +1183,19 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
         .expect("offline direct-launch shell");
     assert_eq!(shell_id, nes_row.id);
 
-    // 2. Cloud-synced generic descriptor for `nes` must strictly override the built-in NES seed
-    //    while `fbneo` keeps falling back to its built-in seed.
-    let cloud_nes = RomRuleEntry {
-        repo: "gizlet.io/idy/rom-nes".into(),
-        id: "io.gizlet.platform.nes".into(),
+    // 2. Cloud-synced generic descriptor from a DIFFERENT repository must strictly override
+    //    even an UNPLUGGED card's cached built-in match without rescanning the card, while
+    //    unsynced platforms keep falling back to their built-in seed, and a cloud revocation
+    //    (`can_direct_launch = false`) suppresses the stale built-in match.
+    let cloud_nes_alt = RomRuleEntry {
+        repo: "gizlet.io/community/nes-alt".into(),
+        id: "io.gizlet.community.nes".into(),
         platform: Some("nes".into()),
-        name: "NES Cloud".into(),
+        name: "NES Cloud Alt".into(),
         names: BTreeMap::new(),
         tags: vec!["arcade".into()],
         color: Some("#d9484d".into()),
-        device_icon_url: Some("https://gizlet.io/assets/gizlet.io/idy/rom-nes/v0.1.0-dev.1/~device/icon.png".into()),
+        device_icon_url: Some("https://gizlet.io/assets/gizlet.io/community/nes-alt/v0.1.0/~device/icon.png".into()),
         runner: Some("github.com/gizlet/runtime-rag".into()),
         runtimes: Vec::new(),
         args: vec!["--core".into(), "fceumm".into()],
@@ -1212,14 +1214,75 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
             ..Default::default()
         }],
     };
+    let cloud_psp_revoked = RomRuleEntry {
+        repo: "gizlet.io/idy/rom-psp".into(),
+        id: "io.gizlet.platform.psp".into(),
+        platform: Some("psp".into()),
+        name: "PSP Revoked".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: None,
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-ppsspp".into()),
+        runtimes: Vec::new(),
+        args: Vec::new(),
+        entry: Some("rom/game.iso".into()),
+        can_direct_launch: false,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.iso".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 1,
+        fame: 1,
+        detect: vec![DetectRule {
+            extensions: vec![".iso".into()],
+            ..Default::default()
+        }],
+    };
     let synced_rules = RomRulesCache {
         schema: ROM_RULES_SCHEMA,
         epoch: 1,
         rev: 9000,
         updated_at: "2026-12-31T00:00:00Z".into(),
-        entries: vec![cloud_nes],
-        shard_revs: BTreeMap::from([("nes".into(), 9000)]),
+        entries: vec![cloud_nes_alt, cloud_psp_revoked],
+        shard_revs: BTreeMap::from([("nes".into(), 9000), ("psp".into(), 9000)]),
     };
+    // Simulate an unplugged card (`MountedVolumes::from_volumes(vec![])`): cached offline
+    // built-in matches MUST resolve to the new cloud repo for `nes`, suppress revoked `psp`,
+    // and retain built-in fallback for unsynced `fbneo`.
+    let unplugged = MountedVolumes::from_volumes(Vec::new());
+    let (cards_unplugged, caches_unplugged) = list_rom_cards(&base, &unplugged);
+    let games_unplugged = build_rom_games(
+        &synced_rules,
+        &cards_unplugged,
+        &caches_unplugged,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    let nes_unplugged = games_unplugged
+        .iter()
+        .find(|g| g.platform.as_deref() == Some("nes"))
+        .expect("unplugged nes row overridden by different cloud repo");
+    assert_eq!(nes_unplugged.args, vec!["--core", "fceumm"]);
+    assert_eq!(
+        nes_unplugged.generic_source.as_ref().map(|s| s.descriptor_repo.as_str()),
+        Some("gizlet.io/community/nes-alt")
+    );
+    assert!(
+        !games_unplugged.iter().any(|g| g.platform.as_deref() == Some("psp")),
+        "cloud can_direct_launch=false revocation must suppress stale builtin match"
+    );
+    assert!(
+        games_unplugged.iter().any(|g| g.platform.as_deref() == Some("fbneo")),
+        "unsynced platforms keep builtin fallback on unplugged card"
+    );
+
+    // Also verify online rescan with synced cloud rules.
     let _mc2 = match_mounted_volume_and_save(&base, &synced_rules, &vol, ScanMode::Fast, &cancel)
         .unwrap()
         .expect("synced match cache");
@@ -1242,6 +1305,10 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
         "cloud generic descriptor must override builtin slot metadata"
     );
     assert!(games2.iter().any(|g| g.platform.as_deref() == Some("fbneo")), "unsynced platforms keep builtin fallback");
+    assert!(
+        !builtin.iter().flat_map(|e| &e.detect).flat_map(|d| &d.extensions).any(|ext| matches!(ext.as_str(), ".cue" | ".ccd" | ".gdi" | ".m3u")),
+        "single-file builtin descriptors must exclude multi-file disc sheets"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
