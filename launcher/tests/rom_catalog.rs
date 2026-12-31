@@ -1076,3 +1076,239 @@ fn codex_regressions_dir_ports_stable_ids_can_direct_launch_and_partial_404_fall
     let _ = fs::remove_dir_all(&base);
     let _ = fs::remove_dir_all(&base_fb);
 }
+
+#[test]
+fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors() {
+    let builtin = rom_catalog::builtin_generic_descriptors();
+    assert_eq!(builtin.len(), 32, "compiled-in offline seed must cover all 32 retro platforms");
+    let mut seen_plats = std::collections::BTreeSet::new();
+    for entry in builtin {
+        assert!(entry.generic, "{} must set generic = true", entry.id);
+        assert!(entry.can_direct_launch, "{} must allow direct launch", entry.id);
+        assert!(gizlet_base::names::is_valid_id(&entry.id), "invalid id {}", entry.id);
+        assert!(!entry.detect.is_empty(), "{} must declare detect rules", entry.id);
+        assert!(entry.runner.as_deref().is_some_and(|r| !r.is_empty()));
+        assert_eq!(entry.entry.as_deref(), Some(entry.mount.as_str()));
+        let plat = entry.platform.as_deref().expect("platform").to_string();
+        assert!(seen_plats.insert(plat.clone()), "duplicate builtin platform {plat}");
+    }
+
+    let base = temp_dir("builtin-generic-offline");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/nes")).unwrap();
+    fs::create_dir_all(card.join("roms/gba")).unwrap();
+    fs::create_dir_all(card.join("roms/fbneo")).unwrap();
+    fs::create_dir_all(card.join("roms/psp")).unwrap();
+
+    fs::write(card.join("roms/nes/Super_Demo.nes"), b"NES\x1aDEMO_ROM").unwrap();
+    fs::write(card.join("roms/fbneo/sfiii3.zip"), b"PK\x03\x04FAKE_ARCADE_ZIP").unwrap();
+    fs::write(card.join("roms/fbneo/neogeo.zip"), b"PK\x03\x04BIOS_EXCLUDED").unwrap();
+    fs::write(card.join("roms/psp/CrisisCore.iso"), b"PSP_ISO_DATA").unwrap();
+        // Chinese-named single-ROM GBA archive (matching real TF2 packs).
+    {
+        let zip_path = card.join("roms/gba/[汉化]口袋妖怪.zip");
+        let f = fs::File::create(&zip_path).unwrap();
+        let mut zw = gizlet_packages::zip::ZipWriter::new(f);
+        let payload = b"GBA_ROM_BYTES";
+        zw.add_file(
+            "Pokemon_CN.gba",
+            std::time::SystemTime::UNIX_EPOCH,
+            payload.len() as u64,
+            &mut &payload[..],
+            &mut |_| {},
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:OFFLINE-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    // Only runtime-rag is installed offline (runtime-fbneo and runtime-ppsspp are not).
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    // 1. Fresh offline card with empty `RomRulesCache::default()` must discover all 4 ROMs
+    //    (and exclude `neogeo.zip` BIOS).
+    let empty_rules = RomRulesCache::default();
+    let mc = match_mounted_volume_and_save(&base, &empty_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("offline match cache");
+    assert!(mc.results.is_empty());
+    assert_eq!(mc.generic_matches.len(), 4, "expected nes, gba zip, fbneo, psp: {:?}", mc.generic_matches);
+    assert!(!mc.generic_matches.iter().any(|m| m.display_path.ends_with("neogeo.zip")));
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let games = build_rom_games(
+        &empty_rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    assert_eq!(games.len(), 4, "offline build_rom_games must emit all 4 generic ROM rows");
+    let nes_row = games.iter().find(|g| g.platform.as_deref() == Some("nes")).expect("nes row");
+    assert_eq!(nes_row.state, RomGameState::ReadyDirectLaunch, "installed runtime-rag must be offline direct-launchable");
+    let gba_row = games.iter().find(|g| g.platform.as_deref() == Some("gba")).expect("gba zip row");
+    assert_eq!(gba_row.state, RomGameState::ReadyDirectLaunch);
+    let fbneo_row = games.iter().find(|g| g.platform.as_deref() == Some("fbneo")).expect("fbneo row");
+    assert_eq!(fbneo_row.state, RomGameState::NeedPrepare, "missing runtime-fbneo must surface NeedPrepare");
+    assert_eq!(
+        fbneo_row.generic_source.as_ref().map(|s| s.descriptor_repo.as_str()),
+        Some("gizlet.io/idy/rom-fbneo")
+    );
+
+    // Offline direct-launch shell provisioning must succeed for the built-in NES descriptor.
+    let shell_id = provision_direct_launch_shell(&base, &lib, &store, nes_row, None, &mounted)
+        .expect("offline direct-launch shell");
+    assert_eq!(shell_id, nes_row.id);
+
+    // 2. Cloud-synced generic descriptor from a DIFFERENT repository must strictly override
+    //    even an UNPLUGGED card's cached built-in match without rescanning the card, while
+    //    unsynced platforms keep falling back to their built-in seed, and a cloud revocation
+    //    (`can_direct_launch = false`) suppresses the stale built-in match.
+    let cloud_nes_alt = RomRuleEntry {
+        repo: "gizlet.io/community/nes-alt".into(),
+        id: "io.gizlet.community.nes".into(),
+        platform: Some("nes".into()),
+        name: "NES Cloud Alt".into(),
+        names: BTreeMap::new(),
+        tags: vec!["arcade".into()],
+        color: Some("#d9484d".into()),
+        device_icon_url: Some("https://gizlet.io/assets/gizlet.io/community/nes-alt/v0.1.0/~device/icon.png".into()),
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runtimes: Vec::new(),
+        args: vec!["--core".into(), "fceumm".into()],
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 10,
+        fame: 50,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            ..Default::default()
+        }],
+    };
+    let cloud_psp_revoked = RomRuleEntry {
+        repo: "gizlet.io/idy/rom-psp".into(),
+        id: "io.gizlet.platform.psp".into(),
+        platform: Some("psp".into()),
+        name: "PSP Revoked".into(),
+        names: BTreeMap::new(),
+        tags: Vec::new(),
+        color: None,
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-ppsspp".into()),
+        runtimes: Vec::new(),
+        args: Vec::new(),
+        entry: Some("rom/game.iso".into()),
+        can_direct_launch: false,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.iso".into(),
+        required: true,
+        download: false,
+        generic: true,
+        downloads: 1,
+        fame: 1,
+        detect: vec![DetectRule {
+            extensions: vec![".iso".into()],
+            ..Default::default()
+        }],
+    };
+    let synced_rules = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 9000,
+        updated_at: "2026-12-31T00:00:00Z".into(),
+        entries: vec![cloud_nes_alt, cloud_psp_revoked],
+        shard_revs: BTreeMap::from([("nes".into(), 9000), ("psp".into(), 9000)]),
+    };
+    // Simulate an unplugged card (`MountedVolumes::from_volumes(vec![])`): cached offline
+    // built-in matches MUST resolve to the new cloud repo for `nes`, suppress revoked `psp`,
+    // and retain built-in fallback for unsynced `fbneo`.
+    let unplugged = MountedVolumes::from_volumes(Vec::new());
+    let (cards_unplugged, caches_unplugged) = list_rom_cards(&base, &unplugged);
+    let games_unplugged = build_rom_games(
+        &synced_rules,
+        &cards_unplugged,
+        &caches_unplugged,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    let nes_unplugged = games_unplugged
+        .iter()
+        .find(|g| g.platform.as_deref() == Some("nes"))
+        .expect("unplugged nes row overridden by different cloud repo");
+    assert_eq!(nes_unplugged.args, vec!["--core", "fceumm"]);
+    assert_eq!(
+        nes_unplugged.generic_source.as_ref().map(|s| s.descriptor_repo.as_str()),
+        Some("gizlet.io/community/nes-alt")
+    );
+    assert!(
+        !games_unplugged.iter().any(|g| g.platform.as_deref() == Some("psp")),
+        "cloud can_direct_launch=false revocation must suppress stale builtin match"
+    );
+    assert!(
+        games_unplugged.iter().any(|g| g.platform.as_deref() == Some("fbneo")),
+        "unsynced platforms keep builtin fallback on unplugged card"
+    );
+
+    // Also verify online rescan with synced cloud rules.
+    let _mc2 = match_mounted_volume_and_save(&base, &synced_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("synced match cache");
+    let (cards2, caches2) = list_rom_cards(&base, &mounted);
+    let games2 = build_rom_games(
+        &synced_rules,
+        &cards2,
+        &caches2,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    let nes_cloud = games2.iter().find(|g| g.platform.as_deref() == Some("nes")).expect("nes cloud row");
+    assert_eq!(nes_cloud.args, vec!["--core", "fceumm"], "cloud generic descriptor must override builtin args");
+    assert_eq!(nes_cloud.tags, vec!["arcade"], "cloud generic descriptor must override builtin tags");
+    assert!(
+        nes_cloud.slots[0].device_icon_url.is_some(),
+        "cloud generic descriptor must override builtin slot metadata"
+    );
+    assert!(games2.iter().any(|g| g.platform.as_deref() == Some("fbneo")), "unsynced platforms keep builtin fallback");
+    assert!(
+        !builtin.iter().flat_map(|e| &e.detect).flat_map(|d| &d.extensions).any(|ext| matches!(ext.as_str(), ".cue" | ".ccd" | ".gdi" | ".m3u")),
+        "single-file builtin descriptors must exclude multi-file disc sheets"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

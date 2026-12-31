@@ -593,24 +593,28 @@ impl App {
             && self.roms.active_card().is_some_and(|c| !c.online)
     }
 
-    /// True when the user has not initialized/indexed any ROM library yet (empty rules,
-    /// unindexed online card, or indexed card with no cached matches). Pure in-RAM check.
+    /// True when the user has not initialized/indexed any ROM library yet (unindexed online
+    /// card, indexed card with no cached matches, or empty rules with zero matched games).
+    /// Pure in-RAM check.
     pub fn roms_needs_init(&self) -> bool {
-        if self.roms.rules.entries.is_empty() {
-            return true;
-        }
         if let Some(card) = self.roms.active_card() {
             if !card.online {
                 return false;
             }
-            return !card.indexed || !self.roms.match_caches.contains_key(&card.volume_key);
+            if !card.indexed || !self.roms.match_caches.contains_key(&card.volume_key) {
+                return true;
+            }
+            return self.roms.rules.entries.is_empty() && self.roms.total_matched_games == 0;
         }
         if self.roms.cards.is_empty() {
             return true;
         }
-        self.roms.cards.iter().any(|c| {
+        if self.roms.cards.iter().any(|c| {
             c.online && (!c.indexed || !self.roms.match_caches.contains_key(&c.volume_key))
-        })
+        }) {
+            return true;
+        }
+        self.roms.rules.entries.is_empty() && self.roms.total_matched_games == 0
     }
 
     /// Loads `rom-rules.json` (only if its `(mtime, len)` stamp changed), card summaries
@@ -1388,9 +1392,15 @@ impl App {
                         let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
                     },
                 ) {
-                    Ok(_) => {
+                    Ok(matched_vols) => {
                         rebind = true;
-                        if rules.entries.is_empty() {
+                        let discovered_any = matched_vols > 0
+                            && vols.iter().any(|v| {
+                                rom_catalog::load_volume_match_cache(&prefix, &v.key).is_some_and(
+                                    |mc| !mc.results.is_empty() || !mc.generic_matches.is_empty(),
+                                )
+                            });
+                        if rules.entries.is_empty() && !discovered_any {
                             sync_err
                         } else {
                             None

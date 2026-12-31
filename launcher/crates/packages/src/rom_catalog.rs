@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ROM_RULES_SCHEMA: u32 = 1;
@@ -1306,26 +1306,57 @@ fn descriptor_runtimes_installed(
         .all(|rt| installed_runtimes.contains(&rt.to_ascii_lowercase()))
 }
 
+static BUILTIN_GENERIC_DESCRIPTORS: LazyLock<Vec<RomRuleEntry>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("builtin_generic_rules.json"))
+        .expect("compiled-in builtin_generic_rules.json must parse as Vec<RomRuleEntry>")
+});
+
+/// Compiled-in generic platform ROM auto-discovery descriptors covering all 32 shared-runtime
+/// retro platforms so brand-new offline cards can discover and direct-launch local ROMs before
+/// their first network sync. Any cloud-synced or installed `generic = true` descriptor for a
+/// platform strictly takes precedence over its built-in fallback.
+pub fn builtin_generic_descriptors() -> &'static [RomRuleEntry] {
+    &BUILTIN_GENERIC_DESCRIPTORS
+}
+
 /// Picks at most one winning generic platform descriptor per platform using deterministic
 /// precedence: (1) installed descriptor -> (2) installed runner+runtimes -> (3) highest fame ->
 /// (4) highest downloads -> (5) lexicographically smallest repo.
+///
+/// Platforms without any cloud-synced or installed `generic = true` entry fall back to
+/// [`builtin_generic_descriptors`] so offline cold-boot scans still discover local ROMs.
 fn select_winning_generic_descriptors<'a>(
     rules: &'a RomRulesCache,
     installed_ids: &HashSet<String>,
     installed_runtimes: &HashSet<String>,
 ) -> Vec<(String, &'a RomRuleEntry)> {
     let mut by_plat: BTreeMap<String, Vec<&'a RomRuleEntry>> = BTreeMap::new();
+    let mut cloud_generic_platforms: HashSet<String> = HashSet::new();
     for entry in &rules.entries {
-        if !entry.generic
-            || !entry.can_direct_launch
+        if !entry.generic {
+            continue;
+        }
+        let plat = normalized_rule_platform(entry.platform.as_deref());
+        if plat == "native" {
+            continue;
+        }
+        // Record any platform where the rules cache explicitly supplied a `generic = true`
+        // entry (even one with `can_direct_launch = false`) so the compiled-in offline seed
+        // never overrides an explicit cloud/test decision for that platform.
+        cloud_generic_platforms.insert(plat.clone());
+        if !entry.can_direct_launch
             || entry.detect.is_empty()
             || entry.runner.as_deref().is_none_or(|r| r.trim().is_empty())
             || entry.entry.as_deref().is_none_or(|e| e.trim().is_empty())
         {
             continue;
         }
+        by_plat.entry(plat).or_default().push(entry);
+    }
+
+    for entry in builtin_generic_descriptors() {
         let plat = normalized_rule_platform(entry.platform.as_deref());
-        if plat == "native" {
+        if plat == "native" || cloud_generic_platforms.contains(&plat) {
             continue;
         }
         by_plat.entry(plat).or_default().push(entry);
@@ -1799,7 +1830,7 @@ fn generate_offline_preview_caches(
     mounted_vols: &[VolumeInfo],
     cancel: &AtomicBool,
 ) -> Result<(), ScanRunError> {
-    if rules.entries.is_empty() {
+    if rules.entries.is_empty() && builtin_generic_descriptors().is_empty() {
         return Ok(());
     }
     let mounted_keys: HashSet<&str> = mounted_vols.iter().map(|v| v.key.as_str()).collect();
@@ -2631,7 +2662,7 @@ pub fn build_rom_games_with_runtimes(
     installing_ids: &HashSet<String>,
     lang: &str,
 ) -> Vec<RomGameRow> {
-    if rules.entries.is_empty() || cards.is_empty() {
+    if cards.is_empty() || (rules.entries.is_empty() && builtin_generic_descriptors().is_empty()) {
         return Vec::new();
     }
     let card_map: HashMap<&str, &RomCard> = cards
@@ -2676,8 +2707,13 @@ pub fn build_rom_games_with_runtimes(
     let mut grouped: HashMap<&str, Vec<(&str, Vec<&RomRuleEntry>)>> =
         HashMap::with_capacity(matched_ids.len());
     let mut generic_descriptors: HashMap<(String, &str), &RomRuleEntry> = HashMap::new();
+    let mut cloud_generic_platforms: HashSet<String> = HashSet::new();
     for entry in &rules.entries {
         if entry.generic {
+            let plat = normalized_rule_platform(entry.platform.as_deref());
+            if plat != "native" {
+                cloud_generic_platforms.insert(plat);
+            }
             generic_descriptors.insert(
                 (entry.repo.to_ascii_lowercase(), entry.asset.as_str()),
                 entry,
@@ -2697,6 +2733,31 @@ pub fn build_rom_games_with_runtimes(
             repos.push((entry.repo.as_str(), vec![entry]));
         }
     }
+    let mut builtin_generic_repos: HashSet<String> = HashSet::new();
+    for entry in builtin_generic_descriptors() {
+        if entry.generic {
+            let repo_lower = entry.repo.to_ascii_lowercase();
+            builtin_generic_repos.insert(repo_lower.clone());
+            let plat = normalized_rule_platform(entry.platform.as_deref());
+            if plat != "native" && cloud_generic_platforms.contains(&plat) {
+                continue;
+            }
+            generic_descriptors
+                .entry((repo_lower, entry.asset.as_str()))
+                .or_insert(entry);
+        }
+    }
+    let cloud_generic_winners: HashMap<String, &RomRuleEntry> = if cloud_generic_platforms.is_empty()
+    {
+        HashMap::new()
+    } else {
+        let installed_ids: HashSet<String> =
+            installed_apps.iter().map(|a| a.id().to_string()).collect();
+        select_winning_generic_descriptors(rules, &installed_ids, installed_runtime_specs)
+            .into_iter()
+            .filter(|(plat, _)| cloud_generic_platforms.contains(plat))
+            .collect()
+    };
 
     let mut rows: Vec<RomGameRow> = Vec::with_capacity(grouped.len());
     for (id, repos) in grouped {
@@ -2908,11 +2969,21 @@ pub fn build_rom_games_with_runtimes(
                 if exact_paths.contains(&(card.volume_key.as_str(), path_lower)) {
                     continue;
                 }
-                let Some(&desc) = generic_descriptors
-                    .get(&(gm.descriptor_repo.to_ascii_lowercase(), gm.asset.as_str()))
-                else {
-                    continue;
+                let repo_lower = gm.descriptor_repo.to_ascii_lowercase();
+                let desc = match generic_descriptors.get(&(repo_lower.clone(), gm.asset.as_str())) {
+                    Some(&d) => d,
+                    None if builtin_generic_repos.contains(&repo_lower) => {
+                        let plat = normalized_rule_platform(Some(gm.platform.as_str()));
+                        match cloud_generic_winners.get(&plat) {
+                            Some(&cloud_desc) => cloud_desc,
+                            None => continue,
+                        }
+                    }
+                    None => continue,
                 };
+                let effective_repo = desc.repo.clone();
+                let effective_id = desc.id.clone();
+                let effective_asset = desc.asset.clone();
                 if let Some(&idx) = emitted_idx.get(&gm.synthetic_id) {
                     let row = &mut rows[idx];
                     if !row.volume_keys.iter().any(|v| v == &card.volume_key) {
@@ -2923,9 +2994,9 @@ pub fn build_rom_games_with_runtimes(
                         row.primary_card_name = card.display_name.clone();
                         row.primary_path = gm.display_path.clone();
                         row.generic_source = Some(GenericRomSource {
-                            descriptor_repo: gm.descriptor_repo.clone(),
-                            descriptor_id: gm.descriptor_id.clone(),
-                            asset: gm.asset.clone(),
+                            descriptor_repo: effective_repo.clone(),
+                            descriptor_id: effective_id.clone(),
+                            asset: effective_asset.clone(),
                             volume_key: card.volume_key.clone(),
                             display_path: gm.display_path.clone(),
                             zip_entry: gm.zip_entry.clone(),
@@ -2995,9 +3066,9 @@ pub fn build_rom_games_with_runtimes(
                     primary_path: gm.display_path.clone(),
                     online: card.online,
                     generic_source: Some(GenericRomSource {
-                        descriptor_repo: gm.descriptor_repo.clone(),
-                        descriptor_id: gm.descriptor_id.clone(),
-                        asset: gm.asset.clone(),
+                        descriptor_repo: effective_repo,
+                        descriptor_id: effective_id,
+                        asset: effective_asset,
                         volume_key: card.volume_key.clone(),
                         display_path: gm.display_path.clone(),
                         zip_entry: gm.zip_entry.clone(),
