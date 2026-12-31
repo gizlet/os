@@ -173,7 +173,7 @@ Download the **[Gizlet Desktop app](https://gizlet.io/install)** (macOS / Window
 
 | SoC Family | Card Image | Supported Handhelds | Guide |
 | --- | --- | --- | --- |
-| **Rockchip RK3326** | `gizlet-os-rk3326.img.gz` | *Auto-detected:* **R36S** (V12 Panel 0 & V30), **R36MAX2**, **R36S V12 Clone**, **G80C / G80CA**, **R36S V20**<br>*Manual (`dtbs/selection.txt`):* **Kinhank K36**, **Anbernic RG351V / RG351MP**, **Powkiddy RGB20S / RGB10X**, *exp.* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md) | [RK3326](soc/rockchip/rk3326/README.md) |
+| **Rockchip RK3326** | `gizlet-os-rk3326.img.gz` | *Auto-detected:* **R36S** (V12 Panel 0 & V30), **R36MAX2**, **R36S V12 Clone**, **G80C / G80CA**, **R36S V20**<br>*Manual (`dtbs/selection.txt`):* **R36S V22**, **Kinhank K36**, **Anbernic RG351V / RG351MP**, **Powkiddy RGB20S / RGB10X**, *exp.* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md) | [RK3326](soc/rockchip/rk3326/README.md) |
 | **Rockchip RK3566** | `gizlet-os-rk3566.img.gz` | *Manual (boots from TF1, eMMC untouched):* **Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS** | [RK3566](soc/rockchip/rk3566/README.md) |
 | **Allwinner H700** | `gizlet-os-h700.img.gz` · `gizlet-os-h700-lpddr3.img.gz` | *Manual (LPDDR4 & 2025/2026 LPDDR3):* **Anbernic RG35XX Plus / 2024 / H / SP / Pro**, **RG40XX H / V**, **RG34XX / SP**, **RG28XX**, **RG CubeXX** | [H700](soc/allwinner/h700/README.md) |
 | **Allwinner A133 / A133P** | `gizlet-os-a133.img.gz` | **TRIMUI Brick Pro** (`TG4040`, 6-panel auto-probe, onboard Wi-Fi/BT, Hall sticks; boots from TF, eMMC untouched) | [A133](soc/allwinner/a133/README.md) |

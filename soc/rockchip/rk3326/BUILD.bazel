@@ -80,6 +80,8 @@ soc_linux_kernel(
     dts_files = {
         "boards/common/r36-battery-common.dtsi": "rockchip/r36-battery-common.dtsi",
         "boards/common/r36-opp-common.dtsi": "rockchip/r36-opp-common.dtsi",
+        "boards/common/r36s-panel4-nv3051d.dtsi": "rockchip/r36s-panel4-nv3051d.dtsi",
+        "boards/common/r36s-panel0-st7703.dtsi": "rockchip/r36s-panel0-st7703.dtsi",
     } | {
         board_file(p, p.dts): "rockchip/" + p.dtb.removesuffix(".dtb") + ".dts"
         for p in BOARDS
