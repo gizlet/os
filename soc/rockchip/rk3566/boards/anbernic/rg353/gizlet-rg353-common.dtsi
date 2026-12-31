@@ -8,11 +8,14 @@
  *   vcc-supply + iovcc-supply) MIPI DSI panels so mainline U-Boot's
  *   rgxx3_panel_fixup() works in either direction.
  * - Linear 0..255 PWM backlight curve, RK817 system-power-controller,
- *   3.3 V 50 MHz High-Speed lock + card-detect debounce on TF1/TF2 (preventing
- *   1.8 V UHS-I card latch across warm reboots on always-on vcc_3v3, while
- *   keeping LDO_REG8 / vcc1v8_dvp at upstream 1.8-3.3 V so VCCIO6 for sdmmc2
- *   stays at 1.8 V when TF2 is empty), tuning-free 50 MHz High-Speed SDIO
- *   Wi-Fi with host-wake, UART1 BT DMA, HDMI supplies, and explicit
+ *   hardware-accurate RK3566 PMU IO-domain supplies (VCCIO4 -> LDO_REG8
+ *   vcc1v8_dvp for TF2; VCCIO6 -> fixed 1.8 V LDO_REG7 vcc_1v8 for sdmmc2
+ *   Wi-Fi and uart1 BT, matching Anbernic BSP 4.19 and isolating Wi-Fi from
+ *   TF2 voltage transitions), 3.3 V 50 MHz High-Speed lock + card-detect
+ *   debounce on TF1/TF2 (LDO_REG5 + LDO_REG8 locked to 3.3 V, preventing
+ *   1.8 V UHS-I card latch across warm reboots on always-on vcc_3v3),
+ *   1.8 V 50 MHz SDIO Wi-Fi (keeping upstream sd-uhs-sdr50 for CMD19 sample
+ *   phase tuning) with host-wake, UART1 BT DMA, HDMI supplies, and explicit
  *   /gizlet-usb-ports declarations.
  */
 
@@ -260,7 +263,26 @@
 	system-power-controller;
 };
 
+/*
+ * Upstream rk3566-anbernic-rgxx3.dtsi inherited Quartz64's IO-domain mapping,
+ * which binds vccio6-supply to vcc1v8_dvp (LDO_REG8) and leaves vccio4-supply
+ * on vcc_1v8 (LDO_REG7). On RG353 hardware (and Anbernic's BSP 4.19 DTS),
+ * LDO_REG8 is the TF2 (sdmmc1 / GPIO2_A3..B2 -> VCCIO4) I/O supply while
+ * VCCIO6 (sdmmc2m0 Wi-Fi + uart1m1 BT / GPIO3_C6..D7) is powered by the
+ * fixed 1.8 V LDO_REG7 (vcc_1v8). Re-align both domains to physical wiring so
+ * TF2 3.3 V operation never misprograms VCCIO6 into 3.3 V GRF mode.
+ */
+&pmu_io_domains {
+	vccio4-supply = <&vcc1v8_dvp>;
+	vccio6-supply = <&vcc_1v8>;
+};
+
 &vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+};
+
+&vcc1v8_dvp {
 	regulator-min-microvolt = <3300000>;
 	regulator-max-microvolt = <3300000>;
 };
@@ -286,7 +308,6 @@
 };
 
 &sdmmc2 {
-	/delete-property/ sd-uhs-sdr50;
 	#address-cells = <1>;
 	#size-cells = <0>;
 

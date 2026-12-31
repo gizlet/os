@@ -17,6 +17,7 @@ def check(dtb, fdt, check_device_tree):
             ["/mmc@fe2c0000", "no-1-8-v", ""],
             ["/mmc@fe000000", "status", "okay"],
             ["/mmc@fe000000", "cap-sd-highspeed", ""],
+            ["/mmc@fe000000", "sd-uhs-sdr50", ""],
             ["/mmc@fe000000", "no-mmc", ""],
             ["/mmc@fe000000", "no-sd", ""],
             ["/serial@fe650000", "status", "okay"],
@@ -46,6 +47,12 @@ def check(dtb, fdt, check_device_tree):
         ],
         "links": [
             ["/i2c@fdd40000/pmic@20/charger", "monitored-battery", "/battery"],
+            ["/syscon@fdc20000/io-domains", "vccio3-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG5"],
+            ["/syscon@fdc20000/io-domains", "vccio4-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG8"],
+            ["/syscon@fdc20000/io-domains", "vccio6-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG7"],
+            ["/mmc@fe2b0000", "vqmmc-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG5"],
+            ["/mmc@fe2c0000", "vqmmc-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG8"],
+            ["/mmc@fe000000", "vqmmc-supply", "/i2c@fdd40000/pmic@20/regulators/LDO_REG1"],
         ],
     })
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "device"]
@@ -110,14 +117,17 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, mmc, "max-frequency", "u") == "50000000"
         assert fdt(dtb, mmc, "no-1-8-v") == ""
         tree.absent(mmc, "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104")
-    assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-min-microvolt", "u") == "3300000"
-    assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG5", "regulator-max-microvolt", "u") == "3300000"
-    # LDO_REG8 (vcc1v8_dvp) feeds vccio6-supply (sdmmc2m0 / GPIO3_C6..D3) in
-    # upstream rgxx3.dtsi; keep it at upstream 1.8-3.3 V (PMIC OTP 1.8 V) so
-    # boot does not unconditionally raise VCCIO6 to 3.3 V when TF2 is absent.
-    assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG8", "regulator-min-microvolt", "u") == "1800000"
-    assert fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/LDO_REG8", "regulator-max-microvolt", "u") == "3300000"
-    # Wi-Fi SDIO (/mmc@fe000000) runs at 50 MHz on RK3566 either way (no 200 MHz
-    # parent in clk_sdmmc_p), so drop sd-uhs-* to skip CMD19 phase tuning while
-    # keeping fixed 1.8 V vqmmc-supply (no-1-8-v must stay absent).
-    tree.absent("/mmc@fe000000", "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr50", "sd-uhs-sdr104", "sd-uhs-ddr50", "no-1-8-v")
+    for ldo in ("LDO_REG5", "LDO_REG8"):
+        node = f"/i2c@fdd40000/pmic@20/regulators/{ldo}"
+        assert fdt(dtb, node, "regulator-min-microvolt", "u") == "3300000", ldo
+        assert fdt(dtb, node, "regulator-max-microvolt", "u") == "3300000", ldo
+    # VCCIO6 (sdmmc2m0 Wi-Fi + uart1m1 BT) is fed by fixed 1.8 V LDO_REG7 (vcc_1v8),
+    # and the RTL8821CS SDIO interface vqmmc-supply is fixed 1.8 V LDO_REG1 (vcca1v8_pmu).
+    for ldo in ("LDO_REG1", "LDO_REG7"):
+        node = f"/i2c@fdd40000/pmic@20/regulators/{ldo}"
+        assert fdt(dtb, node, "regulator-min-microvolt", "u") == "1800000", ldo
+        assert fdt(dtb, node, "regulator-max-microvolt", "u") == "1800000", ldo
+    # Wi-Fi SDIO (/mmc@fe000000) keeps upstream sd-uhs-sdr50 so dw_mmc executes
+    # CMD19 360-degree sample-phase tuning at 50 MHz on fixed 1.8 V VCCIO6
+    # (no-1-8-v and higher UHS modes must stay absent).
+    tree.absent("/mmc@fe000000", "sd-uhs-sdr12", "sd-uhs-sdr25", "sd-uhs-sdr104", "sd-uhs-ddr50", "no-1-8-v")
