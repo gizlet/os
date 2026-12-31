@@ -4501,6 +4501,9 @@ impl Storefront {
     }
 
     fn insert_posted_comment(&mut self, repo: &str, parent_id: Option<u64>, comment: store::Comment) {
+        fn has_comment_id(threads: &[store::Comment], id: u64) -> bool {
+            threads.iter().any(|t| t.id == id || t.replies.iter().any(|r| r.id == id))
+        }
         let affects_open = self.comments.as_ref().is_some_and(|c| c.repo.eq_ignore_ascii_case(repo))
             || self.detail.as_ref().is_some_and(|d| d.repo.eq_ignore_ascii_case(repo));
         if affects_open {
@@ -4515,10 +4518,17 @@ impl Storefront {
             refetch_initial = !matches!(view.comments, Load::Ready(_));
             view.loading_more = false;
             view.my_ids.insert(new_id);
-            view.total_count = view.total_count.saturating_add(1);
+            let already_present = matches!(&view.comments, Load::Ready(threads) if has_comment_id(threads, new_id));
+            if !already_present {
+                view.total_count = view.total_count.saturating_add(1);
+            }
             updated_count = Some(view.total_count);
             if let Load::Ready(threads) = &mut view.comments {
-                if let Some(pid) = resolved_parent {
+                if already_present {
+                    if let Some(thread) = threads.iter().find(|t| t.replies.iter().any(|r| r.id == new_id)) {
+                        view.expanded_threads.insert(thread.id);
+                    }
+                } else if let Some(pid) = resolved_parent {
                     if let Some(thread) = threads
                         .iter_mut()
                         .find(|t| t.id == pid || t.replies.iter().any(|r| r.id == pid))
@@ -4544,20 +4554,33 @@ impl Storefront {
         }
         let mut refetch_preview = false;
         if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
-            let next_count = updated_count.unwrap_or_else(|| detail.summary().map_or(0, |s| s.comments).saturating_add(1));
+            let already_in_preview =
+                matches!(&detail.comments_preview, Load::Ready(page) if has_comment_id(&page.comments, new_id));
+            let next_count = updated_count.unwrap_or_else(|| {
+                if already_in_preview {
+                    match &detail.comments_preview {
+                        Load::Ready(page) => page.count,
+                        _ => detail.summary().map_or(0, |s| s.comments),
+                    }
+                } else {
+                    detail.summary().map_or(0, |s| s.comments).saturating_add(1)
+                }
+            });
             updated_count = Some(next_count);
             if let Load::Ready(page) = &mut detail.comments_preview {
                 page.count = next_count;
-                if let Some(pid) = resolved_parent {
-                    if let Some(thread) = page
-                        .comments
-                        .iter_mut()
-                        .find(|t| t.id == pid || t.replies.iter().any(|r| r.id == pid))
-                    {
-                        thread.replies.push(comment);
+                if !already_in_preview {
+                    if let Some(pid) = resolved_parent {
+                        if let Some(thread) = page
+                            .comments
+                            .iter_mut()
+                            .find(|t| t.id == pid || t.replies.iter().any(|r| r.id == pid))
+                        {
+                            thread.replies.push(comment);
+                        }
+                    } else {
+                        page.comments.insert(0, comment);
                     }
-                } else {
-                    page.comments.insert(0, comment);
                 }
             } else if matches!(detail.comments_preview, Load::Loading) {
                 refetch_preview = true;
@@ -8896,5 +8919,82 @@ mod tests {
         assert_eq!(cached.summary.likes, 11);
         assert_eq!(cached.summary.rating.count, 3);
         assert_eq!(cached.summary.comments, 4);
+    }
+
+    #[test]
+    fn posted_comment_already_in_overlapping_get_is_not_duplicated() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            user_id: "u1".into(),
+            name: "Mae".into(),
+            email: String::new(),
+            expires_at: None,
+        });
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("Demo".into(), false));
+
+        // User starts posting a comment while the initial GET is still in flight.
+        assert!(s.post_comment("github.com/o/a", "Fresh comment".into(), None));
+
+        let posted = store::Comment {
+            id: 42,
+            parent_id: None,
+            author: store::CommentAuthor { name: "Mae".into(), ..Default::default() },
+            body: Some("Fresh comment".into()),
+            deleted: false,
+            created_at: "2026-12-30T00:00:00Z".into(),
+            replies: Vec::new(),
+        };
+        let older = store::Comment {
+            id: 1,
+            parent_id: None,
+            author: store::CommentAuthor { name: "Alice".into(), ..Default::default() },
+            body: Some("Earlier".into()),
+            deleted: false,
+            created_at: "2026-12-29T00:00:00Z".into(),
+            replies: Vec::new(),
+        };
+
+        // The overlapping GET finishes FIRST and already includes the newly created comment (count = 2).
+        s.send
+            .send(Done::CommentsPage {
+                seq: s.comments_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
+                    count: 2,
+                    comments: vec![posted.clone(), older],
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+
+        // Now the POST response returns the same comment ID.
+        s.send
+            .send(Done::CommentPosted {
+                seq: s.community_seq,
+                repo: "github.com/o/a".into(),
+                parent_id: None,
+                result: Ok(posted),
+            })
+            .unwrap();
+        let _ = s.poll();
+
+        let view = s.comments.as_ref().unwrap();
+        assert_eq!(view.total_count, 2, "must not double-increment comment count");
+        assert!(view.my_ids.contains(&42));
+        let view_ids: Vec<u64> = view.comments.ready().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(view_ids, vec![42, 1], "must not duplicate comment in discussion view");
+
+        let detail = s.detail.as_ref().unwrap();
+        assert_eq!(detail.summary().unwrap().comments, 2);
+        let preview_page = detail.comments_preview.ready().unwrap();
+        assert_eq!(preview_page.count, 2);
+        let preview_ids: Vec<u64> = preview_page.comments.iter().map(|c| c.id).collect();
+        assert_eq!(preview_ids, vec![42, 1], "must not duplicate comment in detail preview");
     }
 }
