@@ -125,6 +125,28 @@ pub struct DaemonStatus {
     pub public_addrs: Vec<String>,
 }
 
+/// `gizlet-lan` 0.3.1+ allows inbound TCP 22 (SSH) on shared Gateways.
+const MIN_SHARED_SSH_VERSION: (u64, u64, u64) = (0, 3, 1);
+/// `gizlet-lan` 0.3.2+ guards loopback DNS, supports `fallback_api_base` canonical
+/// mirror failover, and reports structured `error_code` values.
+pub const MIN_CONTROL_PLANE_VERSION: (u64, u64, u64) = (0, 3, 2);
+
+fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
+    let core = ver
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = core.split('.');
+    let parsed = (
+        parts.next()?.parse::<u64>().ok()?,
+        parts.next()?.parse::<u64>().ok()?,
+        parts.next()?.parse::<u64>().ok()?,
+    );
+    parts.next().is_none().then_some(parsed)
+}
+
 impl DaemonStatus {
     pub fn idle() -> Self {
         Self {
@@ -142,23 +164,30 @@ impl DaemonStatus {
         matches!(self.state.as_str(), "connecting" | "connected" | "reconnecting" | "running")
     }
 
+    /// Parses the daemon's reported semantic version (`MAJOR.MINOR.PATCH`).
+    pub fn parsed_version(&self) -> Option<(u64, u64, u64)> {
+        self.version.as_deref().and_then(parse_semver)
+    }
+
     /// Whether this `gizlet-lan` daemon also blocks TCP 22 (SSH) on shared Gateways.
     /// `gizlet-lan` 0.3.1+ allows SSH and blocks only plaintext HTTP (TCP 80); older
     /// rootfs images upgraded only via Launcher OTA still run <= 0.3.0.
     pub fn shared_blocks_ssh(&self) -> bool {
-        let Some(ver) = self.version.as_deref() else {
-            return false;
-        };
-        let core = ver.trim().trim_start_matches('v').split(['-', '+']).next().unwrap_or("");
-        let mut parts = core.split('.');
-        let (Some(maj), Some(min), Some(pat)) = (
-            parts.next().and_then(|s| s.parse::<u64>().ok()),
-            parts.next().and_then(|s| s.parse::<u64>().ok()),
-            parts.next().and_then(|s| s.parse::<u64>().ok()),
-        ) else {
-            return false;
-        };
-        parts.next().is_none() && (maj, min, pat) < (0, 3, 1)
+        self.parsed_version()
+            .is_some_and(|v| v < MIN_SHARED_SSH_VERSION)
+    }
+
+    /// Returns the parsed version when this daemon predates [`MIN_CONTROL_PLANE_VERSION`]
+    /// (`v0.3.2`: loopback DNS guard, `fallback_api_base` canonical failover, structured
+    /// `error_code`). Returns `None` when the daemon is current or its version is unknown.
+    pub fn legacy_control_plane_version(&self) -> Option<(u64, u64, u64)> {
+        self.parsed_version()
+            .filter(|&v| v < MIN_CONTROL_PLANE_VERSION)
+    }
+
+    /// Whether this daemon predates [`MIN_CONTROL_PLANE_VERSION`] (`v0.3.2`).
+    pub fn is_legacy_control_plane(&self) -> bool {
+        self.legacy_control_plane_version().is_some()
     }
 }
 
@@ -556,15 +585,47 @@ mod tests {
         let mut v031 = status.clone();
         v031.version = Some("0.3.1".into());
         assert!(!v031.shared_blocks_ssh());
+        assert!(v031.is_legacy_control_plane());
+        assert_eq!(v031.legacy_control_plane_version(), Some((0, 3, 1)));
+
+        let mut v031_prefixed = status.clone();
+        v031_prefixed.version = Some(" v0.3.1-rc.1 ".into());
+        assert!(v031_prefixed.is_legacy_control_plane());
+        assert_eq!(v031_prefixed.legacy_control_plane_version(), Some((0, 3, 1)));
+
+        let mut v032 = status.clone();
+        v032.version = Some("0.3.2".into());
+        assert!(!v032.shared_blocks_ssh());
+        assert!(!v032.is_legacy_control_plane());
+        assert_eq!(v032.legacy_control_plane_version(), None);
+
+        let mut v032_dev = status.clone();
+        v032_dev.version = Some("0.3.2-dev.1".into());
+        assert!(!v032_dev.is_legacy_control_plane());
+
         let mut v040 = status.clone();
         v040.version = Some("0.4.0".into());
         assert!(!v040.shared_blocks_ssh());
+        assert!(!v040.is_legacy_control_plane());
+
         let mut v021 = status.clone();
         v021.version = Some("0.2.1".into());
         assert!(v021.shared_blocks_ssh());
+        assert!(v021.is_legacy_control_plane());
+
+        let mut bad = status.clone();
+        bad.version = Some("0.3".into());
+        assert!(!bad.shared_blocks_ssh());
+        assert!(!bad.is_legacy_control_plane());
+        bad.version = Some("0.3.1.0".into());
+        assert!(!bad.is_legacy_control_plane());
+        bad.version = Some("not-a-version".into());
+        assert!(!bad.is_legacy_control_plane());
+
         let mut none = status;
         none.version = None;
         assert!(!none.shared_blocks_ssh());
+        assert!(!none.is_legacy_control_plane());
 
         let err_raw = serde_json::json!({
             "ok": true,

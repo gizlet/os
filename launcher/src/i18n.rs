@@ -385,8 +385,11 @@ strings! {
     LanNeedsSignIn => "请先登录 Gizlet 账号", "Sign in to Gizlet first";
     LanNeedsSignInBody => "登录后可接入自己或好友的虚拟局域网，实现跨网联机与远程管理。", "Sign in to join your own or a friend's Virtual LAN for cross-network multiplayer and remote management.";
     LanOpenAccount => "前往登录账号", "Open Account";
+    LanOpenSystem => "前往系统更新", "Open System Updates";
     LanBinaryMissing => "需要更新系统镜像", "System image update required";
     LanBinaryMissingBody => "当前系统根目录不包含 gizlet-lan 守护进程，请使用最新 Gizlet OS 镜像刷卡更新。", "This card's base system does not include gizlet-lan yet. Flash or update to the latest Gizlet OS image.";
+    LanDaemonOutdatedTitle => "虚拟局域网服务版本较旧（v{}）", "Virtual LAN service outdated (v{})";
+    LanDaemonOutdatedBody => "当前基础系统内的 gizlet-lan 缺少镜像回退与错误诊断。请前往「设置 → 系统」更新基础系统，或用电脑端桌面应用「TF 卡 → 更新系统」无损升级。", "This base system's gizlet-lan lacks mirror failover and diagnostics. Update the base system in Settings → System, or use Gizlet Desktop (SD Card → Update System, data kept).";
     LanConnected => "已接入：{}", "Connected to {}";
     LanConnecting => "正在连接…", "Connecting…";
     LanReconnecting => "正在重连…", "Reconnecting…";

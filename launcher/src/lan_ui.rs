@@ -274,13 +274,12 @@ impl LanUi {
                 return;
             };
             let site = sites::current(&prefix);
-            let api_base = site.origin();
-            let fallback_api_base = site.canonical_fallback();
+            let (api_base, fallback_api_base) = gizlet_account::gizlet_io::control_plane_origins(&site);
             let lan_key = Identity::load(&prefix).map(|id| id.key());
             let res = lan::connect(
                 &gateway_id,
                 &api_base,
-                fallback_api_base,
+                fallback_api_base.as_deref(),
                 &token,
                 hostname.as_deref(),
                 lan_key.as_deref(),

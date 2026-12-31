@@ -892,6 +892,7 @@ pub enum ItemId {
     AirPlayAudioDisconnect,
     LanOpenCategory,
     LanOpenAccount,
+    LanOpenSystem,
     LanConnect(String, String),
     LanAcceptInvite(String, String),
     LanDisconnect,
@@ -10280,6 +10281,13 @@ impl App {
                 self.focus.item = 0;
                 self.revision += 1;
             }
+            ItemId::LanOpenSystem => {
+                self.focus.category = self.categories().iter().position(|c| *c == Category::System).unwrap_or(self.focus.category);
+                self.focus.in_content = true;
+                self.settings_cat_settled_at = None;
+                self.focus.item = 0;
+                self.revision += 1;
+            }
             ItemId::LanConnect(id, name) => {
                 let hostname = self.snapshot.as_ref().map(|s| s.hostname.clone());
                 self.lan.connect(id.clone(), name.clone(), hostname);
@@ -13596,6 +13604,27 @@ impl App {
         self.public_ip_items(items);
     }
 
+    fn push_lan_status_notices(&self, items: &mut Vec<Item>, l: Language) {
+        let Some((title, detail)) = lan_status_error(&self.lan.status, l) else {
+            return;
+        };
+        if let Some((maj, min, pat)) = self.lan.status.legacy_control_plane_version() {
+            let ver = format!("{maj}.{min}.{pat}");
+            items.push(Item::warn_notice(
+                T::LanDaemonOutdatedTitle.fmt(l, &[&ver]),
+                T::LanDaemonOutdatedBody.get(l),
+            ));
+            if self.updates.is_some() {
+                items.push(Item::new(
+                    ItemId::LanOpenSystem,
+                    T::LanOpenSystem.get(l).to_string(),
+                    ItemValue::Button,
+                ));
+            }
+        }
+        items.push(Item::notice(title, detail));
+    }
+
     fn lan_items(&self, items: &mut Vec<Item>) {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
@@ -13678,12 +13707,12 @@ impl App {
                     T::LanPeersCount.fmt(l, &[&self.lan.status.peers.len().to_string()]),
                     ItemValue::Button,
                 ));
-            } else if let Some((title, detail)) = lan_status_error(&self.lan.status, l) {
-                items.push(Item::notice(title, detail));
+            } else {
+                self.push_lan_status_notices(items, l);
             }
             items.push(Item::new(ItemId::LanDisconnect, t(T::LanDisconnect), ItemValue::Button));
-        } else if let Some((title, detail)) = lan_status_error(&self.lan.status, l) {
-            items.push(Item::notice(title, detail));
+        } else {
+            self.push_lan_status_notices(items, l);
         }
 
         if let Some(err) = &self.lan.error {
@@ -23276,6 +23305,100 @@ mod tests {
                 .any(|i| i.label == T::LanErrUnauthorized.get(app.lang())),
             "fatal disconnected error must remain visible"
         );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn lan_items_guides_base_system_update_when_legacy_daemon_fails() {
+        use gizlet_device::lan::DaemonStatus;
+
+        let prefix = test_prefix("lan-legacy-daemon-notice");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.store.account = Some(gizlet_account::Account {
+            origin: "https://gizlet.cc".into(),
+            name: "Alice".into(),
+            email: "alice@example.com".into(),
+            user_id: "u_1".into(),
+            expires_at: None,
+        });
+        app.lan.binary_available = true;
+        app.updates = Some(Updates::default());
+
+        // Legacy daemon (< 0.3.2) failing with untyped last_error surfaces a Warn upgrade notice,
+        // an Open System Updates shortcut button, and preserves the original error notice.
+        app.lan.status = DaemonStatus {
+            version: Some("0.3.1".into()),
+            mode: "client".into(),
+            state: "reconnecting".into(),
+            gateway_id: Some("gw_1".into()),
+            gateway_name: Some("Weekend".into()),
+            error_code: None,
+            last_error: Some(
+                "api error: network error: error sending request for url (https://gizlet.cc/api/v1/gateways/gw_1/connect)".into(),
+            ),
+            ..DaemonStatus::default()
+        };
+        let mut items = Vec::new();
+        app.lan_items(&mut items);
+        let warn_title = T::LanDaemonOutdatedTitle.fmt(app.lang(), &["0.3.1"]);
+        let warn = items
+            .iter()
+            .find(|i| i.label == warn_title)
+            .expect("expected outdated-daemon warn notice for gizlet-lan 0.3.1");
+        assert!(matches!(
+            &warn.value,
+            ItemValue::Notice { body, tone: NoticeTone::Warn }
+                if body == T::LanDaemonOutdatedBody.get(app.lang())
+        ));
+        let open_sys = items
+            .iter()
+            .find(|i| i.id == ItemId::LanOpenSystem)
+            .expect("expected Open System Updates button when updates are supported")
+            .clone();
+        assert!(
+            items.iter().any(|i| i.label == T::LanErrGeneric.get(app.lang())),
+            "raw error notice must remain visible alongside the upgrade guidance"
+        );
+
+        // Activating LanOpenSystem switches focus to Category::System.
+        app.activate(&open_sys);
+        assert_eq!(app.focused_category(), Category::System);
+        assert!(app.focus.in_content);
+
+        // Disconnected legacy daemon failure also surfaces the upgrade guidance.
+        app.lan.status.state = "disconnected".into();
+        let mut disc_items = Vec::new();
+        app.lan_items(&mut disc_items);
+        assert!(disc_items.iter().any(|i| i.label == warn_title));
+        assert!(disc_items.iter().any(|i| i.id == ItemId::LanOpenSystem));
+
+        // Without system updates capability (e.g. non-OS host), omit the System shortcut button.
+        app.updates = None;
+        let mut no_ota_items = Vec::new();
+        app.lan_items(&mut no_ota_items);
+        assert!(no_ota_items.iter().any(|i| i.label == warn_title));
+        assert!(!no_ota_items.iter().any(|i| i.id == ItemId::LanOpenSystem));
+
+        // Connected legacy daemon must not show an outdated-daemon failure notice.
+        app.updates = Some(Updates::default());
+        app.lan.status.state = "connected".into();
+        let mut conn_items = Vec::new();
+        app.lan_items(&mut conn_items);
+        assert!(!conn_items.iter().any(|i| i.label == warn_title));
+        assert!(!conn_items.iter().any(|i| i.id == ItemId::LanOpenSystem));
+
+        // Modern daemon (>= 0.3.2) failing must never show the legacy-daemon notice.
+        app.lan.status.version = Some("0.3.2".into());
+        app.lan.status.state = "reconnecting".into();
+        app.lan.status.error_code = Some("control_plane_dns_loopback".into());
+        let mut modern_items = Vec::new();
+        app.lan_items(&mut modern_items);
+        assert!(!modern_items.iter().any(|i| matches!(
+            &i.value,
+            ItemValue::Notice { tone: NoticeTone::Warn, .. }
+        )));
+        assert!(!modern_items.iter().any(|i| i.id == ItemId::LanOpenSystem));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
