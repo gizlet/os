@@ -63,6 +63,17 @@ usage: gizlet <command>
                          earlier ones too, count toward the account's Fame,
                          and apps' AI uses its account
   store logout           sign this device out
+  store like LINK        like a gizlet as the signed-in account
+  store unlike LINK      remove that like
+  store likes            list the gizlets the signed-in account likes
+  store rate LINK STARS  rate a gizlet 1 to 5 stars as the signed-in account
+  store unrate LINK      clear the signed-in account's rating of a gizlet
+  store comments LINK [--cursor ID] [--json]
+                         list public comments on a gizlet
+  store comment LINK [--reply ID] TEXT...
+                         post a comment or reply as the signed-in account
+  store delete-comment ID
+                         delete one of the signed-in account's comments
 
   ai status              show whether apps may use AI and the account
   ai enable|disable      let apps use AI through http://127.0.0.1:8766/v1,
@@ -979,6 +990,110 @@ fn store_command(library: &Library, args: &[String]) -> Result<(), String> {
                 let _ = gizlet_remote::stop();
             }
             println!("signed out");
+            Ok(())
+        }
+        ["like", link] | ["unlike", link] => {
+            let want = args[0] == "like";
+            let repo = store.resolve(link).map_err(fail)?;
+            let state = store.set_liked(&repo, want).map_err(fail)?;
+            let name = if state.repo.is_empty() { repo } else { state.repo };
+            if state.liked {
+                println!("liked {name} ({} likes)", state.likes);
+            } else {
+                println!("no longer liking {name} ({} likes)", state.likes);
+            }
+            Ok(())
+        }
+        ["likes"] => {
+            let repos = store.liked_repos().map_err(fail)?;
+            if repos.is_empty() {
+                println!("no liked gizlets");
+            }
+            for repo in repos {
+                println!("{repo}");
+            }
+            Ok(())
+        }
+        ["rate", link, stars] => {
+            let stars: u8 = stars.parse().map_err(|_| format!("{stars} is not a star count (1-5)"))?;
+            let repo = store.resolve(link).map_err(fail)?;
+            let state = store.set_rating(&repo, stars).map_err(fail)?;
+            let name = if state.repo.is_empty() { repo } else { state.repo };
+            if let Some(r) = state.rating.filter(|r| r.count > 0) {
+                println!("rated {name} {stars} stars (avg {:.1}, {} ratings)", r.average.unwrap_or(stars as f32), r.count);
+            } else {
+                println!("rated {name} {stars} stars");
+            }
+            Ok(())
+        }
+        ["unrate", link] => {
+            let repo = store.resolve(link).map_err(fail)?;
+            let state = store.clear_rating(&repo).map_err(fail)?;
+            let name = if state.repo.is_empty() { repo } else { state.repo };
+            println!("cleared rating for {name}");
+            Ok(())
+        }
+        ["comments", link, rest @ ..] => {
+            let mut cursor: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i] {
+                    "--cursor" if i + 1 < rest.len() && cursor.is_none() => {
+                        cursor = Some(rest[i + 1]);
+                        i += 2;
+                    }
+                    "--json" if !as_json => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => return Err("usage: gizlet store comments LINK [--cursor ID] [--json]".into()),
+                }
+            }
+            let repo = store.resolve(link).map_err(fail)?;
+            let page = store.comments(&repo, cursor).map_err(fail)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&page).map_err(|e| e.to_string())?);
+                return Ok(());
+            }
+            if page.comments.is_empty() {
+                println!("no comments");
+            }
+            for c in &page.comments {
+                if c.deleted {
+                    println!("#{}\t[deleted]", c.id);
+                } else {
+                    let dev = if c.author.developer { " [developer]" } else { "" };
+                    println!("#{}\t{}{dev}\t{}", c.id, c.author.display_name(), c.body.as_deref().unwrap_or(""));
+                }
+                for r in &c.replies {
+                    let dev = if r.author.developer { " [developer]" } else { "" };
+                    println!("  #{}\t{}{dev}\t{}", r.id, r.author.display_name(), r.body.as_deref().unwrap_or(""));
+                }
+            }
+            if let Some(next) = page.next_cursor {
+                println!("next_cursor: {next}");
+            }
+            Ok(())
+        }
+        ["comment", link, rest @ ..] if !rest.is_empty() => {
+            let (parent_id, text_parts) = match rest {
+                ["--reply", id, words @ ..] if !words.is_empty() => {
+                    let pid: u64 = id.parse().map_err(|_| format!("{id} is not a comment ID"))?;
+                    (Some(pid), words)
+                }
+                ["--reply", ..] => return Err("usage: gizlet store comment LINK [--reply ID] TEXT...".into()),
+                words => (None, words),
+            };
+            let repo = store.resolve(link).map_err(fail)?;
+            let created = store.post_comment(&repo, &text_parts.join(" "), parent_id).map_err(fail)?;
+            println!("posted comment #{}", created.id);
+            Ok(())
+        }
+        ["delete-comment", id] => {
+            let id: u64 = id.parse().map_err(|_| format!("{id} is not a comment ID"))?;
+            store.delete_comment(id).map_err(fail)?;
+            println!("deleted comment #{id}");
             Ok(())
         }
         _ => Err(format!("wrong arguments for store\n{USAGE}")),

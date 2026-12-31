@@ -1516,6 +1516,15 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let (hx, hy, hw, hh) = (lerp(from.0, header.0), lerp(from.1, header.1), lerp(from.2, header.2), lerp(from.3, header.3));
     let scroll_target = match view.focus {
         DetailFocus::Actions(_) => action_scroll,
+        DetailFocus::Community(_) => {
+            let (top, end) = ui.community_span;
+            let bottom = p.h - BOTTOM_H - 18.0;
+            if end <= bottom {
+                action_scroll
+            } else {
+                (end - bottom).min((top - (TOP_H + 10.0)).max(0.0)).max(action_scroll)
+            }
+        }
         // Far enough to show the whole screenshot row above the hints,
         // without hiding its heading.
         DetailFocus::Shots(_) => {
@@ -1531,6 +1540,11 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let first = if end <= start { end.max(base.min(start)) } else { start };
             view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
             (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
+        }
+        DetailFocus::CommentsTeaser => {
+            let (top, end) = ui.teaser_span;
+            let bottom = p.h - BOTTOM_H - 22.0;
+            (end - bottom).min((top - (TOP_H + 10.0)).max(0.0)).max(0.0)
         }
         // The developer and their links, at the end of the page: far enough
         // to show the QR code and the chosen chip, and no further than the
@@ -1646,39 +1660,22 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         below += banner_space;
     }
 
-    // Facts in a strip (culled when scrolled above/below viewport).
+    // Interactive community + facts strip (left 3 cells focusable: Like, Rate, Comments; right 2: Fame, Size).
     let fy = ay + ACTION_HEIGHT + if compact_detail { 16.0 } else { 26.0 } + below;
     let fact_h = if compact_detail { 76.0 } else { 84.0 };
-    if fy + fact_h >= 0.0 && fy <= p.h {
-        let size = data.and_then(|d| d.package_here()).and_then(|p| p.total_size()).map(human_size);
-        let facts: Vec<(T, String)> = vec![
-            (T::StoreFame, compact(g.fame.max(g.downloads))),
-            (T::StoreLikes, compact(g.likes)),
-            (T::StoreComments, compact(g.comments)),
-            (T::StoreVersion, shown_version(app, g).unwrap_or_else(|| "—".into())),
-            (T::StoreSize, size.unwrap_or_else(|| "—".into())),
-        ];
-        let col_w = (p.w - MARGIN * 2.0) / facts.len() as f32;
-        p.rect(MARGIN, fy, p.w - MARGIN * 2.0, fact_h, 16.0, alpha(pal.surface, 0.7 * a));
-        let val_sz = if compact_detail { 22.0 } else { 25.0 };
-        for (i, (label, value)) in facts.iter().enumerate() {
-            let cx = MARGIN + col_w * (i as f32 + 0.5);
-            let lbl_fit = p.fit(app.t(*label), (col_w - 12.0).max(32.0), 17.0, Weight::Regular);
-            p.text_center(&lbl_fit, cx, fy + 24.0, 17.0, Weight::Regular, dim);
-            let fit_room = if *label == T::StoreFame { (col_w - 38.0).max(36.0) } else { (col_w - 16.0).max(40.0) };
-            let value = super::fit_line(p, value, fit_room, val_sz, Weight::Display);
-            if *label == T::StoreFame {
-                let w = p.measure(&value, val_sz, Weight::Display);
-                flame(p, cx - w / 2.0 - 4.0, fy + fact_h - 26.0, 24.0, alpha(FLAME, a), alpha(FLAME_CORE, a));
-                p.text_center(&value, cx + 11.0, fy + fact_h - 25.0, val_sz, Weight::Display, fg);
-            } else {
-                p.text_center(&value, cx, fy + fact_h - 25.0, val_sz, Weight::Display, fg);
-            }
-            if i > 0 {
-                p.rect(MARGIN + col_w * i as f32, fy + 16.0, 1.5, fact_h - 32.0, 0.0, alpha(pal.outline, 0.8 * a));
-            }
-        }
-    }
+    let size_text = data.and_then(|d| d.package_here()).and_then(|pkg| pkg.total_size()).map(human_size);
+    super::store_community::facts_strip(
+        ui,
+        p,
+        app,
+        g,
+        size_text.as_deref(),
+        fy,
+        fact_h,
+        compact_detail,
+        a,
+        dt,
+    );
 
     // Screenshots, culled vertically when outside `[0, p.h]`.
     let mut y = fy + fact_h + 32.0;
@@ -1845,6 +1842,12 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         end = end.max(ey - 10.0);
     }
     ui.about_end = end + ui.detail_y;
+    // Two-comment preview card between About and Developer (shown once detail arrives, hidden for unpublished/blocked gizlets).
+    if data.is_some() && view.community_enabled() {
+        end = super::store_community::comments_teaser(ui, p, app, g, end + 46.0, a, dt);
+    } else {
+        ui.teaser_span = (0.0, 0.0);
+    }
     // Who made it and where to follow them, with a QR code for a phone (culled when off-screen).
     let links = ui.detail_cache.links.clone();
     if let Some(d) = data.filter(|_| !links.is_empty()) {
@@ -1856,9 +1859,6 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
 
     detail_hints(p, app, view.focus, &offers);
 }
-
-const FLAME: Color = rgb(0xf2541b);
-const FLAME_CORE: Color = rgb(0xffc23d);
 
 /// A flame: a gizlet's fame, from its downloads, likes and comments.
 fn flame(p: &Painter, cx: f32, cy: f32, s: f32, c: Color, core: Color) {
@@ -1904,10 +1904,10 @@ fn avatar(ui: &mut Ui, p: &mut Painter, app: &App, dev: &Developer, x: f32, cy: 
     size
 }
 
-/// What a link is called on its chip: the gizlet's page is where to like it and comment.
+/// What a link is called on its chip.
 fn link_label(app: &App, link: &Link) -> String {
     match link.kind.as_str() {
-        "community" => app.t(T::StoreLikeComment).into(),
+        "community" => app.t(T::StoreWebPage).into(),
         "website" => app.t(T::StoreWebsite).into(),
         _ if link.name.is_empty() => link.shown.clone(),
         _ => link.name.clone(),
@@ -2058,6 +2058,16 @@ fn detail_hints(p: &mut Painter, app: &App, focus: DetailFocus, offers: &[Offer]
     }
     let verb = match focus {
         DetailFocus::Actions(index) => offers.get(index).map(offer_verb),
+        DetailFocus::Community(0) => app.store.detail.as_ref().filter(|d| d.community_enabled()).map(|d| {
+            if app.store.is_liked(&d.repo) { T::StoreUnlike } else { T::StoreLike }
+        }),
+        DetailFocus::Community(1) => app.store.detail.as_ref().filter(|d| d.community_enabled()).map(|d| {
+            if d.my_rating.is_some() { T::StoreRateEdit } else { T::StoreRate }
+        }),
+        DetailFocus::Community(2) | DetailFocus::CommentsTeaser => {
+            app.store.detail.as_ref().filter(|d| d.community_enabled()).map(|_| T::StoreViewComments)
+        }
+        DetailFocus::Community(_) => None,
         DetailFocus::Shots(_) => Some(T::StoreFullScreen),
         DetailFocus::Links(_) => Some(T::StoreShowQr),
         DetailFocus::About => None,

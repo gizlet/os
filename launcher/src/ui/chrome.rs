@@ -1800,6 +1800,7 @@ mod tests {
             Page::AppDetails,
             Page::ServiceDetails,
             Page::StoreDetail,
+            Page::StoreComments,
             Page::StoreSearch,
             Page::ProfileDetails,
             Page::BtRemoteConfig,

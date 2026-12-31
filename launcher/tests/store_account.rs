@@ -82,6 +82,145 @@ fn answer(seen: &[Seen], request: &Seen, port: u16, forgotten: &AtomicBool, old:
         }
         ("GET", p) if p.starts_with("/assets/github.com/fixture/d/") => (302, format!("http://127.0.0.1:{port}/elsewhere{p}").into_bytes()),
         ("GET", p) if p.starts_with("/assets/") || p.starts_with("/elsewhere/assets/") => (200, PACKAGE.to_vec()),
+        // Community API endpoints (likes, ratings, comments/replies)
+        ("GET", "/api/v1/me/likes") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Sign in required" } }))
+            } else {
+                json(200, serde_json::json!({ "likes": ["github.com/fixture/b"] }))
+            }
+        }
+        ("PUT", p) if p.starts_with("/api/v1/me/likes/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let repo = p.trim_start_matches("/api/v1/me/likes/");
+                json(200, serde_json::json!({ "repo": repo, "liked": true, "likes": 12 }))
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/me/likes/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let repo = p.trim_start_matches("/api/v1/me/likes/");
+                json(200, serde_json::json!({ "repo": repo, "liked": false, "likes": 11 }))
+            }
+        }
+        ("GET", p) if p.starts_with("/api/v1/me/ratings/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let repo = p.trim_start_matches("/api/v1/me/ratings/");
+                json(200, serde_json::json!({ "repo": repo, "stars": null, "rating": { "average": 4.2, "count": 5 } }))
+            }
+        }
+        ("PUT", p) if p.starts_with("/api/v1/me/ratings/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let repo = p.trim_start_matches("/api/v1/me/ratings/");
+                if repo == "github.com/fixture/mine" {
+                    json(403, serde_json::json!({ "error": { "code": "own_gizlet", "message": "Cannot rate own gizlet" } }))
+                } else {
+                    let body: serde_json::Value = serde_json::from_str(&request.body).unwrap_or_default();
+                    let stars = body["stars"].as_u64().unwrap_or(5);
+                    json(200, serde_json::json!({
+                        "repo": repo, "stars": stars, "rating": { "average": 4.5, "count": 6 }
+                    }))
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/me/ratings/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                (204, Vec::new())
+            }
+        }
+        ("GET", p) if p.starts_with("/api/v1/gizlets/") && p.ends_with("/comments") => {
+            let repo = p.trim_start_matches("/api/v1/gizlets/").trim_end_matches("/comments");
+            json(200, serde_json::json!({
+                "repo": repo,
+                "count": 2,
+                "comments": [{
+                    "id": 101,
+                    "parent_id": null,
+                    "author": { "name": "Alice", "developer": true },
+                    "body": "Welcome!",
+                    "deleted": false,
+                    "created_at": "2026-12-30T10:00:00Z",
+                    "replies": [{
+                        "id": 102,
+                        "parent_id": 101,
+                        "author": { "name": "Mae", "developer": false },
+                        "body": "Love it",
+                        "deleted": false,
+                        "created_at": "2026-12-30T10:05:00Z",
+                        "replies": []
+                    }]
+                }],
+                "next_cursor": null
+            }))
+        }
+        ("GET", p) if p.starts_with("/api/v1/me/comments/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let repo = p.trim_start_matches("/api/v1/me/comments/");
+                json(200, serde_json::json!({ "repo": repo, "comments": [102] }))
+            }
+        }
+        ("POST", p) if p.starts_with("/api/v1/me/comments/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                let body: serde_json::Value = serde_json::from_str(&request.body).unwrap_or_default();
+                let text = body["body"].as_str().unwrap_or("");
+                let parent_id = body["parent_id"].as_u64();
+                if text == "spam" {
+                    json(429, serde_json::json!({ "error": { "code": "rate_limited", "message": "Too fast" } }))
+                } else if parent_id == Some(999) {
+                    json(404, serde_json::json!({ "error": { "code": "no_parent", "message": "Parent gone" } }))
+                } else if parent_id == Some(888) {
+                    json(409, serde_json::json!({ "error": { "code": "thread_full", "message": "Thread full" } }))
+                } else {
+                    json(201, serde_json::json!({
+                        "id": if parent_id.is_some() { 202 } else { 201 },
+                        "parent_id": parent_id,
+                        "author": { "name": "Mae", "developer": false },
+                        "body": text,
+                        "deleted": false,
+                        "created_at": "2026-12-30T11:00:00Z",
+                        "replies": []
+                    }))
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/me/comments/") => {
+            if request.headers.get("authorization").map(String::as_str) != Some("Bearer session-1")
+                || forgotten.load(Ordering::SeqCst)
+            {
+                json(401, serde_json::json!({ "error": { "code": "unauthorized", "message": "Expired" } }))
+            } else {
+                (204, Vec::new())
+            }
+        }
         _ => json(404, serde_json::json!({ "error": { "code": "not_found", "message": "Not found" } })),
     }
 }
@@ -341,4 +480,92 @@ fn gizlet_mirror_allows_local_http_for_account_and_downloads() {
 
     let logout = run_cli(&["store", "logout"]);
     assert!(logout.status.success(), "{logout:?}");
+}
+
+#[test]
+fn store_community_cli_like_rate_comment_and_session_expiry() {
+    let dir = TestDir(std::env::temp_dir().join(format!("gizlet-store-community-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    fake_curl(&dir.0.join("bin"), port);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let forgotten = Arc::new(AtomicBool::new(false));
+    let log = seen.clone();
+    let server_forgotten = forgotten.clone();
+    std::thread::spawn(move || serve(listener, log, server_forgotten, Arc::new(AtomicBool::new(false))));
+
+    // 1. Public comments work signed out without Authorization header (plain & --json).
+    let comments = cli(&dir.0, &origin, &["store", "comments", "github.com/fixture/b"], &[]);
+    assert!(comments.status.success(), "{comments:?}");
+    let out = String::from_utf8_lossy(&comments.stdout);
+    assert!(out.contains("Alice") && out.contains("Welcome!") && out.contains("Love it"), "{out}");
+    let comments_json = cli(&dir.0, &origin, &["store", "comments", "github.com/fixture/b", "--json"], &[]);
+    assert!(comments_json.status.success(), "{comments_json:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&comments_json.stdout).unwrap();
+    assert_eq!(parsed["count"], 2);
+    {
+        let reqs = seen.lock().unwrap();
+        let req = reqs.iter().find(|r| r.path.ends_with("/comments")).unwrap();
+        assert!(!req.headers.contains_key("authorization"));
+    }
+
+    // 2. Signed-out like fails cleanly.
+    let denied = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert!(!denied.status.success());
+
+    // 3. Sign in and exercise like/likes/unlike/rate/unrate/comment/reply/delete-comment.
+    let login = cli(&dir.0, &origin, &["store", "login"], &[]);
+    assert!(login.status.success(), "{login:?}");
+
+    let liked = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert!(liked.status.success(), "{liked:?}");
+    assert!(String::from_utf8_lossy(&liked.stdout).contains("12"));
+
+    let likes = cli(&dir.0, &origin, &["store", "likes"], &[]);
+    assert!(likes.status.success(), "{likes:?}");
+    assert!(String::from_utf8_lossy(&likes.stdout).contains("github.com/fixture/b"));
+
+    let unliked = cli(&dir.0, &origin, &["store", "unlike", "github.com/fixture/b"], &[]);
+    assert!(unliked.status.success(), "{unliked:?}");
+
+    let rated = cli(&dir.0, &origin, &["store", "rate", "github.com/fixture/b", "5"], &[]);
+    assert!(rated.status.success(), "{rated:?}");
+    assert!(String::from_utf8_lossy(&rated.stdout).contains("5"));
+
+    let own = cli(&dir.0, &origin, &["store", "rate", "github.com/fixture/mine", "5"], &[]);
+    assert!(!own.status.success());
+    assert!(String::from_utf8_lossy(&own.stderr).contains("Cannot rate own gizlet"));
+
+    let unrated = cli(&dir.0, &origin, &["store", "unrate", "github.com/fixture/b"], &[]);
+    assert!(unrated.status.success(), "{unrated:?}");
+
+    let posted = cli(&dir.0, &origin, &["store", "comment", "github.com/fixture/b", "Great game!"], &[]);
+    assert!(posted.status.success(), "{posted:?}");
+    assert!(String::from_utf8_lossy(&posted.stdout).contains("#201"));
+
+    let replied = cli(&dir.0, &origin, &["store", "comment", "github.com/fixture/b", "--reply", "101", "Thanks!"], &[]);
+    assert!(replied.status.success(), "{replied:?}");
+    assert!(String::from_utf8_lossy(&replied.stdout).contains("#202"));
+
+    let no_parent = cli(&dir.0, &origin, &["store", "comment", "github.com/fixture/b", "--reply", "999", "Hi"], &[]);
+    assert!(!no_parent.status.success());
+    let thread_full = cli(&dir.0, &origin, &["store", "comment", "github.com/fixture/b", "--reply", "888", "Hi"], &[]);
+    assert!(!thread_full.status.success());
+    let rate_limited = cli(&dir.0, &origin, &["store", "comment", "github.com/fixture/b", "spam"], &[]);
+    assert!(!rate_limited.status.success());
+
+    let deleted = cli(&dir.0, &origin, &["store", "delete-comment", "201"], &[]);
+    assert!(deleted.status.success(), "{deleted:?}");
+
+    // 4. Server forgets session -> 401 deletes local session and account.json on disk.
+    let store = dir.0.join("device/store");
+    assert!(store.join("session").exists() && store.join("account.json").exists());
+    forgotten.store(true, Ordering::SeqCst);
+    let expired = cli(&dir.0, &origin, &["store", "like", "github.com/fixture/b"], &[]);
+    assert!(!expired.status.success());
+    assert!(!store.join("session").exists(), "401 must remove expired session file");
+    assert!(!store.join("account.json").exists(), "401 must remove stale account.json");
 }

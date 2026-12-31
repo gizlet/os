@@ -30,6 +30,12 @@
 //! prerelease part, such as `0.2.3-dev.41`) too. Installs, update checks and
 //! the lists name it; switching back to stable may offer an older version.
 
+mod community;
+
+pub use community::{
+    Comment, CommentAuthor, CommentsPage, LikeState, MyRating, MAX_HANDHELD_COMMENT_CHARS,
+};
+
 use crate::apps::{self, App, Kind, Library};
 pub use gizlet_account::gizlet_io::Error;
 use gizlet_account::gizlet_io::{get_many, http_exchange_full, http_exchange_with, http_get_image, json_status, other, JSON_LIMIT};
@@ -166,7 +172,7 @@ pub fn keeps_dev_notice(channel: Channel, channels: Option<&Channels>) -> bool {
     channel == Channel::Stable && channels.is_some_and(|c| c.stable.is_none())
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rating {
     pub average: Option<f32>,
     #[serde(default)]
@@ -277,6 +283,11 @@ impl Summary {
     /// Installable by link, but not approved for the lists.
     pub fn is_unlisted(&self) -> bool {
         self.visibility != "listed"
+    }
+
+    /// Hidden from web pages and community actions (matching gizlet.io's `isWebHidden`).
+    pub fn is_web_hidden(&self) -> bool {
+        matches!(self.visibility.as_str(), "unpublished" | "blocked")
     }
 
     /// It has only development releases: installing it follows the dev channel.

@@ -245,7 +245,7 @@ impl NavModule {
             Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
             Page::Roms => Self::Roms,
             Page::NowPlaying => Self::NowPlaying,
-            Page::Store | Page::StoreDetail | Page::StoreSearch => Self::Store,
+            Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch => Self::Store,
             Page::Services
             | Page::ServiceDetails
             | Page::Settings
@@ -1972,7 +1972,7 @@ impl App {
         if cur == target && matches!(self.page(), Page::Home | Page::Roms | Page::NowPlaying | Page::Store | Page::Settings) {
             return;
         }
-        if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
+        if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch)) {
             self.store.leave();
         } else if self.pages.contains(&Page::Roms) && target != NavModule::Store {
             self.store.want_shown();
@@ -2340,7 +2340,7 @@ impl App {
         self.redesign.drawer = Drawer::None;
         self.redesign.runtime_detail_id = None;
         if self.page() != Page::Settings {
-            if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreSearch)) {
+            if self.pages.iter().any(|p| matches!(p, Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch)) {
                 self.store.leave();
             } else if self.pages.contains(&Page::Roms) {
                 self.store.want_shown();
@@ -2424,6 +2424,7 @@ impl App {
                 .and_then(|d| d.summary())
                 .map(|s| s.name_for(self.lang_code()).to_string())
                 .unwrap_or_else(|| T::Store.get(l).into()),
+            Page::StoreComments => T::StoreCommentsTitle.get(l).into(),
             Page::StoreSearch => T::StoreSecSearch.get(l).into(),
             Page::Settings | Page::RuntimeDetails => {
                 format!("{} · {}", T::Settings.get(l), self.focused_category().title().get(l))

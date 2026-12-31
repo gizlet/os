@@ -141,6 +141,13 @@ pub enum Purpose {
     AssetBindPath { id: String, slot: String },
     /// A `.zip` or `.gzla` archive path to import into `device/user-assets/`.
     AssetImportPath { id: String, slot: String },
+    /// A new Store comment (`parent_id = None`) or reply (`parent_id = Some(id)`).
+    StoreComment {
+        repo: String,
+        parent_id: Option<u64>,
+        reply_to: Option<String>,
+        quote: Option<String>,
+    },
 }
 
 pub enum Outcome {
@@ -183,6 +190,10 @@ pub struct Keyboard {
     pub ime: Ime,
     pub masked: bool,
     pub invalid_ipv4: bool,
+    /// Inline error message (used when submitting a comment fails while the keyboard stays open).
+    pub feedback: Option<String>,
+    /// True while a comment/reply POST is in flight; disables editing until it finishes.
+    pub submitting: bool,
     pub shift: bool,
     pub symbols: bool,
     pub row: usize,
@@ -201,6 +212,8 @@ impl Keyboard {
             ime: Ime::default(),
             masked: true,
             invalid_ipv4: false,
+            feedback: None,
+            submitting: false,
             shift: false,
             symbols: false,
             row: 1,
@@ -225,7 +238,8 @@ impl Keyboard {
     pub fn allows_ime(&self) -> bool {
         !self.masked && matches!(self.purpose,
             Purpose::StoreSearch | Purpose::ProfileName(_) |
-            Purpose::AssetBindPath { .. } | Purpose::AssetImportPath { .. })
+            Purpose::AssetBindPath { .. } | Purpose::AssetImportPath { .. } |
+            Purpose::StoreComment { .. })
     }
 
     /// Whether X can toggle masking when no word is being edited.
@@ -239,7 +253,44 @@ impl Keyboard {
                 | Purpose::LanJoinCode
                 | Purpose::AssetBindPath { .. }
                 | Purpose::AssetImportPath { .. }
+                | Purpose::StoreComment { .. }
         )
+    }
+
+    /// Multi-line comment/reply editor (uses taller wrapped input box and "Send" action key).
+    pub fn is_comment(&self) -> bool {
+        matches!(self.purpose, Purpose::StoreComment { .. })
+    }
+
+    /// Single-line reply context `(author, quote)` when replying to a comment.
+    pub fn reply_context(&self) -> Option<(&str, &str)> {
+        match &self.purpose {
+            Purpose::StoreComment { reply_to: Some(author), quote, .. } => {
+                Some((author.as_str(), quote.as_deref().unwrap_or("")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Composing a new top-level Store comment on `repo`.
+    pub fn comment(title: String, repo: String) -> Keyboard {
+        let mut kb = Keyboard::ssh_password(title, "");
+        kb.purpose = Purpose::StoreComment { repo, parent_id: None, reply_to: None, quote: None };
+        kb.max_len = gizlet_packages::store::MAX_HANDHELD_COMMENT_CHARS;
+        kb
+    }
+
+    /// Composing a reply to `parent_id` by `reply_to` with `quote` preview.
+    pub fn reply(title: String, repo: String, parent_id: u64, reply_to: String, quote: String) -> Keyboard {
+        let mut kb = Keyboard::ssh_password(title, "");
+        kb.purpose = Purpose::StoreComment {
+            repo,
+            parent_id: Some(parent_id),
+            reply_to: Some(reply_to),
+            quote: Some(quote),
+        };
+        kb.max_len = gizlet_packages::store::MAX_HANDHELD_COMMENT_CHARS;
+        kb
     }
 
     /// Plain text in the clear, starting from `current`.
@@ -389,6 +440,7 @@ impl Keyboard {
     }
 
     pub fn type_char(&mut self, c: char) {
+        self.feedback = None;
         if self.allows_ime() {
             self.ime.input(&mut self.text, self.max_len, c);
         } else {
@@ -399,6 +451,7 @@ impl Keyboard {
     /// Voice results have already been converted. In particular, don't
     /// interpret any English words in them as a new pinyin or romaji draft.
     pub fn dictate(&mut self, text: &str) {
+        self.feedback = None;
         if !text.is_empty() && self.ime.finish_before_literal(&mut self.text, self.max_len) {
             for c in text.chars() { self.literal(c); }
         }
@@ -411,12 +464,14 @@ impl Keyboard {
         if !c.is_control() && self.text.chars().count() < self.max_len {
             self.text.push(c);
             self.invalid_ipv4 = false;
+            self.feedback = None;
         }
     }
 
     pub fn backspace(&mut self) {
         self.ime.backspace(&mut self.text);
         self.invalid_ipv4 = false;
+        self.feedback = None;
     }
 }
 

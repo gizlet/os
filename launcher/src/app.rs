@@ -65,7 +65,9 @@ mod wifi_ip;
 pub mod redesign;
 pub mod roms;
 pub mod search;
+pub mod store_community;
 mod usb_storage;
+pub use store_community::CommunitySheet;
 #[cfg(all(feature = "gizlet-os", target_os = "linux"))]
 static USB_STORAGE_INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     Path::new("/usr/lib/gizlet/gizlet-usb-eject").is_file()
@@ -122,6 +124,8 @@ pub enum Page {
     Store,
     /// One gizlet's page in the Store.
     StoreDetail,
+    /// Dedicated comments and replies page for a gizlet in the Store.
+    StoreComments,
     StoreSearch,
     Settings,
     /// Inline right-pane drill-down for a shared runtime inside Settings → Runtimes.
@@ -154,6 +158,7 @@ impl Page {
             Page::AppDetails => "AppDetails",
             Page::Store => "Store",
             Page::StoreDetail => "StoreDetail",
+            Page::StoreComments => "StoreComments",
             Page::StoreSearch => "StoreSearch",
             Page::Settings => "Settings",
             Page::RuntimeDetails => "RuntimeDetails",
@@ -2249,6 +2254,10 @@ pub struct App {
     time_auto_sync_switching: Option<bool>,
     pub dialog: Option<Dialog>,
     pub dialog_hold: DialogHold,
+    /// Modal Store community sheet (star rating picker, sign-in prompt, or delete confirmation).
+    pub community_sheet: Option<CommunitySheet>,
+    /// Timestamp of the most recent Like toggle-on for the heart pop micro-animation.
+    pub like_pop_at: f64,
     pub keyboard: Option<Keyboard>,
     pub toasts: Vec<Toast>,
     /// Persistent on-screen prompt shown during interactive `gizlet test manual` steps.
@@ -2344,6 +2353,7 @@ impl App {
                             | Page::DisplayTest
                             | Page::AudioTest
                             | Page::Diagnostics
+                            | Page::StoreComments
                     )
                 })
                 .collect(),
@@ -2360,7 +2370,7 @@ impl App {
             service_id: self.service_id.clone(),
             app_id: self.app_id.clone(),
             focus: self.focus.clone(),
-            store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail))
+            store: self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreSearch | Page::StoreDetail | Page::StoreComments))
                 .then(|| self.store.return_state()),
             launched: None,
             services: self.services.list.as_ref().and_then(|res| res.as_ref().ok()).cloned(),
@@ -2648,6 +2658,8 @@ impl App {
             time_auto_sync_switching: None,
             dialog: None,
             dialog_hold: DialogHold::default(),
+            community_sheet: None,
+            like_pop_at: -10.0,
             keyboard: None,
             toasts: Vec::new(),
             compat_hud: None,
@@ -3198,8 +3210,11 @@ impl App {
             || (self.page() == Page::Roms
                 && (self.roms.busy() || self.roms_celebrate_elapsed().is_some()))
             || self.roms.provisioning()
-            || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreSearch) && self.store.loading())
+            || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
+            || (self.page() == Page::StoreDetail && self.time - self.like_pop_at < 0.45)
+            || (self.community_sheet.is_some() && self.store.detail.as_ref().is_some_and(|d| d.rating_pending))
+            || self.keyboard.as_ref().is_some_and(|k| k.submitting)
             || (matches!(self.page(), Page::Home | Page::Library | Page::Services) && self.has_spinning_unpack())
             || (self.page() == Page::Settings && match self.focused_category() {
                 Category::Network => self.source_work.is_some(),
@@ -4701,7 +4716,7 @@ impl App {
     }
 
     fn refresh_store_site(&mut self) {
-        let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreSearch));
+        let browsing = self.pages.iter().any(|page| matches!(page, Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch));
         self.store.site_changed(browsing.then_some(self.boot_time()));
         self.redesign.runtimes_page_open = false;
         self.redesign.downloads_page_open = false;
@@ -4728,7 +4743,7 @@ impl App {
     /// what the worker finished.
     fn update_services(&mut self) {
         let page = self.page();
-        let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreSearch)
+        let needed = matches!(page, Page::Services | Page::ServiceDetails | Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch)
             || (page == Page::Settings && self.focused_category() == Category::Services)
             || (matches!(page, Page::Home | Page::Library) && !self.kids && self.redesign.home_view == HomeView::Services)
             // Home's banner lists services that need an update too.
@@ -5389,6 +5404,10 @@ impl App {
             self.keyboard_input(input);
             return true;
         }
+        if self.community_sheet.is_some() {
+            self.community_sheet_input(input);
+            return true;
+        }
         if self.cast_pin.is_some() {
             self.cast_pin_input(input);
             return true;
@@ -5599,7 +5618,7 @@ impl App {
                 _ => {
                     let mut norm = Input::default();
                     norm.pressed = match self.page() {
-                        Page::StoreSearch | Page::StoreDetail => actions,
+                        Page::StoreSearch | Page::StoreDetail | Page::StoreComments => actions,
                         _ => map_start_to_a(&actions),
                     };
                     norm.held = input.held.clone();
@@ -5617,6 +5636,7 @@ impl App {
                                 self.redesign.search.focus_list = true;
                             }
                         }
+                        Page::StoreComments => self.store_comments_input(&norm),
                         Page::StoreSearch => self.store_search_input(&norm),
                         _ => {}
                     }
@@ -5636,6 +5656,7 @@ impl App {
             }
             Page::Store => self.store_input(input),
             Page::StoreDetail => self.store_detail_input(input),
+            Page::StoreComments => self.store_comments_input(input),
             Page::StoreSearch => self.store_search_input(input),
             Page::Kids => self.kids_input(input),
             Page::NowPlaying => self.now_playing_input(input),
@@ -7166,7 +7187,7 @@ impl App {
         if matches!(page, Page::Settings | Page::ServiceDetails) {
             self.focus = SettingsFocus::default();
         }
-        if page == Page::StoreDetail {
+        if matches!(page, Page::StoreDetail | Page::StoreComments) {
             self.redesign.drawer = Drawer::None;
             self.redesign.search.ime.cancel();
         }
@@ -7927,6 +7948,12 @@ impl App {
                     self.push(Page::StoreDetail);
                 }
                 Note::Open(_) => {}
+                note @ (Note::SessionExpired
+                | Note::CommunityFailed(_)
+                | Note::RatingUpdated(_)
+                | Note::CommentPosted { .. }
+                | Note::CommentPostFailed(_)
+                | Note::CommentDeleted) => self.handle_community_note(note),
             }
         }
         if installed_any {
@@ -7943,7 +7970,7 @@ impl App {
     /// behind another surface must not consume the once-per-boot notices.
     pub fn notice_presented(&mut self, visible: bool) {
         if !visible || self.kids || self.redesign.drawer != Drawer::None || self.is_launching()
-            || self.dialog.is_some() || self.keyboard.is_some() || self.remote.qr || self.sign_in_qr_open()
+            || self.dialog.is_some() || self.community_sheet.is_some() || self.keyboard.is_some() || self.remote.qr || self.sign_in_qr_open()
             || self.cast_pin.is_some() || self.bt_guided.is_some() || self.bt_passkey.is_some() || self.bt_learn.is_some()
         {
             self.inbox.summary_since = None;
@@ -8309,6 +8336,14 @@ impl App {
                         if let Some(offer) = offers.get(i).cloned() {
                             self.store_offer(offer);
                         }
+                        return;
+                    }
+                    DetailFocus::Community(col) => {
+                        self.store_detail_activate_community(col);
+                        return;
+                    }
+                    DetailFocus::CommentsTeaser => {
+                        self.open_store_comments(true);
                         return;
                     }
                     DetailFocus::Links(i) => detail.qr = Some(i),
@@ -10835,6 +10870,9 @@ impl App {
 
     fn keyboard_input(&mut self, input: &Input) {
         let Some(kb) = self.keyboard.as_mut() else { return };
+        if kb.submitting {
+            return;
+        }
         let mut submit = None;
         let mut cancel = false;
         for e in &input.text {
@@ -10929,6 +10967,10 @@ impl App {
                 self.toast(self.t(T::PinInvalid));
                 return;
             }
+            if let keyboard::Purpose::StoreComment { repo, parent_id, .. } = purpose {
+                self.submit_store_comment(repo, parent_id, text);
+                return;
+            }
             self.keyboard = None;
             match purpose {
                 // The same name is not stored, so a default one keeps following the adapter.
@@ -10979,6 +11021,7 @@ impl App {
                     self.system.send(Request::SshPassword(text));
                     self.toast(self.t(T::SshPasswordSaved));
                 }
+                keyboard::Purpose::StoreComment { .. } => {}
                 keyboard::Purpose::AssetBindPath { id, slot } => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
@@ -15231,6 +15274,8 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
+            my_rating: None, rating_pending: false, like_pending: false,
+            comments_preview: storefront::Load::Loading, community_col: 0,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());
@@ -15267,6 +15312,8 @@ mod tests {
             repo: repo.into(), preview: None, data: storefront::Load::Ready(detail),
             focus: DetailFocus::Actions(0), viewer: None, qr: None,
             about_step: 0, about_steps: Default::default(), channel: None,
+            my_rating: None, rating_pending: false, like_pending: false,
+            comments_preview: storefront::Load::Loading, community_col: 0,
         });
         app.sync_store_asset_probe();
         wait_for(&mut app, |a| !a.store_asset_probe_checking());
