@@ -541,6 +541,8 @@ mod tests {
             my_ids,
             expanded_threads: HashSet::new(),
             focus: 1, // own top-level comment
+            body_step: 0,
+            body_steps: std::cell::Cell::new(0),
             from_teaser: false,
             posting: false,
         });

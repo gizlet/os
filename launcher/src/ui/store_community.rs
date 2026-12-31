@@ -230,7 +230,7 @@ pub fn facts_strip(
         let lbl_fit = p.fit(lbl, (col_w - 14.0).max(28.0), lbl_sz, if liked { Weight::Bold } else { Weight::Regular });
         p.text_center(&lbl_fit, cx, label_y, lbl_sz, if liked { Weight::Bold } else { Weight::Regular }, lbl_c);
 
-        if view.like_pending {
+        if view.like_pending || app.store.likes_loading() {
             icons::spinner(p, cx, value_y, 9.0, 2.3, alpha(HEART_COLOR, interactive_a));
         } else {
             let val = compact(g.likes);
@@ -586,7 +586,7 @@ pub fn comments(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             let main_lines = if thread.deleted {
                 vec![app.t(T::StoreCommentGone).to_string()]
             } else {
-                wrap_clamped(p, thread.body.as_deref().unwrap_or(""), body_w, body_sz, 12)
+                wrap_full(p, thread.body.as_deref().unwrap_or(""), body_w, body_sz)
             };
             let main_h = if thread.deleted {
                 38.0
@@ -610,7 +610,7 @@ pub fn comments(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 for reply in thread.replies.iter().take(visible) {
                     let row_idx = r_idx;
                     r_idx += 1;
-                    let lines = wrap_clamped(p, reply.body.as_deref().unwrap_or(""), reply_body_w, body_sz - 1.0, 10);
+                    let lines = wrap_full(p, reply.body.as_deref().unwrap_or(""), reply_body_w, body_sz - 1.0);
                     let rh = 8.0 + header_h + (lines.len().max(1) as f32) * (body_step - 2.0) + 8.0;
                     if row_idx == focus_idx {
                         focus_span = (cursor_y + ry_off, cursor_y + ry_off + rh);
@@ -660,12 +660,25 @@ pub fn comments(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let footer_h = 54.0;
     let total_content_h = cursor_y + footer_h;
     let max_scroll = (total_content_h - viewport_h).max(0.0);
-    let desired_scroll = if focus_span.0 < ui.comments_scroll + 10.0 {
-        (focus_span.0 - 10.0).max(0.0)
-    } else if focus_span.1 > ui.comments_scroll + viewport_h - 14.0 {
-        (focus_span.1 - viewport_h + 14.0).min(max_scroll)
+    let focus_h = focus_span.1 - focus_span.0;
+    let overflow = focus_h - (viewport_h - 24.0);
+    let desired_scroll = if overflow > 0.0 {
+        let step_px = (viewport_h * 0.55).max(80.0);
+        let steps = (overflow / step_px).ceil() as usize;
+        view.body_steps.set(steps);
+        let step = view.body_step.min(steps) as f32;
+        ((focus_span.0 - 10.0) + step * step_px)
+            .min(focus_span.1 - viewport_h + 14.0)
+            .clamp(0.0, max_scroll)
     } else {
-        ui.comments_scroll.min(max_scroll)
+        view.body_steps.set(0);
+        if focus_span.0 < ui.comments_scroll + 10.0 {
+            (focus_span.0 - 10.0).max(0.0)
+        } else if focus_span.1 > ui.comments_scroll + viewport_h - 14.0 {
+            (focus_span.1 - viewport_h + 14.0).min(max_scroll)
+        } else {
+            ui.comments_scroll.min(max_scroll)
+        }
     };
     ui.comments_scroll = approach(ui.comments_scroll, desired_scroll, 14.0, dt);
 
@@ -876,9 +889,31 @@ fn draw_comment_block(
 
     let mut ly = y + header_h + body_step * 0.5;
     for line in lines {
-        p.text_mid(line, x, ly, body_sz, Weight::Regular, alpha(pal.on_surface, 0.92));
+        if ly + body_step >= 0.0 && ly - body_step <= p.h {
+            p.text_mid(line, x, ly, body_sz, Weight::Regular, alpha(pal.on_surface, 0.92));
+        }
         ly += body_step;
     }
+}
+
+fn wrap_full(p: &mut Painter, text: &str, max_w: f32, size: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for para in text.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+        } else {
+            let wrapped = p.wrap(para, max_w, size, Weight::Regular);
+            if wrapped.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(wrapped);
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn wrap_clamped(p: &mut Painter, text: &str, max_w: f32, size: f32, max_lines: usize) -> Vec<String> {

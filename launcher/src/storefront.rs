@@ -404,6 +404,10 @@ pub struct CommentsView {
     pub expanded_threads: HashSet<u64>,
     /// Focused index into [`Self::rows`].
     pub focus: usize,
+    /// Current scroll step inside a focused comment taller than the viewport.
+    pub body_step: usize,
+    /// Total intra-comment scroll steps computed by the UI for the focused row.
+    pub body_steps: std::cell::Cell<usize>,
     /// Whether pressing B returns focus to `DetailFocus::CommentsTeaser` instead of `Community(2)`.
     pub from_teaser: bool,
     /// True while posting a new comment or reply.
@@ -849,7 +853,7 @@ enum Done {
         result: Result<store::LikeState, Error>,
     },
     /// Signed-in account's rating of `repo`.
-    MyRating { seq: u64, repo: String, result: Result<store::MyRating, Error> },
+    MyRating { seq: u64, rating_seq: u64, repo: String, result: Result<store::MyRating, Error> },
     /// Saved or cleared rating of `repo`.
     RatingSaved {
         seq: u64,
@@ -2192,6 +2196,8 @@ impl Storefront {
             || self.detail.as_ref().is_some_and(|d| {
                 matches!(d.data, Load::Loading)
                     || d.rating_pending
+                    || d.like_pending
+                    || self.likes_loading()
                     || d.data.ready().is_some_and(|data| {
                         data.device_screenshots.iter().any(|url| matches!(self.art.get(url), Some(Art::Loading)))
                     })
@@ -2928,21 +2934,25 @@ impl Storefront {
                     }
                 }
                 Done::Liked { .. } => {}
-                Done::MyRating { seq, repo, result } if seq == self.community_seq => match result {
-                    Ok(my) => {
-                        if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
-                            detail.my_rating = my.stars;
+                Done::MyRating { seq, rating_seq, repo, result }
+                    if seq == self.community_seq && rating_seq == self.rating_seq =>
+                {
+                    match result {
+                        Ok(my) => {
+                            if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
+                                detail.my_rating = my.stars;
+                            }
+                            if let Some(rating) = my.rating {
+                                self.sync_rating_summary(&repo, rating);
+                            }
                         }
-                        if let Some(rating) = my.rating {
-                            self.sync_rating_summary(&repo, rating);
+                        Err(Error::Api { status: 401, .. }) => {
+                            self.forget_account();
+                            notes.push(Note::SessionExpired);
                         }
+                        Err(_) => {}
                     }
-                    Err(Error::Api { status: 401, .. }) => {
-                        self.forget_account();
-                        notes.push(Note::SessionExpired);
-                    }
-                    Err(_) => {}
-                },
+                }
                 Done::MyRating { .. } => {}
                 Done::RatingSaved { seq, repo, stars, result } if seq == self.rating_seq => {
                     if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(&repo)) {
@@ -3986,6 +3996,11 @@ impl Storefront {
             && self.liked_repos.as_ref().is_some_and(|set| set.contains(&repo.to_ascii_lowercase()))
     }
 
+    /// True while the initial `GET /api/v1/me/likes` list is still being fetched for the signed-in account.
+    pub fn likes_loading(&self) -> bool {
+        self.account.is_some() && self.liked_repos.is_none() && self.likes_loading
+    }
+
     /// Loads `GET /api/v1/me/likes` once per sign-in session and caches it in memory.
     pub fn ensure_likes_loaded(&mut self) {
         if self.account.is_none() || self.liked_repos.is_some() || self.likes_loading {
@@ -4012,9 +4027,11 @@ impl Storefront {
         });
         if self.account.is_some() {
             let seq = self.community_seq;
+            let rating_seq = self.rating_seq;
             let repo_r = repo.to_string();
             self.spawn(move |store| Done::MyRating {
                 seq,
+                rating_seq,
                 repo: repo_r.clone(),
                 result: store.my_rating(&repo_r),
             });
@@ -4089,6 +4106,12 @@ impl Storefront {
     /// Returns `Some(true)` if toggled to liked (so UI can trigger a heart pop), `Some(false)` if unliked.
     pub fn toggle_like(&mut self) -> Option<bool> {
         if self.account.is_none() {
+            return None;
+        }
+        // Wait until the initial likes list has resolved so we never issue a duplicate PUT
+        // when the user actually already liked this gizlet and intends to unlike it.
+        if self.liked_repos.is_none() {
+            self.ensure_likes_loaded();
             return None;
         }
         let (repo, prev_likes) = {
@@ -4190,6 +4213,8 @@ impl Storefront {
             my_ids: HashSet::new(),
             expanded_threads: HashSet::new(),
             focus: 0,
+            body_step: 0,
+            body_steps: std::cell::Cell::new(0),
             from_teaser,
             posting: false,
         };
@@ -4230,7 +4255,8 @@ impl Storefront {
         }
     }
 
-    /// Moves focus inside `Page::StoreComments` and automatically triggers pagination near the bottom.
+    /// Moves focus inside `Page::StoreComments`, stepping through long comments taller
+    /// than the viewport before advancing rows and auto-paginating near the bottom.
     pub fn move_comments(&mut self, delta: isize) {
         let signed_in = self.account.is_some();
         let should_load_more = {
@@ -4239,10 +4265,23 @@ impl Storefront {
             if len == 0 {
                 return;
             }
+            if delta > 0 && view.body_step < view.body_steps.get() {
+                view.body_step += 1;
+                return;
+            }
+            if delta < 0 && view.body_step > 0 {
+                view.body_step -= 1;
+                return;
+            }
+            let prev_focus = view.focus;
             if delta < 0 {
                 view.focus = view.focus.saturating_sub(delta.unsigned_abs());
             } else if delta > 0 {
                 view.focus = (view.focus + delta as usize).min(len - 1);
+            }
+            if view.focus != prev_focus {
+                view.body_step = 0;
+                view.body_steps.set(0);
             }
             !view.loading_more && view.next_cursor.is_some() && view.focus + 2 >= len
         };
@@ -4343,6 +4382,8 @@ impl Storefront {
             let rows = view.rows(self.account.is_some());
             if let Some(idx) = rows.iter().position(|r| matches!(r, CommentRow::Comment { id, .. } if *id == new_id)) {
                 view.focus = idx;
+                view.body_step = 0;
+                view.body_steps.set(0);
             }
         }
         if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
@@ -4396,6 +4437,8 @@ impl Storefront {
             }
             let len = view.rows(self.account.is_some()).len();
             view.focus = view.focus.min(len.saturating_sub(1));
+            view.body_step = 0;
+            view.body_steps.set(0);
         }
         if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
             let next_count = updated_count.unwrap_or_else(|| detail.summary().map_or(0, |s| s.comments).saturating_sub(1));
@@ -7951,6 +7994,10 @@ mod tests {
         c.likes = 5;
         s.open("github.com/o/a", Some(c));
 
+        // While initial likes list is unknown, toggle_like waits instead of guessing false.
+        assert_eq!(s.toggle_like(), None);
+        s.liked_repos = Some(HashSet::new());
+
         assert_eq!(s.toggle_like(), Some(true));
         assert!(s.is_liked("github.com/o/a"));
         assert_eq!(s.detail.as_ref().unwrap().summary().unwrap().likes, 6);
@@ -8084,5 +8131,104 @@ mod tests {
             .unwrap();
         let _ = s.poll();
         assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap()[0].replies.len(), 4);
+    }
+
+    #[test]
+    fn stale_my_rating_read_is_discarded_after_rating_mutation() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            user_id: "u1".into(),
+            name: "Mae".into(),
+            email: String::new(),
+            expires_at: None,
+        });
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        let stale_rating_seq = s.rating_seq;
+
+        // User saves a 5-star rating (bumps rating_seq).
+        assert!(s.set_rating(5));
+        s.send
+            .send(Done::RatingSaved {
+                seq: s.rating_seq,
+                repo: "github.com/o/a".into(),
+                stars: Some(5),
+                result: Ok(store::MyRating {
+                    repo: "github.com/o/a".into(),
+                    stars: Some(5),
+                    rating: Some(store::Rating { average: Some(5.0), count: 1 }),
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.detail.as_ref().unwrap().my_rating, Some(5));
+
+        // Older initial GET arrives afterwards with stars: None -> must be ignored.
+        s.send
+            .send(Done::MyRating {
+                seq: s.community_seq,
+                rating_seq: stale_rating_seq,
+                repo: "github.com/o/a".into(),
+                result: Ok(store::MyRating {
+                    repo: "github.com/o/a".into(),
+                    stars: None,
+                    rating: Some(store::Rating { average: None, count: 0 }),
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.detail.as_ref().unwrap().my_rating, Some(5));
+        assert_eq!(s.detail.as_ref().unwrap().summary().unwrap().rating.count, 1);
+    }
+
+    #[test]
+    fn move_comments_steps_through_long_comment_before_advancing_row() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("Demo".into(), false));
+        let mk = |id: u64| store::Comment {
+            id,
+            parent_id: None,
+            author: store::CommentAuthor { name: "Alice".into(), ..Default::default() },
+            body: Some("Long comment".into()),
+            deleted: false,
+            created_at: "2026-12-30T00:00:00Z".into(),
+            replies: Vec::new(),
+        };
+        s.send
+            .send(Done::CommentsPage {
+                seq: s.comments_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
+                    count: 2,
+                    comments: vec![mk(1), mk(2)],
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        let view = s.comments.as_mut().unwrap();
+        view.focus = 1;
+        view.body_steps.set(2);
+
+        s.move_comments(1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (1, 1));
+        s.move_comments(1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (1, 2));
+        s.move_comments(1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (2, 0));
+
+        // Moving back up steps back within a tall comment too.
+        s.comments.as_ref().unwrap().body_steps.set(1);
+        s.move_comments(1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (2, 1));
+        s.move_comments(-1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (2, 0));
+        s.move_comments(-1);
+        assert_eq!((s.comments.as_ref().unwrap().focus, s.comments.as_ref().unwrap().body_step), (1, 0));
     }
 }
