@@ -1,0 +1,1324 @@
+[
+  {
+    "repo": "gizlet.io/idy/rom-nes",
+    "id": "io.gizlet.platform.nes",
+    "platform": "nes",
+    "name": "NES",
+    "names": {
+      "zh-CN": "NES / 红白机",
+      "zh-TW": "NES / 紅白機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#d9484d",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "nestopia"
+    ],
+    "entry": "rom/game.nes",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.nes",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".nes",
+          ".fds",
+          ".unf",
+          ".unif"
+        ],
+        "exclude": [
+          "disksys.rom"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-snes",
+    "id": "io.gizlet.platform.snes",
+    "platform": "snes",
+    "name": "SNES",
+    "names": {
+      "zh-CN": "SNES / 超任",
+      "zh-TW": "SNES / 超任"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#5b5fe0",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "snes9x2010"
+    ],
+    "entry": "rom/game.sfc",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.sfc",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".sfc",
+          ".smc",
+          ".fig",
+          ".swc"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-gb",
+    "id": "io.gizlet.platform.gb",
+    "platform": "gb",
+    "name": "GB / GBC",
+    "names": {
+      "zh-CN": "GB / GBC",
+      "zh-TW": "GB / GBC"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#5f8f2b",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "gambatte"
+    ],
+    "entry": "rom/game.gb",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.gb",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".gb",
+          ".gbc",
+          ".sgb"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-gba",
+    "id": "io.gizlet.platform.gba",
+    "platform": "gba",
+    "name": "GBA",
+    "names": {
+      "zh-CN": "GBA",
+      "zh-TW": "GBA"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#4b42c9",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "mgba"
+    ],
+    "entry": "rom/game.gba",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.gba",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".gba"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-pce",
+    "id": "io.gizlet.platform.pce",
+    "platform": "pce",
+    "name": "PCE",
+    "names": {
+      "zh-CN": "PCE / PC Engine",
+      "zh-TW": "PCE / PC Engine"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#d63b72",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "beetle_pce_fast"
+    ],
+    "entry": "rom/game.pce",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.pce",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".pce"
+        ],
+        "exclude": [
+          "syscard3.pce",
+          "syscard2.pce",
+          "syscard1.pce",
+          "gexpress.pce"
+        ]
+      },
+      {
+        "extensions": [
+          ".chd",
+          ".cue",
+          ".ccd"
+        ],
+        "dirs": [
+          "pce",
+          "pcengine",
+          "pc-engine",
+          "pcecd",
+          "pce-cd",
+          "tg16",
+          "tgcd"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-wswan",
+    "id": "io.gizlet.platform.wswan",
+    "platform": "wswan",
+    "name": "WSwan",
+    "names": {
+      "zh-CN": "WonderSwan",
+      "zh-TW": "WonderSwan"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#1ca3d8",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "beetle_wswan"
+    ],
+    "entry": "rom/game.ws",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.ws",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".ws",
+          ".wsc"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-md",
+    "id": "io.gizlet.platform.md",
+    "platform": "md",
+    "name": "MD",
+    "names": {
+      "zh-CN": "世嘉 MD",
+      "zh-TW": "世嘉 MD"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#2f5ec4",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "genesis_plus_gx"
+    ],
+    "entry": "rom/game.md",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.md",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".md",
+          ".gen",
+          ".smd"
+        ]
+      },
+      {
+        "extensions": [
+          ".bin"
+        ],
+        "dirs": [
+          "md",
+          "megadrive",
+          "mega-drive",
+          "genesis",
+          "gen",
+          "smd"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-sms",
+    "id": "io.gizlet.platform.sms",
+    "platform": "sms",
+    "name": "SMS",
+    "names": {
+      "zh-CN": "世嘉 SMS",
+      "zh-TW": "世嘉 SMS"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#c43c3c",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "genesis_plus_gx"
+    ],
+    "entry": "rom/game.sms",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.sms",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".sms",
+          ".sg"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-gg",
+    "id": "io.gizlet.platform.gg",
+    "platform": "gg",
+    "name": "GG",
+    "names": {
+      "zh-CN": "Game Gear",
+      "zh-TW": "Game Gear"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#3b72b8",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "genesis_plus_gx"
+    ],
+    "entry": "rom/game.gg",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.gg",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".gg"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-segacd",
+    "id": "io.gizlet.platform.segacd",
+    "platform": "segacd",
+    "name": "Sega CD",
+    "names": {
+      "zh-CN": "Sega CD",
+      "zh-TW": "Sega CD"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#3668a8",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "genesis_plus_gx"
+    ],
+    "entry": "rom/game.chd",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.chd",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".chd",
+          ".cue",
+          ".iso"
+        ],
+        "dirs": [
+          "segacd",
+          "sega-cd",
+          "megacd",
+          "mega-cd",
+          "scd"
+        ],
+        "exclude": [
+          "bios_cd_u.bin",
+          "bios_cd_e.bin",
+          "bios_cd_j.bin"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-sega32x",
+    "id": "io.gizlet.platform.sega32x",
+    "platform": "sega32x",
+    "name": "32X",
+    "names": {
+      "zh-CN": "Sega 32X",
+      "zh-TW": "Sega 32X"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#a8385c",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "picodrive"
+    ],
+    "entry": "rom/game.32x",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.32x",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".32x"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-atari2600",
+    "id": "io.gizlet.platform.atari2600",
+    "platform": "atari2600",
+    "name": "Atari 2600",
+    "names": {
+      "zh-CN": "雅达利 2600",
+      "zh-TW": "雅達利 2600"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#c76d2b",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "stella2014"
+    ],
+    "entry": "rom/game.a26",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.a26",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".a26"
+        ]
+      },
+      {
+        "extensions": [
+          ".bin"
+        ],
+        "dirs": [
+          "atari2600",
+          "atari-2600",
+          "a2600",
+          "2600"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-ngp",
+    "id": "io.gizlet.platform.ngp",
+    "platform": "ngp",
+    "name": "NGP",
+    "names": {
+      "zh-CN": "Neo Geo Pocket",
+      "zh-TW": "Neo Geo Pocket"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#2e88a6",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "mednafen_ngp"
+    ],
+    "entry": "rom/game.ngc",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.ngc",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".ngp",
+          ".ngc"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-lynx",
+    "id": "io.gizlet.platform.lynx",
+    "platform": "lynx",
+    "name": "Lynx",
+    "names": {
+      "zh-CN": "Atari Lynx",
+      "zh-TW": "Atari Lynx"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#c25438",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "handy"
+    ],
+    "entry": "rom/game.lnx",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.lnx",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".lnx",
+          ".lyx"
+        ],
+        "exclude": [
+          "lynxboot.img"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-vb",
+    "id": "io.gizlet.platform.vb",
+    "platform": "vb",
+    "name": "Virtual Boy",
+    "names": {
+      "zh-CN": "Virtual Boy",
+      "zh-TW": "Virtual Boy"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#c92a35",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "mednafen_vb"
+    ],
+    "entry": "rom/game.vb",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.vb",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".vb",
+          ".vboy"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-gw",
+    "id": "io.gizlet.platform.gw",
+    "platform": "gw",
+    "name": "G&W",
+    "names": {
+      "zh-CN": "Game & Watch",
+      "zh-TW": "Game & Watch"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#9c7a3c",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "gw"
+    ],
+    "entry": "rom/game.mgw",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.mgw",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".mgw"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-msx",
+    "id": "io.gizlet.platform.msx",
+    "platform": "msx",
+    "name": "MSX",
+    "names": {
+      "zh-CN": "MSX / MSX2",
+      "zh-TW": "MSX / MSX2"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#4c78a8",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "bluemsx"
+    ],
+    "entry": "rom/game.rom",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.rom",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".mx1",
+          ".mx2",
+          ".cas",
+          ".col"
+        ]
+      },
+      {
+        "extensions": [
+          ".rom",
+          ".dsk"
+        ],
+        "dirs": [
+          "msx",
+          "msx1",
+          "msx2"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-pico8",
+    "id": "io.gizlet.platform.pico8",
+    "platform": "pico8",
+    "name": "PICO-8",
+    "names": {
+      "zh-CN": "PICO-8",
+      "zh-TW": "PICO-8"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#d9387a",
+    "runner": "github.com/gizlet/runtime-rag",
+    "args": [
+      "--core",
+      "fake08"
+    ],
+    "entry": "rom/game.p8.png",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.p8.png",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".p8",
+          ".p8.png"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-dc",
+    "id": "io.gizlet.platform.dc",
+    "platform": "dc",
+    "name": "DC",
+    "names": {
+      "zh-CN": "Dreamcast",
+      "zh-TW": "Dreamcast"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#e86f1c",
+    "runner": "github.com/gizlet/runtime-flycast",
+    "args": [],
+    "entry": "rom/game.chd",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.chd",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".cdi",
+          ".gdi"
+        ]
+      },
+      {
+        "extensions": [
+          ".chd",
+          ".cue"
+        ],
+        "dirs": [
+          "dc",
+          "dreamcast"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-naomi",
+    "id": "io.gizlet.platform.naomi",
+    "platform": "naomi",
+    "name": "NAOMI",
+    "names": {
+      "zh-CN": "NAOMI 街机",
+      "zh-TW": "NAOMI 街機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#4a628a",
+    "runner": "github.com/gizlet/runtime-flycast",
+    "args": [],
+    "entry": "rom/game.zip",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.zip",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".zip",
+          ".7z",
+          ".lst",
+          ".bin"
+        ],
+        "dirs": [
+          "naomi",
+          "naomi2"
+        ],
+        "exclude": [
+          "naomi.zip",
+          "naomi2.zip",
+          "naomigd.zip",
+          "hod2bios.zip",
+          "f355bios.zip",
+          "airlbios.zip"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-atomiswave",
+    "id": "io.gizlet.platform.atomiswave",
+    "platform": "atomiswave",
+    "name": "Atomiswave",
+    "names": {
+      "zh-CN": "Atomiswave 街机",
+      "zh-TW": "Atomiswave 街機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#e09a14",
+    "runner": "github.com/gizlet/runtime-flycast",
+    "args": [],
+    "entry": "rom/game.zip",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.zip",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".zip",
+          ".7z",
+          ".lst",
+          ".bin"
+        ],
+        "dirs": [
+          "atomiswave",
+          "aw"
+        ],
+        "exclude": [
+          "awbios.zip"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-fbneo",
+    "id": "io.gizlet.platform.fbneo",
+    "platform": "fbneo",
+    "name": "FBNeo",
+    "names": {
+      "zh-CN": "FBNeo 街机",
+      "zh-TW": "FBNeo 街機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#d9534f",
+    "runner": "github.com/gizlet/runtime-fbneo",
+    "args": [
+      "--core",
+      "fbneo"
+    ],
+    "entry": "rom/game.zip",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.zip",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".zip",
+          ".7z"
+        ],
+        "dirs": [
+          "fbneo",
+          "fba",
+          "fbalpha",
+          "finalburn",
+          "cps",
+          "cps1",
+          "cps2",
+          "cps3"
+        ],
+        "exclude": [
+          "neogeo.zip",
+          "pgm.zip",
+          "qsound.zip",
+          "qsound_hle.zip",
+          "skns.zip",
+          "ym2608.zip",
+          "coleco.zip",
+          "msx.zip"
+        ]
+      },
+      {
+        "extensions": [
+          ".zip",
+          ".7z"
+        ],
+        "dirs": [
+          "arcade",
+          "varcade"
+        ],
+        "exclude": [
+          "neogeo.zip",
+          "pgm.zip",
+          "qsound.zip",
+          "qsound_hle.zip",
+          "naomi.zip",
+          "awbios.zip"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-neogeo",
+    "id": "io.gizlet.platform.neogeo",
+    "platform": "neogeo",
+    "name": "Neo Geo",
+    "names": {
+      "zh-CN": "Neo Geo 街机",
+      "zh-TW": "Neo Geo 街機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#c89b2b",
+    "runner": "github.com/gizlet/runtime-fbneo",
+    "args": [
+      "--core",
+      "fbneo"
+    ],
+    "entry": "rom/game.zip",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.zip",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".zip",
+          ".7z"
+        ],
+        "dirs": [
+          "neogeo",
+          "neo-geo",
+          "neogeomvs",
+          "neogeoaes"
+        ],
+        "exclude": [
+          "neogeo.zip",
+          "neocdz.zip",
+          "aes.zip"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-mame",
+    "id": "io.gizlet.platform.mame",
+    "platform": "mame",
+    "name": "MAME",
+    "names": {
+      "zh-CN": "MAME 街机",
+      "zh-TW": "MAME 街機"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#2b85c9",
+    "runner": "github.com/gizlet/runtime-fbneo",
+    "args": [
+      "--core",
+      "mame2003_plus"
+    ],
+    "entry": "rom/game.zip",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.zip",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".zip",
+          ".7z"
+        ],
+        "dirs": [
+          "mame",
+          "mame2003",
+          "mame2003plus",
+          "mame2003-plus"
+        ],
+        "exclude": [
+          "neogeo.zip",
+          "pgm.zip",
+          "qsound.zip",
+          "namcoc69.zip",
+          "namcoc70.zip",
+          "namcoc75.zip",
+          "acpsx.zip"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-psp",
+    "id": "io.gizlet.platform.psp",
+    "platform": "psp",
+    "name": "PSP",
+    "names": {
+      "zh-CN": "PSP",
+      "zh-TW": "PSP"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#2a66c9",
+    "runner": "github.com/gizlet/runtime-ppsspp",
+    "args": [],
+    "entry": "rom/game.cso",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.cso",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".cso"
+        ]
+      },
+      {
+        "extensions": [
+          ".iso",
+          ".chd",
+          ".pbp"
+        ],
+        "dirs": [
+          "psp",
+          "ppsspp"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-psx",
+    "id": "io.gizlet.platform.psx",
+    "platform": "psx",
+    "name": "PSX",
+    "names": {
+      "zh-CN": "PS1 / PSX",
+      "zh-TW": "PS1 / PSX"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#4568c7",
+    "runner": "github.com/gizlet/runtime-psx",
+    "args": [],
+    "entry": "rom/game.chd",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.chd",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".chd",
+          ".pbp",
+          ".cue",
+          ".iso",
+          ".m3u"
+        ],
+        "dirs": [
+          "psx",
+          "ps1",
+          "ps",
+          "psone",
+          "playstation"
+        ],
+        "exclude": [
+          "scph1001.bin",
+          "scph5500.bin",
+          "scph5501.bin",
+          "scph5502.bin",
+          "scph7001.bin",
+          "psxonpsp660.bin"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-n64",
+    "id": "io.gizlet.platform.n64",
+    "platform": "n64",
+    "name": "N64",
+    "names": {
+      "zh-CN": "N64",
+      "zh-TW": "N64"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#2b9158",
+    "runner": "github.com/gizlet/runtime-n64",
+    "args": [],
+    "entry": "rom/game.z64",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.z64",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".z64",
+          ".v64",
+          ".n64",
+          ".ndd"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-nds",
+    "id": "io.gizlet.platform.nds",
+    "platform": "nds",
+    "name": "NDS",
+    "names": {
+      "zh-CN": "NDS",
+      "zh-TW": "NDS"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#6b7c93",
+    "runner": "github.com/gizlet/runtime-nds",
+    "args": [],
+    "entry": "rom/game.nds",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.nds",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".nds",
+          ".dsi",
+          ".ids"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-dos",
+    "id": "io.gizlet.platform.dos",
+    "platform": "dos",
+    "name": "DOS",
+    "names": {
+      "zh-CN": "DOS",
+      "zh-TW": "DOS"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#526e8c",
+    "runner": "github.com/gizlet/runtime-dos-extra",
+    "args": [
+      "--core",
+      "dosbox_pure"
+    ],
+    "entry": "rom/game.dosz",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.dosz",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".dosz"
+        ]
+      },
+      {
+        "extensions": [
+          ".zip"
+        ],
+        "dirs": [
+          "dos",
+          "dosbox",
+          "pc"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-easyrpg",
+    "id": "io.gizlet.platform.easyrpg",
+    "platform": "easyrpg",
+    "name": "EasyRPG",
+    "names": {
+      "zh-CN": "EasyRPG",
+      "zh-TW": "EasyRPG"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#36966b",
+    "runner": "github.com/gizlet/runtime-dos-extra",
+    "args": [
+      "--core",
+      "easyrpg"
+    ],
+    "entry": "rom/game.easyrpg",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.easyrpg",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".easyrpg"
+        ]
+      },
+      {
+        "extensions": [
+          ".zip"
+        ],
+        "dirs": [
+          "easyrpg",
+          "rpg2k",
+          "rpg2k3"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-j2me",
+    "id": "io.gizlet.platform.j2me",
+    "platform": "j2me",
+    "name": "J2ME",
+    "names": {
+      "zh-CN": "J2ME 塞班/Java",
+      "zh-TW": "J2ME Java"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#d46a28",
+    "runner": "github.com/gizlet/runtime-j2me",
+    "args": [],
+    "entry": "rom/game.jar",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.jar",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".jar",
+          ".jad",
+          ".kjx"
+        ]
+      }
+    ]
+  },
+  {
+    "repo": "gizlet.io/idy/rom-openbor",
+    "id": "io.gizlet.platform.openbor",
+    "platform": "openbor",
+    "name": "OpenBOR",
+    "names": {
+      "zh-CN": "OpenBOR",
+      "zh-TW": "OpenBOR"
+    },
+    "tags": [
+      "arcade"
+    ],
+    "color": "#8c4ab8",
+    "runner": "github.com/gizlet/runtime-openbor",
+    "args": [],
+    "entry": "rom/game.pak",
+    "can_direct_launch": true,
+    "asset": "rom",
+    "kind": "file",
+    "mount": "rom/game.pak",
+    "required": true,
+    "download": false,
+    "generic": true,
+    "detect": [
+      {
+        "extensions": [
+          ".pak"
+        ],
+        "dirs": [
+          "openbor",
+          "bor",
+          "paks"
+        ]
+      }
+    ]
+  }
+]
