@@ -164,6 +164,40 @@ fn clear_canonical_fallback(host: &str) {
     }
 }
 
+fn resolve_control_plane_origins(
+    primary: &str,
+    host: &str,
+    canonical_fallback: Option<&str>,
+    epoch: u64,
+    now: BootInstant,
+) -> (String, Option<String>) {
+    let Some(canonical) = canonical_fallback else {
+        return (primary.to_string(), None);
+    };
+    if is_canonical_fallen_back_at(host, epoch, now) {
+        (canonical.to_string(), Some(primary.to_string()))
+    } else {
+        (primary.to_string(), Some(canonical.to_string()))
+    }
+}
+
+/// Resolves `(api_base, fallback_api_base)` for a control-plane IPC client such as `gizlet-lan`.
+///
+/// When Launcher has already failed over this official mirror to `https://gizlet.io` within the
+/// current network epoch, hands the working canonical origin directly as `api_base` (keeping the
+/// mirror as `fallback_api_base`) so both legacy daemons (`<= v0.3.1`, which ignore
+/// `fallback_api_base`) and `v0.3.2+` connect immediately without hitting the broken mirror first.
+pub fn control_plane_origins(site: &sites::OfficialSite) -> (String, Option<String>) {
+    let primary = site.origin();
+    resolve_control_plane_origins(
+        &primary,
+        site.host(),
+        site.canonical_fallback(),
+        gizlet_base::network::epoch(),
+        BootInstant::now(),
+    )
+}
+
 /// Returns `(mirror_host, https://gizlet.io/...)` when `url` targets an official mirror
 /// (such as `gizlet.cc`) over default-port HTTPS with no `GIZLET_MIRROR` override active.
 fn canonical_fallback_url(url: &reqwest::Url) -> Option<(String, reqwest::Url)> {
@@ -912,6 +946,65 @@ mod tests {
             base + gizlet_base::mirror_ip::FALLBACK_TTL + Duration::from_secs(1)
         ));
         clear_canonical_fallback("gizlet.cc");
+    }
+
+    #[test]
+    fn control_plane_origins_promotes_sticky_canonical_and_respects_epoch_ttl() {
+        let host = "lan-origins-test.gizlet.cc";
+        let mirror = format!("https://{host}");
+        let base = BootInstant::from_millis(20_000);
+        clear_canonical_fallback(host);
+
+        // Cold cache: mirror stays primary with canonical fallback.
+        assert_eq!(
+            resolve_control_plane_origins(&mirror, host, Some(sites::CANONICAL), 1, base),
+            (mirror.clone(), Some(sites::CANONICAL.to_string()))
+        );
+
+        // Active sticky fallback in same epoch: canonical is promoted to primary.
+        record_canonical_fallback_at(host, 1, base);
+        assert_eq!(
+            resolve_control_plane_origins(
+                &mirror,
+                host,
+                Some(sites::CANONICAL),
+                1,
+                base + Duration::from_secs(60),
+            ),
+            (sites::CANONICAL.to_string(), Some(mirror.clone()))
+        );
+
+        // Different network epoch invalidates sticky fallback and restores mirror primary.
+        assert_eq!(
+            resolve_control_plane_origins(
+                &mirror,
+                host,
+                Some(sites::CANONICAL),
+                2,
+                base + Duration::from_secs(60),
+            ),
+            (mirror.clone(), Some(sites::CANONICAL.to_string()))
+        );
+
+        // Expired TTL also restores mirror primary.
+        record_canonical_fallback_at(host, 3, base);
+        assert_eq!(
+            resolve_control_plane_origins(
+                &mirror,
+                host,
+                Some(sites::CANONICAL),
+                3,
+                base + gizlet_base::mirror_ip::FALLBACK_TTL + Duration::from_secs(1),
+            ),
+            (mirror.clone(), Some(sites::CANONICAL.to_string()))
+        );
+
+        // Canonical origin or GIZLET_MIRROR override (no fallback) passes through untouched.
+        assert_eq!(
+            resolve_control_plane_origins(sites::CANONICAL, sites::DEFAULT_HOST, None, 3, base),
+            (sites::CANONICAL.to_string(), None)
+        );
+        clear_canonical_fallback(host);
     }
 
     #[test]
