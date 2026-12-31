@@ -13,15 +13,21 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h
-@@ -83,6 +83,15 @@
+@@ -83,6 +83,21 @@
  void rockchip_drm_dma_init_device(struct drm_device *drm_dev,
  				  struct device *dev);
  int rockchip_drm_wait_vact_end(struct drm_crtc *crtc, unsigned int mstimeout);
 +#if defined(CONFIG_ROCKCHIP_VOP) && defined(CONFIG_DRM_GIZLET_ROTATION)
 +void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
 +				     struct drm_atomic_state *state);
++void rockchip_vop_rot_cleanup_commit(struct drm_device *dev,
++				     struct drm_atomic_state *state);
 +#else
 +static inline void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
++						   struct drm_atomic_state *state)
++{
++}
++static inline void rockchip_vop_rot_cleanup_commit(struct drm_device *dev,
 +						   struct drm_atomic_state *state)
 +{
 +}
@@ -50,7 +56,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	/* init kms poll for handling hpd */
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c
-@@ -24,8 +24,26 @@
+@@ -24,8 +24,27 @@
  	.dirty	       = drm_atomic_helper_dirtyfb,
  };
  
@@ -69,6 +75,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +	drm_atomic_helper_fake_vblank(state);
 +	drm_atomic_helper_commit_hw_done(state);
 +	drm_atomic_helper_wait_for_vblanks(dev, state);
++	rockchip_vop_rot_cleanup_commit(dev, state);
 +	drm_atomic_helper_cleanup_planes(dev, state);
 +}
 +
@@ -99,11 +106,19 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  #include <drm/drm_print.h>
  #include <drm/drm_probe_helper.h>
  #include <drm/drm_self_refresh_helper.h>
-@@ -137,17 +141,30 @@
+@@ -137,17 +141,40 @@
  	VOP_PENDING_FB_UNREF,
  };
  
 +#define VOP_ROT_BUF_COUNT		3U
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++struct vop_rot_retire {
++	struct list_head node;
++	struct drm_atomic_state *state;
++	struct rockchip_gem_object *objs[VOP_ROT_BUF_COUNT];
++};
++#endif
 +
  struct vop_win {
  	struct drm_plane base;
@@ -112,6 +127,8 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	struct vop *vop;
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +	struct rockchip_gem_object *rot_objs[VOP_ROT_BUF_COUNT];
++	spinlock_t rot_retire_lock;
++	struct list_head rot_retire_list;
 +	size_t rot_buf_size;
 +	u32 rot_slot;
 +	bool rot_active;
@@ -131,7 +148,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  #define GIZLET_OSD_BUF_COUNT		2U
  #define GIZLET_OSD_MAX_COORD		4096
  
-@@ -183,6 +200,12 @@
+@@ -183,6 +210,12 @@
  	struct vop *vop;
  	struct file *owner;
  	struct rockchip_gem_object *rk_obj;
@@ -144,7 +161,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	u32 max_w;
  	u32 max_h;
  	u32 stride;
-@@ -982,6 +1005,15 @@
+@@ -982,6 +1015,15 @@
  	if (ret < 0)
  		return ret;
  
@@ -160,7 +177,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	/*
  	 * Src.x1 can be odd when do clip, but yuv plane start point
  	 * need align with 2 pixel.
-@@ -1091,61 +1123,84 @@
+@@ -1091,61 +1133,84 @@
  		return;
  	}
  
@@ -169,7 +186,10 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +	{
 +		u32 yrgb_pitch;
 +		const struct drm_display_mode *hw_mode = &crtc->mode;
-+
+ 
+-	actual_w = drm_rect_width(src) >> 16;
+-	actual_h = drm_rect_height(src) >> 16;
+-	act_info = (actual_h - 1) << 16 | ((actual_w - 1) & 0xffff);
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +		if (drm_gizlet_rot_crtc_active(crtc)) {
 +			if (!vop_win->rot_active) {
@@ -188,42 +208,31 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +			obj = fb->obj[0];
 +			rk_obj = to_rockchip_obj(obj);
  
--	actual_w = drm_rect_width(src) >> 16;
--	actual_h = drm_rect_height(src) >> 16;
--	act_info = (actual_h - 1) << 16 | ((actual_w - 1) & 0xffff);
+-	dsp_info = (drm_rect_height(dest) - 1) << 16;
+-	dsp_info |= (drm_rect_width(dest) - 1) & 0xffff;
 +			actual_w = drm_rect_width(src) >> 16;
 +			actual_h = drm_rect_height(src) >> 16;
 +			yrgb_pitch = fb->pitches[0];
  
--	dsp_info = (drm_rect_height(dest) - 1) << 16;
--	dsp_info |= (drm_rect_width(dest) - 1) & 0xffff;
--
 -	dsp_stx = dest->x1 + crtc->mode.htotal - crtc->mode.hsync_start;
 -	dsp_sty = dest->y1 + crtc->mode.vtotal - crtc->mode.vsync_start;
 -	dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
--
--	if (fb->format->char_per_block[0])
--		offset = drm_format_info_min_pitch(fb->format, 0,
--						   src->x1 >> 16);
--	else
--		offset = (src->x1 >> 16) * fb->format->cpp[0];
 +			if (fb->format->char_per_block[0])
 +				offset = drm_format_info_min_pitch(fb->format, 0,
 +								   src->x1 >> 16);
 +			else
 +				offset = (src->x1 >> 16) * fb->format->cpp[0];
  
--	offset += (src->y1 >> 16) * fb->pitches[0];
--	dma_addr = rk_obj->dma_addr + offset + fb->offsets[0];
+-	if (fb->format->char_per_block[0])
+-		offset = drm_format_info_min_pitch(fb->format, 0,
+-						   src->x1 >> 16);
+-	else
+-		offset = (src->x1 >> 16) * fb->format->cpp[0];
 +			offset += (src->y1 >> 16) * fb->pitches[0];
 +			dma_addr = rk_obj->dma_addr + offset + fb->offsets[0];
  
--	/*
--	 * For y-mirroring we need to move address
--	 * to the beginning of the last line.
--	 */
--	if (new_state->rotation & DRM_MODE_REFLECT_Y)
--		dma_addr += (actual_h - 1) * fb->pitches[0];
+-	offset += (src->y1 >> 16) * fb->pitches[0];
+-	dma_addr = rk_obj->dma_addr + offset + fb->offsets[0];
 +			/*
 +			 * For y-mirroring we need to move address
 +			 * to the beginning of the last line.
@@ -232,18 +241,26 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +				dma_addr += (actual_h - 1) * fb->pitches[0];
 +		}
  
--	format = vop_convert_format(fb->format->format);
+-	/*
+-	 * For y-mirroring we need to move address
+-	 * to the beginning of the last line.
+-	 */
+-	if (new_state->rotation & DRM_MODE_REFLECT_Y)
+-		dma_addr += (actual_h - 1) * fb->pitches[0];
 +		act_info = (actual_h - 1) << 16 | ((actual_w - 1) & 0xffff);
  
--	spin_lock(&vop->reg_lock);
+-	format = vop_convert_format(fb->format->format);
 +		dsp_info = (drm_rect_height(dest) - 1) << 16;
 +		dsp_info |= (drm_rect_width(dest) - 1) & 0xffff;
  
--	if (rockchip_afbc(fb->modifier)) {
--		int afbc_format = vop_convert_afbc_format(fb->format->format);
+-	spin_lock(&vop->reg_lock);
 +		dsp_stx = dest->x1 + hw_mode->htotal - hw_mode->hsync_start;
 +		dsp_sty = dest->y1 + hw_mode->vtotal - hw_mode->vsync_start;
 +		dsp_st = dsp_sty << 16 | (dsp_stx & 0xffff);
+ 
+-	if (rockchip_afbc(fb->modifier)) {
+-		int afbc_format = vop_convert_afbc_format(fb->format->format);
++		format = vop_convert_format(fb->format->format);
  
 -		VOP_AFBC_SET(vop, format, afbc_format | AFBC_TILE_16x16);
 -		VOP_AFBC_SET(vop, hreg_block_split, 0);
@@ -257,8 +274,6 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 -				     (ALIGN(actual_w, 16) - 1));
 -		} else {
 -			VOP_AFBC_SET(vop, pic_size, act_info);
-+		format = vop_convert_format(fb->format->format);
-+
 +		spin_lock(&vop->reg_lock);
 +
 +		if (rockchip_afbc(fb->modifier)) {
@@ -290,7 +305,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	VOP_WIN_SET(vop, win, yrgb_mst, dma_addr);
  	VOP_WIN_YUV2YUV_SET(vop, win_yuv2yuv, y2r_en, is_yuv);
  	VOP_WIN_SET(vop, win, y_mir_en,
-@@ -1235,6 +1290,9 @@
+@@ -1235,6 +1300,9 @@
  					DRM_PLANE_NO_SCALING;
  	struct drm_crtc_state *crtc_state;
  
@@ -300,18 +315,18 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	if (plane != new_plane_state->crtc->cursor)
  		return -EINVAL;
  
-@@ -2130,6 +2188,10 @@
+@@ -2129,6 +2197,10 @@
+ 		DRM_DEV_DEBUG_KMS(vop->dev,
  			"Failed to init %s with SR helpers %d, ignoring\n",
  			crtc->name, ret);
- 
++
 +	ret = drm_gizlet_rot_enable_crtc(crtc, rockchip_rga_gizlet_rotate);
 +	if (ret)
 +		dev_warn(vop->dev, "gizlet-rot init failed: %d\n", ret);
-+
+ 
  	return 0;
  
- err_cleanup_crtc:
-@@ -2150,7 +2212,25 @@
+@@ -2150,7 +2222,40 @@
  	struct drm_crtc *crtc = &vop->crtc;
  	struct drm_device *drm_dev = vop->drm_dev;
  	struct drm_plane *plane, *tmp;
@@ -319,10 +334,25 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +	{
 +		int i, j;
-+
+ 
 +		for (i = 0; i < vop->data->win_size; i++) {
 +			struct vop_win *vop_win = &vop->win[i];
- 
++			struct vop_rot_retire *retire, *tmp;
++			LIST_HEAD(to_free);
++
++			spin_lock(&vop_win->rot_retire_lock);
++			list_splice_init(&vop_win->rot_retire_list, &to_free);
++			spin_unlock(&vop_win->rot_retire_lock);
++
++			list_for_each_entry_safe(retire, tmp, &to_free, node) {
++				for (j = 0; j < VOP_ROT_BUF_COUNT; j++) {
++					if (retire->objs[j])
++						drm_gem_object_put(&retire->objs[j]->base);
++				}
++				list_del(&retire->node);
++				kfree(retire);
++			}
++
 +			for (j = 0; j < VOP_ROT_BUF_COUNT; j++) {
 +				if (vop_win->rot_objs[j]) {
 +					drm_gem_object_put(&vop_win->rot_objs[j]->base);
@@ -337,16 +367,29 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  	drm_self_refresh_helper_cleanup(crtc);
  
  	of_node_put(crtc->port);
-@@ -2356,6 +2436,189 @@
+@@ -2302,6 +2407,10 @@
+ 
+ 		vop_win->data = win_data;
+ 		vop_win->vop = vop;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		spin_lock_init(&vop_win->rot_retire_lock);
++		INIT_LIST_HEAD(&vop_win->rot_retire_list);
++#endif
+ 
+ 		if (vop_data->win_yuv2yuv)
+ 			vop_win->yuv2yuv_data = &vop_data->win_yuv2yuv[i];
+@@ -2356,13 +2465,312 @@
  	return ret;
  }
  EXPORT_SYMBOL(rockchip_drm_wait_vact_end);
 +
 +#ifdef CONFIG_DRM_GIZLET_ROTATION
 +static int vop_win_rot_ensure_bufs(struct vop *vop, struct vop_win *vop_win,
++				   struct drm_atomic_state *state,
 +				   size_t need_size)
 +{
 +	struct rockchip_gem_object *new_objs[VOP_ROT_BUF_COUNT] = { };
++	struct vop_rot_retire *retire = NULL;
 +	int i;
 +
 +	if (vop_win->rot_buf_size >= need_size && vop_win->rot_objs[0])
@@ -362,6 +405,12 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +			need_size = panel_sz;
 +	}
 +
++	if (vop_win->rot_objs[0]) {
++		retire = kzalloc(sizeof(*retire), GFP_KERNEL);
++		if (!retire)
++			return -ENOMEM;
++	}
++
 +	for (i = 0; i < VOP_ROT_BUF_COUNT; i++) {
 +		new_objs[i] = rockchip_gem_create_object(vop->drm_dev,
 +							 need_size, true);
@@ -370,21 +419,79 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +
 +			while (--i >= 0)
 +				drm_gem_object_put(&new_objs[i]->base);
++			kfree(retire);
 +			return err;
 +		}
 +	}
 +
-+	if (vop_win->rot_objs[0] && vop->is_enabled)
-+		drm_crtc_wait_one_vblank(&vop->crtc);
-+
-+	for (i = 0; i < VOP_ROT_BUF_COUNT; i++) {
-+		if (vop_win->rot_objs[i])
-+			drm_gem_object_put(&vop_win->rot_objs[i]->base);
-+		vop_win->rot_objs[i] = new_objs[i];
++	/*
++	 * Retain previous rotation buffers until this commit programs the
++	 * replacement DMA address and its post-flush vblank wait completes.
++	 */
++	if (retire) {
++		retire->state = state;
++		for (i = 0; i < VOP_ROT_BUF_COUNT; i++)
++			retire->objs[i] = vop_win->rot_objs[i];
++		spin_lock(&vop_win->rot_retire_lock);
++		list_add_tail(&retire->node, &vop_win->rot_retire_list);
++		spin_unlock(&vop_win->rot_retire_lock);
 +	}
+ 
++	for (i = 0; i < VOP_ROT_BUF_COUNT; i++)
++		vop_win->rot_objs[i] = new_objs[i];
 +	vop_win->rot_buf_size = need_size;
 +	vop_win->rot_slot = 0;
 +	return 0;
++}
++
++void rockchip_vop_rot_cleanup_commit(struct drm_device *dev,
++				     struct drm_atomic_state *state)
++{
++	struct drm_plane *plane;
++	struct drm_plane_state *new_plane_state;
++	int i;
++
++	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		struct vop_win *vop_win;
++		struct vop_rot_retire *retire, *tmp;
++		LIST_HEAD(to_free);
++
++		if (plane->funcs != &vop_plane_funcs)
++			continue;
++
++		vop_win = to_vop_win(plane);
++
++		spin_lock(&vop_win->rot_retire_lock);
++		list_for_each_entry_safe(retire, tmp, &vop_win->rot_retire_list,
++					 node) {
++			if (retire->state == state)
++				list_move_tail(&retire->node, &to_free);
++		}
++		spin_unlock(&vop_win->rot_retire_lock);
++
++		if (list_empty(&to_free))
++			continue;
++
++		if (state->legacy_cursor_update && new_plane_state->crtc) {
++			struct drm_crtc_state *crtc_state =
++				drm_atomic_get_new_crtc_state(state,
++							      new_plane_state->crtc);
++
++			if (crtc_state && crtc_state->active)
++				drm_crtc_wait_one_vblank(new_plane_state->crtc);
++		}
++
++		list_for_each_entry_safe(retire, tmp, &to_free, node) {
++			int j;
++
++			for (j = 0; j < VOP_ROT_BUF_COUNT; j++) {
++				if (retire->objs[j])
++					drm_gem_object_put(&retire->objs[j]->base);
++			}
++			list_del(&retire->node);
++			kfree(retire);
++		}
++	}
 +}
 +
 +void rockchip_vop_rot_prepare_commit(struct drm_device *dev,
@@ -395,7 +502,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +	int i;
 +
 +	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
-+		struct vop_win *vop_win = to_vop_win(plane);
++		struct vop_win *vop_win;
 +		struct drm_crtc *crtc = new_plane_state->crtc;
 +		struct drm_crtc_state *crtc_state;
 +		struct vop *vop;
@@ -412,6 +519,10 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +		u16 angle;
 +		int ret;
 +
++		if (plane->funcs != &vop_plane_funcs)
++			continue;
++
++		vop_win = to_vop_win(plane);
 +		vop_win->rot_active = false;
 +		if (!crtc || !new_plane_state->visible)
 +			continue;
@@ -448,7 +559,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +		phys_pitch = ALIGN(phys_src_w * cpp, 64);
 +		need_size = PAGE_ALIGN((size_t)phys_pitch * phys_src_h);
 +
-+		if (vop_win_rot_ensure_bufs(vop, vop_win, need_size))
++		if (vop_win_rot_ensure_bufs(vop, vop_win, state, need_size))
 +			continue;
 +
 +		vop_win->rot_slot = (vop_win->rot_slot + 1) % VOP_ROT_BUF_COUNT;
@@ -524,13 +635,14 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +	}
 +}
 +#endif
- 
++
  static void vop_osd_free(struct kref *ref)
  {
-@@ -2364,6 +2627,52 @@
- 	kfree(osd);
- }
+ 	struct vop_osd *osd = container_of(ref, struct vop_osd, ref);
  
+ 	kfree(osd);
++}
++
 +static void vop_osd_logical_dims(struct vop *vop, u16 phys_w, u16 phys_h,
 +				 u32 *log_w, u32 *log_h)
 +{
@@ -574,13 +686,12 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +	osd->rot_buf_size = rot_buf_size;
 +	osd->rot_slot = 0;
 +	return 0;
-+}
+ }
 +#endif
-+
+ 
  static int vop_osd_open(struct inode *inode, struct file *filp)
  {
- 	struct vop_osd *osd = container_of(filp->private_data,
-@@ -2398,11 +2707,15 @@
+@@ -2398,11 +2806,15 @@
  		u32 w = GIZLET_OSD_MAX_W, h = GIZLET_OSD_MAX_H;
  		u32 stride, buf_size;
  
@@ -599,7 +710,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  		}
  		spin_unlock(&vop->reg_lock);
  		stride = w * 4;
-@@ -2559,8 +2872,9 @@
+@@ -2559,8 +2971,9 @@
  		info.stride = osd->stride;
  		info.buf_size = osd->buf_size;
  		mutex_lock(&vop->vop_lock);
@@ -611,10 +722,13 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  		mutex_unlock(&vop->vop_lock);
  		mutex_unlock(&osd->lock);
  
-@@ -2588,40 +2902,113 @@
- 			goto out_commit;
- 		}
+@@ -2585,43 +2998,116 @@
  
+ 		if (!req.visible || req.alpha == 0) {
+ 			vop_osd_hide_and_wait(vop);
+-			goto out_commit;
+-		}
+-
 -		mutex_lock(&vop->vop_lock);
 -		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
 -		    req.w == 0 || req.h == 0 ||
@@ -627,9 +741,9 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 -		      (u64)req.y + req.h > vop->osd_vdisplay))) {
 -			mutex_unlock(&vop->vop_lock);
 -			ret = -EINVAL;
--			goto out_commit;
--		}
--
+ 			goto out_commit;
+ 		}
+ 
 -		/* Ensure write-combining pixels reach RAM before VOP scanout. */
 -		wmb();
 -
@@ -643,7 +757,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +			u16 angle = drm_gizlet_rot_crtc_angle(&vop->crtc);
  			bool vblank_armed = false;
  			u64 frame_seq = 0;
- 
++
 +			mutex_lock(&vop->vop_lock);
 +			vop_osd_logical_dims(vop, vop->osd_hdisplay,
 +					     vop->osd_vdisplay, &log_w, &log_h);
@@ -673,7 +787,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
 +				struct drm_gizlet_rot_rect in_rect = phys_rect;
 +				struct drm_gizlet_rot_job job = { };
 +				u32 rot_slot;
-+
+ 
 +				if (!log_w || !log_h) {
 +					mutex_unlock(&vop->vop_lock);
 +					ret = -ENODEV;
@@ -750,7 +864,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  			vop_osd_apply_locked(vop, true);
  			spin_unlock(&vop->reg_lock);
  
-@@ -2688,6 +3075,9 @@
+@@ -2688,6 +3174,9 @@
  
  	if (osd) {
  		struct rockchip_gem_object *rk_obj = NULL;
@@ -760,7 +874,7 @@ display start offsets), and rotates /dev/gizlet-osd surfaces in-kernel. On
  
  		if (osd->registered) {
  			misc_deregister(&osd->miscdev);
-@@ -2697,10 +3087,18 @@
+@@ -2697,10 +3186,18 @@
  		osd->vop = NULL;
  		rk_obj = osd->rk_obj;
  		osd->rk_obj = NULL;
