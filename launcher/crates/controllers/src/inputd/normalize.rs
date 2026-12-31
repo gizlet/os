@@ -567,6 +567,12 @@ impl PhysicalDeviceState {
         self.fn_switch
     }
 
+    /// Whether the normalized `SELECT` key (`BTN_SELECT` or `KEY_BACK` alias) is
+    /// currently held on this physical device.
+    pub fn select_held(&self) -> bool {
+        self.select
+    }
+
     /// Recomputes axis layout after sibling nodes merge additional `EV_ABS` axes.
     pub fn refresh_layout(&mut self) {
         self.right_stick_layout = detect_right_stick_layout(&self.abs, self.info.has_right_stick);
@@ -771,7 +777,9 @@ impl SlotRouter {
         if let Some(remote) = self.remote_state {
             slots.entry(0).or_default().merge(&remote);
         }
-        if pre_sync == SelectPreSync::ReleaseSelectFirst && non_releasing_select {
+        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
+            && non_releasing_select
+        {
             pre_sync = SelectPreSync::None;
         }
         (slots, pre_sync)

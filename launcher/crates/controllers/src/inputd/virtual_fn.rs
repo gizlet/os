@@ -47,6 +47,10 @@ pub enum SelectPreSync {
     None,
     /// Emit `BTN_SELECT = 1; SYN_REPORT` strictly before the chord's companion input.
     PressSelectFirst,
+    /// Emit `BTN_SELECT = 1; SYN_REPORT` followed by `BTN_SELECT = 0; SYN_REPORT`
+    /// strictly before the new frame when `SELECT` releases and a companion input
+    /// activates in the same `SYN_REPORT`, preventing an unintended chord.
+    TapSelectFirst,
     /// Emit `BTN_SELECT = 0; SYN_REPORT` strictly before the new frame to end a
     /// decaying short-tap pulse cleanly before a follow-up button or rapid double-tap.
     ReleaseSelectFirst,
@@ -56,6 +60,7 @@ impl SelectPreSync {
     pub fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::PressSelectFirst, _) | (_, Self::PressSelectFirst) => Self::PressSelectFirst,
+            (Self::TapSelectFirst, _) | (_, Self::TapSelectFirst) => Self::TapSelectFirst,
             (Self::ReleaseSelectFirst, _) | (_, Self::ReleaseSelectFirst) => Self::ReleaseSelectFirst,
             (Self::None, Self::None) => Self::None,
         }
@@ -147,6 +152,16 @@ impl DeviceState {
                     if hold_due {
                         *self = Self::ModePulse { until: now + MIN_MODE_PULSE_DURATION };
                         DeviceFilterOutput { select_out: false, mode_out: true, pre_sync: SelectPreSync::None }
+                    } else if other_active {
+                        // SELECT released and a companion input pressed in the same SYN_REPORT:
+                        // emit a completed SELECT tap strictly before the companion press so no
+                        // unintended SELECT+companion chord (e.g. RetroArch SELECT+X) is formed.
+                        *self = Self::Idle;
+                        DeviceFilterOutput {
+                            select_out: false,
+                            mode_out: false,
+                            pre_sync: SelectPreSync::TapSelectFirst,
+                        }
                     } else {
                         *self = Self::TapPulse { until: now + TAP_PULSE_DURATION };
                         DeviceFilterOutput { select_out: true, mode_out: false, pre_sync: SelectPreSync::None }
@@ -318,8 +333,8 @@ mod tests {
     use crate::inputd::config::{DeviceProfile, InputdConfig, SlotMode};
     use crate::inputd::normalize::{
         AbsAxis, PhysicalDeviceInfo, PhysicalDeviceState, SlotRouter, Transport, ABS_X, ABS_Y,
-        BTN_MODE, BTN_NORTH, BTN_SELECT, BTN_SOUTH, BTN_START, BUS_BLUETOOTH, BUS_HOST, EV_ABS,
-        EV_KEY,
+        BTN_MODE, BTN_NORTH, BTN_SELECT, BTN_SOUTH, BTN_START, BTN_WEST, BUS_BLUETOOTH, BUS_HOST,
+        EV_ABS, EV_KEY, KEY_BACK,
     };
 
     fn sel_only() -> CanonicalState {
@@ -608,5 +623,53 @@ mod tests {
 
         // Suppress unused warning on clone
         builtin.apply_event(EV_KEY, BTN_SOUTH, 0);
+    }
+
+    #[test]
+    fn select_release_with_companion_press_in_same_report_avoids_unintended_chord() {
+        let mut router = SlotRouter::default();
+        let mut pad = mk_pad("builtin", Transport::Builtin, BUS_HOST);
+        pad.apply_event(EV_KEY, BTN_SELECT, 1);
+        router.upsert_device(pad);
+
+        let cfg = InputdConfig::default();
+        let mut filter = SelectHoldFilter::default();
+        let t0 = Instant::now();
+
+        let (s0, pre0) = router.compute_slots_filtered(&cfg, &mut filter, false, t0);
+        assert!(!s0[&0].select && !s0[&0].mode && pre0 == SelectPreSync::None);
+
+        // Same SYN_REPORT releases SELECT and presses X (BTN_WEST in canonical compass).
+        let dev = router.device_mut("builtin").unwrap();
+        dev.apply_event(EV_KEY, BTN_SELECT, 0);
+        dev.apply_event(EV_KEY, BTN_WEST, 1);
+
+        let (s1, pre1) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_millis(90));
+        assert_eq!(pre1, SelectPreSync::TapSelectFirst, "must complete SELECT tap strictly before X");
+        assert!(!s1[&0].select, "virtual SELECT must not stay held alongside X");
+        assert!(s1[&0].west, "companion X press must still forward");
+        assert!(!s1[&0].mode);
+        assert_eq!(filter.next_deadline(), None);
+    }
+
+    #[test]
+    fn key_back_alias_seeds_passed_through_without_firing_virtual_fn() {
+        let mut router = SlotRouter::default();
+        let mut pad = mk_pad("bt:AA:BB:CC:DD:EE:FF", Transport::Bluetooth, BUS_BLUETOOTH);
+        pad.seed_keys(&[KEY_BACK]);
+        assert!(pad.select_held(), "KEY_BACK alias must populate PhysicalDeviceState::select_held()");
+        let seeded_select = pad.select_held();
+        router.upsert_device(pad);
+
+        let cfg = InputdConfig::default();
+        let mut filter = SelectHoldFilter::default();
+        filter.seed_state("bt:AA:BB:CC:DD:EE:FF", seeded_select);
+
+        let t0 = Instant::now();
+        let (s0, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0);
+        assert!(s0[&0].select && !s0[&0].mode);
+        let (s1, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(2));
+        assert!(s1[&0].select && !s1[&0].mode, "seeded KEY_BACK must stay PassedThrough and never fire FN");
+        assert_eq!(filter.next_deadline(), None);
     }
 }

@@ -13,7 +13,7 @@ use super::normalize::{
     classify_physical_group, detect_right_stick_layout, AbsAxis, ExtEvent, PhysicalDeviceInfo,
     PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter, ABS_BRAKE, ABS_GAS,
     ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_RIGHT,
-    BTN_DPAD_UP, BTN_SELECT, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
+    BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
     BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
@@ -641,8 +641,9 @@ impl Daemon {
                         dev.abs.entry(code).or_insert(ax);
                     }
                     dev.refresh_layout();
+                    let had_select = dev.select_held();
                     dev.seed_keys(&probed.initial_keys);
-                    if probed.initial_keys.contains(&BTN_SELECT) {
+                    if !had_select && dev.select_held() {
                         self.virtual_fn.seed_state(&group_id, true);
                     }
                     if let Some(sw) = probed.initial_fn_switch {
@@ -651,7 +652,7 @@ impl Daemon {
                 } else if probed.kind == NodeKind::Gamepad {
                     let mut dev = PhysicalDeviceState::new(probed.info.clone(), probed.abs);
                     dev.seed_keys(&probed.initial_keys);
-                    if probed.initial_keys.contains(&BTN_SELECT) {
+                    if dev.select_held() {
                         self.virtual_fn.seed_state(&group_id, true);
                     }
                     if let Some(sw) = probed.initial_fn_switch {
@@ -739,6 +740,13 @@ impl Daemon {
                             pre.select = true;
                             let _ = vpad.sync_state(&pre);
                         }
+                        SelectPreSync::TapSelectFirst => {
+                            let mut pre = vpad.last_state();
+                            pre.select = true;
+                            let _ = vpad.sync_state(&pre);
+                            pre.select = false;
+                            let _ = vpad.sync_state(&pre);
+                        }
                         SelectPreSync::ReleaseSelectFirst => {
                             let mut pre = vpad.last_state();
                             pre.select = false;
@@ -767,7 +775,6 @@ impl Daemon {
         };
         dev.reset_buttons();
         let tracked_axes: Vec<u16> = dev.abs.keys().copied().collect();
-        let mut select_held = false;
         for fd in node_fds {
             let mut ev_bits = [0u8; EV_CNT / 8];
             if unsafe { libc::ioctl(fd, eviocg(0x20, ev_bits.len()) as _, ev_bits.as_mut_ptr()) } < 0 {
@@ -782,7 +789,6 @@ impl Daemon {
                             held.push(code as u16);
                         }
                     }
-                    select_held |= held.contains(&BTN_SELECT);
                     dev.seed_keys(&held);
                 }
             }
@@ -819,6 +825,7 @@ impl Daemon {
                 }
             }
         }
+        let select_held = dev.select_held();
         self.virtual_fn.seed_state(group_id, select_held);
     }
 
