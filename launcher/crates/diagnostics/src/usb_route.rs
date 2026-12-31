@@ -138,10 +138,16 @@ impl UsbRouteReport {
     pub fn route_value(&self, zh: bool) -> String {
         match self.route_target {
             UsbRouteTarget::ExternalOtg => {
-                if zh {
-                    "外部 OTG (GPIO0_A7=高)".to_string()
+                if self.has_usb_route_driver {
+                    if zh {
+                        "外部 OTG (GPIO0_A7=高)".to_string()
+                    } else {
+                        "External OTG (GPIO0_A7=HI)".to_string()
+                    }
+                } else if zh {
+                    "外部 OTG (主机模式)".to_string()
                 } else {
-                    "External OTG (GPIO0_A7=HI)".to_string()
+                    "External OTG (Host)".to_string()
                 }
             }
             UsbRouteTarget::ExternalDevice => {
@@ -706,6 +712,8 @@ mod tests {
 
         let rep2 = probe_with(&paths);
         assert_eq!(rep2.route_target, UsbRouteTarget::ExternalOtg);
+        assert_eq!(rep2.route_value(true), "外部 OTG (GPIO0_A7=高)");
+        assert_eq!(rep2.route_value(false), "External OTG (GPIO0_A7=HI)");
         assert_eq!(rep2.vbus.enabled, Some(true));
         assert_eq!(rep2.external_otg_devices[0].vid_pid, "303a:4002");
         assert!(rep2.vbus_value(false).contains("OTG 303a:4002"));
@@ -755,10 +763,14 @@ mod tests {
         assert_eq!(rep_dev.internal_wifi_forced, Some(false));
         assert!(rep_dev.internal_wifi_usb.is_none());
 
-        // Host mode on V30 (LDO9 off, otg_switch 5V ON).
+        // Host mode on V30 (LDO9 off, otg_switch 5V ON; no GPIO0_A7 mux).
         tree.write("bus/r36-wifi-power/mode", b"host\n");
         let rep_host = probe_with(&tree.paths());
         assert_eq!(rep_host.route_target, UsbRouteTarget::ExternalOtg);
+        assert_eq!(rep_host.route_value(true), "外部 OTG (主机模式)");
+        assert_eq!(rep_host.route_value(false), "External OTG (Host)");
+        assert!(!rep_host.route_value(true).contains("GPIO0_A7"));
+        assert!(!rep_host.route_value(false).contains("GPIO0_A7"));
         assert_eq!(rep_host.internal_wifi_forced, Some(false));
 
         // Alternate Realtek rtl8xxxu onboard chip (0bda:8179) recognized via onboard_device/driver.
@@ -788,5 +800,46 @@ mod tests {
         assert!(rep_ext_rtl.internal_wifi_usb.is_none());
         assert_eq!(rep_ext_rtl.external_otg_devices.len(), 1);
         assert_eq!(rep_ext_rtl.external_otg_devices[0].vid_pid, "0bda:8179");
+    }
+
+    #[test]
+    fn probes_r36s_v22_direct_otg_disabled_and_host() {
+        let tree = TempTree::new("v22");
+        tree.write(
+            "dt/compatible",
+            b"gameconsole,r36s-v22\0gameconsole,r35s\0gameconsole,r36s\0rockchip,rk3326\0",
+        );
+        tree.write("dt/model", b"Game Console R36S V22\0");
+        tree.write("dt/gizlet-usb-ports/port-otg/label", b"otg\0");
+        tree.write("run/usb-modes/port-otg.mode", b"disabled\n");
+        tree.write("class/regulator/regulator.5/name", b"vcc_host\n");
+        tree.write("class/regulator/regulator.5/state", b"disabled\n");
+        tree.write("class/regulator/regulator.5/microvolts", b"5000000\n");
+        tree.write("class/regulator/regulator.5/num_users", b"0\n");
+
+        let rep_disabled = probe_with(&tree.paths());
+        assert_eq!(
+            rep_disabled.board,
+            BoardModel::Other("Game Console R36S V22".to_string())
+        );
+        assert!(!rep_disabled.has_usb_route_driver);
+        assert!(!rep_disabled.has_wifi_power_driver);
+        assert_eq!(rep_disabled.route_target, UsbRouteTarget::Disabled);
+        assert_eq!(rep_disabled.vbus.name, "vcc_host");
+        assert_eq!(rep_disabled.vbus.enabled, Some(false));
+
+        // Switch OTG port to Host mode (vcc_host 5 V enabled via GPIO0_PB7).
+        tree.write("run/usb-modes/port-otg.mode", b"host\n");
+        tree.write("class/regulator/regulator.5/state", b"enabled\n");
+        tree.write("class/regulator/regulator.5/num_users", b"1\n");
+        write_mock_usb(&tree, "1-1", "1a40", "0101", "USB 2.0 Hub", "hub");
+
+        let rep_host = probe_with(&tree.paths());
+        assert_eq!(rep_host.route_target, UsbRouteTarget::DirectOtg);
+        assert_eq!(rep_host.route_value(true), "直连 OTG");
+        assert_eq!(rep_host.route_value(false), "Direct OTG");
+        assert_eq!(rep_host.vbus.enabled, Some(true));
+        assert_eq!(rep_host.external_otg_devices.len(), 1);
+        assert_eq!(rep_host.external_otg_devices[0].vid_pid, "1a40:0101");
     }
 }

@@ -69,8 +69,8 @@ class Board(DeviceTree):
         assert self.read("/pinctrl/pmic/dc-det", "rockchip,pins", "u").split()[:3] == [str(bank), str(pin), "0"]
         assert self.read("/pinctrl/pmic/dc-det", "phandle", "u") in self.read(PMIC, "pinctrl-0", "u").split()
 
-    def otg_port(self, vbus, route=None):
-        """The OTG port can be a host or a device, and is off until someone picks one.
+    def otg_port(self, vbus, route=None, modes=("disabled", "host", "device")):
+        """The OTG port supports MODES, and is off until someone picks one.
 
         VBUS is the regulator that powers what is plugged in. It must not come
         up by itself: the role switch turns it on, or, when the port also
@@ -89,7 +89,7 @@ class Board(DeviceTree):
             [OTG, "phys", OTG_PHY],
             ["/" + route if route else OTG, "vbus-supply", vbus],
         ])
-        assert self.read(OTG_PORT, "modes", "s").split() == ["disabled", "host", "device"]
+        assert self.read(OTG_PORT, "modes", "s").split() == list(modes)
         self.absent(vbus, "regulator-boot-on", "regulator-always-on")
         if route:
             self.has([[OTG_PORT, "internal-role", "wifi"], [OTG_PORT, "route-device", route]])

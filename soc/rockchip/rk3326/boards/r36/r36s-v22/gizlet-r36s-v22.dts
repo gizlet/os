@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3326-gameconsole-r36s.dts"
+#include "r36-battery-common.dtsi"
+#include "r36-opp-common.dtsi"
+#include "r36s-panel4-nv3051d.dtsi"
+#include "r36s-panel0-st7703.dtsi"
+
+/delete-node/ &otg_switch;
+
+/ {
+	model = "Game Console R36S V22";
+	compatible = "gameconsole,r36s-v22", "gameconsole,r35s", "gameconsole,r36s", "rockchip,rk3326";
+
+	/*
+	 * R36S V22 boards (including the onboard 1a40:0101 FE1.1s USB hub batch)
+	 * gate external Type-C OTG 5 V VBUS via GPIO0_PB7 (active-high) with no
+	 * LDO_REG9 onboard Wi-Fi rail, and the hub occupies ff300000.usb upstream
+	 * so USB Device mode is physically unavailable. Keep 0 V at cold boot and
+	 * switch explicitly between disabled (0 V) and host (5 V VBUS).
+	 */
+	gizlet-usb-ports {
+		port-otg {
+			label = "otg";
+			modes = "disabled", "host";
+			default-mode = "disabled";
+			controllers = "ff300000.usb";
+		};
+	};
+
+	gizlet-audio {
+		speaker-headroom-default-db = <2>;
+		speaker-headroom-stock-min-db = <2>;
+		speaker-headroom-min-db = <0>;
+		speaker-boost-default-db = <8>;
+		speaker-boost-stock-max-db = <8>;
+		speaker-boost-max-db = <12>;
+	};
+
+	vcc_host: regulator-vcc-host {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_host";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&vcc_host_h>;
+		vin-supply = <&usb_midu>;
+	};
+};
+
+/*
+ * On RK3326, PWM0 muxes onto GPIO0_PB7. Disable &pwm0 and strip the inherited
+ * joypad PWM rumble reference so vcc_host has exclusive GPIO0_PB7 ownership.
+ */
+&pwm0 {
+	status = "disabled";
+};
+
+&joypad {
+	/delete-property/ pwms;
+	/delete-property/ pwm-names;
+	/delete-property/ rumble-boost-weak;
+	/delete-property/ rumble-boost-strong;
+};
+
+&pinctrl {
+	usb-vbus {
+		vcc_host_h: vcc-host-h {
+			rockchip,pins = <0 RK_PB7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+&u2phy_otg {
+	status = "okay";
+};
+
+&usb20_otg {
+	status = "okay";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vbus-supply = <&vcc_host>;
+};
+
+&rk817 {
+	pinctrl-0 = <&pmic_int>, <&dc_det>, <&i2s1_2ch_mclk>;
+};
+
+&rk817_charger {
+	dc_det-gpios = <&gpio0 RK_PB3 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * Lock both shared-rail card slots and RK817 LDO5/LDO6 to 3.3 V 50 MHz
+ * High-Speed (no 1.8 V UHS-I CMD11 switching), keeping vcc_sd always-on so
+ * an empty TF2 slot's card-detect pull-up does not abort suspend.
+ */
+&vccio_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&vcc_sd {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <3300000>;
+	regulator-always-on;
+
+	regulator-state-mem {
+		regulator-suspend-microvolt = <3300000>;
+	};
+};
+
+&sdmmc {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
+
+&sdio {
+	/delete-property/ sd-uhs-sdr12;
+	/delete-property/ sd-uhs-sdr25;
+	/delete-property/ sd-uhs-sdr50;
+	/delete-property/ sd-uhs-sdr104;
+	no-1-8-v;
+	max-frequency = <50000000>;
+};
+
+&usb_host0_ehci {
+	status = "okay";
+};
+
+&usb_host0_ohci {
+	status = "okay";
+};

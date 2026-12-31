@@ -12230,7 +12230,7 @@ impl App {
     /// to Settings → USB (all USB mode switching lives in Settings → USB).
     fn usb_device_items(&self, snap: &Snapshot, items: &mut Vec<Item>) {
         let Ok(ports) = &snap.usb_ports else { return };
-        if ports.is_empty() {
+        if !ports.iter().any(|p| p.supported_modes.contains(&crate::system::UsbPortMode::Device)) {
             return;
         }
         let l = self.lang();
@@ -19800,6 +19800,43 @@ mod tests {
         assert!(dual_usb.contains(&Item::section(app.t(T::UsbPortTop))));
         assert!(dual_usb.contains(&Item::info(app.t(T::UsbPortModeLabel), app.t(T::UsbModeHostFixed))));
         assert!(dual_usb.iter().any(|i| i.label.contains("Top Dongle")), "top host peripherals stay listed");
+
+        // 3. Host-only switchable board (e.g. R36S V22 with onboard hub on OTG):
+        // Settings → USB renders only Disabled + Host radios (no Device option), and
+        // Settings → Remote Connection omits the USB Computer Mode section.
+        let mut host_only_snap = app.snapshot.clone().unwrap();
+        host_only_snap.usb.clear();
+        host_only_snap.usb_ports = Ok(vec![UsbPortState {
+            id: "port-otg".into(),
+            label: "otg".into(),
+            supported_modes: vec![UsbPortMode::Disabled, UsbPortMode::Host],
+            default_mode: UsbPortMode::Disabled,
+            mode: UsbPortMode::Disabled,
+            configured_mode: UsbPortMode::Disabled,
+            controllers: vec!["ff300000.usb".into()],
+            ..Default::default()
+        }]);
+        app.snapshot = Some(host_only_snap);
+
+        let v22_ssh_items = app.settings_items(Category::Ssh);
+        assert!(
+            !v22_ssh_items.contains(&Item::section(app.t(T::UsbDeviceSection))),
+            "Remote Connection must hide USB Computer Mode when no port supports Device mode"
+        );
+        assert!(!v22_ssh_items.contains(&open_usb));
+
+        let v22_usb_items = app.settings_items(Category::Usb);
+        assert!(v22_usb_items.contains(&Item::new(
+            ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Disabled),
+            app.t(T::UsbModeDisabled),
+            ItemValue::Radio(true),
+        )));
+        assert!(v22_usb_items.contains(&Item::new(
+            ItemId::UsbPortMode("port-otg".into(), UsbPortMode::Host),
+            app.t(T::UsbModeHost),
+            ItemValue::Radio(false),
+        )));
+        assert!(!v22_usb_items.iter().any(|i| matches!(i.id, ItemId::UsbPortMode(_, UsbPortMode::Device))));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
