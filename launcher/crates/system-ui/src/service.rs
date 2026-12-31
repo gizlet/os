@@ -1890,7 +1890,7 @@ impl Service {
         let Some(mixer) = self.mixer.as_mut() else {
             return;
         };
-        if !onboard_active {
+        if !onboard_active && !mixer.uses_analog_first_line_out(inserted) {
             let _ = mixer.sync_line_out(inserted);
         }
         reconcile_onboard_jack_with(
@@ -2812,6 +2812,17 @@ fn reconcile_onboard_jack_with(
     if !onboard_active {
         if inserted {
             mixer.reset_onboard_boost();
+            let store = AudioVolumeStore::load(prefix);
+            if let Some(saved) = store.onboard_for(true) {
+                // Pre-stage the saved headphone level (including analog-first
+                // Line Out + DAC split) while external playback is active so
+                // dropping Bluetooth/USB never briefly exposes stale loud gain.
+                let _ = mixer.set_onboard(saved.effective_level());
+            } else if store.onboard_for(false).is_some() {
+                if let Some(live) = mixer.read_onboard_for_jack(true).filter(|&v| v > 0.40) {
+                    let _ = mixer.set_onboard(live.min(0.40));
+                }
+            }
         }
         return;
     }
@@ -4124,10 +4135,18 @@ mod tests {
         let mut mixer2 = MockOnboardMixer { hw_db: 0.0, boost_db: 0.0, muted: false, headphones: false };
         mixer2.set_onboard(1.0).unwrap();
         // Plug in headphones while external BT/USB owns playback (inactive onboard).
+        // Because speaker memory is already saved and headphones are unsaved, the
+        // inactive-onboard path pre-stages the safe 40% cap right away so dropping
+        // BT/USB never momentarily blasts 100% before the 1 s route poll fires.
         mixer2.headphones = true;
         reconcile_onboard_jack_with(&mut mixer2, &mut state2, &dir2, &persister2, false, false, true);
         assert_eq!(mixer2.boost_db, 0.0);
-        // Disconnect BT/USB and return to onboard: unsaved headphone side must cap at 40%.
+        assert!(
+            (mixer2.level() - 0.40).abs() < 1e-4,
+            "inactive-onboard HP insert with saved speaker must pre-stage 40% cap, got {}",
+            mixer2.level()
+        );
+        // Disconnect BT/USB and return to onboard: unsaved headphone side stays capped at 40%.
         reconcile_onboard_jack_with(&mut mixer2, &mut state2, &dir2, &persister2, true, true, true);
         assert!(
             (mixer2.level() - 0.40).abs() < 1e-4,
@@ -4135,6 +4154,18 @@ mod tests {
             mixer2.level()
         );
         assert_eq!(mixer2.boost_db, 0.0);
+
+        // Saved quiet headphone level (15%) is also pre-staged cleanly on inactive-onboard
+        // jack reinsert instead of leaving hardware at a loud level.
+        persister2.save_headphone_volume(SavedVolume::new(15, false));
+        persister2.flush();
+        mixer2.set_onboard(0.90).unwrap();
+        reconcile_onboard_jack_with(&mut mixer2, &mut state2, &dir2, &persister2, false, false, true);
+        assert!(
+            (mixer2.level() - 0.15).abs() < 1e-4,
+            "inactive-onboard HP reinsert must pre-stage saved 15% level, got {}",
+            mixer2.level()
+        );
 
         // 7. Startup Line Out calibration only runs before boot volume has been stamped,
         //    so a mid-session system-ui restart preserves analog-first Line Out attenuation.
