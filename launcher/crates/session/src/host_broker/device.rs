@@ -282,7 +282,12 @@ fn persist_volume(prefix: &Path, saved: gizlet_device::device_levels::SavedVolum
     let writer = Arc::new(gizlet_base::BgWriter::start());
     let persister = gizlet_device::device_levels::LevelPersister::new(prefix.to_path_buf(), writer);
     match volume_route() {
-        VolumeRoute::Onboard => persister.save_onboard_volume_for(onboard_headphones_inserted(), saved),
+        VolumeRoute::Onboard => {
+            persister.save_onboard_volume_for(onboard_headphones_inserted(), saved);
+            gizlet_device::device_levels::mark_restored(
+                &gizlet_device::device_levels::volume_stamp_path(prefix),
+            );
+        }
         VolumeRoute::Usb(usbid) => persister.save_usb_volume(&usbid, saved),
         VolumeRoute::Bluetooth(device) => {
             gizlet_device::device_levels::keep_bluetooth_muted(Path::new(gizlet_device::device_levels::BLUETOOTH_MUTED), &device, saved)

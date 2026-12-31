@@ -493,7 +493,7 @@ impl Service {
             persister,
             pending_boot_brightness,
             pending_boot_volume,
-            pending_boot_line_out: true,
+            pending_boot_line_out: should_run_boot_line_out(volume_stamped),
             boot_restore_attempts: 0,
             audio_tuning,
             rgb_config,
@@ -590,6 +590,10 @@ impl Service {
                 }
             }
         }
+        let vol_stamp = device_levels::volume_stamp_path(&prefix);
+        if self.pending_boot_line_out && !should_run_boot_line_out(vol_stamp.exists()) {
+            self.pending_boot_line_out = false;
+        }
         if self.pending_boot_line_out {
             if self.mixer.is_none() {
                 if let Ok(mut m) = AudioVolume::detect() {
@@ -599,7 +603,16 @@ impl Service {
             }
             if let Some(mixer) = self.mixer.as_mut() {
                 let headphones = self.jack.headphones_inserted();
-                let line_out_ok = mixer.sync_line_out(headphones);
+                // Skip standalone Line Out ceiling calibration when
+                // pending_boot_volume is about to apply an analog-first
+                // Line Out + DAC split immediately below.
+                let line_out_ok = if self.pending_boot_volume.is_some()
+                    && mixer.uses_analog_first_line_out(headphones)
+                {
+                    true
+                } else {
+                    mixer.sync_line_out(headphones)
+                };
                 let headphone_ok = mixer.sync_headphone();
                 if line_out_ok && headphone_ok {
                     self.pending_boot_line_out = false;
@@ -607,20 +620,34 @@ impl Service {
             }
         }
         if let Some(saved) = self.pending_boot_volume {
-            let stamp = device_levels::volume_stamp_path(&prefix);
             let headphones = self.jack.headphones_inserted();
-            if stamp.exists() {
+            if vol_stamp.exists() {
                 self.pending_boot_volume = None;
+                self.pending_boot_line_out = false;
                 // Another process (such as the Launcher OTA fallback) created
                 // the restore stamp during startup: hydrate mute memory from
                 // the store without rewriting hardware volume.
                 if let Some(latest) = AudioVolumeStore::load(&prefix).onboard_for(headphones) {
                     self.hydrate_onboard_mute(latest);
                 }
-            } else if audio_volume::set_onboard_volume(saved.effective_level()).is_ok() {
-                device_levels::mark_restored(&stamp);
-                self.pending_boot_volume = None;
-                self.hydrate_onboard_mute(saved);
+            } else {
+                if self.mixer.is_none() {
+                    if let Ok(mut m) = AudioVolume::detect() {
+                        m.set_tuning(self.audio_tuning);
+                        self.mixer = Some(m);
+                    }
+                }
+                let restored = if let Some(mixer) = self.mixer.as_mut() {
+                    mixer.set_onboard(saved.effective_level()).is_ok()
+                } else {
+                    audio_volume::set_onboard_volume(saved.effective_level()).is_ok()
+                };
+                if restored {
+                    device_levels::mark_restored(&vol_stamp);
+                    self.pending_boot_volume = None;
+                    self.pending_boot_line_out = false;
+                    self.hydrate_onboard_mute(saved);
+                }
             }
         }
     }
@@ -1602,7 +1629,10 @@ impl Service {
             return;
         }
         self.last_tick = now;
-        if self.pending_boot_brightness.is_some() || self.pending_boot_volume.is_some() {
+        if self.pending_boot_brightness.is_some()
+            || self.pending_boot_volume.is_some()
+            || self.pending_boot_line_out
+        {
             self.try_restore_device_levels();
         }
         for err in self.bg_writer.poll_errors() {
@@ -1950,10 +1980,14 @@ impl Service {
             AudioTarget::Speaker => {
                 self.persister.save_speaker_volume(saved);
                 self.pending_boot_volume = None;
+                self.pending_boot_line_out = false;
+                device_levels::mark_restored(&device_levels::volume_stamp_path(&paths::prefix()));
             }
             AudioTarget::Headphone => {
                 self.persister.save_headphone_volume(saved);
                 self.pending_boot_volume = None;
+                self.pending_boot_line_out = false;
+                device_levels::mark_restored(&device_levels::volume_stamp_path(&paths::prefix()));
             }
             AudioTarget::Usb(_) => {
                 if let Some(usbid) = target.usb_id() {
@@ -2751,6 +2785,17 @@ impl OnboardReconciler for AudioVolume {
     }
 }
 
+/// Whether startup should run board-default `Line Out` / `Headphone`
+/// calibration before restoring saved volume.
+///
+/// Skipped whenever boot volume restoration (or a runtime onboard volume write)
+/// has already stamped this boot (`volume_stamped == true`), so restarting
+/// `system-ui` mid-session preserves live analog-first `Line Out` attenuation
+/// instead of resetting `Line Out` back to its ceiling while `DAC` is near unity.
+fn should_run_boot_line_out(volume_stamped: bool) -> bool {
+    !volume_stamped
+}
+
 /// Reconciles onboard hardware gain, HPF state, and `VolumeState` mute memory
 /// whenever the headphone jack flips (`from_external == false`) or audio returns
 /// to onboard from an external route (`from_external == true`), preserving
@@ -2832,9 +2877,11 @@ fn reconcile_onboard_jack_with(
         {
             volume_state.clear_muted();
         }
-        // First-ever headphone plug-in caps a loud speaker setting at 40% so
-        // 3.5 mm earphones are never blasted on initial insertion.
-        let target_level = if !from_external && inserted {
+        // Whenever headphones have no saved level yet (including a first-ever
+        // plug-in that happened while USB or Bluetooth owned playback), cap any
+        // loud inherited speaker level at 40% so 3.5 mm earphones are never
+        // blasted.
+        let target_level = if inserted {
             level.min(0.40)
         } else {
             level
@@ -4063,6 +4110,38 @@ mod tests {
             mixer.level()
         );
 
+        // 6. Fresh device with 100% speaker (no headphone saved yet): user plugs in
+        //    headphones while Bluetooth/USB owns playback, then returns to onboard.
+        //    The return transition (`from_external = true`) must still apply the 40%
+        //    initial headphone cap instead of blasting 100% speaker level.
+        let dir2 = std::env::temp_dir().join(format!("gizlet-jack-reconcile-ext-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let persister2 = LevelPersister::new(dir2.clone(), Arc::clone(&writer));
+        persister2.save_speaker_volume(SavedVolume::new(100, false));
+        persister2.flush();
+        let mut state2 = VolumeState::default();
+        let mut mixer2 = MockOnboardMixer { hw_db: 0.0, boost_db: 0.0, muted: false, headphones: false };
+        mixer2.set_onboard(1.0).unwrap();
+        // Plug in headphones while external BT/USB owns playback (inactive onboard).
+        mixer2.headphones = true;
+        reconcile_onboard_jack_with(&mut mixer2, &mut state2, &dir2, &persister2, false, false, true);
+        assert_eq!(mixer2.boost_db, 0.0);
+        // Disconnect BT/USB and return to onboard: unsaved headphone side must cap at 40%.
+        reconcile_onboard_jack_with(&mut mixer2, &mut state2, &dir2, &persister2, true, true, true);
+        assert!(
+            (mixer2.level() - 0.40).abs() < 1e-4,
+            "first-ever HP returning from external output must cap at 40%, got {}",
+            mixer2.level()
+        );
+        assert_eq!(mixer2.boost_db, 0.0);
+
+        // 7. Startup Line Out calibration only runs before boot volume has been stamped,
+        //    so a mid-session system-ui restart preserves analog-first Line Out attenuation.
+        assert!(should_run_boot_line_out(false));
+        assert!(!should_run_boot_line_out(true));
+
+        let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dir);
     }
 

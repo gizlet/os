@@ -288,7 +288,7 @@ impl OnboardPath {
     /// - `0.0 dB` on Allwinner `DAC` (`H700`/`A133`), headphones, external-amp
     ///   HP-routed boards (`R36MAX2`/`R36S V12` with `'Internal Speakers'`),
     ///   and cards without RK817 `'Playback Mux'`.
-    /// - `Curve::HEADROOM_DB` (`2.0 dB`) only when driving direct RK817 `SPK`
+    /// - `Curve::HEADROOM_DB` (`4.0 dB`) only when driving direct RK817 `SPK`
     ///   (`has_playback_mux && !has_internal_speakers && !jack_inserted`).
     pub fn headroom_db(self) -> f32 {
         self.headroom_db_with(crate::audio_tuning::AudioTuning::default())
@@ -380,8 +380,86 @@ impl OnboardPath {
 }
 
 /// Lowest `Line Out` raw step used during analog-first attenuation on Allwinner
-/// H700 (`2/31 = -43.5 dB`, safely above raw `0 = mute` and `1 = -45 dB`).
+/// H700 (`2/31 = -43.5 dB`, safely above raw `0..=1` mute endpoints).
 pub const ANALOG_FIRST_LINE_OUT_FLOOR: u8 = 2;
+
+/// ALSA TLV mute sentinel (`SND_CTL_TLV_DB_GAIN_MUTE`, `-99999.99 dB` in
+/// centi-dB). Controls with mute endpoints report this sentinel for their mute
+/// raw value(s) and minimum dB bound.
+pub const ALSA_TLV_DB_GAIN_MUTE: i64 = -9_999_999;
+
+/// Default step size (dB per raw integer step) for Allwinner `Line Out`.
+pub const DEFAULT_LINE_OUT_STEP_DB: f32 = 1.5;
+
+/// Computes the positive dB-per-step slope of an ALSA `Line Out` control
+/// across non-mute raw steps, excluding `SND_CTL_TLV_DB_GAIN_MUTE` endpoints
+/// (such as Allwinner H700 `sun50i-h616-codec`, where raw `0..=1` are mute and
+/// `2..=31` span `-43.5..0.0 dB` at `1.5 dB/step`).
+pub fn compute_line_out_step_db(
+    raw_min: i64,
+    raw_max: i64,
+    mut ask_centi_db: impl FnMut(i64) -> Option<i64>,
+) -> f32 {
+    if raw_max <= raw_min {
+        return DEFAULT_LINE_OUT_STEP_DB;
+    }
+    let Some(hi_cb) = ask_centi_db(raw_max).filter(|&cb| cb > ALSA_TLV_DB_GAIN_MUTE) else {
+        return DEFAULT_LINE_OUT_STEP_DB;
+    };
+    let start = if raw_max > i64::from(ANALOG_FIRST_LINE_OUT_FLOOR) {
+        raw_min.max(i64::from(ANALOG_FIRST_LINE_OUT_FLOOR))
+    } else {
+        raw_min
+    };
+    for raw in start..raw_max {
+        if let Some(lo_cb) = ask_centi_db(raw) {
+            if lo_cb > ALSA_TLV_DB_GAIN_MUTE && hi_cb > lo_cb {
+                let step = (hi_cb - lo_cb) as f32 / (100.0 * (raw_max - raw) as f32);
+                if step.is_finite() && step > 0.0 {
+                    return step;
+                }
+            }
+        }
+    }
+    DEFAULT_LINE_OUT_STEP_DB
+}
+
+/// Parses the non-mute dB-per-step slope from `amixer cget` output for
+/// `Line Out`, handling both `dBrange-` (with mute lower sub-ranges) and
+/// single `dBscale-` controls while ignoring `SND_CTL_TLV_DB_GAIN_MUTE`.
+pub fn parse_amixer_line_out_step_db(out: &str, hw_max: i64) -> f32 {
+    let field = |line: &str, key: &str| -> Option<f32> {
+        let rest = &line[line.find(key)? + key.len()..];
+        rest.split(|c| c == ',' || c == ' ')
+            .next()?
+            .trim_end_matches("dB")
+            .parse()
+            .ok()
+    };
+    let mut best_scale_step = None;
+    for line in out.lines() {
+        if line.contains("dBscale-") {
+            if let Some(step) = field(line, ",step=").filter(|s| s.is_finite() && *s > 0.0) {
+                best_scale_step = Some(step);
+            }
+        }
+    }
+    if let Some(step) = best_scale_step {
+        return step;
+    }
+    if hw_max > 0 {
+        if let Some((lo_min, lo_max)) = db_range(out) {
+            let mute_floor_db = ALSA_TLV_DB_GAIN_MUTE as f32 / 100.0 + 1.0;
+            if lo_min > mute_floor_db && lo_max > lo_min {
+                let step = (lo_max - lo_min) / hw_max as f32;
+                if step.is_finite() && step > 0.0 {
+                    return step;
+                }
+            }
+        }
+    }
+    DEFAULT_LINE_OUT_STEP_DB
+}
 
 /// Target gain split across Allwinner `Line Out` (`1.5 dB/step`) and digital
 /// `DAC` (`1.16 dB/step`) for low-noise analog-first attenuation.
@@ -710,11 +788,9 @@ impl Amixer {
             .and_then(|max| {
                 run_for(Duration::from_secs(5), "amixer", &["-c", card, "cget", "name=Line Out Playback Volume"])
                     .ok()
-                    .and_then(|out| db_range(&out))
-                    .map(|(lo_min, lo_max)| (lo_max - lo_min) / max as f32)
+                    .map(|out| parse_amixer_line_out_step_db(&out, max))
             })
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(1.5);
+            .unwrap_or(DEFAULT_LINE_OUT_STEP_DB);
         Ok(Amixer {
             card: card.to_string(),
             control,
@@ -946,6 +1022,7 @@ impl AlsaMixer {
                 type NameFn = unsafe extern "C" fn(*mut libc::c_void) -> *const libc::c_char;
                 type HasFlagFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
                 type RangeFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_long, *mut libc::c_long) -> libc::c_int;
+                type AskDbFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_long, *mut libc::c_long) -> libc::c_int;
 
                 let fn_open: OpenFn = Self::sym(lib, "snd_mixer_open")?;
                 let fn_close: CloseFn = Self::sym(lib, "snd_mixer_close")?;
@@ -960,6 +1037,7 @@ impl AlsaMixer {
                 let fn_has_switch: Option<HasFlagFn> = Self::sym(lib, "snd_mixer_selem_has_playback_switch");
                 let fn_vol_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_volume_range")?;
                 let fn_db_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_dB_range")?;
+                let fn_ask_db: Option<AskDbFn> = Self::sym(lib, "snd_mixer_selem_ask_playback_vol_dB");
                 let fn_get_vol = Self::sym(lib, "snd_mixer_selem_get_playback_volume")?;
                 let fn_set_vol_all = Self::sym(lib, "snd_mixer_selem_set_playback_volume_all")?;
                 let fn_get_db = Self::sym(lib, "snd_mixer_selem_get_playback_dB")?;
@@ -1019,18 +1097,28 @@ impl AlsaMixer {
                 let mut line_out_elem = None;
                 let mut line_out_raw_min = 0 as libc::c_long;
                 let mut line_out_raw_max = 0 as libc::c_long;
-                let mut line_out_step_db = 1.5_f32;
+                let mut line_out_step_db = DEFAULT_LINE_OUT_STEP_DB;
                 if let Some((_, lo_ptr)) = candidates.iter().find(|(n, _)| n == "Line Out") {
                     let (mut lmin, mut lmax) = (0 as libc::c_long, 0 as libc::c_long);
                     if fn_vol_range(*lo_ptr, &mut lmin, &mut lmax) == 0 && lmax > lmin {
                         line_out_elem = Some(*lo_ptr);
                         line_out_raw_min = lmin;
                         line_out_raw_max = lmax;
-                        let (mut ldmin, mut ldmax) = (0 as libc::c_long, 0 as libc::c_long);
-                        if fn_db_range(*lo_ptr, &mut ldmin, &mut ldmax) == 0 && ldmax > ldmin {
-                            let s = (ldmax - ldmin) as f32 / (100.0 * (lmax - lmin) as f32);
-                            if s.is_finite() && s > 0.0 {
-                                line_out_step_db = s;
+                        if let Some(ask_db) = fn_ask_db {
+                            line_out_step_db = compute_line_out_step_db(lmin as i64, lmax as i64, |raw| {
+                                let mut cb: libc::c_long = 0;
+                                (ask_db(*lo_ptr, raw as libc::c_long, &mut cb) == 0).then_some(cb as i64)
+                            });
+                        } else {
+                            let (mut ldmin, mut ldmax) = (0 as libc::c_long, 0 as libc::c_long);
+                            if fn_db_range(*lo_ptr, &mut ldmin, &mut ldmax) == 0
+                                && (ldmin as i64) > ALSA_TLV_DB_GAIN_MUTE
+                                && ldmax > ldmin
+                            {
+                                let s = (ldmax - ldmin) as f32 / (100.0 * (lmax - lmin) as f32);
+                                if s.is_finite() && s > 0.0 {
+                                    line_out_step_db = s;
+                                }
                             }
                         }
                     }
@@ -1502,6 +1590,14 @@ impl AudioVolume {
         Ok(())
     }
 
+    /// Whether onboard volume uses analog-first `Line Out` + `DAC` splitting
+    /// for the current tuning and jack state.
+    pub fn uses_analog_first_line_out(&self, headphones: bool) -> bool {
+        self.onboard.as_ref().is_some_and(|(_, m)| {
+            m.uses_analog_first_line_out(self.tuning, headphones, self.board_audio)
+        })
+    }
+
     fn reconnect_pw_if_needed(&mut self) {
         let disconnected = self.pw.as_ref().is_none_or(|m| m.is_disconnected());
         if disconnected {
@@ -1936,5 +2032,55 @@ Simple mixer control 'Mic',0
         assert_eq!(analog_first_write_order(25, 22), AnalogFirstWriteOrder::LineOutThenDac);
         assert_eq!(analog_first_write_order(22, 25), AnalogFirstWriteOrder::DacThenLineOut);
         assert_eq!(analog_first_write_order(22, 22), AnalogFirstWriteOrder::DacOnly);
+    }
+
+    #[test]
+    fn line_out_step_excludes_alsa_tlv_mute_sentinel() {
+        // Real Allwinner H700 sun50i-h616-codec Line Out TLV:
+        // raw 0..=1 -> SND_CTL_TLV_DB_GAIN_MUTE (-9999999 cB),
+        // raw 2..=31 -> -4350..=0 cB at 150 cB (1.5 dB) per step.
+        let h700_step = compute_line_out_step_db(0, 31, |raw| match raw {
+            0 | 1 => Some(ALSA_TLV_DB_GAIN_MUTE),
+            2..=31 => Some(-4350 + (raw - 2) * 150),
+            _ => None,
+        });
+        assert!((h700_step - 1.5).abs() < 1e-5, "expected 1.5 dB/step, got {h700_step}");
+
+        // Higher mute endpoint (raw 0..=3 mute) still resolves non-mute slope.
+        let shifted_step = compute_line_out_step_db(0, 31, |raw| match raw {
+            0..=3 => Some(ALSA_TLV_DB_GAIN_MUTE),
+            4..=31 => Some(-4050 + (raw - 4) * 150),
+            _ => None,
+        });
+        assert!((shifted_step - 1.5).abs() < 1e-5, "got {shifted_step}");
+
+        // Pure linear non-mute control with 2.0 dB/step.
+        let linear_step = compute_line_out_step_db(0, 15, |raw| Some(-3000 + raw * 200));
+        assert!((linear_step - 2.0).abs() < 1e-5, "got {linear_step}");
+
+        // All-mute or unavailable TLV falls back safely to 1.5 dB.
+        assert_eq!(compute_line_out_step_db(0, 31, |_| Some(ALSA_TLV_DB_GAIN_MUTE)), 1.5);
+        assert_eq!(compute_line_out_step_db(0, 31, |_| None), 1.5);
+
+        // amixer cget dBrange output with mute sub-range + 1.50 dB active sub-range.
+        let amixer_h700 = "\
+numid=4,iface=MIXER,name='Line Out Playback Volume'
+  ; type=INTEGER,access=rw---R--,values=1,min=0,max=31,step=0
+  : values=28
+  | dBrange-
+    rangemin=0,,rangemax=1
+      | dBscale-min=-99999.99dB,step=0.00dB,mute=1
+    rangemin=2,,rangemax=31
+      | dBscale-min=-43.50dB,step=1.50dB,mute=0
+";
+        assert!((parse_amixer_line_out_step_db(amixer_h700, 31) - 1.5).abs() < 1e-5);
+
+        // dBminmax containing the -99999.99 dB mute sentinel must fall back to 1.5 dB
+        // instead of dividing ~100,000 dB by 31.
+        let amixer_mute_minmax = "\
+  ; type=INTEGER,access=rw---R--,values=1,min=0,max=31,step=0
+  | dBminmax-min=-99999.99dB,max=0.00dB
+";
+        assert_eq!(parse_amixer_line_out_step_db(amixer_mute_minmax, 31), 1.5);
     }
 }
