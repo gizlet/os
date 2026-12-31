@@ -29,6 +29,15 @@ for patch in /in/powervr_patches/*.patch; do
     patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
 done
 test "$pvr_index" -eq 18
+pan_index=0
+for patch in /in/panfrost_patches/*.patch; do
+    pan_index=$((pan_index + 1))
+    file=${patch##*/}
+    test "${file%%-*}" = "$(printf '%03d' "$pan_index")"
+    echo "Applying panfrost/$file"
+    patch -d src -p1 --batch --forward --fuzz=0 < "$patch"
+done
+test "$pan_index" -eq 2
 options="-Db_pgo=$2"
 if [ "$2" = generate ]; then
     export CFLAGS="$CFLAGS -fprofile-update=atomic"

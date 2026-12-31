@@ -25,7 +25,9 @@ A passing render-node probe does not test the display controller. Before activat
 
 ## Patch guide
 
-Bazel fetches the [official Mesa release](https://docs.mesa3d.org/relnotes/26.3.2.html) as `@mesa` and verifies its SHA-256. The [19 Zenith Panfrost patches](patches/zenith) and [18 PowerVR GE8300 patches](patches/powervr) live in this repository. The build applies each series once, in numeric order, with zero fuzz.
+Bazel fetches the [official Mesa release](https://docs.mesa3d.org/relnotes/26.3.2.html) as `@mesa` and verifies its SHA-256. The [19 Zenith Panfrost patches](patches/zenith), [18 PowerVR GE8300 patches](patches/powervr), and [2 Panfrost/Bifrost compiler patches](patches/panfrost) live in this repository. The build applies each series once, in numeric order, with zero fuzz.
+
+The Panfrost/Bifrost compiler series ([patches/panfrost/CREDITS.md](patches/panfrost/CREDITS.md)) fixes upstream Mesa 26.3.2 Bifrost LCRA register-allocator scalability bugs that caused 29–69 second single-thread compile stalls on large GLES3 shaders (such as Godot 4's lighting/shadow ubershaders): `001` backports upstream Mesa MR !46781 (`578230f6`) to store spilled PHI results directly along incoming edges (with parallel-copy overlap preloading), eliminating cross-predecessor interference unions; `002` replaces `bi_mark_interference()`'s `O(I × N)` dense scan with an exact `O(1)` sparse live set, computes `lcra_solve()` in a single bit-parallel 64-bit pass, and reuses a `memcmp` scratch buffer in `bi_compute_liveness_ra()`.
 
 The PowerVR series combines the MIT-licensed Mesa patches `001`–`010` from [leow149/trimui-a133-mainline-port](https://github.com/leow149/trimui-a133-mainline-port) with Gizlet's PowerVR/Zink performance patches `011`–`018` (see [patches/powervr/CREDITS.md](patches/powervr/CREDITS.md)) to enable Series 8XE GE8300 (SPF v1) rendering, transfer queue blits, WSI presentation sync, UBO/constant shared-register preloading, PCO instruction-level/dual-issue optimizations, BO/VMA/SPM scratch caching, and renderpass-preserving dynamic VBO updates.
 

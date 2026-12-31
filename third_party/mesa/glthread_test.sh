@@ -38,3 +38,8 @@ mesa_glthread=true run pol.exe 1
 PAN_GLTHREAD=false mesa_glthread=true run draw 0
 PAN_OPT=0 PAN_BO_KEEP_MAX=0 PAN_BO_MADVISE=1 PAN_THROTTLE_DEPTH=1 run draw 1
 PAN_OPT=264120 run draw 1
+# Exercise Bifrost spilled-PHI lowering and LCRA scalability under high register
+# pressure with both default PAN_OPT and PAN_OPT=0 (and synchronous draw).
+run ra-stress ra-stress
+PAN_OPT=0 run ra-stress ra-stress
+mesa_glthread=false PAN_OPT=0 run ra-stress ra-stress

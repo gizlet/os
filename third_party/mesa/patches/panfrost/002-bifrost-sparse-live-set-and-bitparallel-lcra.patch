@@ -1,0 +1,361 @@
+pan/bi: use exact sparse live set and bit-parallel LCRA solve in bi_ra
+
+On large shaders that require LCRA spill iterations (such as Godot 4's
+GLES3 lighting/shadow ubershaders on Mali-G31), bi_mark_interference()
+scanned all node_count bytes of live[] at every instruction and every
+BI_OPCODE_BLEND even though at most ~64 registers are live at any point,
+and repeated O(I * N) scans across spill retries froze the main thread
+for 29-69 seconds on Cortex-A53.
+
+1. Maintain the exact set of currently-live nodes (live[v] != 0) as an
+   O(1) Briggs-Torczon sparse set (live_nodes[] + live_pos[]) initialized
+   per block via 64-bit word zero-skipping over block->live_out, with
+   scratch buffers allocated once per bi_compute_interference() call.
+   Hoist the BI_OPCODE_MOV_I32 check and bi_writemask() outside the inner
+   loop and reuse the same sparse live set for BI_OPCODE_BLEND clobber
+   masking. This reduces bi_mark_interference() from O(I * N) to
+   O(B * N/8 + I * |live|) with a bit-for-bit identical interference graph.
+
+2. Compute the 64-bit forbidden register mask in a single pass inside
+   lcra_solve() using the already-reversed 15-bit constraint bits
+   documented in lcra_add_node_interference(), eliminating up to 64x
+   redundant dense-row scans per node while selecting the exact same
+   lowest available register (u_bit_scan64).
+
+3. Reuse a single scratch buffer and memcmp() across worklist iterations
+   in bi_compute_liveness_ra() instead of per-pop ralloc_array/ralloc_free.
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 033fac9..6257151 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -141,31 +141,71 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
+    return true;
+ }
+ 
++static inline uint64_t
++lcra_shift_constraint(nodearray_value constraint, unsigned sol_j)
++{
++   assert(sol_j < 64);
++
++   /* Bit b in [0, 14] encodes lhs = b - 7, forbidding r = sol_j + b - 7. */
++   if (sol_j >= 7)
++      return (uint64_t)constraint << (sol_j - 7);
++   else
++      return (uint64_t)constraint >> (7 - sol_j);
++}
++
++static uint64_t
++lcra_forbidden_mask(const struct lcra_state *l, unsigned i)
++{
++   const unsigned *solutions = l->solutions;
++   uint64_t forbidden = 0;
++
++   if (nodearray_is_sparse(&l->linear[i])) {
++      nodearray_sparse_foreach(&l->linear[i], elem) {
++         unsigned j = nodearray_sparse_key(elem);
++         unsigned sol_j = solutions[j];
++
++         if (sol_j == ~0u)
++            continue;
++
++         forbidden |= lcra_shift_constraint(nodearray_sparse_value(elem), sol_j);
++      }
++
++      return forbidden;
++   }
++
++   const nodearray_value *row = l->linear[i].dense;
++
++   for (unsigned j = 0; j < l->node_count; ++j) {
++      nodearray_value constraint = row[j];
++      unsigned sol_j = solutions[j];
++
++      if (!constraint || sol_j == ~0u)
++         continue;
++
++      forbidden |= lcra_shift_constraint(constraint, sol_j);
++   }
++
++   return forbidden;
++}
++
+ static bool
+ lcra_solve(struct lcra_state *l)
+ {
+    for (unsigned step = 0; step < l->node_count; ++step) {
+-      if (l->solutions[step] != ~0)
++      if (l->solutions[step] != ~0u)
+          continue;
+       if (l->affinity[step] == 0)
+          continue;
+ 
+-      bool succ = false;
+-
+-      u_foreach_bit64(r, l->affinity[step]) {
+-         l->solutions[step] = r;
+-
+-         if (lcra_test_linear(l, l->solutions, step)) {
+-            succ = true;
+-            break;
+-         }
+-      }
++      uint64_t avail = l->affinity[step] & ~lcra_forbidden_mask(l, step);
+ 
+       /* Out of registers - prepare to spill */
+-      if (!succ) {
++      if (!avail) {
+          l->spill_node = step;
+          return false;
+       }
++
++      l->solutions[step] = u_bit_scan64(&avail);
+    }
+ 
+    return true;
+@@ -213,31 +253,25 @@ bi_liveness_ins_update_ra(uint8_t *live, bi_instr *ins)
+ }
+ 
+ static bool
+-liveness_block_update(bi_block *blk, unsigned temp_count)
++liveness_block_update(bi_block *blk, unsigned temp_count, uint8_t *live)
+ {
+-   bool progress = false;
+-
+    /* live_out[s] = sum { p in succ[s] } ( live_in[p] ) */
+    bi_foreach_successor(blk, succ) {
+       for (unsigned i = 0; i < temp_count; ++i)
+          blk->live_out[i] |= succ->live_in[i];
+    }
+ 
+-   uint8_t *live = ralloc_array(blk, uint8_t, temp_count);
+    memcpy(live, blk->live_out, temp_count);
+ 
+    bi_foreach_instr_in_block_rev(blk, ins)
+       bi_liveness_ins_update_ra(live, ins);
+ 
+    /* To figure out progress, diff live_in */
++   if (memcmp(blk->live_in, live, temp_count) == 0)
++      return false;
+ 
+-   for (unsigned i = 0; (i < temp_count) && !progress; ++i)
+-      progress |= (blk->live_in[i] != live[i]);
+-
+-   ralloc_free(blk->live_in);
+-   blk->live_in = live;
+-
+-   return progress;
++   memcpy(blk->live_in, live, temp_count);
++   return true;
+ }
+ 
+ /* Globally, liveness analysis uses a fixed-point algorithm based on a
+@@ -262,6 +296,8 @@ bi_compute_liveness_ra(bi_context *ctx)
+       bi_worklist_push_tail(&worklist, block);
+    }
+ 
++   uint8_t *scratch = malloc(MAX2(ctx->ssa_alloc, 1u));
++
+    while (!u_worklist_is_empty(&worklist)) {
+       /* Pop off in reverse order since liveness is backwards */
+       bi_block *blk = bi_worklist_pop_tail(&worklist);
+@@ -269,12 +305,14 @@ bi_compute_liveness_ra(bi_context *ctx)
+       /* Update liveness information. If we made progress, we need to
+        * reprocess the predecessors
+        */
+-      if (liveness_block_update(blk, ctx->ssa_alloc)) {
++      if (ctx->ssa_alloc &&
++          liveness_block_update(blk, ctx->ssa_alloc, scratch)) {
+          bi_foreach_predecessor(blk, pred)
+             bi_worklist_push_head(&worklist, *pred);
+       }
+    }
+ 
++   free(scratch);
+    u_worklist_fini(&worklist);
+ }
+ 
+@@ -319,15 +357,96 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
+    return ~clobbered;
+ }
+ 
++static inline void
++bi_live_set_add(uint32_t *live_nodes, uint32_t *live_pos, unsigned *num_live,
++                unsigned v)
++{
++   live_pos[v] = *num_live;
++   live_nodes[(*num_live)++] = v;
++}
++
++static inline void
++bi_live_set_remove(uint32_t *live_nodes, uint32_t *live_pos,
++                   unsigned *num_live, unsigned v)
++{
++   unsigned pos = live_pos[v];
++   unsigned last = live_nodes[--(*num_live)];
++   live_nodes[pos] = last;
++   live_pos[last] = pos;
++}
++
++static void
++bi_liveness_ins_update_ra_sparse(uint8_t *live, uint32_t *live_nodes,
++                                 uint32_t *live_pos, unsigned *num_live,
++                                 bi_instr *ins)
++{
++   bi_foreach_dest(ins, d) {
++      unsigned v = ins->dest[d].value;
++      uint8_t old = live[v];
++
++      if (old) {
++         uint8_t cur = old & ~bi_writemask(ins, d);
++         live[v] = cur;
++         if (!cur)
++            bi_live_set_remove(live_nodes, live_pos, num_live, v);
++      }
++   }
++
++   bi_foreach_ssa_src(ins, src) {
++      unsigned v = ins->src[src].value;
++      unsigned count = bi_count_read_registers(ins, src);
++      unsigned rmask = BITFIELD_MASK(count);
++      uint8_t old = live[v];
++      uint8_t cur = old | (rmask << ins->src[src].offset);
++
++      live[v] = cur;
++      if (!old && cur)
++         bi_live_set_add(live_nodes, live_pos, num_live, v);
++   }
++}
++
+ static void
+ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
++                     uint32_t *live_nodes, uint32_t *live_pos,
+                      uint64_t preload_live, unsigned node_count, bool is_blend,
+                      bool split_file, unsigned arch)
+ {
+    bool aligned_sr = arch >= 9;
++
++   /* Maintain the exact set of currently-live nodes (live[v] != 0) as an O(1)
++    * sparse set so each instruction visits only active nodes (typically <= 64)
++    * instead of scanning all node_count entries.
++    */
++   unsigned num_live = 0;
++   if (node_count) {
++      memcpy(live, block->live_out, node_count);
++
++      unsigned i = 0;
++      for (; i + sizeof(uint64_t) <= node_count; i += sizeof(uint64_t)) {
++         uint64_t word;
++         memcpy(&word, live + i, sizeof(word));
++         if (!word)
++            continue;
++
++         for (unsigned b = 0; b < sizeof(uint64_t); ++b) {
++            if (live[i + b])
++               bi_live_set_add(live_nodes, live_pos, &num_live, i + b);
++         }
++      }
++      for (; i < node_count; ++i) {
++         if (live[i])
++            bi_live_set_add(live_nodes, live_pos, &num_live, i);
++      }
++   }
++
+    bi_foreach_instr_in_block_rev(block, ins) {
+       /* Mark all registers live after the instruction as
+        * interfering with the destination */
++      const bool is_ssa_mov =
++         ins->op == BI_OPCODE_MOV_I32 && bi_is_ssa(ins->src[0]);
++      const unsigned mov_src_val = is_ssa_mov ? ins->src[0].value : 0;
++      const uint8_t mov_src_mask =
++         is_ssa_mov ? (uint8_t)~BITFIELD_BIT(ins->src[0].offset) : 0xff;
+ 
+       bi_foreach_dest(ins, d) {
+          unsigned node = ins->dest[d].value;
+@@ -348,8 +467,11 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+ 
+          l->affinity[node] &= affinity;
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
+-            uint8_t r = live[i];
++         const unsigned wmask = bi_writemask(ins, d);
++
++         for (unsigned k = 0; k < num_live; ++k) {
++            unsigned live_node = live_nodes[k];
++            uint8_t r = live[live_node];
+ 
+             /* Nodes only interfere if they occupy
+              * /different values/ at the same time
+@@ -358,20 +480,18 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+              * destinations. This enables a limited form of
+              * coalescing.
+              */
+-            if (ins->op == BI_OPCODE_MOV_I32 && bi_is_ssa(ins->src[0]) &&
+-                i == ins->src[0].value) {
+-
+-               r &= ~BITFIELD_BIT(ins->src[0].offset);
++            if (is_ssa_mov && live_node == mov_src_val) {
++               r &= mov_src_mask;
++               if (!r)
++                  continue;
+             }
+ 
+-            if (r) {
+-               lcra_add_node_interference(l, node, bi_writemask(ins, d), i, r);
+-            }
++            lcra_add_node_interference(l, node, wmask, live_node, r);
+          }
+ 
+          unsigned node_first = ins->dest[0].value;
+          if (d == 1) {
+-            lcra_add_node_interference(l, node, bi_writemask(ins, 1),
++            lcra_add_node_interference(l, node, wmask,
+                                        node_first, bi_writemask(ins, 0));
+          }
+       }
+@@ -410,15 +530,14 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+             BITFIELD64_MASK(16) |
+             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
+-            if (live[i])
+-               l->affinity[i] &= ~clobber;
+-         }
++         for (unsigned k = 0; k < num_live; ++k)
++            l->affinity[live_nodes[k]] &= ~clobber;
+       }
+ 
+       /* Update live_in */
+       preload_live = bi_postra_liveness_ins(preload_live, ins);
+-      bi_liveness_ins_update_ra(live, ins);
++      bi_liveness_ins_update_ra_sparse(live, live_nodes, live_pos, &num_live,
++                                       ins);
+    }
+ 
+    block->reg_live_in = preload_live;
+@@ -430,14 +549,20 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l, bool full_regs)
+    bi_compute_liveness_ra(ctx);
+    bi_postra_liveness(ctx);
+ 
+-   bi_foreach_block_rev(ctx, blk) {
+-      uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
++   const unsigned alloc = MAX2(ctx->ssa_alloc, 1u);
++   uint8_t *live = malloc(alloc);
++   uint32_t *live_nodes = malloc(alloc * sizeof(*live_nodes));
++   uint32_t *live_pos = malloc(alloc * sizeof(*live_pos));
+ 
+-      bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
++   bi_foreach_block_rev(ctx, blk) {
++      bi_mark_interference(blk, l, live, live_nodes, live_pos,
++                           blk->reg_live_out, ctx->ssa_alloc,
+                            ctx->inputs->is_blend, !full_regs, ctx->arch);
+-
+-      free(live);
+    }
++
++   free(live_pos);
++   free(live_nodes);
++   free(live);
+ }
+ 
+ static struct lcra_state *
