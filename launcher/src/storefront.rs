@@ -4371,8 +4371,12 @@ impl Storefront {
     }
 
     fn insert_posted_comment(&mut self, repo: &str, parent_id: Option<u64>, comment: store::Comment) {
-        // Invalidate any older in-flight comments GET so it cannot overwrite the newly posted comment.
-        self.comments_seq = self.comments_seq.wrapping_add(1);
+        let affects_open = self.comments.as_ref().is_some_and(|c| c.repo.eq_ignore_ascii_case(repo))
+            || self.detail.as_ref().is_some_and(|d| d.repo.eq_ignore_ascii_case(repo));
+        if affects_open {
+            // Invalidate any older in-flight comments GET for the open repo so it cannot overwrite the post.
+            self.comments_seq = self.comments_seq.wrapping_add(1);
+        }
         let new_id = comment.id;
         let resolved_parent = comment.parent_id.or(parent_id);
         let mut updated_count = None;
@@ -4408,6 +4412,7 @@ impl Storefront {
                 view.body_steps.set(0);
             }
         }
+        let mut refetch_preview = false;
         if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
             let next_count = updated_count.unwrap_or_else(|| detail.summary().map_or(0, |s| s.comments).saturating_add(1));
             updated_count = Some(next_count);
@@ -4424,14 +4429,16 @@ impl Storefront {
                 } else {
                     page.comments.insert(0, comment);
                 }
+            } else if matches!(detail.comments_preview, Load::Loading) {
+                refetch_preview = true;
             }
         }
         if let Some(count) = updated_count {
             self.sync_comment_count(repo, count);
         }
-        // If posting finished before the initial GET returned, fetch a fresh full page now
+        // If posting finished before an in-flight initial GET returned, fetch a fresh full page now
         // so prior comments appear alongside the newly posted one.
-        if refetch_initial {
+        if affects_open && (refetch_initial || refetch_preview) {
             let seq = self.comments_seq;
             let repo_c = repo.to_string();
             self.spawn(move |store| Done::CommentsPage {
@@ -4444,7 +4451,11 @@ impl Storefront {
     }
 
     fn remove_deleted_comment(&mut self, repo: &str, id: u64) {
-        self.comments_seq = self.comments_seq.wrapping_add(1);
+        let affects_open = self.comments.as_ref().is_some_and(|c| c.repo.eq_ignore_ascii_case(repo))
+            || self.detail.as_ref().is_some_and(|d| d.repo.eq_ignore_ascii_case(repo));
+        if affects_open {
+            self.comments_seq = self.comments_seq.wrapping_add(1);
+        }
         fn remove_from(threads: &mut Vec<store::Comment>, id: u64) {
             if let Some(pos) = threads.iter().position(|t| t.id == id) {
                 if threads[pos].replies.is_empty() {
@@ -4463,7 +4474,10 @@ impl Storefront {
             });
         }
         let mut updated_count = None;
+        let mut refetch_initial = false;
         if let Some(view) = self.comments.as_mut().filter(|c| c.repo.eq_ignore_ascii_case(repo)) {
+            refetch_initial = !matches!(view.comments, Load::Ready(_));
+            view.loading_more = false;
             view.my_ids.remove(&id);
             view.total_count = view.total_count.saturating_sub(1);
             updated_count = Some(view.total_count);
@@ -4475,16 +4489,29 @@ impl Storefront {
             view.body_step = 0;
             view.body_steps.set(0);
         }
+        let mut refetch_preview = false;
         if let Some(detail) = self.detail.as_mut().filter(|d| d.repo.eq_ignore_ascii_case(repo)) {
             let next_count = updated_count.unwrap_or_else(|| detail.summary().map_or(0, |s| s.comments).saturating_sub(1));
             updated_count = Some(next_count);
             if let Load::Ready(page) = &mut detail.comments_preview {
                 page.count = next_count;
                 remove_from(&mut page.comments, id);
+            } else if matches!(detail.comments_preview, Load::Loading) {
+                refetch_preview = true;
             }
         }
         if let Some(count) = updated_count {
             self.sync_comment_count(repo, count);
+        }
+        if affects_open && (refetch_initial || refetch_preview) {
+            let seq = self.comments_seq;
+            let repo_c = repo.to_string();
+            self.spawn(move |store| Done::CommentsPage {
+                seq,
+                repo: repo_c.clone(),
+                append: false,
+                result: store.comments(&repo_c, None),
+            });
         }
     }
 
@@ -8178,6 +8205,89 @@ mod tests {
         let _ = s.poll();
         assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap().len(), 1);
         assert_eq!(s.comments.as_ref().unwrap().comments.ready().unwrap()[0].id, 500);
+    }
+
+    #[test]
+    fn deletion_resets_loading_more_and_other_repo_deletion_preserves_open_fetch() {
+        let mut s = front();
+        s.disable_network_for_test();
+        s.account = Some(Account {
+            origin: "https://gizlet.io".into(),
+            user_id: "u1".into(),
+            name: "Mae".into(),
+            email: String::new(),
+            expires_at: None,
+        });
+        s.open("github.com/o/a", Some(card("github.com/o/a")));
+        assert!(s.open_comments("A".into(), false));
+
+        let c1 = store::Comment {
+            id: 10,
+            parent_id: None,
+            author: store::CommentAuthor { name: "Mae".into(), ..Default::default() },
+            body: Some("Hi".into()),
+            deleted: false,
+            created_at: "2026-12-31T01:00:00Z".into(),
+            replies: Vec::new(),
+        };
+        s.send
+            .send(Done::CommentsPage {
+                seq: s.comments_seq,
+                repo: "github.com/o/a".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/a".into(),
+                    count: 2,
+                    comments: vec![c1],
+                    next_cursor: Some("cursor-2".into()),
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        s.load_more_comments();
+        assert!(s.comments.as_ref().unwrap().loading_more);
+
+        // Deleting a comment while loading_more is active resets loading_more so pagination stays usable.
+        s.send
+            .send(Done::CommentDeleted {
+                seq: s.community_seq,
+                repo: "github.com/o/a".into(),
+                id: 10,
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(!s.comments.as_ref().unwrap().loading_more);
+
+        // Switch to repo B while initial fetch is in flight; delayed deletion for repo A must NOT drop B's fetch.
+        s.open("github.com/o/b", Some(card("github.com/o/b")));
+        assert!(s.open_comments("B".into(), false));
+        let b_seq = s.comments_seq;
+        s.send
+            .send(Done::CommentDeleted {
+                seq: s.community_seq,
+                repo: "github.com/o/a".into(),
+                id: 99,
+                result: Ok(()),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert_eq!(s.comments_seq, b_seq, "other repo deletion must not invalidate open repo fetch");
+        s.send
+            .send(Done::CommentsPage {
+                seq: b_seq,
+                repo: "github.com/o/b".into(),
+                append: false,
+                result: Ok(store::CommentsPage {
+                    repo: "github.com/o/b".into(),
+                    count: 0,
+                    comments: Vec::new(),
+                    next_cursor: None,
+                }),
+            })
+            .unwrap();
+        let _ = s.poll();
+        assert!(matches!(s.comments.as_ref().unwrap().comments, Load::Ready(_)));
     }
 
     #[test]
