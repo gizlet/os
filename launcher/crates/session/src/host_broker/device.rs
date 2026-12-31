@@ -652,7 +652,7 @@ impl Backend for Device {
     fn external_volumes(&self, ctx: &Ctx) -> Result<Vec<Value>, Error> {
         match &self.media {
             Some(session) => session.volumes(),
-            None if ctx.app_id == super::removable::APP => Err(Error::not_found("no active desktop storage session")),
+            None if ctx.desktop_session.is_some() => Err(Error::not_found("no active desktop storage session")),
             None => Ok(super::files::volumes(&self.volumes())),
         }
     }

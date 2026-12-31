@@ -35,6 +35,7 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,
+        desktop_session: None,
         kids: false,
         profile_id: "0123456789abcdef".into(),
         profile_dir: root.join("profile"),

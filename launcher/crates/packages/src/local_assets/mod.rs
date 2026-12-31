@@ -4548,7 +4548,7 @@ pub fn prepare_with_media(
                             target: target.clone(),
                             kind: slot.kind,
                         });
-                        if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.id() == gizlet_base::names::XFCE_ID {
+                        if cfg!(target_os = "linux") && pkg_on_ro_tf1 && pkg.manifest.desktop_session.is_some() {
                             // A local TF1 slot is bound into the mounted view, never the
                             // raw package. Both exported asset variables must agree.
                             PathBuf::from(APP_VIEW_ROOT).join(pkg.id()).join(&slot.mount)
@@ -5646,7 +5646,7 @@ mod rules_v2_tests {
     fn restricted_desktop_skips_optional_external_slots_without_losing_bindings() {
         let tmp = TempPrefix::new("desktop-media");
         let library = Library::new(tmp.path().to_owned());
-        let id = gizlet_base::names::XFCE_ID;
+        let id = "dev.example.desktop";
         write_app_manifest(&library, id, "Desktop", serde_json::json!([
             {"name":"note", "kind":"file", "mount":"note.txt", "download":false, "required":false}
         ]));

@@ -13,7 +13,7 @@ const MAX_DEPTH: usize = 128;
 pub enum Modes {
     /// As they are; only the owner changes.
     Keep,
-    /// Preserve only the assigned subordinate owners inside this app's overlay.
+    /// Preserve only the assigned subordinate owners inside a container desktop app's `overlay/`.
     Desktop,
     /// An installed package: folders 0755, files 0755 when anyone may run them, else 0644.
     Package,

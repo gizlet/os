@@ -353,20 +353,20 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut app = app::App::new(release);
     let mut ui = ui::Ui::default();
     if KMS {
-        if let Some(reason) = handoff::Paths::system().take_xfce_notice() {
-            use handoff::XfceNotice as N;
+        if let Some(reason) = handoff::Paths::system().take_desktop_notice() {
+            use handoff::DesktopNotice as N;
             use i18n::T;
             let message = match reason {
-                N::Unavailable => T::XfceUnavailable,
-                N::Busy => T::XfceBusy,
-                N::Limits => T::XfceLimits,
-                N::LowMemory => T::XfceLowMemory,
-                N::Pressure => T::XfcePressure,
-                N::Critical => T::XfceCritical,
-                N::Forced => T::XfceForced,
-                N::Cleanup => T::XfceCleanup,
-                N::Failed => T::XfceFailed,
-                N::Closed => T::XfceClosed,
+                N::Unavailable => T::DesktopUnavailable,
+                N::Busy => T::DesktopBusy,
+                N::Limits => T::DesktopLimits,
+                N::LowMemory => T::DesktopLowMemory,
+                N::Pressure => T::DesktopPressure,
+                N::Critical => T::DesktopCritical,
+                N::Forced => T::DesktopForced,
+                N::Cleanup => T::DesktopCleanup,
+                N::Failed => T::DesktopFailed,
+                N::Closed => T::DesktopClosed,
             };
             app.toast(message.get(app.lang()));
         }

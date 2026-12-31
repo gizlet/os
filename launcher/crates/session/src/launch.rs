@@ -45,8 +45,8 @@ pub fn drop_privileges(args: &[String]) -> i32 {
         // Per-app TF1 sandbox: `/media/tf1` is globally RO, while `/run/gizlet/tf1-rw/mnt`
         // is root-only RW. Before dropping privileges, give this app a private mount
         // namespace and bind-mount ONLY its own `shared/<id>` directory writable.
-        // XFCE's filtered tree is already isolated. Preserve incoming events
-        // when the ordinary TF1 shared directory is bound on top.
+        // A desktop session's filtered tree is already isolated. Preserve incoming
+        // events when the ordinary TF1 shared directory is bound on top.
         let mut user = user;
         match crate::host_broker::removable::enter(&mut user, &mut mount_plan) {
             Ok(true) => entered_ns = true,
@@ -108,9 +108,14 @@ pub fn drop_privileges(args: &[String]) -> i32 {
             }
         }
 
-        // The host allocates a fixed, unprivileged set of IDs, and only for the
-        // desktop. A freshly mapped namespace is never made available to a service.
-        let desktop_namespace = if std::env::var("GIZLET_APP_ID").as_deref() == Ok(gizlet_base::desktop_userns::APP) {
+        // The host allocates a fixed, unprivileged set of IDs only for
+        // `desktop_session = "container"` apps. A freshly mapped namespace is
+        // never made available to a service or ordinary app.
+        let wants_desktop_userns =
+            std::env::var(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV).as_deref() == Ok("1");
+        // SAFETY: single-threaded right before drop_now() + exec().
+        unsafe { std::env::remove_var(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV) };
+        let desktop_namespace = if wants_desktop_userns {
             match gizlet_base::desktop_userns::prepare(&user) {
                 Ok(ns) => Some(ns),
                 Err(error) => {
@@ -127,7 +132,9 @@ pub fn drop_privileges(args: &[String]) -> i32 {
         }
         // Preserve any non-CLOEXEC lock FD intentionally inherited from [`run`].
         let mut entry = std::process::Command::new(&program[0]);
-        entry.args(&program[1..]).env_remove("GIZLET_XFCE_USERNS_FD");
+        entry
+            .args(&program[1..])
+            .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV);
         if let Some(ns) = desktop_namespace.as_ref() {
             use std::os::fd::AsRawFd;
             let fd = ns.as_raw_fd();
@@ -136,7 +143,7 @@ pub fn drop_privileges(args: &[String]) -> i32 {
                 eprintln!("gizlet: cannot pass desktop namespace: {}", std::io::Error::last_os_error());
                 return 126;
             }
-            entry.env("GIZLET_XFCE_USERNS_FD", fd.to_string());
+            entry.env(gizlet_base::names::DESKTOP_USERNS_FD_ENV, fd.to_string());
         }
         let error = entry.exec();
         eprintln!("gizlet: cannot run {}: {error}", program[0]);
@@ -190,6 +197,12 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     let service = package.manifest.kind() == Kind::Service;
     if service && mode.is_launcher() {
         return Err(format!("{id} is a service, which cannot be a launcher"));
+    }
+    check_desktop_launch_contract(library.prefix(), id, &package.manifest, mode)?;
+    if package.manifest.desktop_session == Some(apps::DesktopSession::Container) && enforced {
+        if let Err(e) = gizlet_packages::layout::record_container_desktop(library.prefix(), id) {
+            eprintln!("gizlet: cannot record container desktop {id}: {e}");
+        }
     }
     if service && std::env::var_os(gizlet_base::names::FOR_ENV).is_some() {
         return Err(format!("{id} is a service; apps may not open a service's settings program"));
@@ -412,10 +425,27 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
             return Err(format!("cannot start {id}: {error}"));
         }
     }
+    cmd.env_remove(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV)
+        .env_remove(gizlet_base::names::DESKTOP_GUARD_ENV)
+        .env_remove(gizlet_base::names::DESKTOP_CGROUP_ENV)
+        .env_remove(gizlet_base::names::DESKTOP_PRESSURE_ENV)
+        .env_remove(gizlet_base::names::DESKTOP_MEDIA_ENV)
+        .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV);
+    if run_as.is_some() && package.manifest.desktop_session == Some(apps::DesktopSession::Container) {
+        cmd.env(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV, "1");
+    }
     // What it may ask of root through `gizlet`, plus its filtered virtual input broker.
     let broker = match &run_as {
         Some(user) => {
-            let caller = crate::broker::Caller { id: id.into(), service, uid: user.uid, lang: lang.into(), swap_ab, mode };
+            let caller = crate::broker::Caller {
+                id: id.into(),
+                service,
+                uid: user.uid,
+                lang: lang.into(),
+                swap_ab,
+                mode,
+                desktop_session: package.manifest.desktop_session,
+            };
             let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
             cmd.env(gizlet_base::names::BROKER_ENV, broker.path());
             Some(broker)
@@ -487,14 +517,20 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
     let mut app_pid = None;
-    let outcome = crate::supervise::run_app_with(id, &mut cmd, mode.is_launcher(), |pid, foreground| {
-        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        launch_splash.disarm();
-        app_pid = Some(pid);
-        if let Some(broker) = &broker {
-            broker.started(pid, foreground);
-        }
-    })
+    let outcome = crate::supervise::run_app_with(
+        id,
+        &mut cmd,
+        package.manifest.desktop_session,
+        mode.is_launcher(),
+        |pid, foreground| {
+            #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+            launch_splash.disarm();
+            app_pid = Some(pid);
+            if let Some(broker) = &broker {
+                broker.started(pid, foreground);
+            }
+        },
+    )
     .map_err(|e| format!("cannot start {}: {e}", program.display()))?;
     drop(running);
     drop(active);
@@ -640,6 +676,32 @@ pub(crate) enum MountPlanStrategy {
     PreExecRoot,
 }
 
+/// Enforces desktop session launch invariants before any mount or process setup:
+/// - `desktop_session = "container"` cannot run as a profile launcher.
+/// - A `rootfs` app with retained container overlay state but no `desktop_session`
+///   declaration (e.g. a pre-`desktop_session` package after an OS upgrade) is
+///   refused fail-closed rather than running outside the desktop guard.
+fn check_desktop_launch_contract(
+    prefix: &Path,
+    id: &str,
+    manifest: &apps::Manifest,
+    mode: gizlet_packages::permissions::Mode,
+) -> Result<(), String> {
+    if manifest.desktop_session == Some(apps::DesktopSession::Container) && mode.is_launcher() {
+        return Err(format!("{id} is a container desktop session, which cannot be a launcher"));
+    }
+    if manifest.kind() != Kind::Service
+        && manifest.desktop_session.is_none()
+        && manifest.rootfs.is_some()
+        && gizlet_packages::layout::has_container_overlay_state(prefix, id)
+    {
+        return Err(format!(
+            "cannot start {id}: this container desktop package predates desktop_session; update it from the Store"
+        ));
+    }
+    Ok(())
+}
+
 /// Decides how a non-empty [`local_assets::MountPlan`] is applied at launch time.
 ///
 /// On Linux, kernel read-only bind/overlay mounts require either the privileged
@@ -727,5 +789,41 @@ mod tests {
             resolve_mount_plan_strategy("io.gizlet.demo", &with_bind, false, false, false).unwrap(),
             MountPlanStrategy::None
         );
+    }
+
+    #[test]
+    fn pre_desktop_session_container_package_is_refused_fail_closed() {
+        use gizlet_packages::permissions::Mode;
+        let root = std::env::temp_dir().join(format!("gizlet-desktop-contract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let id = "dev.example.container";
+        let container = apps::Manifest::parse(&format!(
+            r#"{{"schema":3,"kind":"app","id":"{id}","name":"Desktop","version":"0.2.0","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/launch","rootfs":"desktop.sqfs","desktop_session":"container"}}"#
+        ))
+        .unwrap();
+        let guarded = apps::Manifest::parse(
+            r#"{"schema":3,"kind":"app","id":"dev.example.guarded","name":"Shell","version":"0.1.0","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/shell","desktop_session":"guarded"}"#,
+        )
+        .unwrap();
+        let legacy_rootfs = apps::Manifest::parse(&format!(
+            r#"{{"schema":3,"kind":"app","id":"{id}","name":"Desktop","version":"0.1.1","tier":"lite","target":"aarch64-unknown-linux-gnu","entry":"bin/launch","rootfs":"desktop.sqfs"}}"#
+        ))
+        .unwrap();
+
+        assert!(check_desktop_launch_contract(&root, id, &container, Mode::App).is_ok());
+        assert!(check_desktop_launch_contract(&root, id, &container, Mode::Launcher).is_err());
+        assert!(check_desktop_launch_contract(&root, "dev.example.guarded", &guarded, Mode::Launcher).is_ok());
+        // Before container state is recorded, an ordinary rootfs app is allowed.
+        assert!(check_desktop_launch_contract(&root, id, &legacy_rootfs, Mode::App).is_ok());
+        // Once container state is recorded, a manifest lacking desktop_session is refused fail-closed.
+        gizlet_packages::layout::record_container_desktop(&root, id).unwrap();
+        let err = check_desktop_launch_contract(&root, id, &legacy_rootfs, Mode::App).unwrap_err();
+        assert!(err.contains("predates desktop_session"), "{err}");
+        // Once updated to declare desktop_session = "container", launch succeeds again.
+        assert!(check_desktop_launch_contract(&root, id, &container, Mode::App).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

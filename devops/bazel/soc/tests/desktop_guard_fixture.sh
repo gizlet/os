@@ -1,17 +1,25 @@
 #!/bin/sh
-# Disposable app for xfce_guard_test.py. Only runs after the real UID drop.
+# Disposable app for desktop_guard_test.py. Only runs after the real UID drop.
 set -eu
+mode="${1:-guarded-launcher}"
 echo entry-started
-scope=/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope
+scope="/sys/fs/cgroup/system.slice/gizlet-desktop-${GIZLET_APP_ID}.scope"
 [ "$(id -u)" -ge 20000 ] && [ "$(id -u)" -le 59999 ] || exit 11
-[ "${GIZLET_XFCE_GUARD:-}" = 1 ]
-[ "${GIZLET_XFCE_CGROUP:-}" = "$scope" ]
+[ "${GIZLET_DESKTOP_GUARD:-}" = 1 ]
+[ "${GIZLET_DESKTOP_CGROUP:-}" = "$scope" ]
+[ "${GIZLET_DESKTOP_PRESSURE:-}" = /run/gizlet/desktop-pressure ]
+[ "${GIZLET_DESKTOP_MEDIA:-}" = /run/gizlet/desktop-media ]
 [ "$(cat /proc/self/cgroup)" = "0::${scope#/sys/fs/cgroup}/desktop" ]
-[ "$(cat "$GIZLET_ROOTFS/hello.txt")" = from-rootfs ]
-[ "$(cat /run/gizlet/xfce-pressure)" = normal ]
-[ -n "${GIZLET_XFCE_USERNS_FD:-}" ]
-[ -e "/proc/self/fd/$GIZLET_XFCE_USERNS_FD" ]
-[ -d /run/gizlet/xfce-media/shared ]
+[ "$(cat /run/gizlet/desktop-pressure)" = normal ]
+[ -d /run/gizlet/desktop-media/shared ]
+if [ "$mode" = guarded-launcher ]; then
+    [ -z "${GIZLET_DESKTOP_USERNS_FD:-}" ]
+    [ -z "${GIZLET_ROOTFS:-}" ]
+else
+    [ "$(cat "$GIZLET_ROOTFS/hello.txt")" = from-rootfs ]
+    [ -n "${GIZLET_DESKTOP_USERNS_FD:-}" ]
+    [ -e "/proc/self/fd/$GIZLET_DESKTOP_USERNS_FD" ]
+fi
 for key in memory.high memory.max memory.swap.max pids.max cgroup.procs cgroup.kill desktop/cgroup.procs; do
     [ ! -w "$scope/$key" ]
 done
@@ -42,12 +50,16 @@ for public in /home /run/gizlet/profile/home; do
 done
 cd "$GIZLET_SAVE_DIR"
 echo guarded-entry
-case "$1" in
+case "$mode" in
+    guarded-launcher)
+        [ "$GIZLET_SHARED_DIR" = "/media/tf1/shared/${GIZLET_APP_ID}" ]
+        echo guarded-launcher-ok
+        ;;
     ordinary)
         echo durable > saved
         echo personal > "$HOME/note"
         [ "$(stat -c %a "$HOME/note")" = 600 ]
-        [ "$GIZLET_SHARED_DIR" = /media/tf1/shared/io.gizlet.xfce ]
+        [ "$GIZLET_SHARED_DIR" = "/media/tf1/shared/${GIZLET_APP_ID}" ]
         [ ! -w /media/tf1/shared ]
         [ ! -e /media/tf1/shared/launcher ]
         echo exchange > "$GIZLET_SHARED_DIR/document"
@@ -59,14 +71,14 @@ case "$1" in
         echo saved-state-intact
         ;;
     assets)
-        [ "$GIZLET_APP_DIR" = /run/gizlet-app-view/io.gizlet.xfce ]
+        [ "$GIZLET_APP_DIR" = "/run/gizlet-app-view/${GIZLET_APP_ID}" ]
         [ "$(cat "$GIZLET_APP_DIR/art/paper.txt")" = hosted ]
         [ "$(cat "$GIZLET_ASSET_ART_PATH/paper.txt")" = hosted ]
         [ "$(cat "$GIZLET_APP_DIR/manual/note.txt")" = manual ]
         [ "$(cat "$GIZLET_ASSET_NOTE_PATH")" = manual ]
         [ ! -w "$GIZLET_ASSET_NOTE_PATH" ]
         [ ! -w "$GIZLET_ASSET_ART_PATH/paper.txt" ]
-        [ ! -e /media/.xfce-assets ]
+        [ ! -e /media/.desktop-assets ]
         [ ! -e /media/tf1/note.txt ]
         [ -z "${_GIZLET_MOUNT_SPEC:-}" ]
         [ ! -e /media/tf1/shared/launcher ]
@@ -90,11 +102,11 @@ case "$1" in
         # shellcheck disable=SC2016  # Expand the child shell's own PID and arguments.
         setsid sh -ec '
             trap "" HUP TERM
-            printf gzl-xfce-work > /proc/self/comm
+            printf gzl-work > /proc/self/comm
             for i in $(seq 40); do
                 read -r path < /proc/self/cgroup
                 case "$path" in
-                    0::/system.slice/gizlet-app-io.gizlet.xfce.scope/work-*)
+                    0::/system.slice/gizlet-desktop-*.scope/work-*)
                         leaf=/sys/fs/cgroup${path#0::}
                         [ ! -w "$leaf/memory.oom.group" ]
                         [ ! -w "$leaf/memory.max" ]
@@ -120,9 +132,23 @@ case "$1" in
         done
         exit 16
         ;;
+    clean-logout)
+        # Compositor stops right before the native entry exits 0: must report Closed, not Critical.
+        sh -ec 'printf weston > /proc/self/comm; sleep 1; exit 0' &
+        wait
+        sleep 0.4
+        exit 0
+        ;;
+    teardown-race)
+        # Compositor stops right before the native entry exits non-zero: must report Failed, not Critical.
+        sh -ec 'printf weston > /proc/self/comm; sleep 1; exit 0' &
+        wait
+        sleep 0.4
+        exit 1
+        ;;
     display-exit)
         # A short-lived display process and a still-live native entry.
-        # Both are unprivileged. The watchdog must stop the latter on its own.
+        # Both are unprivileged. The watchdog must stop the latter after the 2 s grace window.
         sh -ec 'printf weston > /proc/self/comm; sleep 2; exit 0' &
         sleep 12
         echo missed-display-exit

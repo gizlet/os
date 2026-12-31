@@ -41,6 +41,8 @@ pub struct Context {
     pub foreground: Option<String>,
     /// That app is the profile's launcher, which stands in for the built-in Launcher's home.
     pub launcher: bool,
+    /// That app is a guarded Linux desktop session (`desktop_session = "guarded" | "container"`).
+    pub desktop: bool,
     /// The apps in front, outermost first, without the profile's launcher.
     pub supervisors: Foreground,
     pub download: Option<Download>,

@@ -188,6 +188,10 @@ pub enum ControlLine {
     /// what plays in the background over it and never sends it to the background, and a download
     /// opens through it rather than by ending it.
     Launcher { id: String, pid: u32 },
+    /// As `Run` or `Launcher`, for a guarded Linux desktop session: the service shows the Desktop
+    /// badge (when not a launcher), watches `/run/gizlet/desktop-pressure` for low-memory warnings,
+    /// and never sends the session to the background.
+    Desktop { id: String, pid: u32, launcher: bool },
     /// The app the supervisor ran has ended.
     Done,
     /// A supervisor about to start this app asks whether it is in the
@@ -233,6 +237,8 @@ impl ControlLine {
         match self {
             Self::Run { id, pid } => format!("run {id} {pid}"),
             Self::Launcher { id, pid } => format!("launcher {id} {pid}"),
+            Self::Desktop { id, pid, launcher: false } => format!("desktop {id} {pid}"),
+            Self::Desktop { id, pid, launcher: true } => format!("desktop-launcher {id} {pid}"),
             Self::Done => "done".into(),
             Self::Resume(id) => format!("resume {id}"),
             Self::StopBackground => "stop-background".into(),
@@ -262,6 +268,14 @@ impl ControlLine {
             "launcher" => {
                 let (id, pid) = split_word(rest);
                 Self::Launcher { id: valid_id(id)?.to_string(), pid: pid.trim().parse().ok()? }
+            }
+            "desktop" => {
+                let (id, pid) = split_word(rest);
+                Self::Desktop { id: valid_id(id)?.to_string(), pid: pid.trim().parse().ok()?, launcher: false }
+            }
+            "desktop-launcher" => {
+                let (id, pid) = split_word(rest);
+                Self::Desktop { id: valid_id(id)?.to_string(), pid: pid.trim().parse().ok()?, launcher: true }
             }
             "done" => Self::Done,
             "resume" => Self::Resume(valid_id(rest)?.to_string()),
@@ -485,6 +499,8 @@ mod tests {
         for line in [
             ControlLine::Run { id: "io.gizlet.live".into(), pid: 412 },
             ControlLine::Launcher { id: "io.gizlet.arcade-hall".into(), pid: 77 },
+            ControlLine::Desktop { id: "dev.example.desktop".into(), pid: 88, launcher: false },
+            ControlLine::Desktop { id: "dev.example.home".into(), pid: 89, launcher: true },
             ControlLine::Done,
             ControlLine::Resume("io.gizlet.live".into()),
             ControlLine::StopBackground,

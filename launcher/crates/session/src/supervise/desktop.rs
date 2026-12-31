@@ -1,33 +1,54 @@
-//! Foreground only. The FN listener, watchdog, brokers, system UI and the
-//! Launcher all stay outside the app's resource domain. Only the host writes
-//! cgroupfs. In particular, Delegate=yes delegates to this root supervisor,
-//! never to the UID or to root inside its user namespace.
+//! Foreground desktop session supervisor. The FN listener, watchdog, brokers,
+//! system UI and the Launcher all stay outside the app's resource domain. Only
+//! the host writes cgroupfs. In particular, Delegate=yes delegates to this root
+//! supervisor, never to the UID or to root inside its user namespace.
 
 mod groups;
 
-use super::xfce_policy::{controllers_available, field, meminfo, Action, Budget, Events, Pressure, RESERVE, TASKS};
+use super::desktop_policy::{
+    controllers_available, field, meminfo, Action, Budget, DisplayLoss, Events, Pressure, RESERVE,
+    TASKS,
+};
 use super::{pad, spawn, system_ui, Exit, Foreground, Outcome, PidFd, ENDING, INPUT_WAIT, KILL_AFTER};
-use crate::handoff::{Paths, XfceNotice as Notice, XFCE_PRESSURE};
-use gizlet_base::names::XFCE_ID;
+use crate::handoff::{DesktopNotice as Notice, Paths, DESKTOP_PRESSURE};
+use gizlet_base::names::{DESKTOP_CGROUP_ENV, DESKTOP_GUARD_ENV, DESKTOP_PRESSURE_ENV};
+use gizlet_packages::apps::DesktopSession;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const ROOT: &str = "/sys/fs/cgroup";
 const SLICE: &str = "/sys/fs/cgroup/system.slice";
-const UNIT: &str = "gizlet-app-io.gizlet.xfce.scope";
-const SCOPE: &str = "/sys/fs/cgroup/system.slice/gizlet-app-io.gizlet.xfce.scope";
-const DESKTOP: &str = "0::/system.slice/gizlet-app-io.gizlet.xfce.scope/desktop\n";
-const OWNER: &str = "/run/gizlet/xfce-owner";
+const OWNER: &str = "/run/gizlet/desktop-owner";
 const SAMPLE: Duration = Duration::from_millis(200);
 const DRAIN: Duration = Duration::from_millis(1500);
 
+fn unit_name(id: &str) -> String {
+    format!("gizlet-desktop-{id}.scope")
+}
+
+fn scope_path(unit: &str) -> PathBuf {
+    Path::new(SLICE).join(unit)
+}
+
+fn desktop_cgroup_line(unit: &str) -> String {
+    format!("0::/system.slice/{unit}/desktop\n")
+}
+
+fn valid_desktop_unit(unit: &str) -> bool {
+    unit.strip_prefix("gizlet-desktop-")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(gizlet_base::names::is_valid_id)
+}
+
 pub(super) fn run(
+    id: &str,
+    session_mode: DesktopSession,
     cmd: &mut Command,
     launcher: bool,
     started: impl FnOnce(u32, Option<&Path>),
@@ -38,22 +59,30 @@ pub(super) fn run(
 ) -> io::Result<Outcome> {
     let mut reason = Notice::Unavailable;
     let result = (|| {
-        if launcher || !gizlet_base::users::is_root() || !is_wrapped_app(cmd)? {
-            return Err(io::Error::other("XFCE requires the ordinary app privilege drop"));
+        if !gizlet_base::names::is_valid_id(id)
+            || (launcher && session_mode == DesktopSession::Container)
+            || !gizlet_base::users::is_root()
+            || !is_wrapped_app(id, cmd)?
+        {
+            return Err(io::Error::other(
+                "desktop session requires the ordinary app privilege drop",
+            ));
         }
-        let (mut scope, mut app) = Scope::start(cmd, &mut reason)?;
-        let mut owns_fn = control.as_mut().is_some_and(|c| c.register(XFCE_ID, app.id(), false));
+        let (mut scope, mut app) = Scope::start(id, cmd, &mut reason)?;
+        let mut owns_fn = control
+            .as_mut()
+            .is_some_and(|c| c.register_desktop(id, app.id(), launcher));
         started(app.id(), Some(&foreground.path));
         let entry = PidFd::open(app.id());
         let mut user_quit = false;
         let mut next_sample = Instant::now();
-        let mut session = groups::Session::new(app.id(), scope.budget);
+        let mut session = groups::Session::new(app.id(), scope.budget, scope.desktop_cgroup.clone());
         reason = Notice::Closed;
         let stopped = loop {
             match app.try_wait() {
                 Ok(Some(_)) => break true,
                 Err(e) => {
-                    eprintln!("gizlet: XFCE wait failed: {e}");
+                    eprintln!("gizlet: desktop wait failed: {e}");
                     reason = Notice::Failed;
                     break false;
                 }
@@ -66,7 +95,7 @@ pub(super) fn run(
             if let Some(c) = &mut control {
                 match c.poll() {
                     system_ui::Said::Nothing => {}
-                    // Never detach the desktop, even from an older system UI.
+                    // Never detach a desktop session, even from an older system UI.
                     system_ui::Said::Exit | system_ui::Said::Home => user_quit = true,
                     system_ui::Said::Gone => {
                         control = None;
@@ -77,7 +106,7 @@ pub(super) fn run(
             }
             if user_quit || (!owns_fn && exit.update(home)) {
                 user_quit = true;
-                eprintln!("gizlet: XFCE FN exit requested");
+                eprintln!("gizlet: desktop FN exit requested");
                 break false;
             }
             if Instant::now() >= next_sample {
@@ -94,7 +123,7 @@ pub(super) fn run(
                         if matches!(app.try_wait(), Ok(Some(_))) {
                             break true;
                         }
-                        eprintln!("gizlet: lost XFCE protection: {error}");
+                        eprintln!("gizlet: lost desktop protection: {error}");
                         reason = Notice::Limits;
                         break false;
                     }
@@ -119,18 +148,18 @@ pub(super) fn run(
             Outcome::Ended(status)
         })
     })();
-    eprintln!("gizlet: XFCE ended: {reason:?}");
+    eprintln!("gizlet: desktop {id} ended: {reason:?}");
     if gizlet_base::users::is_root() {
-        Paths::system().record_xfce_notice(reason);
+        Paths::system().record_desktop_notice(reason);
     }
     result
 }
 
-fn is_wrapped_app(cmd: &Command) -> io::Result<bool> {
+fn is_wrapped_app(id: &str, cmd: &Command) -> io::Result<bool> {
     if cmd.get_program() != std::env::current_exe()?
         || !cmd
             .get_envs()
-            .any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some_and(|id| id == XFCE_ID))
+            .any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some_and(|val| val == id))
     {
         return Ok(false);
     }
@@ -189,7 +218,7 @@ fn check(dir: &Path, key: &str, expected: u64) -> io::Result<()> {
 
 fn verify(dir: &Path, budget: Budget) -> io::Result<()> {
     for (key, value) in budget.limits() {
-        // system.slice is the only non-root ancestor of the fixed unit.
+        // system.slice is the only non-root ancestor of the desktop unit.
         let leaf = fs::read_to_string(dir.join(key))?;
         let parent = fs::read_to_string(Path::new(SLICE).join(key))?;
         if !budget.verify(key, &leaf, &parent) {
@@ -208,7 +237,7 @@ fn verify(dir: &Path, budget: Budget) -> io::Result<()> {
 struct Anchor(Child);
 
 impl Anchor {
-    fn open(budget: Budget) -> io::Result<Self> {
+    fn open(unit: &str, budget: Budget) -> io::Result<Self> {
         let mut cmd = Command::new("/usr/bin/systemd-run");
         cmd.env_clear()
             .stdin(Stdio::null())
@@ -222,7 +251,7 @@ impl Anchor {
                 "--property=TimeoutStopSec=3",
                 "--property=OOMPolicy=continue",
             ])
-            .arg(format!("--unit={UNIT}"))
+            .arg(format!("--unit={unit}"))
             .arg(format!("--property=MemoryHigh={}", budget.high))
             .arg(format!("--property=MemoryMax={}", budget.max))
             .arg(format!("--property=MemorySwapMax={}", budget.swap))
@@ -231,7 +260,7 @@ impl Anchor {
         let mut anchor = Self(gizlet_base::process::isolate_child(&mut cmd).spawn()?);
         let deadline = Instant::now() + Duration::from_secs(3);
         let proc = format!("/proc/{}/cgroup", anchor.0.id());
-        let expected = format!("0::/system.slice/{UNIT}\n");
+        let expected = format!("0::/system.slice/{unit}\n");
         while Instant::now() < deadline {
             if let Some(status) = anchor.0.try_wait()? {
                 return Err(io::Error::other(format!("systemd-run failed: {status}")));
@@ -243,7 +272,7 @@ impl Anchor {
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "systemd did not place the XFCE scope",
+            "systemd did not place the desktop scope",
         ))
     }
 }
@@ -256,21 +285,27 @@ impl Drop for Anchor {
 }
 
 struct Scope {
+    unit: String,
+    dir: PathBuf,
+    desktop_cgroup: String,
     ino: u64,
     killer: File,
     budget: Budget,
     start: Instant,
     pressure: Pressure,
+    display_loss: DisplayLoss,
     published: &'static str,
     finished: bool,
 }
 
 impl Scope {
-    fn start(cmd: &mut Command, notice: &mut Notice) -> io::Result<(Self, Child)> {
-        let dir = Path::new(SCOPE);
+    fn start(id: &str, cmd: &mut Command, notice: &mut Notice) -> io::Result<(Self, Child)> {
+        let unit = unit_name(id);
+        let dir = scope_path(&unit);
+        let desktop_cgroup = desktop_cgroup_line(&unit);
         if dir.try_exists()? {
             *notice = Notice::Busy;
-            return Err(io::Error::other("previous XFCE scope still exists"));
+            return Err(io::Error::other("previous desktop scope still exists"));
         }
         let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
         // SAFETY: statfs initializes the structure on success only.
@@ -279,7 +314,7 @@ impl Scope {
                 && stats.assume_init().f_type == libc::CGROUP2_SUPER_MAGIC
         };
         if !unified || !Path::new("/run/systemd/system").is_dir() || !Path::new(SLICE).is_dir() {
-            return Err(io::Error::other("XFCE requires systemd and cgroup v2"));
+            return Err(io::Error::other("desktop session requires systemd and cgroup v2"));
         }
         let controllers = fs::read_to_string(Path::new(ROOT).join("cgroup.controllers"))?;
         if !controllers_available(&controllers) {
@@ -288,43 +323,47 @@ impl Scope {
         let (available, swap) = memory()?;
         let budget = Budget::new(available, swap).ok_or_else(|| {
             *notice = Notice::LowMemory;
-            io::Error::other("insufficient memory for XFCE and Launcher recovery")
+            io::Error::other("insufficient memory for desktop session and Launcher recovery")
         })?;
         *notice = Notice::Limits;
-        let anchor = Anchor::open(budget)?;
+        let anchor = Anchor::open(&unit, budget)?;
         let mut scope = Self {
-            ino: fs::metadata(dir)?.ino(),
+            unit: unit.clone(),
+            dir: dir.clone(),
+            desktop_cgroup: desktop_cgroup.clone(),
+            ino: fs::metadata(&dir)?.ino(),
             killer: writable(dir.join("cgroup.kill"))?,
             budget,
             start: Instant::now(),
             pressure: Pressure::default(),
+            display_loss: DisplayLoss::default(),
             published: "",
             finished: false,
         };
-        verify(dir, budget)?;
+        verify(&dir, budget)?;
         let desktop = dir.join("desktop");
         fs::create_dir(&desktop)?;
         set(&desktop, "cgroup.procs", anchor.0.id())?;
-        if fs::read_to_string(format!("/proc/{}/cgroup", anchor.0.id()))? != DESKTOP {
-            return Err(io::Error::other("wrong XFCE anchor membership"));
+        if fs::read_to_string(format!("/proc/{}/cgroup", anchor.0.id()))? != desktop_cgroup {
+            return Err(io::Error::other("wrong desktop anchor membership"));
         }
         // cgroup v2's no-internal-process rule: enable only after moving the
         // anchor out of the root, and never chown the subtree to the app.
-        set(dir, "cgroup.subtree_control", "+memory +pids")?;
+        set(&dir, "cgroup.subtree_control", "+memory +pids")?;
         set(&desktop, "memory.low", RESERVE)?;
         check(&desktop, "memory.low", RESERVE)?;
         check(&desktop, "memory.oom.group", 0)?;
-        groups::check_support(dir, budget)?;
-        verify(dir, budget)?;
-        events(dir)?;
-        number(dir, "memory.current")?;
-        number(dir, "memory.swap.current")?;
-        if !populated(dir)? || PidFd::open(anchor.0.id()).is_none() {
-            return Err(io::Error::other("XFCE process tracking unavailable"));
+        groups::check_support(&dir, budget)?;
+        verify(&dir, budget)?;
+        events(&dir)?;
+        number(&dir, "memory.current")?;
+        number(&dir, "memory.swap.current")?;
+        if !populated(&dir)? || PidFd::open(anchor.0.id()).is_none() {
+            return Err(io::Error::other("desktop process tracking unavailable"));
         }
         // The supervisor is the only delegate. Refuse a subtree writable
         // by the desktop, including group access via a hardware group.
-        for path in [dir, &desktop] {
+        for path in [dir.as_path(), desktop.as_path()] {
             for name in [
                 ".",
                 "cgroup.procs",
@@ -341,24 +380,29 @@ impl Scope {
                 }
             }
         }
-        if memory()?.0 < budget.max + budget.swap + 96 * super::xfce_policy::MIB {
+        if memory()?.0 < budget.max + budget.swap + 96 * super::desktop_policy::MIB {
             *notice = Notice::LowMemory;
-            return Err(io::Error::other("XFCE host headroom fell during setup"));
+            return Err(io::Error::other("desktop host headroom fell during setup"));
         }
         scope.publish("normal")?;
         gizlet_packages::permissions::write_private(
             Path::new(OWNER),
-            format!("{} {}", std::process::id(), scope.ino).as_bytes(),
+            format!("{} {} {}", std::process::id(), scope.ino, scope.unit).as_bytes(),
         )?;
         let procs = writable(desktop.join("cgroup.procs"))?;
-        cmd.env("GIZLET_XFCE_GUARD", "1").env("GIZLET_XFCE_CGROUP", SCOPE);
+        let expected_cgroup = desktop_cgroup.into_bytes();
+        cmd.env(DESKTOP_GUARD_ENV, "1")
+            .env(DESKTOP_CGROUP_ENV, &dir)
+            .env(DESKTOP_PRESSURE_ENV, DESKTOP_PRESSURE);
         // SAFETY: only async-signal-safe syscalls with fixed buffers below.
         // The pre-opened cgroup fd is CLOEXEC, including on the original CLI
         // wrapper, which still performs the normal namespace + UID drop.
         unsafe {
-            cmd.pre_exec(move || enter_desktop(&procs));
+            cmd.pre_exec(move || enter_desktop(&procs, &expected_cgroup));
         }
-        eprintln!("gizlet: verified XFCE {budget:?}, tasks={TASKS}, available={available}");
+        eprintln!(
+            "gizlet: verified desktop {id} {budget:?}, tasks={TASKS}, available={available}"
+        );
         *notice = Notice::Failed;
         let child = spawn(cmd)?;
         drop(anchor);
@@ -367,27 +411,27 @@ impl Scope {
 
     fn publish(&mut self, token: &'static str) -> io::Result<()> {
         if self.published != token {
-            gizlet_base::write_readable(Path::new(XFCE_PRESSURE), token.as_bytes())?;
+            gizlet_base::write_readable(Path::new(DESKTOP_PRESSURE), token.as_bytes())?;
             self.published = token;
         }
         Ok(())
     }
 
     fn tick(&mut self, session: &mut groups::Session) -> io::Result<Option<Notice>> {
-        let dir = Path::new(SCOPE);
-        if fs::metadata(dir)?.ino() != self.ino {
-            return Err(io::Error::other("XFCE scope disappeared"));
+        if fs::metadata(&self.dir)?.ino() != self.ino {
+            return Err(io::Error::other("desktop scope disappeared"));
         }
-        verify(dir, self.budget)?;
-        let current = number(dir, "memory.current")?;
-        let events = events(dir)?;
+        verify(&self.dir, self.budget)?;
+        let current = number(&self.dir, "memory.current")?;
+        let events = events(&self.dir)?;
         let (available, _) = memory()?;
-        if !session.update(dir)? {
+        let display_alive = session.update(&self.dir)?;
+        let elapsed = self.start.elapsed();
+        if self.display_loss.observe(elapsed, display_alive) {
             return Ok(Some(Notice::Critical));
         }
         // Ranking all worker RSS values on an idle desktop would add a
         // second /proc walk every 200 ms. Only rank when reclaim is due.
-        let elapsed = self.start.elapsed();
         let victim = if self.pressure.may_reclaim(elapsed) {
             session.largest()?
         } else {
@@ -409,7 +453,7 @@ impl Scope {
             Action::Exit => return Ok(Some(Notice::Pressure)),
         };
         if self.published != token {
-            eprintln!("gizlet: XFCE {token} current={current} available={available} events={events:?}");
+            eprintln!("gizlet: desktop {token} current={current} available={available} events={events:?}");
             self.publish(token)?;
         }
         Ok(None)
@@ -421,34 +465,40 @@ impl Scope {
         // setsid(), daemonisation, PID namespaces and D-Bus activation are
         // immaterial here. Signal every leaf, then kill the whole hierarchy
         // atomically, including forks after the snapshot. One shared deadline.
-        signal_all(self.ino);
+        signal_all(&self.dir, &self.unit, self.ino);
         let mut forced = false;
         loop {
             if let Some(status) = app.try_wait()? {
-                if drained(self.ino)? {
+                if drained(&self.dir, self.ino)? {
                     self.finished = true;
-                    eprintln!("gizlet: XFCE empty after {:?}, forced={forced}", started.elapsed());
+                    eprintln!("gizlet: desktop empty after {:?}, forced={forced}", started.elapsed());
                     return Ok((status, forced));
                 }
             }
             if !forced && started.elapsed() >= KILL_AFTER {
                 forced = true;
-                if !drained(self.ino)? {
+                if !drained(&self.dir, self.ino)? {
                     self.killer.write_all(b"1")?;
                 }
             }
             if started.elapsed() >= KILL_AFTER + DRAIN {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "XFCE scope has not drained"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "desktop scope has not drained",
+                ));
             }
             std::thread::sleep(INPUT_WAIT);
         }
     }
 }
 
-fn enter_desktop(procs: &File) -> io::Result<()> {
+fn enter_desktop(procs: &File, expected: &[u8]) -> io::Result<()> {
     // Writing zero always moves the caller. Verify what the kernel reports
     // about THIS process before executing even the privilege-drop wrapper.
     let mut buf = [0u8; 256];
+    if expected.len() > buf.len() {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     unsafe {
         if libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1 {
             return Err(io::Error::last_os_error());
@@ -459,15 +509,14 @@ fn enter_desktop(procs: &File) -> io::Result<()> {
         }
         let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
         libc::close(fd);
-        if n != DESKTOP.len() as isize || &buf[..DESKTOP.len()] != DESKTOP.as_bytes() {
+        if n != expected.len() as isize || &buf[..expected.len()] != expected {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
     }
     Ok(())
 }
 
-fn drained(ino: u64) -> io::Result<bool> {
-    let dir = Path::new(SCOPE);
+fn drained(dir: &Path, ino: u64) -> io::Result<bool> {
     match fs::metadata(dir) {
         Ok(meta) if meta.ino() == ino => match populated(dir) {
             Ok(value) => Ok(!value),
@@ -480,17 +529,17 @@ fn drained(ino: u64) -> io::Result<bool> {
     }
 }
 
-fn signal_all(ino: u64) {
-    if drained(ino).unwrap_or(false) {
+fn signal_all(scope: &Path, unit: &str, ino: u64) {
+    if drained(scope, ino).unwrap_or(false) {
         return;
     }
-    let Ok(entries) = fs::read_dir(SCOPE) else { return };
+    let Ok(entries) = fs::read_dir(scope) else { return };
     for entry in entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
         let dir = entry.path();
         let Ok(pids) = fs::read_to_string(dir.join("cgroup.procs")) else {
             continue;
         };
-        let expected = format!("0::/system.slice/{UNIT}/{}\n", entry.file_name().to_string_lossy());
+        let expected = format!("0::/system.slice/{unit}/{}\n", entry.file_name().to_string_lossy());
         for pid in pids.lines().filter_map(|line| line.parse::<u32>().ok()) {
             let Some(fd) = PidFd::open(pid) else { continue };
             if !fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|s| s == expected) {
@@ -514,7 +563,7 @@ fn signal_all(ino: u64) {
 }
 
 fn clear_state() {
-    let _ = fs::remove_file(XFCE_PRESSURE);
+    let _ = fs::remove_file(DESKTOP_PRESSURE);
     let _ = fs::remove_file(OWNER);
 }
 
@@ -523,11 +572,11 @@ impl Drop for Scope {
         if !self.finished {
             let _ = self.killer.write_all(b"1");
             let until = Instant::now() + DRAIN;
-            while Instant::now() < until && !drained(self.ino).unwrap_or(false) {
+            while Instant::now() < until && !drained(&self.dir, self.ino).unwrap_or(false) {
                 std::thread::sleep(INPUT_WAIT);
             }
         }
-        if self.finished || drained(self.ino).unwrap_or(false) {
+        if self.finished || drained(&self.dir, self.ino).unwrap_or(false) {
             clear_state();
         }
     }
@@ -537,31 +586,33 @@ impl Drop for Scope {
 /// A new or stale unit with the same public name is never a cleanup target.
 pub(crate) fn recover(supervisor: u32) {
     let Ok(owner) = fs::read_to_string(OWNER) else { return };
-    let Some((pid, ino)) = owner.split_once(' ') else {
+    let mut parts = owner.split_whitespace();
+    let (Some(pid), Some(ino), Some(unit), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return;
     };
     let Ok(ino) = ino.parse::<u64>() else { return };
-    if pid.parse::<u32>().ok() != Some(supervisor) {
+    if pid.parse::<u32>().ok() != Some(supervisor) || !valid_desktop_unit(unit) {
         return;
     }
-    if !drained(ino).unwrap_or(false) {
-        if let Ok(mut killer) = writable(Path::new(SCOPE).join("cgroup.kill")) {
-            if fs::metadata(SCOPE).is_ok_and(|meta| meta.ino() == ino) {
+    let dir = scope_path(unit);
+    if !drained(&dir, ino).unwrap_or(false) {
+        if let Ok(mut killer) = writable(dir.join("cgroup.kill")) {
+            if fs::metadata(&dir).is_ok_and(|meta| meta.ino() == ino) {
                 let _ = killer.write_all(b"1");
             }
         }
         let deadline = Instant::now() + DRAIN;
-        while Instant::now() < deadline && !drained(ino).unwrap_or(false) {
+        while Instant::now() < deadline && !drained(&dir, ino).unwrap_or(false) {
             std::thread::sleep(INPUT_WAIT);
         }
     }
-    let notice = if drained(ino).unwrap_or(false) {
+    let notice = if drained(&dir, ino).unwrap_or(false) {
         clear_state();
         Notice::Forced
     } else {
         Notice::Cleanup
     };
-    Paths::system().record_xfce_notice(notice);
+    Paths::system().record_desktop_notice(notice);
 }
 
 #[cfg(test)]
@@ -571,9 +622,10 @@ mod tests {
     #[test]
     fn requires_an_actual_ordinary_cli_privilege_drop_before_contacting_systemd() {
         let executable = std::env::current_exe().unwrap();
+        let id = "dev.example.desktop";
         let mut entry = Command::new("/bin/false");
-        entry.env("GIZLET_APP_ID", XFCE_ID);
-        assert!(!is_wrapped_app(&entry).unwrap());
+        entry.env("GIZLET_APP_ID", id);
+        assert!(!is_wrapped_app(id, &entry).unwrap());
         let user = gizlet_base::users::Credentials {
             uid: 20100,
             gid: 20100,
@@ -582,18 +634,27 @@ mod tests {
             capabilities: None,
         };
         let mut genuine = user.wrap(&entry, &executable);
-        assert!(is_wrapped_app(&genuine).unwrap());
+        assert!(is_wrapped_app(id, &genuine).unwrap());
         genuine.env("GIZLET_APP_ID", "io.other.app");
-        assert!(!is_wrapped_app(&genuine).unwrap());
-        assert!(!is_wrapped_app(&user.wrap(&entry, Path::new("/bin/sh"))).unwrap());
+        assert!(!is_wrapped_app(id, &genuine).unwrap());
+        assert!(!is_wrapped_app(id, &user.wrap(&entry, Path::new("/bin/sh"))).unwrap());
         let root = gizlet_base::users::Credentials { uid: 0, gid: 0, ..user };
-        assert!(!is_wrapped_app(&root.wrap(&entry, &executable)).unwrap());
+        assert!(!is_wrapped_app(id, &root.wrap(&entry, &executable)).unwrap());
     }
 
     #[test]
     fn client_paths_match_the_guarded_identity() {
-        assert_eq!(UNIT, format!("gizlet-app-{XFCE_ID}.scope"));
-        assert_eq!(SCOPE, format!("{SLICE}/{UNIT}"));
-        assert_eq!(DESKTOP, format!("0::{}/desktop\n", SCOPE.strip_prefix(ROOT).unwrap()));
+        let id = "dev.example.desktop";
+        let unit = unit_name(id);
+        let dir = scope_path(&unit);
+        assert_eq!(unit, format!("gizlet-desktop-{id}.scope"));
+        assert_eq!(dir, Path::new(SLICE).join(&unit));
+        assert_eq!(
+            desktop_cgroup_line(&unit),
+            format!("0::/{}/desktop\n", dir.strip_prefix(ROOT).unwrap().display())
+        );
+        assert!(valid_desktop_unit(&unit));
+        assert!(!valid_desktop_unit("gizlet-desktop-../etc.scope"));
+        assert!(!valid_desktop_unit("gizlet-app-dev.example.desktop.scope"));
     }
 }

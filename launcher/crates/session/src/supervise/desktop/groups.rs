@@ -2,8 +2,8 @@
 //! boundary is the verified parent scope, even if an app changes its name,
 //! re-parents itself, or is completely unknown to this classifier.
 
-use super::super::xfce_policy::{image, role, target, Role, Task, MIB};
-use super::{check, field, number, populated, set, writable, Budget, DESKTOP, RESERVE, TASKS};
+use super::super::desktop_policy::{image, role, target, Role, Task, MIB};
+use super::{check, field, number, populated, set, writable, Budget, RESERVE, TASKS};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -34,7 +34,7 @@ impl Work {
     }
 
     pub(super) fn kill(&self) -> io::Result<()> {
-        eprintln!("gizlet: XFCE reclaiming {}", self.path.display());
+        eprintln!("gizlet: desktop reclaiming {}", self.path.display());
         set(&self.path, "cgroup.kill", 1)
     }
 }
@@ -85,22 +85,26 @@ fn pids(dir: &Path) -> io::Result<Vec<u32>> {
 pub(super) struct Session {
     entry: u32,
     budget: Budget,
+    desktop_cgroup: String,
     page_size: u64,
     groups: BTreeMap<u32, Work>,
     candidates: BTreeMap<u32, u64>,
     essential: BTreeMap<u32, u64>,
+    display_lost: bool,
 }
 
 impl Session {
-    pub(super) fn new(entry: u32, budget: Budget) -> Self {
+    pub(super) fn new(entry: u32, budget: Budget, desktop_cgroup: String) -> Self {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Self {
             entry,
             budget,
+            desktop_cgroup,
             page_size: u64::try_from(page_size).unwrap_or(4096),
             groups: BTreeMap::new(),
             candidates: BTreeMap::new(),
             essential: BTreeMap::new(),
+            display_lost: false,
         }
     }
 
@@ -129,10 +133,14 @@ impl Session {
             .collect();
         for (&pid, &started) in &self.essential {
             if !tree.get(&pid).is_some_and(|task| task.started == started) {
-                eprintln!("gizlet: XFCE display process {pid} ended");
+                if !self.display_lost {
+                    eprintln!("gizlet: desktop display process {pid} ended");
+                    self.display_lost = true;
+                }
                 return Ok(false);
             }
         }
+        self.display_lost = false;
         // A fork temporarily has its parent's name until exec. Require a
         // second sighting before treating that PID as a display component.
         let previous = std::mem::take(&mut self.candidates);
@@ -173,7 +181,8 @@ impl Session {
             for (pid, root) in moves {
                 let group = &self.groups[&root];
                 let mut destination = writable(group.path.join("cgroup.procs"))?;
-                if !fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|text| text == DESKTOP)
+                if !fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .is_ok_and(|text| text == self.desktop_cgroup)
                     || !Task::read(pid).is_some_and(|t| t.started == tree[&pid].started)
                 {
                     continue;

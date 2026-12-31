@@ -27,7 +27,6 @@
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
 use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, Update};
-use gizlet_base::names::XFCE_ID;
 use gizlet_device::osd::{sd_round_rect, Canvas};
 use rayui::ffi;
 use std::collections::HashMap;
@@ -709,7 +708,7 @@ impl Renderer {
             Some((if ctx.zh { "儿童" } else { "Kids" }, tint(pal.success, 0x2e), pal.success))
         } else if ctx.launcher {
             Some((if ctx.zh { "启动器" } else { "Launcher" }, pal.primary_soft, pal.accent))
-        } else if ctx.supervisors.last().is_some_and(|(_, id, _)| id == XFCE_ID) {
+        } else if ctx.desktop {
             Some((if ctx.zh { "桌面" } else { "Desktop" }, pal.well_strong, pal.dim))
         } else {
             None

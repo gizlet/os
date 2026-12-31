@@ -1,5 +1,6 @@
-//! Policy for the foreground desktop. Keep this free of OS calls so that a
-//! trace from a handheld can be reproduced in a host test without loading it.
+//! Policy for a guarded Linux desktop session. Keep this free of OS calls so
+//! that a trace from a handheld can be reproduced in a host test without
+//! loading it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -8,6 +9,10 @@ pub const MIB: u64 = 1024 * 1024;
 pub const TASKS: u64 = 384;
 pub const RESERVE: u64 = 128 * MIB;
 const MIN_BUDGET: u64 = 384 * MIB;
+/// How long an essential display component may be absent while the app entry is
+/// still alive before the supervisor treats it as a hung display failure. A
+/// clean logout or startup teardown exits well within this window.
+pub const CRITICAL_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -20,8 +25,12 @@ impl Budget {
     pub fn new(available: u64, swap_total: u64) -> Option<Self> {
         // Charge the entire swap allowance against physical headroom, even
         // for incompressible zram data. Never bring up swap on the player's OS.
-        let swap = (swap_total / MIB).min(64) * MIB;
-        let max = (available.saturating_sub(RESERVE + swap) / MIB).min(750) * MIB;
+        // Cap swap below `headroom - MIN_BUDGET` so 1 GiB / ~700 MiB handhelds
+        // with zram enabled still receive MIN_BUDGET instead of failing launch.
+        let headroom = available.saturating_sub(RESERVE);
+        let max_swap = headroom.saturating_sub(MIN_BUDGET);
+        let swap = (swap_total / MIB).min(64).min(max_swap / MIB) * MIB;
+        let max = (headroom.saturating_sub(swap) / MIB).min(750) * MIB;
         (max >= MIN_BUDGET).then_some(Self {
             high: (max / MIB * 4 / 5) * MIB,
             max,
@@ -44,6 +53,28 @@ impl Budget {
             ("memory.swap.max", self.swap),
             ("pids.max", TASKS),
         ]
+    }
+}
+
+/// Tracks disappearance of a confirmed essential display component so normal
+/// teardown (clean logout or fast error exit) is never misclassified as
+/// [`crate::handoff::DesktopNotice::Critical`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayLoss {
+    since: Option<Duration>,
+}
+
+impl DisplayLoss {
+    /// Returns `true` only once display loss has persisted for at least
+    /// [`CRITICAL_GRACE`] while the app entry remains alive.
+    pub fn observe(&mut self, now: Duration, alive: bool) -> bool {
+        if alive {
+            self.since = None;
+            false
+        } else {
+            let since = *self.since.get_or_insert(now);
+            now.saturating_sub(since) >= CRITICAL_GRACE
+        }
     }
 }
 
@@ -236,14 +267,19 @@ pub fn image<'a>(comm: &'a str, cmdline: &'a [u8]) -> &'a str {
 pub fn role(name: &str) -> Role {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
-        "weston" | "xwayland" | "xfwm4" => Role::Essential,
-        "xfce4-panel" | "xfdesktop" | "thunar" | "xfce4-session" | "xfce4-appfinder" | "dbus-daemon"
-        | "dbus-broker" => Role::Launcher,
-        "gzl-xfce-work" | "netsurf" | "netsurf-gtk" | "firefox" | "firefox-esr" | "chromium"
-        | "chromium-browse" | "chromium-browser" | "chrome" | "google-chrome" | "epiphany" | "midori" | "xterm"
-        | "uxterm" | "xfce4-terminal" | "gnome-terminal-" | "konsole" | "lxterminal" | "qterminal" => Role::Work,
+        "weston" | "xwayland" | "xfwm4" | "labwc" | "sway" | "wayfire" | "cage" | "kwin_wayland"
+        | "openbox" | "icewm" | "fluxbox" | "mutter" => Role::Essential,
+        "xfce4-panel" | "xfdesktop" | "thunar" | "xfce4-session" | "xfce4-appfinder" | "lxpanel"
+        | "pcmanfm" | "waybar" | "rofi" | "wofi" | "dbus-daemon" | "dbus-broker" => Role::Launcher,
+        "gzl-work" | "netsurf" | "netsurf-gtk" | "firefox" | "firefox-esr" | "chromium"
+        | "chromium-browse" | "chromium-browser" | "chrome" | "google-chrome" | "epiphany"
+        | "midori" | "xterm" | "uxterm" | "xfce4-terminal" | "gnome-terminal-" | "konsole"
+        | "lxterminal" | "qterminal" | "foot" | "alacritty" | "kitty" => Role::Work,
         n if [
             "weston-",
+            "labwc-",
+            "swaybg",
+            "swayidle",
             "xfce",
             "xfconf",
             "xfsettings",
@@ -341,9 +377,40 @@ mod tests {
             })
         );
         assert_eq!(Budget::new(768 * MIB, 512 * MIB).unwrap().max, 576 * MIB);
-        assert!(Budget::new(575 * MIB, 512 * MIB).is_none());
+        // Tight 1 GiB / 701 MiB handheld with zram: swap allowance shrinks to preserve MIN_BUDGET.
+        assert_eq!(
+            Budget::new(550 * MIB, 512 * MIB),
+            Some(Budget {
+                high: 307 * MIB,
+                max: 384 * MIB,
+                swap: 38 * MIB
+            })
+        );
+        assert_eq!(
+            Budget::new(512 * MIB, 512 * MIB),
+            Some(Budget {
+                high: 307 * MIB,
+                max: 384 * MIB,
+                swap: 0
+            })
+        );
+        assert!(Budget::new(511 * MIB, 512 * MIB).is_none());
         assert!(Budget::new(511 * MIB, 0).is_none());
         assert!(Budget::new(0, 0).is_none());
+    }
+
+    #[test]
+    fn display_loss_waits_for_grace_before_reporting_critical() {
+        let mut loss = DisplayLoss::default();
+        assert!(!loss.observe(Duration::from_millis(200), true));
+        assert!(!loss.observe(Duration::from_millis(1000), false));
+        assert!(!loss.observe(Duration::from_millis(2999), false));
+        assert!(loss.observe(Duration::from_millis(3000), false));
+        // Recovery resets the grace timer.
+        assert!(!loss.observe(Duration::from_millis(3200), true));
+        assert!(!loss.observe(Duration::from_millis(4000), false));
+        assert!(!loss.observe(Duration::from_millis(5800), false));
+        assert!(loss.observe(Duration::from_millis(6000), false));
     }
 
     #[test]
@@ -485,6 +552,8 @@ mod tests {
             role(image("ld-linux-aarch6", b"/usr/bin/Xwayland\0:0\0")),
             Role::Essential
         );
+        assert_eq!(role("labwc"), Role::Essential);
+        assert_eq!(role("sway"), Role::Essential);
         assert_eq!(
             role(image("gizlet-run", b"/bin/gizlet-run\0/usr/lib/xfce4/xfwm4\0")),
             Role::Essential
@@ -496,7 +565,8 @@ mod tests {
             "firefox-esr",
             "chromium",
             "xfce4-terminal",
-            "gzl-xfce-work",
+            "foot",
+            "gzl-work",
         ] {
             assert_eq!(role(name), Role::Work);
         }

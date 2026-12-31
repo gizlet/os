@@ -32,9 +32,9 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-pub(crate) mod xfce;
+pub(crate) mod desktop;
 #[cfg(any(test, all(target_os = "linux", feature = "gizlet-os")))]
-mod xfce_policy;
+mod desktop_policy;
 
 const KILL_AFTER: Duration = Duration::from_secs(3);
 const INPUT_WAIT: Duration = Duration::from_millis(20);
@@ -169,7 +169,7 @@ impl Drop for PidFd {
 /// its group is ended too, so nothing keeps the display or the app's lock.
 #[allow(dead_code)]
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
-    match supervise(cmd, None, false, |_, _| {})? {
+    match supervise(cmd, None, None, false, |_, _| {})? {
         Outcome::Ended(status) | Outcome::Quit(status) => Ok(status),
         // Without the system UI service nothing goes to the background.
         Outcome::Background | Outcome::EndedAway => Ok(exit_status(0)),
@@ -196,16 +196,23 @@ pub enum Outcome {
 /// coming forward from the background instead of starting again.
 #[allow(dead_code)]
 pub fn run_app(id: &str, cmd: &mut Command) -> io::Result<Outcome> {
-    supervise(cmd, Some(id), false, |_, _| {})
+    supervise(cmd, Some(id), None, false, |_, _| {})
 }
 
 /// [`run_app`], calling `started` once the app runs, with its process ID, the
 /// leader of its process group, and the foreground lock a nested run takes.
 /// A `launcher` is the profile's launcher in place of the built-in home: the
 /// system UI service offers to open what plays in the background over it, and
-/// never sends it to the background.
-pub fn run_app_with(id: &str, cmd: &mut Command, launcher: bool, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
-    supervise(cmd, Some(id), launcher, started)
+/// never sends it to the background. When `desktop_session` is `Some(...)`,
+/// the app runs inside a root-owned cgroup v2 desktop scope instead.
+pub fn run_app_with(
+    id: &str,
+    cmd: &mut Command,
+    desktop_session: Option<gizlet_packages::apps::DesktopSession>,
+    launcher: bool,
+    started: impl FnOnce(u32, Option<&Path>),
+) -> io::Result<Outcome> {
+    supervise(cmd, Some(id), desktop_session, launcher, started)
 }
 
 /// Ends the program this process supervises, as SIGTERM to it would: the app gets SIGTERM,
@@ -262,16 +269,27 @@ impl Running {
     }
 }
 
-fn guarded_app(id: Option<&str>, cmd: &Command) -> bool {
+fn guarded_app<'a>(
+    id: Option<&'a str>,
+    desktop_session: Option<gizlet_packages::apps::DesktopSession>,
+    cmd: &Command,
+) -> Option<(&'a str, gizlet_packages::apps::DesktopSession)> {
+    let (id, session) = (id?, desktop_session?);
     // Service settings have a distinct launch path and no GIZLET_APP_ID.
     // A missing identity on an ordinary app must go through (and fail) the
     // guard, rather than allowing an unwrapped launch.
-    id == Some(gizlet_base::names::XFCE_ID)
-        && (cmd.get_envs().any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some())
-            || !cmd.get_envs().any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some()))
+    let is_app = cmd.get_envs().any(|(k, v)| k == "GIZLET_APP_ID" && v.is_some())
+        || !cmd.get_envs().any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some());
+    is_app.then_some((id, session))
 }
 
-fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl FnOnce(u32, Option<&Path>)) -> io::Result<Outcome> {
+fn supervise(
+    cmd: &mut Command,
+    id: Option<&str>,
+    desktop_session: Option<gizlet_packages::apps::DesktopSession>,
+    launcher: bool,
+    started: impl FnOnce(u32, Option<&Path>),
+) -> io::Result<Outcome> {
     // Whatever happens, even a spawn that fails after the child took the
     // terminal, this process's group gets it back.
     #[cfg(target_os = "linux")]
@@ -281,13 +299,19 @@ fn supervise(cmd: &mut Command, id: Option<&str>, launcher: bool, started: impl 
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
     let mut control = id.and_then(system_ui::Control::connect);
-    // This app is always foreground. Never reach resume, the optional scope,
-    // or the process-group-only cleanup below, even on an older system.
-    if guarded_app(id, cmd) {
+    // A desktop session is always foreground. Never reach resume, the optional
+    // scope, or the process-group-only cleanup below, even on an older system.
+    if let Some((app_id, session_mode)) = guarded_app(id, desktop_session, cmd) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        return xfce::run(cmd, launcher, started, &foreground, &mut pad, &mut exit, control);
+        return desktop::run(app_id, session_mode, cmd, launcher, started, &foreground, &mut pad, &mut exit, control);
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "XFCE needs Gizlet OS memory protection"));
+        {
+            let _ = (app_id, session_mode, launcher, started, &mut pad, &mut exit, control);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "desktop session needs Gizlet OS memory protection",
+            ));
+        }
     }
     let resumed = match (&mut control, id) {
         (Some(control), Some(id)) => control.resume(id),
@@ -569,6 +593,15 @@ mod system_ui {
             } else {
                 ControlLine::Run { id: id.to_string(), pid }
             };
+            self.send_register(line)
+        }
+
+        /// Says a guarded desktop session runs (optionally as the profile's launcher).
+        pub fn register_desktop(&mut self, id: &str, pid: u32, launcher: bool) -> bool {
+            self.send_register(ControlLine::Desktop { id: id.to_string(), pid, launcher })
+        }
+
+        fn send_register(&mut self, line: ControlLine) -> bool {
             let line = format!("{}\n", line.to_line());
             if self.stream.write_all(line.as_bytes()).is_err() {
                 return false;
@@ -673,6 +706,10 @@ mod system_ui {
             None
         }
         pub fn register(&mut self, _id: &str, _pid: u32, _launcher: bool) -> bool {
+            false
+        }
+        #[allow(dead_code)]
+        pub fn register_desktop(&mut self, _id: &str, _pid: u32, _launcher: bool) -> bool {
             false
         }
         pub fn poll(&mut self) -> Said {
@@ -1009,19 +1046,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_only_the_exact_foreground_desktop_and_never_run_an_unwrapped_entry() {
+    fn guard_only_declared_desktop_sessions_and_never_run_an_unwrapped_entry() {
+        use gizlet_packages::apps::DesktopSession;
         let mut cmd = Command::new("not-an-entry");
-        let id = gizlet_base::names::XFCE_ID;
-        assert!(!guarded_app(None, &cmd));
-        assert!(!guarded_app(Some("io.gizlet.xfce.test"), &cmd));
-        assert!(guarded_app(Some(id), &cmd));
+        let id = "dev.example.desktop";
+        assert!(guarded_app(None, Some(DesktopSession::Container), &cmd).is_none());
+        assert!(guarded_app(Some(id), None, &cmd).is_none());
+        assert_eq!(
+            guarded_app(Some(id), Some(DesktopSession::Container), &cmd),
+            Some((id, DesktopSession::Container))
+        );
+        assert_eq!(
+            guarded_app(Some(id), Some(DesktopSession::Guarded), &cmd),
+            Some((id, DesktopSession::Guarded))
+        );
         cmd.env("GIZLET_SERVICE_ID", id);
-        assert!(!guarded_app(Some(id), &cmd));
+        assert!(guarded_app(Some(id), Some(DesktopSession::Container), &cmd).is_none());
         cmd.env("GIZLET_APP_ID", id);
-        assert!(guarded_app(Some(id), &cmd));
-        assert!(!guarded_app(Some("io.other.app"), &cmd));
+        assert_eq!(
+            guarded_app(Some(id), Some(DesktopSession::Container), &cmd),
+            Some((id, DesktopSession::Container))
+        );
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
-        assert!(matches!(run_app(id, &mut cmd), Err(e) if e.kind() == io::ErrorKind::Unsupported));
+        assert!(matches!(
+            run_app_with(id, &mut cmd, Some(DesktopSession::Container), false, |_, _| {}),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported
+        ));
     }
 
     #[test]
