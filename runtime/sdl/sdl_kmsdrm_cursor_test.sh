@@ -33,7 +33,9 @@ apply_series() {
         "$top/src/video/kmsdrm/SDL_kmsdrmvideo.h" \
         "$top/src/video/kmsdrm/SDL_kmsdrmmouse.c" \
         "$top/src/video/kmsdrm/SDL_kmsdrmmouse.h" \
-        "$top/src/events/SDL_mouse.c"
+        "$top/src/events/SDL_mouse.c" \
+        "$top/src/events/SDL_mouse_c.h" \
+        "$top/src/core/linux/SDL_evdev.c"
     for p in "$fb_patch" "$cursor_patch"; do
         if ! patch --batch --fuzz=0 -p1 -d "$work/$name" < "$p" > "$work/$name/patch.log" 2>&1; then
             cat "$work/$name/patch.log" >&2
@@ -59,6 +61,26 @@ grep -q 'if (mouseID != SDL_TOUCH_MOUSEID && mouse->cursor_visible && !mouse->re
     exit 1
 }
 echo "PASS: SDL2 and SDL3 SDL_mouse.c guard MoveCursor against SDL_TOUCH_MOUSEID"
+
+# Verify evdev records physical pointer activity independently of cursor
+# visibility / relative mode (both relative and absolute mouse paths).
+[ "$(grep -c 'mouse->pointer_active = SDL_TRUE;' "$work/sdl2/src/core/linux/SDL_evdev.c")" -eq 2 ] || {
+    echo "FAIL: patched SDL2 SDL_evdev.c must set mouse->pointer_active in both mouse motion paths" >&2
+    exit 1
+}
+[ "$(grep -c 'mouse->pointer_active = true;' "$work/sdl3/src/core/linux/SDL_evdev.c")" -eq 2 ] || {
+    echo "FAIL: patched SDL3 SDL_evdev.c must set mouse->pointer_active in both mouse motion paths" >&2
+    exit 1
+}
+grep -q 'SDL_bool pointer_active;' "$work/sdl2/src/events/SDL_mouse_c.h" || {
+    echo "FAIL: patched SDL2 SDL_mouse_c.h missing pointer_active field" >&2
+    exit 1
+}
+grep -q 'bool pointer_active;' "$work/sdl3/src/events/SDL_mouse_c.h" || {
+    echo "FAIL: patched SDL3 SDL_mouse_c.h missing pointer_active field" >&2
+    exit 1
+}
+echo "PASS: SDL2 and SDL3 SDL_evdev.c record physical pointer_active across relative/hidden modes"
 
 # Minimal fake system DRM/GBM/EGL headers so the real patched SDL_kmsdrmvideo.h
 # and SDL_kmsdrmmouse.c compile hermetically on macOS and Linux without libdrm/libgbm.
@@ -215,6 +237,7 @@ typedef struct SDL_Mouse {
     SDL_Cursor *def_cursor;
     SDL_Cursor *cur_cursor;
     SDL_bool cursor_shown;
+    SDL_bool pointer_active;
     SDL_bool relative_mode;
 } SDL_Mouse;
 SDL_Mouse *SDL_GetMouse(void);
@@ -448,11 +471,48 @@ int main(void) {
     /* 12. DestroyCursorBO on an unactivated display -> zero SetCursor calls, clean BO destroy. */
     KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
     g_dispdata.cursor_activated = SDL_FALSE;
+    g_mouse.pointer_active = SDL_FALSE;
     reset_ops();
     KMSDRM_CreateCursorBO(&g_display);
     CHECK(g_mouse.ShowCursor(custom) == 0);
     KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
     CHECK(g_op_count == 1 && g_ops[0].kind == OP_DESTROY_BO);
+
+    /* 13. Captured/hidden gameplay-to-menu WITH physical mouse motion -> cursor appears on ShowCursor. */
+    KMSDRM_CreateCursorBO(&g_display);
+    g_dispdata.cursor_activated = SDL_FALSE;
+    g_mouse.pointer_active = SDL_FALSE;
+    g_mouse.relative_mode = SDL_TRUE;
+    g_mouse.cursor_shown = SDL_FALSE;
+    reset_ops();
+    CHECK(g_mouse.ShowCursor(NULL) == 0);
+    CHECK(g_op_count == 0);
+    /* Physical evdev mouse moved during captured gameplay without MoveCursor ever firing. */
+    g_mouse.pointer_active = SDL_TRUE;
+    /* Game exits relative mode, warps to menu center, and enables menu cursor. */
+    g_mouse.relative_mode = SDL_FALSE;
+    CHECK(g_mouse.WarpMouseGlobal(320, 240) == 0);
+    CHECK(g_op_count == 0);
+    g_mouse.cursor_shown = SDL_TRUE;
+    CHECK(g_mouse.ShowCursor(custom) == 0);
+    CHECK(g_dispdata.cursor_activated == SDL_TRUE && g_dispdata.cursor_shown == SDL_TRUE);
+    CHECK(g_op_count == 2);
+    CHECK(g_ops[0].kind == OP_MOVE && g_ops[0].x == 320 && g_ops[0].y == 240);
+    CHECK(g_ops[1].kind == OP_SET2 && g_ops[1].handle != 0);
+
+    /* 14. Captured/hidden gameplay-to-menu WITHOUT physical mouse motion -> still no cursor. */
+    KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
+    KMSDRM_CreateCursorBO(&g_display);
+    g_dispdata.cursor_activated = SDL_FALSE;
+    g_mouse.pointer_active = SDL_FALSE;
+    g_mouse.relative_mode = SDL_FALSE;
+    g_mouse.cursor_shown = SDL_TRUE;
+    reset_ops();
+    CHECK(g_mouse.WarpMouseGlobal(320, 240) == 0);
+    CHECK(g_mouse.ShowCursor(custom) == 0);
+    CHECK(g_dispdata.cursor_activated == SDL_FALSE && g_dispdata.cursor_shown == SDL_FALSE);
+    CHECK(g_op_count == 0);
+    KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
 
     g_mouse.FreeCursor(custom);
     g_mouse.FreeCursor(g_mouse.def_cursor);
@@ -463,7 +523,7 @@ EOF
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -I"$work/sys_inc" -I"$work/sdl2" \
     "$work/sdl2_test.c" -o "$work/sdl2_test"
 "$work/sdl2_test"
-echo "PASS: SDL2 patched SDL_kmsdrmmouse.c state-machine & ioctl-order tests (12/12)"
+echo "PASS: SDL2 patched SDL_kmsdrmmouse.c state-machine & ioctl-order tests (14/14)"
 
 # ---------------------------------------------------------------------------
 # SDL3 host behavioral test harness compiling real patched SDL_kmsdrmmouse.c
@@ -559,6 +619,7 @@ typedef struct SDL_Mouse {
     SDL_Cursor *def_cursor;
     SDL_Cursor *cur_cursor;
     bool cursor_visible;
+    bool pointer_active;
     bool relative_mode;
 } SDL_Mouse;
 SDL_Mouse *SDL_GetMouse(void);
@@ -794,11 +855,48 @@ int main(void) {
     /* 12. DestroyCursorBO on unactivated display -> zero SetCursor calls. */
     KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
     g_dispdata.cursor_activated = false;
+    g_mouse.pointer_active = false;
     reset_ops();
     CHECK(KMSDRM_CreateCursorBO(&g_display));
     CHECK(g_mouse.ShowCursor(custom));
     KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
     CHECK(g_op_count == 1 && g_ops[0].kind == OP_DESTROY_BO);
+
+    /* 13. Captured/hidden gameplay-to-menu WITH physical mouse motion -> cursor appears on ShowCursor. */
+    CHECK(KMSDRM_CreateCursorBO(&g_display));
+    g_dispdata.cursor_activated = false;
+    g_mouse.pointer_active = false;
+    g_mouse.relative_mode = true;
+    g_mouse.cursor_visible = false;
+    reset_ops();
+    CHECK(g_mouse.ShowCursor(NULL));
+    CHECK(g_op_count == 0);
+    /* Physical evdev mouse moved during captured gameplay without MoveCursor ever firing. */
+    g_mouse.pointer_active = true;
+    /* Game exits relative mode, warps to menu center, and enables menu cursor. */
+    g_mouse.relative_mode = false;
+    CHECK(g_mouse.WarpMouseGlobal(320.0f, 240.0f));
+    CHECK(g_op_count == 0);
+    g_mouse.cursor_visible = true;
+    CHECK(g_mouse.ShowCursor(custom));
+    CHECK(g_dispdata.cursor_activated && g_dispdata.cursor_shown);
+    CHECK(g_op_count == 2);
+    CHECK(g_ops[0].kind == OP_MOVE && g_ops[0].x == 320 && g_ops[0].y == 240);
+    CHECK(g_ops[1].kind == OP_SET2 && g_ops[1].handle != 0);
+
+    /* 14. Captured/hidden gameplay-to-menu WITHOUT physical mouse motion -> still no cursor. */
+    KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
+    CHECK(KMSDRM_CreateCursorBO(&g_display));
+    g_dispdata.cursor_activated = false;
+    g_mouse.pointer_active = false;
+    g_mouse.relative_mode = false;
+    g_mouse.cursor_visible = true;
+    reset_ops();
+    CHECK(g_mouse.WarpMouseGlobal(320.0f, 240.0f));
+    CHECK(g_mouse.ShowCursor(custom));
+    CHECK(!g_dispdata.cursor_activated && !g_dispdata.cursor_shown);
+    CHECK(g_op_count == 0);
+    KMSDRM_DestroyCursorBO(&g_vdev, &g_display);
 
     g_mouse.FreeCursor(custom);
     g_mouse.FreeCursor(g_mouse.def_cursor);
@@ -809,4 +907,4 @@ EOF
 cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -I"$work/sys_inc" -I"$work/sdl3/src" -I"$work/sdl3" \
     "$work/sdl3_test.c" -lm -o "$work/sdl3_test"
 "$work/sdl3_test"
-echo "PASS: SDL3 patched SDL_kmsdrmmouse.c state-machine & ioctl-order tests (12/12)"
+echo "PASS: SDL3 patched SDL_kmsdrmmouse.c state-machine & ioctl-order tests (14/14)"
