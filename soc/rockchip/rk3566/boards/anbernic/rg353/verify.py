@@ -44,6 +44,9 @@ def check(dtb, fdt, check_device_tree):
             ["/gizlet-usb-ports/port-host", "label", "host"],
             ["/gizlet-usb-ports/port-host", "default-mode", "host"],
         ],
+        "links": [
+            ["/i2c@fdd40000/pmic@20/charger", "monitored-battery", "/battery"],
+        ],
     })
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == ["disabled", "device"]
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "controllers", "s").split() == ["fcc00000.usb"]

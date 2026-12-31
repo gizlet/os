@@ -136,6 +136,11 @@ def check_regressions(trust, segments, golden, script, commands):
 
 
 def check_battery_tree(dtb):
+    card.check_device_tree(dtb, {
+        "links": [
+            ["/i2c@ff180000/pmic@20/charger", "monitored-battery", "/battery"],
+        ],
+    })
     max_uv = int(fdt(dtb, "/battery", "voltage-max-design-microvolt", "u"))
     min_uv = int(fdt(dtb, "/battery", "voltage-min-design-microvolt", "u"))
     res_uohm = int(fdt(dtb, "/battery", "factory-internal-resistance-micro-ohms", "u"))

@@ -9,16 +9,19 @@ rk817_bat_relax_voltage_uv() rejected any rested voltage outside
 [voltage_min_design_uv, voltage_max_design_uv], discarding deeply discharged
 packs below 0% OCV instead of recalibrating them to 0%.
 
-Fix both issues for all RK3326 boards sharing the RK817 PMIC:
+Fix these issues for all Rockchip boards sharing the RK817 PMIC:
 - Validate relax voltages against the PMIC's physical sanity range
   (2.70 V..4.45 V) so power_supply_batinfo_ocv2cap() saturates cleanly at 0%
-  and 100%, and keep charge_now_uah synchronized on OCV recalibration.
-- While discharging, estimate open-circuit voltage with IR drop compensation
-  from factory-internal-resistance-micro-ohms (default 200 mOhm) and cap SOC
-  in the steep low-voltage tail (<= 3.70 V OCV) or under heavy loaded sag
-  (<= 3.34 V). After 3 consecutive 8 s ticks (24 s), step SOC and hardware
-  Q_INIT_H3 monotonically downward so capacity reaches 0% cleanly before
-  hardware cutoff without bouncing upward when load drops.
+  and 100%, and share rk817_bat_sync_soc() to keep soc, charge_now_uah,
+  Q_INIT_H3, and NVRAM synchronized.
+- While discharging (allowing <= 50 mA current noise so boards without a
+  sense resistor still converge), estimate open-circuit voltage with IR drop
+  compensation from factory-internal-resistance-micro-ohms (default 200 mOhm)
+  and cap SOC in the steep low-voltage tail (<= 3.70 V OCV) or under heavy
+  loaded sag (<= 3.34 V). After 3 consecutive 8 s ticks (24 s), step SOC
+  monotonically downward (1.5%/tick above 3.30 V, and halving the remaining
+  gap with a 4% floor at <= 3.30 V) so capacity reaches 0% cleanly before
+  hardware UVLO without bouncing upward when load drops.
 
 --- a/drivers/power/supply/rk817_charger.c
 +++ b/drivers/power/supply/rk817_charger.c
@@ -34,11 +37,10 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
  	/* Battery voltage the PMIC sampled when the system powered on. */
  	int boot_voltage_uv;
  
-@@ -136,6 +140,19 @@
- 
+@@ -137,6 +141,37 @@
  #define ADC_TO_CHARGE_UAH(adc_value, res_div)	\
  	(adc_value / 3600 * 172 / res_div)
-+
+ 
 +#define RK817_VOL_SANITY_MIN_UV		2700000
 +#define RK817_VOL_SANITY_MAX_UV		4450000
 +#define RK817_DEFAULT_BAT_RES_UOHM	200000
@@ -46,15 +48,34 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
 +#define RK817_LOW_OCV_ENGAGE_UV		3700000
 +#define RK817_LOW_LOAD_START_UV		3340000
 +#define RK817_LOW_LOAD_EMPTY_UV		3220000
-+#define RK817_LOW_LOAD_FAST_UV		3300000
 +#define RK817_LOW_SOC_DEADBAND		2000
 +#define RK817_LOW_SOC_DEBOUNCE_TICKS	3
++
++/* GIZLET_RK817_LOW_VOL_STEP_BEGIN */
++#define RK817_LOW_LOAD_FAST_UV		3300000
 +#define RK817_LOW_SOC_STEP_NORMAL	1500
 +#define RK817_LOW_SOC_STEP_FAST		4000
- 
++#define RK817_DISCHARGE_CUR_NOISE_UA	50000
++
++static int rk817_low_vol_next_soc(int old_soc, int target_soc, int volt_avg_uv)
++{
++	int gap = old_soc - target_soc;
++	int max_step;
++
++	if (gap <= 0)
++		return old_soc;
++	if (volt_avg_uv <= RK817_LOW_LOAD_FAST_UV)
++		max_step = max(RK817_LOW_SOC_STEP_FAST, (gap + 1) / 2);
++	else
++		max_step = RK817_LOW_SOC_STEP_NORMAL;
++	return max(target_soc, old_soc - max_step);
++}
++/* GIZLET_RK817_LOW_VOL_STEP_END */
++
  static int rk817_chg_cur_to_reg(u32 chg_cur_ma)
  {
-@@ -365,7 +382,7 @@
+ 	if (chg_cur_ma >= 3500)
+@@ -365,7 +400,7 @@
   * no resistance term. The update flags are cleared at init and at suspend,
   * so a pair with them set postdates the last of those; live_only also
   * requires the battery to be resting now. Returns 0 if there is no usable
@@ -63,7 +84,7 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
   */
  static int rk817_bat_relax_voltage_uv(struct rk817_charger *charger,
  				      bool live_only)
-@@ -383,8 +400,8 @@
+@@ -383,8 +418,8 @@
  	vol = max(rk817_bat_voltage_uv(charger, RK817_GAS_GAUGE_RELAX_VOL1_H),
  		  rk817_bat_voltage_uv(charger, RK817_GAS_GAUGE_RELAX_VOL2_H));
  
@@ -74,20 +95,57 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
  		return 0;
  
  	return vol;
-@@ -840,14 +857,105 @@
+@@ -811,6 +846,25 @@
+ 		charger->soc = 0;
+ 
+ 	return 0;
++}
++
++static void rk817_bat_sync_soc(struct rk817_charger *charger, int new_soc,
++			       bool notify)
++{
++	int charge_now_adc;
++	u8 bulk_reg[4];
++
++	charger->soc = clamp(new_soc, 0, 100000);
++	charger->charge_now_uah = div_s64((s64)charger->soc * charger->fcc_mah,
++					  100);
++	charge_now_adc = CHARGE_TO_ADC((charger->charge_now_uah / 1000),
++				       charger->res_div);
++	put_unaligned_be32(charge_now_adc, bulk_reg);
++	regmap_bulk_write(charger->rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
++			  bulk_reg, 4);
++	rk817_record_battery_nvram_values(charger);
++	if (notify)
++		power_supply_changed(charger->bat_ps);
+ }
+ 
+ /*
+@@ -820,9 +874,7 @@
+  */
+ static void rk817_bat_ocv_recalibrate(struct rk817_charger *charger)
+ {
+-	struct rk808 *rk808 = charger->rk808;
+-	int ocv_soc, charge_now_adc;
+-	u8 bulk_reg[4];
++	int ocv_soc;
+ 
+ 	if (!charger->battery_present)
+ 		return;
+@@ -839,15 +891,91 @@
+ 	dev_info(charger->dev,
  		 "OCV %duV disagrees with soc, recalibrating (%d -> %d)\n",
  		 charger->relax_voltage_uv, charger->soc, ocv_soc);
- 	charger->soc = ocv_soc;
+-	charger->soc = ocv_soc;
 -	charge_now_adc = CHARGE_TO_ADC(ocv_soc * charger->fcc_mah / 100000,
-+	charger->charge_now_uah = div_s64((s64)ocv_soc * charger->fcc_mah, 100);
-+	charge_now_adc = CHARGE_TO_ADC((charger->charge_now_uah / 1000),
- 				       charger->res_div);
- 	put_unaligned_be32(charge_now_adc, bulk_reg);
- 	regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
- 			  bulk_reg, 4);
- 	rk817_record_battery_nvram_values(charger);
+-				       charger->res_div);
+-	put_unaligned_be32(charge_now_adc, bulk_reg);
+-	regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
+-			  bulk_reg, 4);
+-	rk817_record_battery_nvram_values(charger);
++	rk817_bat_sync_soc(charger, ocv_soc, true);
  }
-+
+ 
 +/*
 + * While discharging, mainline rk817_charger tracks capacity strictly from the
 + * coulomb counter unless the battery rests below sleep-enter-current for 8
@@ -98,17 +156,17 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
 + * load sag (V_bat <= 3.34 V), monotonically step SOC and the hardware coulomb
 + * counter downward toward the voltage-derived ceiling after 3 consecutive
 + * samples (24 s) so the gauge smoothly reaches 0% before hardware UVLO without
-+ * bouncing upward when load drops.
++ * bouncing upward when load drops. Allow small non-negative current noise
++ * (<= 50 mA) so boards without a sense resistor still converge.
 + */
 +static void rk817_bat_low_voltage_converge(struct rk817_charger *charger)
 +{
-+	struct rk808 *rk808 = charger->rk808;
 +	int ir_uv, ocv_est_uv, ocv_cap, target_soc, load_soc;
-+	int deadband, max_step, old_soc, new_soc, charge_now_adc;
-+	u8 bulk_reg[4];
- 
++	int deadband, old_soc, new_soc;
++
 +	if (!charger->battery_present || !charger->bat_info ||
-+	    charger->plugged_in || charger->cur_avg_ua >= 0 ||
++	    charger->plugged_in ||
++	    charger->cur_avg_ua > RK817_DISCHARGE_CUR_NOISE_UA ||
 +	    charger->fcc_mah <= 0) {
 +		charger->low_vol_cnt = 0;
 +		return;
@@ -120,10 +178,11 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
 +		return;
 +	}
 +
-+	ir_uv = clamp_t(s64,
++	ir_uv = charger->cur_avg_ua < 0 ?
++		clamp_t(s64,
 +			div_s64(-(s64)charger->cur_avg_ua * charger->bat_res_uohm,
 +				1000000),
-+			0, RK817_MAX_IR_COMP_UV);
++			0, RK817_MAX_IR_COMP_UV) : 0;
 +	ocv_est_uv = charger->volt_avg_uv + ir_uv;
 +	target_soc = charger->soc;
 +
@@ -155,22 +214,13 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
 +	if (charger->low_vol_cnt < RK817_LOW_SOC_DEBOUNCE_TICKS)
 +		return;
 +
-+	max_step = charger->volt_avg_uv <= RK817_LOW_LOAD_FAST_UV ?
-+		   RK817_LOW_SOC_STEP_FAST : RK817_LOW_SOC_STEP_NORMAL;
 +	old_soc = charger->soc;
-+	new_soc = max(target_soc, old_soc - max_step);
++	new_soc = rk817_low_vol_next_soc(old_soc, target_soc,
++					 charger->volt_avg_uv);
 +	if (new_soc >= old_soc)
 +		return;
 +
-+	charger->soc = new_soc;
-+	charger->charge_now_uah = div_s64((s64)new_soc * charger->fcc_mah, 100);
-+	charge_now_adc = CHARGE_TO_ADC((charger->charge_now_uah / 1000),
-+				       charger->res_div);
-+	put_unaligned_be32(charge_now_adc, bulk_reg);
-+	regmap_bulk_write(rk808->regmap, RK817_GAS_GAUGE_Q_INIT_H3,
-+			  bulk_reg, 4);
-+	rk817_record_battery_nvram_values(charger);
-+	power_supply_changed(charger->bat_ps);
++	rk817_bat_sync_soc(charger, new_soc, true);
 +
 +	dev_info_ratelimited(charger->dev,
 +			     "low-voltage converge: vbat %d uV, cur %d uA, ocv_est %d uV, soc %d -> %d (target %d)\n",
@@ -181,7 +231,7 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
  static int
  rk817_read_or_set_full_charge_on_boot(struct rk817_charger *charger,
  				struct power_supply_battery_info *bat_info)
-@@ -1168,6 +1276,7 @@
+@@ -1168,6 +1296,7 @@
  
  	rk817_read_props(charger);
  	rk817_bat_ocv_recalibrate(charger);
@@ -189,7 +239,7 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
  
  	/* Run every 8 seconds like the BSP driver did. */
  	queue_delayed_work(system_percpu_wq, &charger->work, msecs_to_jiffies(8000));
-@@ -1294,6 +1403,9 @@
+@@ -1294,6 +1423,9 @@
  	charger->bat_charge_full_design_uah = bat_info->charge_full_design_uah;
  	charger->bat_voltage_min_design_uv = bat_info->voltage_min_design_uv;
  	charger->bat_voltage_max_design_uv = bat_info->voltage_max_design_uv;
@@ -199,7 +249,7 @@ Fix both issues for all RK3326 boards sharing the RK817 PMIC:
  
  	/*
  	 * Has to run after power_supply_get_battery_info as it depends on some
-@@ -1428,6 +1540,7 @@
+@@ -1428,6 +1560,7 @@
  
  	cancel_delayed_work_sync(&charger->work);
  
