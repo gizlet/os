@@ -577,10 +577,16 @@ static void rescan(void) {
         memset(d, 0, sizeof *d);
         d->fd = fd;
         snprintf(d->name, sizeof d->name, "%.31s", e->d_name);
-        if (test_bit(types, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof d->abs), d->abs) >= 0) {
+        unsigned char props[BITS(INPUT_PROP_CNT)] = {0};
+        int direct = ioctl(fd, EVIOCGPROP(sizeof props), props) >= 0 && test_bit(props, INPUT_PROP_DIRECT);
+        unsigned char raw_abs[BITS(ABS_CNT)] = {0};
+        if (test_bit(types, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof raw_abs), raw_abs) >= 0) {
             for (int a = 0; a < ABS_CNT; a++) {
-                if (test_bit(d->abs, a) && ioctl(fd, EVIOCGABS(a), &d->info[a]) >= 0) {
+                int multitouch = a >= ABS_MT_SLOT && a <= ABS_MT_TOOL_Y;
+                if (!test_bit(raw_abs, a) || !idle_axis_trackable(direct, multitouch)) continue;
+                if (ioctl(fd, EVIOCGABS(a), &d->info[a]) >= 0) {
                     int trigger = a == ABS_Z || a == ABS_RZ || a == ABS_GAS || a == ABS_BRAKE;
+                    d->abs[a / 8] |= (unsigned char)(1u << (a % 8));
                     d->last[a] = d->seen[a] = d->info[a].value;
                     d->rest[a] = idle_axis_rest(trigger, d->info[a].value, d->info[a].minimum, d->info[a].maximum);
                 }
@@ -628,7 +634,7 @@ static int is_activity(struct device *d, const struct input_event *ev, int *pres
         if (ev->value == 1 && ev->code == KEY_POWER) *power = 1;
         return ev->value != 0;
     }
-    if (ev->type != EV_ABS || ev->code >= ABS_CNT) return 0;
+    if (ev->type != EV_ABS || ev->code >= ABS_CNT || !test_bit(d->abs, ev->code)) return 0;
     if (ev->code >= ABS_HAT0X && ev->code <= ABS_HAT3Y) return ev->value != 0;
     int range = d->info[ev->code].maximum - d->info[ev->code].minimum;
     int moved = abs(ev->value - d->last[ev->code]);

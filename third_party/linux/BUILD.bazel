@@ -90,7 +90,7 @@ _RK3326_PATCHES = [
     "patches/rk3326/dwc2-role-switch-fix.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
-    "patches/rk3326/rk817-regulator-suspend-follow-active.patch",
+    "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
     "patches/rk3326/rockchip-i2s-pm-sleep.patch",
     "patches/rk3326/rockchip-px30-frac-max-prate.patch",
     "patches/rk3326/rockchip-usb2phy-role-switch.patch",
@@ -123,11 +123,16 @@ _RK3566_PATCHES = [
     _ROCKNIX_RK3326 + "0008-mmc-sd-retry-a-failed-resume-after-a-power-cycle.patch",
     _ROCKNIX_RK3326 + "002-gpiolib-of-legacy-api.patch",
     _ROCKNIX_RK3326 + "003-input-add-input-polldev-driver.patch",
-    # ROCKNIX RK3566 fixes: CPU OPP voltages and RG353V-v2 ST7703 panel init.
+    # ROCKNIX RK3566 fixes: CPU OPP voltages, RG353V-v2 ST7703 panel init,
+    # PSCI CPU_SLEEP idle-state, OTP-accurate regulator-boot-on, and GPU PD clock ownership.
     _ROCKNIX_RK3566 + "0001-rk356x-set-higher-cpu-opps-to-6.12-level.patch",
     _ROCKNIX_RK3566 + "0003-drm-panel-st7703-Fix-Panel-Initialization-for-Anbern.patch",
+    _ROCKNIX_RK3566 + "1001-arm64-dts-rockchip-Add-idle-states-for-rk356x.patch",
+    _ROCKNIX_RK3566 + "1006-arm64-dts-rockchip-Correct-boot-enabled-regulators-f.patch",
+    _ROCKNIX_RK3566 + "1012-pmdomain-rockchip-let-mali_kbase-own-the-rk3568-GPU-clocks.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
+    "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
 ]
 
 patched_archive(

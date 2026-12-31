@@ -65,6 +65,15 @@ static inline int idle_any_key(const unsigned char *keys, size_t bytes) {
     return 0;
 }
 
+/* Whether an EV_ABS axis should be tracked as a holdable control (stick,
+ * trigger, or hat). Direct touchscreens (INPUT_PROP_DIRECT) report pointer
+ * coordinates rather than centered axes and track finger contact via
+ * BTN_TOUCH; multitouch protocol axes (ABS_MT_*) are likewise never centered
+ * sticks. */
+static inline int idle_axis_trackable(int direct, int multitouch) {
+    return !direct && !multitouch;
+}
+
 /* Whether an axis is in use now. A hat is in use off center; a stick or a
  * trigger when it is more than an eighth of its range from where it rests,
  * its value when the device was opened, so sensor noise and drift do not

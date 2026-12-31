@@ -54,6 +54,11 @@ int main(void) {
     /* An axis without a range never counts. */
     check(!idle_axis_engaged(5, 0, 0, 0, 0), "no range");
 
+    /* Direct touchscreens and multitouch axes are not centered sticks. */
+    check(idle_axis_trackable(0, 0), "gamepad stick axis is tracked");
+    check(!idle_axis_trackable(1, 0), "direct touchscreen axis is ignored");
+    check(!idle_axis_trackable(0, 1), "multitouch slot axis is ignored");
+
     /* The timeout and wake sequence, 60 s timeout, dimming 15 s before. */
     long long last = 0;
     enum screen_state st = SCREEN_ON;
