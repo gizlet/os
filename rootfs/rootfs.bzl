@@ -102,6 +102,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-hostname.rules": "usr/lib/udev/rules.d/90-gizlet-hostname.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-usb-storage.rules": "usr/lib/udev/rules.d/90-gizlet-usb-storage.rules",
     "//rootfs:usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules": "usr/lib/udev/rules.d/90-gizlet-wired-resolved.rules",
+    "//rootfs:usr/lib/udev/rules.d/91-gizlet-disks.rules": "usr/lib/udev/rules.d/91-gizlet-disks.rules",
     "//rootfs:usr/share/alsa/init/postinit/10-gizlet-sun4i.conf": "usr/share/alsa/init/postinit/10-gizlet-sun4i.conf",
     "//rootfs:usr/share/usb_modeswitch/0bda-1a2b.conf": "usr/share/usb_modeswitch/0bda:1a2b",
     "//rootfs:usr/lib/gizlet/launcher/allowed_signers": "usr/lib/gizlet/launcher/allowed_signers",

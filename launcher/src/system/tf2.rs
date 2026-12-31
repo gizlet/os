@@ -118,7 +118,7 @@ fn media_mount(line: &str) -> Option<(&str, &str, Mount)> {
         return None;
     }
     let mut fs = right.split_ascii_whitespace();
-    if !matches!(fs.next()?, "vfat" | "exfat" | "ext2" | "ext3" | "ext4") {
+    if !matches!(fs.next()?, "vfat" | "exfat" | "ext2" | "ext3" | "ext4" | "ntfs3") {
         return None;
     }
     let node = fs.next()?.strip_prefix("/dev/")?;
@@ -420,6 +420,8 @@ mod tests {
             ("mmcblk1p1", "179:9", 103, "/media/ROMs_2")
         );
         assert!(media_mount("8 1 179:8 / /media/tf2 rw - vfat /dev/mmcblk1 rw").is_some());
+        assert!(media_mount("9 1 179:9 / /media/tf2 rw - ntfs3 /dev/mmcblk1p1 rw,gid=19999").is_some());
+        assert!(media_mount("10 1 179:9 / /media/tf2 ro - ntfs3 /dev/mmcblk1p1 ro").is_some());
         for root in [
             "/media/tf1",
             "/media/emmc/p1",

@@ -98,7 +98,7 @@ The inbox is root's and private: its files are mode 0600 and its folders 0700. W
 
 ## Additional disks
 
-The R36S V30, R36S V22, G80C and Kinhank K36 storage rules match their device trees and second card slot on `ff380000.mmc`. The largest FAT, exFAT or ext2/3/4 filesystem mounts at `/media/tf2`. [R36S V30 disk rule](boards/r36/r36s-v30/90-r36s-v30-disks.rules) · [R36S V22 disk rule](boards/r36/r36s-v22/90-r36s-v22-disks.rules) · [G80C disk rule](boards/r36/r36-g80ca/90-r36-g80c-disks.rules) · [Kinhank K36 disk rule](boards/kinhank/k36/90-r36-k36-disks.rules)
+The R36S V30, R36S V22, G80C and Kinhank K36 storage rules match their device trees and second card slot on `ff380000.mmc`. The largest FAT, exFAT, ext2/3/4 or NTFS (`ntfs3`, read-write by default and read-only on dirty volumes) filesystem mounts at `/media/tf2`. [R36S V30 disk rule](boards/r36/r36s-v30/90-r36s-v30-disks.rules) · [R36S V22 disk rule](boards/r36/r36s-v22/90-r36s-v22-disks.rules) · [G80C disk rule](boards/r36/r36-g80ca/90-r36-g80c-disks.rules) · [Kinhank K36 disk rule](boards/kinhank/k36/90-r36-k36-disks.rules)
 
 The R36MAX2, R36S V12 and R36S V20 storage rules match their device trees and handle both the second card slot on `ff380000.mmc` and internal eMMC on `ff390000.mmc`. The second card mounts at `/media/tf2`. Supported eMMC partitions mount read-only at `/media/emmc/p<number>`, with journal replay disabled for ext3/4. On the tested R36MAX2 factory layout, `p3` holds EmuELEC and `p4` holds its data. All models use the same mount helper to exclude the running system disk. [R36MAX2 disk rules](boards/r36/r36-max2/90-r36-max2-disks.rules) · [R36S V12 disk rules](boards/r36/r36s-v12/90-r36-v12-disks.rules) · [R36S V20 disk rules](boards/r36/r36s-v20/90-r36-v20-disks.rules)
 

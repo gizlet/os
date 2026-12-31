@@ -232,7 +232,8 @@ def scenarios(image, kernel_name, flash, flash_card, pack_release, work):
         console.expect(PROMPT)
         # The virt guest boots from virtio, so exercise the on-demand drivers
         # and check the installed udev rule without requiring a USB controller.
-        expect_lines(console, "udevadm verify --no-style /usr/lib/udev/rules.d/90-gizlet-usb-storage.rules && "
+        expect_lines(console, "udevadm verify --no-style /usr/lib/udev/rules.d/90-gizlet-usb-storage.rules "
+                              "/usr/lib/udev/rules.d/91-gizlet-disks.rules /usr/lib/udev/rules.d/90-*-disks.rules && "
                               "modprobe sd_mod && modprobe usb-storage && modprobe uas && modprobe ntfs3 && "
                               "grep -qw ntfs3 /proc/filesystems && echo usb-storage-ok", b"usb-storage-ok")
         # Out-of-tree ESP-Hosted USB module (ESP32-S31 Wi-Fi + dual-mode Bluetooth) loads cleanly

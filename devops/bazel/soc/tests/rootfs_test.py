@@ -1313,8 +1313,17 @@ def main():
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
     assert (root / "usr/bin/systemd-mount").stat().st_mode & 0o111, "/usr/bin/systemd-mount is executable"
+    assert (root / "usr/bin/systemd-escape").stat().st_mode & 0o111, "/usr/bin/systemd-escape is executable"
     assert (root / "usr/bin/grep").is_file(), "/usr/bin/grep"
     assert (root / "usr/lib/systemd/system/media.mount").is_file(), "/usr/lib/systemd/system/media.mount"
+    disk_dispatch = (root / "usr/lib/udev/rules.d/91-gizlet-disks.rules").read_text()
+    for token in (
+        'ENV{GIZLET_DISK_ROLE}=="tf2"',
+        'ENV{GIZLET_DISK_ROLE}=="emmc"',
+        'ENV{ID_FS_TYPE}=="vfat|exfat|ext2|ext3|ext4|ntfs"',
+        'ENV{SYSTEMD_WANTS}+="gizlet-disk@%k.service"',
+    ):
+        assert token in disk_dispatch, f"91-gizlet-disks.rules lacks {token}"
     disk_unit = (root / "usr/lib/systemd/system/gizlet-disk@.service").read_text()
     for setting in (
         "BindsTo=dev-%i.device",
@@ -1395,7 +1404,12 @@ def main():
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
     for installed, source in zip(config["disk_rules"], sys.argv[7:], strict=True):
-        assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
+        installed_path = root / installed
+        assert installed_path.read_bytes() == Path(source).read_bytes(), installed
+        rule_text = installed_path.read_text()
+        assert 'ENV{GIZLET_DISK_ROLE}=' in rule_text, f"{installed} must assign GIZLET_DISK_ROLE"
+        assert "ID_FS_TYPE" not in rule_text, f"{installed} must not duplicate filesystem policy (owned by 91-gizlet-disks.rules)"
+        assert "SYSTEMD_WANTS" not in rule_text, f"{installed} must not duplicate service dispatch (owned by 91-gizlet-disks.rules)"
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
     release = loader.parent.parent.name
     rootfs = Rootfs(root, release)
