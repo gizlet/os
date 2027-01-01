@@ -10,6 +10,7 @@ gizlet-os = [
     "gizlet-base/gizlet-os",
     "gizlet-device/gizlet-os",
     "gizlet-packages/gizlet-os",
+    "gizlet-screenshots/gizlet-os",
     "gizlet-controllers/gizlet-os",
     "gizlet-session/gizlet-os",
     "rayui/gizlet-os",
@@ -19,8 +20,9 @@ gizlet-os = [
 gizlet-base.workspace = true
 gizlet-device.workspace = true
 gizlet-packages.workspace = true
-# For the service, which only the handheld has: gizlet-os brings it in.
+# For the service, which only the handheld has: gizlet-os brings them in.
 gizlet-controllers = { workspace = true, optional = true }
+gizlet-screenshots = { workspace = true, optional = true }
 gizlet-session.workspace = true
 gizlet-device-input.workspace = true
 rayui.workspace = true

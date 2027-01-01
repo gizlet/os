@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 const FEEDBACK: &[u8] = b"gizlet-launcher-volume";
-const CMD_SOCKET: &[u8] = b"gizlet-volume-cmd";
+const CMD_SOCKET: &[u8] = crate::SYS_CMD_SOCKET;
 const EV_KEY: u16 = 1;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUMEDOWN: u16 = 114;
@@ -63,6 +63,29 @@ pub fn cmd_action(byte: u8) -> Option<KeyAction> {
         b'M' | b'm' => Some(KeyAction::Mute),
         _ => None,
     }
+}
+
+/// Root-authenticated single-byte system commands accepted on [`crate::SYS_CMD_SOCKET`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysCmd {
+    Volume(KeyAction),
+    /// 0 ms pre-capture on FN tap #1 (buffered in RAM until double-tap commit or menu open).
+    PreCapture,
+    /// Commit pre-captured frame (or capture fresh) and save a system screenshot.
+    Screenshot,
+}
+
+pub fn parse_sys_cmd(byte: u8) -> Option<SysCmd> {
+    match byte {
+        b'P' | b'p' => Some(SysCmd::PreCapture),
+        b'S' | b's' => Some(SysCmd::Screenshot),
+        other => cmd_action(other).map(SysCmd::Volume),
+    }
+}
+
+/// Sends one single-byte command to `system-ui` over [`crate::SYS_CMD_SOCKET`].
+pub fn send_cmd_byte(byte: u8) {
+    crate::send_sys_cmd(byte);
 }
 
 /// Tracks volume and remembered pre-mute step scoped to the active audio target.
@@ -209,8 +232,14 @@ pub fn detect_target(jack: &mut JackSwitch) -> AudioTarget {
     }
 }
 
+#[derive(Clone)]
+enum Capsule {
+    Volume(VolumeOsd),
+    Toast { layout: Layout, canvas: Arc<Canvas> },
+}
+
 struct OsdShared {
-    latest: Option<VolumeOsd>,
+    latest: Option<Capsule>,
     seq: u64,
     /// Full-screen overlay frame (FN menu or launch animation); while it is up the capsule waits.
     menu: Option<Arc<Canvas>>,
@@ -284,9 +313,37 @@ impl OsdController {
     pub fn show(&self, osd: VolumeOsd) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.latest = Some(osd);
+        guard.latest = Some(Capsule::Volume(osd));
         guard.seq = guard.seq.wrapping_add(1);
         cv.notify_one();
+    }
+
+    /// Shows a pre-rendered top toast capsule (e.g. "Screenshot saved") sharing the
+    /// volume capsule's fade/hold/fade animation and `/dev/gizlet-osd` lifecycle.
+    pub fn show_toast(&self, layout: Layout, canvas: Arc<Canvas>) {
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.latest = Some(Capsule::Toast { layout, canvas });
+        guard.seq = guard.seq.wrapping_add(1);
+        cv.notify_one();
+    }
+
+    /// Returns cached or freshly probed display / hardware OSD bounds (works on both
+    /// full-screen OSD kernels and legacy capsule-only 448×128 kernels).
+    pub fn screen_info(&self) -> Option<OsdInfo> {
+        let (lock, _) = &*self.shared;
+        if let Some(info) = lock.lock().unwrap_or_else(|e| e.into_inner()).info {
+            if info.crtc_w >= 160 && info.crtc_h >= 120 && info.max_w >= 64 && info.max_h >= 32 {
+                return Some(info);
+            }
+        }
+        let fresh = HardwareOsd::open_if_present()
+            .ok()
+            .flatten()
+            .and_then(|mut hw| hw.refresh_info().ok())?;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        update_cached_info(&mut guard.info, fresh);
+        guard.info
     }
 
     /// Shows FRAME over the whole screen, or takes the menu away with `None`.
@@ -427,7 +484,7 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 menu_seen = guard.menu_seq;
                 guard.menu.clone()
             });
-            (guard.latest, new_event, stop, menu)
+            (guard.latest.clone(), new_event, stop, menu)
         };
 
         if stop {
@@ -518,22 +575,33 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 anim = Animator::new(now);
                 continue;
             };
-            if was_idle || layout.is_none() {
-                if let Ok(info) = dev.refresh_info() {
-                    {
-                        let (lock, _) = &*shared;
-                        update_cached_info(&mut lock.lock().unwrap_or_else(|e| e.into_inner()).info, info);
-                    }
-                    let next_layout = Layout::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h);
-                    if next_layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
-                        != layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
-                    {
-                        layout = next_layout;
-                        canvas = layout.map(|l| Canvas::new(l.win_w, l.win_h));
-                        rendered = None;
-                        last_committed = None;
+            match &osd_state {
+                Some(Capsule::Volume(_)) => {
+                    if was_idle || layout.is_none() || rendered.is_none() {
+                        if let Ok(info) = dev.refresh_info() {
+                            {
+                                let (lock, _) = &*shared;
+                                update_cached_info(&mut lock.lock().unwrap_or_else(|e| e.into_inner()).info, info);
+                            }
+                            let next_layout = Layout::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h);
+                            if canvas.is_none()
+                                || next_layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
+                                    != layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
+                            {
+                                layout = next_layout;
+                                canvas = layout.map(|l| Canvas::new(l.win_w, l.win_h));
+                                rendered = None;
+                                last_committed = None;
+                            }
+                        }
                     }
                 }
+                Some(Capsule::Toast { layout: toast_layout, .. }) => {
+                    layout = Some(*toast_layout);
+                    rendered = None;
+                    last_committed = None;
+                }
+                None => {}
             }
             anim.trigger(now);
         }
@@ -548,25 +616,44 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
         let frame = anim.advance(now, cur_layout.slide_px);
         let mut commit_elapsed = std::time::Duration::ZERO;
         if frame.visible {
-            if let (Some(osd), Some(buf)) = (osd_state, canvas.as_mut()) {
-                let key = (cur_layout.win_w, cur_layout.win_h, osd);
-                if rendered != Some(key) {
-                    crate::osd::render_volume_osd(buf, &cur_layout, osd);
-                    rendered = Some(key);
-                    last_committed = None;
-                }
-                let dy = frame.offset_y.round() as i32;
-                let commit_key = (seen_seq, frame.alpha, dy);
-                if last_committed != Some(commit_key) {
-                    let started = Instant::now();
-                    if let Err(error) = dev.present(&cur_layout, buf, frame.alpha, dy) {
-                        eprintln!("volume keys: OSD commit failed: {error}");
-                    } else {
-                        hw_visible = true;
-                        last_committed = Some(commit_key);
+            match &osd_state {
+                Some(Capsule::Volume(osd)) => {
+                    if let Some(buf) = canvas.as_mut() {
+                        let key = (cur_layout.win_w, cur_layout.win_h, *osd);
+                        if rendered != Some(key) {
+                            crate::osd::render_volume_osd(buf, &cur_layout, *osd);
+                            rendered = Some(key);
+                            last_committed = None;
+                        }
+                        let dy = frame.offset_y.round() as i32;
+                        let commit_key = (seen_seq, frame.alpha, dy);
+                        if last_committed != Some(commit_key) {
+                            let started = Instant::now();
+                            if let Err(error) = dev.present(&cur_layout, buf, frame.alpha, dy) {
+                                eprintln!("volume keys: OSD commit failed: {error}");
+                            } else {
+                                hw_visible = true;
+                                last_committed = Some(commit_key);
+                            }
+                            commit_elapsed = started.elapsed();
+                        }
                     }
-                    commit_elapsed = started.elapsed();
                 }
+                Some(Capsule::Toast { layout: toast_layout, canvas: toast_canvas }) => {
+                    let dy = frame.offset_y.round() as i32;
+                    let commit_key = (seen_seq, frame.alpha, dy);
+                    if last_committed != Some(commit_key) {
+                        let started = Instant::now();
+                        if let Err(error) = dev.present(toast_layout, toast_canvas, frame.alpha, dy) {
+                            eprintln!("volume keys: toast OSD commit failed: {error}");
+                        } else {
+                            hw_visible = true;
+                            last_committed = Some(commit_key);
+                        }
+                        commit_elapsed = started.elapsed();
+                    }
+                }
+                None => {}
             }
         } else if hw_visible {
             let _ = dev.hide();
@@ -613,10 +700,10 @@ fn enable_passcred(sock: &UnixDatagram) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads pending volume command datagrams from `sock`, accepting only datagrams whose kernel
+/// Reads pending system command datagrams from `sock`, accepting only datagrams whose kernel
 /// `SCM_CREDENTIALS` match `allowed_uid`. Unauthenticated or foreign-UID datagrams are dropped.
-fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction> {
-    let mut actions = Vec::new();
+fn recv_sys_cmds_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<SysCmd> {
+    let mut cmds = Vec::new();
     let mut buf = [0u8; 64];
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) } as usize;
     // CMSG_FIRSTHDR requires alignment for libc::cmsghdr, including on ARM.
@@ -660,10 +747,25 @@ fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction
             }
         }
         if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0 && sender_uid == Some(allowed_uid) {
-            actions.extend(buf[..n as usize].iter().copied().filter_map(cmd_action));
+            cmds.extend(buf[..n as usize].iter().copied().filter_map(parse_sys_cmd));
         }
     }
-    actions
+    cmds
+}
+
+fn recv_cmd_actions_from(sock: &UnixDatagram, allowed_uid: u32) -> Vec<KeyAction> {
+    recv_sys_cmds_from(sock, allowed_uid)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            SysCmd::Volume(a) => Some(a),
+            SysCmd::PreCapture | SysCmd::Screenshot => None,
+        })
+        .collect()
+}
+
+/// Only the system's root input daemons may send system commands directly.
+pub fn recv_sys_cmds(sock: &UnixDatagram) -> Vec<SysCmd> {
+    recv_sys_cmds_from(sock, 0)
 }
 
 /// Only the system's root input daemons may send volume commands directly.
@@ -973,6 +1075,12 @@ mod tests {
 
         send_sock.send_to_addr(b"UM", &addr).unwrap();
         assert_eq!(recv_cmd_actions_from(&recv_sock, me), vec![KeyAction::Up, KeyAction::Mute]);
+
+        send_sock.send_to_addr(b"PSU", &addr).unwrap();
+        assert_eq!(
+            recv_sys_cmds_from(&recv_sock, me),
+            vec![SysCmd::PreCapture, SysCmd::Screenshot, SysCmd::Volume(KeyAction::Up)]
+        );
 
         send_sock.send_to_addr(&[b'U'; 65], &addr).unwrap();
         assert!(recv_cmd_actions_from(&recv_sock, me).is_empty(), "ignore truncated commands");

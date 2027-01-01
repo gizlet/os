@@ -7,11 +7,13 @@
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod daemon;
+pub mod fn_tap;
 pub mod normalize;
 pub mod uinput;
 pub mod virtual_fn;
 
 pub use config::{DeviceProfile, ExtAction, ExtraBindings, InputdConfig, SlotMode};
+pub use fn_tap::{FnTapFilter, FnTapOutput};
 pub use normalize::{CanonicalState, PhysicalDeviceInfo, RawPhysicalEvent, Transport};
 pub use uinput::{VPAD_BUS, VPAD_NAME, VPAD_PHYS_PREFIX, VPAD_PRODUCT, VPAD_VENDOR, VPAD_VERSION};
 pub use virtual_fn::{SelectHoldFilter, SelectPreSync};

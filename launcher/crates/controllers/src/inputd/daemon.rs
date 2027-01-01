@@ -17,6 +17,7 @@ use super::normalize::{
     BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
+use super::fn_tap::FnTapFilter;
 use super::virtual_fn::{SelectHoldFilter, SelectPreSync};
 use super::{InputdCommand, InputdEvent, InputdSnapshot, RUNTIME_UDEV_RULE_PATH, SOCKET_PATH};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -474,6 +475,7 @@ struct Daemon {
     nodes: HashMap<PathBuf, OpenPhysicalNode>,
     router: SlotRouter,
     virtual_fn: SelectHoldFilter,
+    fn_tap: FnTapFilter,
     vpads: BTreeMap<u8, VirtualGamepad>,
     clients: Vec<IpcClient>,
     next_client_id: u64,
@@ -490,6 +492,7 @@ impl Daemon {
             nodes: HashMap::new(),
             router: SlotRouter::default(),
             virtual_fn: SelectHoldFilter::default(),
+            fn_tap: FnTapFilter::default(),
             vpads: BTreeMap::new(),
             clients: Vec::new(),
             next_client_id: 1,
@@ -642,9 +645,13 @@ impl Daemon {
                     }
                     dev.refresh_layout();
                     let had_select = dev.select_held();
+                    let had_mode = dev.mode_held();
                     dev.seed_keys(&probed.initial_keys);
                     if !had_select && dev.select_held() {
                         self.virtual_fn.seed_state(&group_id, true);
+                    }
+                    if !had_mode && dev.mode_held() {
+                        self.fn_tap.seed_state(&group_id, true);
                     }
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
@@ -654,6 +661,9 @@ impl Daemon {
                     dev.seed_keys(&probed.initial_keys);
                     if dev.select_held() {
                         self.virtual_fn.seed_state(&group_id, true);
+                    }
+                    if dev.mode_held() {
+                        self.fn_tap.seed_state(&group_id, true);
                     }
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
@@ -702,17 +712,25 @@ impl Daemon {
         if !still_has_primary {
             self.router.remove_device(&group_id);
             self.virtual_fn.remove_device(&group_id);
+            self.fn_tap.remove_device(&group_id);
         }
     }
 
     fn reconcile_vpads(&mut self) {
         let bypass = self.is_virtual_fn_bypassed();
-        let (desired, pre_sync) = self.router.compute_slots_filtered(
+        let (desired, pre_sync, fn_actions) = self.router.compute_slots_with_filters(
             &self.cfg,
             &mut self.virtual_fn,
+            &mut self.fn_tap,
             bypass,
             Instant::now(),
         );
+        if fn_actions.pre_capture {
+            gizlet_device::send_sys_cmd(b'P');
+        }
+        if fn_actions.commit_screenshot {
+            gizlet_device::send_sys_cmd(b'S');
+        }
         let desired_slots: HashSet<u8> = desired.keys().copied().collect();
         self.vpads.retain(|slot, _| desired_slots.contains(slot));
 
@@ -826,7 +844,9 @@ impl Daemon {
             }
         }
         let select_held = dev.select_held();
+        let mode_held = dev.mode_held();
         self.virtual_fn.seed_state(group_id, select_held);
+        self.fn_tap.seed_state(group_id, mode_held);
     }
 
     fn handle_physical_readable(&mut self, path: &Path) {
@@ -963,6 +983,9 @@ impl Daemon {
                 if let Some(vpad) = self.vpads.get_mut(&0) {
                     let _ = vpad.pulse_mode();
                 }
+            }
+            ExtAction::Screenshot => {
+                gizlet_device::send_sys_cmd(b'S');
             }
         }
     }
@@ -1224,7 +1247,11 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
         }
 
         let base_timeout_ms = if inotify_fd.is_none() { 100 } else { 500 };
-        let timeout_ms = daemon.virtual_fn.poll_timeout_ms(base_timeout_ms, Instant::now());
+        let now_poll = Instant::now();
+        let timeout_ms = daemon
+            .virtual_fn
+            .poll_timeout_ms(base_timeout_ms, now_poll)
+            .min(daemon.fn_tap.poll_timeout_ms(base_timeout_ms, now_poll));
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -1234,7 +1261,8 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             break;
         }
         if rc == 0 {
-            if daemon.virtual_fn.has_due_deadline(Instant::now()) {
+            let now_due = Instant::now();
+            if daemon.virtual_fn.has_due_deadline(now_due) || daemon.fn_tap.has_due_deadline(now_due) {
                 daemon.reconcile_vpads();
             }
             if !daemon.screen_off && daemon.retry_ungrabbed_nodes() {
@@ -1312,6 +1340,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                             daemon.screen_off = off;
                             if off {
                                 daemon.virtual_fn.reset_all();
+                                daemon.fn_tap.reset_all();
                                 daemon.reconcile_vpads();
                                 for node in daemon.nodes.values_mut() {
                                     node.stop_rumble();
@@ -1385,7 +1414,8 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             daemon.scan_input_dir();
             daemon.ensure_managed_permissions();
         }
-        if daemon.virtual_fn.has_due_deadline(Instant::now()) {
+        let now_after = Instant::now();
+        if daemon.virtual_fn.has_due_deadline(now_after) || daemon.fn_tap.has_due_deadline(now_after) {
             daemon.reconcile_vpads();
         }
     }

@@ -166,6 +166,9 @@ impl App {
         let (mut settings_content, mut dialog, mut confirm) = (false, false, false);
         match page {
             SystemTarget::Home => return,
+            SystemTarget::Screenshots => {
+                self.open_home_screenshots(false);
+            }
             SystemTarget::Services => self.open_services(),
             SystemTarget::ServiceDetail(id) => self.open_service(id.clone()),
             SystemTarget::AppDetail(id) => {

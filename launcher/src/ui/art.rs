@@ -967,6 +967,22 @@ impl ArtCache {
         self.missing_local.retain(|(path, stamp)| keep.contains(&(path.as_path(), *stamp)));
     }
 
+    /// Immediately unloads any cached GPU textures for `path` (called from `prepare_frame`
+    /// after a screenshot is deleted) and clears matching pending/tombstone entries.
+    pub fn evict_path(&mut self, path: &Path) {
+        let opaque_by_id = &mut self.opaque_by_id;
+        self.loaded.retain(|key, entry| {
+            let keep = key.path != path;
+            if !keep && entry.texture.id != 0 {
+                opaque_by_id.remove(&entry.texture.id);
+                unsafe { ffi::UnloadTexture(entry.texture) };
+            }
+            keep
+        });
+        self.pending.retain(|key, _| key.path != path);
+        self.missing_local.retain(|(p, _)| p != path);
+    }
+
     pub fn take_missing_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.missing_paths)
     }

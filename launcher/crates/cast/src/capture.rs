@@ -626,76 +626,17 @@ pub mod linux {
     use gizlet_device::drm::{
         self, ioctl_ptr, iow, iowr, DrmModeGetPlane, DRM_IOCTL_MODE_GETPLANE,
     };
+    use gizlet_device::drm_capture::linux::{
+        DmaBufSync, DrmModeFbCmd2, DrmPrimeHandle, GemHandles, DMA_BUF_IOCTL_SYNC,
+        DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_START, DRM_CLOEXEC,
+        DRM_IOCTL_MODE_GETFB2, DRM_IOCTL_PRIME_HANDLE_TO_FD,
+    };
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
     use std::path::Path;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-
-    // Capture-specific DRM ioctls (`'d' = 0x64`)
-    const DRM_IOCTL_GEM_CLOSE: libc::c_ulong = iow::<DrmGemClose>(b'd', 0x09);
-    const DRM_IOCTL_PRIME_HANDLE_TO_FD: libc::c_ulong = iowr::<DrmPrimeHandle>(b'd', 0x2d);
-    const DRM_IOCTL_MODE_GETFB2: libc::c_ulong = iowr::<DrmModeFbCmd2>(b'd', 0xce);
-    const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
-
-    // DMA-BUF sync ioctl (`'b' = 0x62`)
-    const DMA_BUF_IOCTL_SYNC: libc::c_ulong = iow::<DmaBufSync>(b'b', 0x00);
-    const DMA_BUF_SYNC_READ: u64 = 1 << 0;
-    const DMA_BUF_SYNC_START: u64 = 0 << 2;
-    const DMA_BUF_SYNC_END: u64 = 1 << 2;
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmGemClose {
-        handle: u32,
-        pad: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmPrimeHandle {
-        handle: u32,
-        flags: u32,
-        fd: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct DrmModeFbCmd2 {
-        fb_id: u32,
-        width: u32,
-        height: u32,
-        pixel_format: u32,
-        flags: u32,
-        handles: [u32; 4],
-        pitches: [u32; 4],
-        offsets: [u32; 4],
-        modifier: [u64; 4],
-    }
-
-    #[repr(C)]
-    struct DmaBufSync {
-        flags: u64,
-    }
-
-    /// RAII guard closing unique non-zero GEM handles returned by `GETFB2`.
-    struct GemHandles {
-        drm_fd: RawFd,
-        handles: [u32; 4],
-    }
-
-    impl Drop for GemHandles {
-        fn drop(&mut self) {
-            for i in 0..4 {
-                let h = self.handles[i];
-                if h != 0 && !self.handles[..i].contains(&h) {
-                    let mut gc = DrmGemClose { handle: h, pad: 0 };
-                    let _ = unsafe { ioctl_ptr(self.drm_fd, DRM_IOCTL_GEM_CLOSE, &mut gc) };
-                }
-            }
-        }
-    }
 
     // V4L2 M2M constants for Rockchip RGA (`'V' = 0x56`)
     const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;

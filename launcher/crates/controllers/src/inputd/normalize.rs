@@ -8,6 +8,7 @@
 //! on every host platform.
 
 use super::config::{DeviceProfile, InputdConfig, MAX_SLOTS};
+use super::fn_tap::{FnTapFilter, FnTapOutput};
 use super::virtual_fn::{SelectHoldFilter, SelectPreSync};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -573,6 +574,12 @@ impl PhysicalDeviceState {
         self.select
     }
 
+    /// Whether the physical `FN` / Home key (`BTN_MODE` or `KEY_HOMEPAGE`) is
+    /// currently held on this physical device.
+    pub fn mode_held(&self) -> bool {
+        self.mode || self.homepage
+    }
+
     /// Recomputes axis layout after sibling nodes merge additional `EV_ABS` axes.
     pub fn refresh_layout(&mut self) {
         self.right_stick_layout = detect_right_stick_layout(&self.abs, self.info.has_right_stick);
@@ -734,6 +741,62 @@ impl SlotRouter {
             slots.entry(0).or_default().merge(&remote);
         }
         slots
+    }
+
+    /// Computes active virtual slots while applying both the physical `FN` single/double-tap
+    /// screenshot gesture filter and the Hold-`SELECT` virtual-FN filter to Player 1 (`slot0`).
+    ///
+    /// Physical `BTN_MODE` goes through `fn_filter` first; synthetic `mode_out` from
+    /// Hold-`SELECT` (`select_filter`) is OR'd afterwards so no-FN devices pay zero extra delay.
+    pub fn compute_slots_with_filters(
+        &self,
+        cfg: &InputdConfig,
+        select_filter: &mut SelectHoldFilter,
+        fn_filter: &mut FnTapFilter,
+        bypass: bool,
+        now: Instant,
+    ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync, FnTapOutput) {
+        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
+        let mut slot0_ids: Vec<&str> = Vec::new();
+        let mut pre_sync = SelectPreSync::None;
+        let mut fn_actions = FnTapOutput::default();
+        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
+
+        for dev in self.devices.values() {
+            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
+            let Some(slot) = prof.slot_mode.target_slot() else {
+                continue;
+            };
+            if slot >= MAX_SLOTS {
+                continue;
+            }
+            let mut state = dev.resolve(&prof, cfg.dpad_as_left_stick);
+            if slot == 0 {
+                slot0_ids.push(&dev.info.id);
+                // SelectHoldFilter sees raw state (including raw mode so SELECT+FN behaves cleanly).
+                let sel_out = select_filter.update(&dev.info.id, &state, bypass, now);
+                let fn_out = fn_filter.update(&dev.info.id, state.mode, bypass, now);
+                state.select = sel_out.select_out;
+                state.mode = fn_out.mode_out || sel_out.mode_out;
+                fn_actions = fn_actions.merge(fn_out);
+                if sel_out.select_out && sel_out.pre_sync != SelectPreSync::ReleaseSelectFirst {
+                    non_releasing_select = true;
+                }
+                pre_sync = pre_sync.merge(sel_out.pre_sync);
+            }
+            slots.entry(slot).or_default().merge(&state);
+        }
+        select_filter.retain_devices(&slot0_ids);
+        fn_filter.retain_devices(&slot0_ids);
+        if let Some(remote) = self.remote_state {
+            slots.entry(0).or_default().merge(&remote);
+        }
+        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
+            && non_releasing_select
+        {
+            pre_sync = SelectPreSync::None;
+        }
+        (slots, pre_sync, fn_actions)
     }
 
     /// Computes active virtual slots while applying the system-reserved Hold-`SELECT`

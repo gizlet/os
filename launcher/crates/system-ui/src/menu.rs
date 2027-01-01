@@ -75,6 +75,8 @@ pub struct Context {
     pub can_dpad_stick: bool,
     /// Current D-Pad <-> Left Stick emulation state from `gizlet-inputd`.
     pub dpad_as_left_stick: bool,
+    /// Offer the 「截屏」 row in the FN system menu (enabled on the handheld service).
+    pub can_screenshot: bool,
     /// What the power row offers, left to right; none hides it. A child's
     /// profile is offered Sleep only.
     pub power: Vec<Power>,
@@ -109,6 +111,8 @@ pub enum Update {
 pub enum Row {
     /// 继续: close the menu. With a foreground app.
     Continue,
+    /// 截屏: capture a clean screenshot (using the 0 ms frozen frame when available).
+    Screenshot,
     /// 回主页，继续播放. When [`Context::can_home`].
     Home,
     /// 退出〈app〉: end the innermost foreground app. With a foreground app.
@@ -154,6 +158,7 @@ impl Context {
         let session = self.now_playing.is_some();
         [
             (Row::Continue, app),
+            (Row::Screenshot, self.can_screenshot),
             (Row::Home, self.can_home),
             (Row::Exit, app),
             (Row::ReturnHome, app && self.can_return_home),
@@ -221,6 +226,8 @@ pub enum Action {
     Redraw,
     /// Close the menu.
     Close,
+    /// Save a screenshot (preferring the 0 ms pre-captured frame) and close the menu.
+    Screenshot,
     /// Send the foreground app to the background and go home.
     Home,
     /// End the innermost foreground app.
@@ -467,13 +474,14 @@ impl Menu {
                 Action::Redraw
             }
             Row::DpadStick => Action::ToggleDpadStick,
-            Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::Download => Action::None,
+            Row::Continue | Row::Screenshot | Row::Home | Row::Exit | Row::ReturnHome | Row::Download => Action::None,
         }
     }
 
     fn activate(&mut self, ctx: &Context) -> Action {
         match self.row {
             Row::Continue => Action::Close,
+            Row::Screenshot => Action::Screenshot,
             Row::Home => Action::Home,
             Row::Exit => Action::Exit,
             Row::ReturnHome => Action::ReturnHome,
@@ -593,8 +601,15 @@ pub(crate) mod tests {
         let app_alone = Context { foreground: Some("Game".into()), ..Context::default() };
         assert_eq!(app_alone.rows(), [Continue, Exit, Volume, Brightness]);
         // 回主页 follows can_home alone; the service decides it.
-        let home = Context { can_home: true, ..app_alone };
+        let home = Context { can_home: true, ..app_alone.clone() };
         assert_eq!(home.rows(), [Continue, Home, Exit, Volume, Brightness]);
+        // 截屏 row appears right after 继续 when enabled.
+        let shot = Context { can_screenshot: true, ..app_alone };
+        assert_eq!(shot.rows(), [Continue, Row::Screenshot, Exit, Volume, Brightness]);
+        let mut m = Menu::open(&shot);
+        assert_eq!(m.input(&shot, Input::Down), Action::Redraw);
+        assert_eq!(m.row(), Row::Screenshot);
+        assert_eq!(m.input(&shot, Input::A), Action::Screenshot);
     }
 
     #[test]
@@ -1034,5 +1049,20 @@ pub(crate) mod tests {
         ctx.can_return_home = false;
         menu.refresh(&ctx);
         assert_eq!(menu.row(), Row::NowPlaying);
+    }
+
+    #[test]
+    fn screenshot_row_sits_below_continue_and_triggers_screenshot_action() {
+        let mut ctx = game_with_music();
+        assert!(!ctx.rows().contains(&Row::Screenshot));
+
+        ctx.can_screenshot = true;
+        let rows = ctx.rows();
+        assert_eq!(rows[0], Row::Continue);
+        assert_eq!(rows[1], Row::Screenshot);
+
+        let mut menu = at(&ctx, Row::Screenshot);
+        assert_eq!(menu.input(&ctx, Input::A), Action::Screenshot);
+        assert_eq!(menu.input(&ctx, Input::B), Action::Close);
     }
 }

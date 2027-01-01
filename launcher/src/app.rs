@@ -64,6 +64,7 @@ mod printer_settings;
 mod wifi_ip;
 pub mod redesign;
 pub mod roms;
+pub mod screenshots;
 pub mod search;
 pub mod store_community;
 mod usb_storage;
@@ -855,6 +856,8 @@ pub enum ItemId {
     ClearShared(String),
     /// Opens the 3→4 TF1 partition upgrade confirmation dialog in Settings -> Storage.
     StorageMigrateV2,
+    /// Opens `我的口袋 → 截图` directly from Settings -> Storage (with `B` returning to Storage).
+    StorageScreenshots,
     Tf2(crate::system::tf2::Target),
     UsbEject(gizlet_packages::local_assets::UsbMount),
     /// One Schema 4/5 asset/DLC slot on an installed app or service `(app_id, slot_name)`.
@@ -1097,6 +1100,13 @@ pub enum DialogAction {
     StoreRemoveWithShared { repo: String, id: String, name: String },
     /// Confirms writing `gizlet-migrate-v2.req` to `p1` and rebooting into offline 3→4 migration.
     ConfirmStorageMigrateV2,
+    /// Permanently deletes one screenshot after user confirmation.
+    DeleteScreenshot(PathBuf),
+    /// Exports either one screenshot (`single: Some`) or all filtered screenshots (`None`) to TF1/TF2.
+    ExportScreenshots {
+        target: gizlet_screenshots::ExportTargetKind,
+        single: Option<PathBuf>,
+    },
     ProfileSwitch(String),
     ProfileDelete(String),
     ClearShared(String),
@@ -2318,6 +2328,8 @@ pub struct App {
     sounds: Vec<(Sfx, f32)>,
     /// Redesign drawer, 3-state home, runtime detail, and explicit GC state.
     pub redesign: RedesignState,
+    /// Aggregated screenshots gallery (`我的口袋 → 截图`) and fullscreen lightbox state.
+    pub screenshots: screenshots::ScreenshotsState,
     /// Set when the active Bluetooth audio output changes, so the main loop
     /// reopens the UI sound player against the new ALSA default device.
     audio_reset: bool,
@@ -2714,6 +2726,7 @@ impl App {
             revision: 0,
             sounds: Vec::new(),
             redesign: RedesignState::default(),
+            screenshots: screenshots::ScreenshotsState::default(),
             audio_reset: false,
             brightness_sent: 0,
             volume_sent: 0,
@@ -3295,6 +3308,7 @@ impl App {
             || self.remote.switching.is_some()
             || self.lan.busy
             || self.zone_switching.is_some()
+            || self.screenshots.busy()
             || self.time_saving
             || self.time_auto_sync_switching.is_some()
             || self.profiles.busy()
@@ -4551,6 +4565,16 @@ impl App {
         for err in self.bg_writer.poll_errors() {
             self.toast(T::Failed.fmt(self.lang(), &[&err]));
         }
+        self.poll_screenshots();
+        if self.page() == Page::Settings
+            && self.focused_category() == Category::Storage
+            && !self.kids
+            && !self.screenshots.loaded
+            && !self.screenshots.scanning
+            && self.settings_category_settled(Category::Storage)
+        {
+            self.request_screenshots_scan(false);
+        }
         let events = self.system.poll();
         if self.updates.is_some() {
             let system_visible = self.page() == Page::Settings && self.focused_category() == Category::System;
@@ -5495,7 +5519,12 @@ impl App {
                 | Page::AudioTest
                 | Page::Diagnostics
         );
-        if allow_drawers && !self.remote.qr && !self.sign_in_qr_open() && !self.store_fullscreen_viewer_open() {
+        if allow_drawers
+            && !self.remote.qr
+            && !self.sign_in_qr_open()
+            && !self.store_fullscreen_viewer_open()
+            && !self.screenshots_fullscreen_viewer_open()
+        {
             let mut actions: Vec<Action> = input.pressed.clone();
             if actions.contains(&Action::Home) {
                 self.open_drawer(Drawer::Quick);
@@ -5694,6 +5723,7 @@ impl App {
         }
         match self.page() {
             Page::Welcome => self.welcome_input(input),
+            Page::Home if self.screenshots_fullscreen_viewer_open() => self.screenshots_fullscreen_input(&input.pressed),
             Page::Home => self.home_input(input),
             Page::Roms => self.roms_page_input(&input.pressed),
             Page::Library | Page::Services => self.grid_input(input),
@@ -7066,6 +7096,7 @@ impl App {
             ExtAction::PerfCycle => T::ExtActionPerf,
             ExtAction::BrightnessStep => T::ExtActionBrightness,
             ExtAction::QuickMenu => T::ExtActionQuickMenu,
+            ExtAction::Screenshot => T::ExtActionScreenshot,
         };
         self.t(key).to_string()
     }
@@ -8693,6 +8724,7 @@ impl App {
                             self.redesign.home_grid_sel = self.redesign.home_grid_sel.min(max);
                         }
                         HomeView::Services => self.refocus_home_services(id.as_deref()),
+                        HomeView::Screenshots => self.screenshots.clamp_selection(),
                         HomeView::List => self.refocus_home_list(id.as_deref()),
                         HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
                             self.refocus_home_grid(id.as_deref())
@@ -10252,6 +10284,10 @@ impl App {
             ItemId::StorageMigrateV2 => {
                 self.open_storage_migrate_v2_dialog();
             }
+            ItemId::StorageScreenshots => {
+                self.ui_sound(Sfx::Confirm);
+                self.open_home_screenshots(true);
+            }
             ItemId::Tf2(target) => {
                 if self.kids || self.tf2_pending.is_some() || !matches!(item.value, ItemValue::Button) {
                     return;
@@ -10845,6 +10881,12 @@ impl App {
                         }
                         DialogAction::ConfirmStorageMigrateV2 => {
                             self.start_storage_migrate_v2();
+                        }
+                        DialogAction::DeleteScreenshot(path) => {
+                            self.start_screenshot_delete(path);
+                        }
+                        DialogAction::ExportScreenshots { target, single } => {
+                            self.start_screenshots_export(target, single);
                         }
                         DialogAction::ClearShared(id) => {
                             #[cfg(unix)]
@@ -12148,6 +12190,22 @@ impl App {
                 }
                 self.runtime_storage_items(&mut items);
                 self.usb_storage_items(&mut items);
+                if !self.kids {
+                    let count = self.screenshots.total_count();
+                    let label = if self.screenshots.loaded && count > 0 {
+                        format!(
+                            "{} · {}",
+                            t(T::StorageScreenshots),
+                            T::ScreenshotsCountSummary.fmt(
+                                l,
+                                &[&count.to_string(), &human_size(self.screenshots.index.total_bytes)]
+                            )
+                        )
+                    } else {
+                        t(T::StorageScreenshots).to_string()
+                    };
+                    items.push(Item::new(ItemId::StorageScreenshots, label, ItemValue::Button));
+                }
                 if !self.kids && self.shared_usage.iter().any(|(_, size)| *size > 0) {
                     items.push(Item::section(t(T::StorageShared)));
                     for (id, bytes) in &self.shared_usage {
@@ -12541,6 +12599,7 @@ impl App {
         if open && !self.shared_open {
             self.scan_shared_storage(None);
             self.probe_storage_v2_async();
+            self.request_screenshots_scan(false);
         }
         self.shared_open = !self.kids && self.page() == Page::Settings && self.focused_category() == Category::Storage && (self.shared_open || open);
         if let Some(rx) = &self.storage_v2_scan {
@@ -22874,6 +22933,7 @@ mod tests {
                 HomeNavItem::Apps,
                 HomeNavItem::Services,
                 HomeNavItem::Launchers,
+                HomeNavItem::Screenshots,
                 HomeNavItem::Updates,
             ]
         );
@@ -23638,6 +23698,112 @@ mod tests {
             ItemValue::Notice { tone: NoticeTone::Warn, .. }
         )));
         assert!(!modern_items.iter().any(|i| i.id == ItemId::LanOpenSystem));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn home_screenshots_subview_storage_shortcut_lightbox_and_delete() {
+        let prefix = test_prefix("launcher-screenshots-flow");
+        let profile_dir = Profiles::new(prefix.clone()).current_dir_or_mount();
+        let png_a = gizlet_base::png::encode_rgb(16, 12, &vec![40u8; 16 * 12 * 3]).unwrap();
+        let png_b = gizlet_base::png::encode_rgb(20, 14, &vec![180u8; 20 * 14 * 3]).unwrap();
+        let saved_a = gizlet_screenshots::store::save_png_bytes_with_reserve(
+            &profile_dir,
+            None,
+            16,
+            12,
+            &png_a,
+            0,
+        )
+        .unwrap();
+        let saved_b = gizlet_screenshots::store::save_png_bytes_with_reserve(
+            &profile_dir,
+            Some("io.demo.game"),
+            20,
+            14,
+            &png_b,
+            0,
+        )
+        .unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.snapshot = Some(crate::system::probe(prefix.clone()));
+        // Top-level NavModule stays unchanged (Screenshots is NOT a top-level tab).
+        assert!(!app.nav_modules().1.iter().any(|m| format!("{m:?}").contains("Screen")));
+        assert!(app.home_nav_items().contains(&HomeNavItem::Screenshots));
+
+        // Open via Settings -> Storage shortcut and verify scanning loads both items.
+        app.open_settings_cat_focus(Category::Storage, true);
+        let storage_items = app.settings_items(Category::Storage);
+        let shot_row = storage_items
+            .iter()
+            .find(|i| i.id == ItemId::StorageScreenshots)
+            .expect("Storage should expose Screenshots shortcut")
+            .clone();
+        app.activate(&shot_row);
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::Screenshots);
+        assert!(app.screenshots.return_to_storage);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !app.screenshots.loaded && std::time::Instant::now() < deadline {
+            app.update(&Input::default(), 0.016);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.screenshots.loaded);
+        assert_eq!(app.screenshots.total_count(), 2);
+
+        // Press A -> fullscreen lightbox, R -> step to 2nd image, Y -> toggle HUD, X -> action sheet.
+        app.update(&press(Action::A), 0.016);
+        assert!(app.screenshots_fullscreen_viewer_open());
+        let first_sel = app.screenshots.grid_sel;
+        app.update(&press(Action::R), 0.016);
+        assert_ne!(app.screenshots.grid_sel, first_sel);
+        assert!(app.screenshots.hud_visible);
+        app.update(&press(Action::Y), 0.016);
+        assert!(!app.screenshots.hud_visible);
+        app.update(&press(Action::X), 0.016);
+        assert!(app.screenshots.action_sheet);
+
+        // Trigger Delete -> confirm dialog -> Confirm -> background delete removes file and queues ArtCache eviction.
+        let delete_idx = app
+            .screenshots
+            .fullscreen_actions(app.kids)
+            .iter()
+            .position(|a| matches!(a, crate::app::screenshots::ShotAction::Delete))
+            .unwrap();
+        app.screenshots.action_sel = delete_idx;
+        let doomed_path = app.screenshots.selected_entry().unwrap().path.clone();
+        app.update(&press(Action::A), 0.016);
+        assert!(app.dialog.is_some());
+        let del_btn = app
+            .dialog
+            .as_ref()
+            .unwrap()
+            .buttons
+            .iter()
+            .position(|(_, act)| matches!(act, DialogAction::DeleteScreenshot(_)))
+            .unwrap();
+        app.dialog.as_mut().unwrap().focus = del_btn;
+        app.update(&press(Action::A), 0.016);
+
+        let del_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.screenshots.total_count() != 1 && std::time::Instant::now() < del_deadline {
+            app.update(&Input::default(), 0.016);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.screenshots.total_count(), 1);
+        assert!(!doomed_path.exists());
+        assert_eq!(app.drain_screenshot_evictions(), vec![doomed_path.clone()]);
+        assert!(saved_a.path.exists() || saved_b.path.exists());
+
+        // B exits fullscreen, then second B returns cleanly to Settings -> Storage.
+        app.update(&press(Action::B), 0.016);
+        assert!(!app.screenshots_fullscreen_viewer_open());
+        app.update(&press(Action::B), 0.016);
+        assert_eq!(app.page(), Page::Settings);
+        assert_eq!(app.focused_category(), Category::Storage);
 
         let _ = std::fs::remove_dir_all(prefix);
     }

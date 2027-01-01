@@ -808,6 +808,8 @@ pub fn draw_page(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 super::dense_list::draw_home_list(ui, p, app, dt);
             } else if app.redesign.home_view == HomeView::Services {
                 draw_home_services(ui, p, app, dt, show_ring);
+            } else if app.redesign.home_view == HomeView::Screenshots {
+                super::screenshots::draw_home_screenshots(ui, p, app, dt, show_ring);
             } else if app.redesign.home_view == HomeView::Updates {
                 draw_home_updates(ui, p, app, dt, show_ring);
             } else if app.home_on_platform_picker() {
@@ -3166,6 +3168,32 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         Some(inbox_unpacking_caption(app, item, status, idx, items.len(), false))
                     }
                 };
+            }
+            if app.redesign.home_view == HomeView::Screenshots {
+                let filtered = app.screenshots.filtered_indices();
+                if filtered.is_empty() {
+                    return None;
+                }
+                let idx = app.screenshots.grid_sel.min(filtered.len() - 1);
+                let entry = &app.screenshots.index.items[filtered[idx]];
+                let title = if entry.app_id == gizlet_screenshots::store::SYSTEM_APP_ID {
+                    "Gizlet OS".to_string()
+                } else {
+                    entry.app_name.clone()
+                };
+                let src = match entry.source {
+                    gizlet_screenshots::ScreenshotSource::System => T::ScreenshotsFilterSystem.get(l),
+                    gizlet_screenshots::ScreenshotSource::App => T::ScreenshotsBadgeApp.get(l),
+                };
+                return Some(Caption {
+                    title,
+                    kind: src.into(),
+                    status: None,
+                    meta: format!("{}×{} · {}", entry.width, entry.height, crate::i18n::human_size(entry.size)),
+                    index: idx,
+                    count: filtered.len(),
+                    dots: false,
+                });
             }
             if app.redesign.home_view == HomeView::Updates {
                 let cards = &app.store.app_update_cards;

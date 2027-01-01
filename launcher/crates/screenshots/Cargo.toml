@@ -1,0 +1,26 @@
+[package]
+name = "gizlet-screenshots"
+description = "System screenshot capture, multi-source aggregation, and external card export for Gizlet OS"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+gizlet-os = [
+    "gizlet-base/gizlet-os",
+    "gizlet-device/gizlet-os",
+    "gizlet-packages/gizlet-os",
+]
+
+[dependencies]
+gizlet-base.workspace = true
+gizlet-device.workspace = true
+gizlet-packages.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+gizlet-base = { workspace = true, features = ["testing"] }

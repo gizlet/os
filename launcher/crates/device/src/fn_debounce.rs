@@ -12,7 +12,10 @@
 use std::time::{Duration, Instant};
 
 /// Quiet window required after an FN release before the next press triggers.
-pub const FN_RELEASE_COOLDOWN: Duration = Duration::from_millis(200);
+///
+/// 60 ms suppresses 5–50 ms tactile microswitch / SARADC release chatter (extending
+/// on trailing bounces) while allowing deliberate human double-taps (≥ 80 ms gap).
+pub const FN_RELEASE_COOLDOWN: Duration = Duration::from_millis(60);
 
 /// Discrete FN key edge observed in arrival order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +93,13 @@ mod tests {
         assert!(deb.on_press(t0));
         deb.on_release(t0 + ms(80));
 
-        // Contact chatter within 200 ms of release is suppressed.
+        // Contact chatter within 60 ms of release is suppressed.
         assert!(!deb.on_press(t0 + ms(95)));
         deb.on_release(t0 + ms(110));
 
         // Each trailing bounce extends the quiet window from its own release.
-        assert!(!deb.on_press(t0 + ms(309)));
-        assert!(deb.on_press(t0 + ms(310)));
+        assert!(!deb.on_press(t0 + ms(169)));
+        assert!(deb.on_press(t0 + ms(170)));
     }
 
     #[test]
@@ -105,15 +108,15 @@ mod tests {
         let mut deb = FnDebounce::default();
 
         assert!(deb.on_press(t0));
-        // Held for 600 ms (well past 200 ms from press), then chatters on release.
+        // Held for 600 ms (well past 60 ms from press), then chatters on release.
         deb.on_release(t0 + ms(600));
         assert!(!deb.on_press(t0 + ms(615)));
         deb.on_release(t0 + ms(625));
         assert!(!deb.on_press(t0 + ms(638)));
         deb.on_release(t0 + ms(648));
 
-        assert!(!deb.on_press(t0 + ms(847)));
-        assert!(deb.on_press(t0 + ms(848)));
+        assert!(!deb.on_press(t0 + ms(707)));
+        assert!(deb.on_press(t0 + ms(708)));
     }
 
     #[test]
@@ -124,7 +127,7 @@ mod tests {
         let mut pulse = FnDebounce::default();
         assert!(pulse.apply(&[FnEdge::Press, FnEdge::Release], t0));
         assert!(!pulse.apply(&[FnEdge::Press, FnEdge::Release], t0 + ms(20)));
-        assert!(pulse.apply(&[FnEdge::Press, FnEdge::Release], t0 + ms(220)));
+        assert!(pulse.apply(&[FnEdge::Press, FnEdge::Release], t0 + ms(80)));
 
         // Single-batch [Press, Release, Press, Release] fires once and arms cooldown.
         let mut burst = FnDebounce::default();
@@ -132,7 +135,7 @@ mod tests {
             &[FnEdge::Press, FnEdge::Release, FnEdge::Press, FnEdge::Release],
             t0,
         ));
-        assert!(!burst.on_press(t0 + ms(199)));
+        assert!(!burst.on_press(t0 + ms(59)));
 
         // Poll #1 opened the menu; Poll #2 arrives after render with [Release, Press, Release].
         let mut slow_render = FnDebounce::default();
@@ -141,8 +144,8 @@ mod tests {
             &[FnEdge::Release, FnEdge::Press, FnEdge::Release],
             t0 + ms(25),
         ));
-        assert!(!slow_render.on_press(t0 + ms(224)));
-        assert!(slow_render.on_press(t0 + ms(225)));
+        assert!(!slow_render.on_press(t0 + ms(84)));
+        assert!(slow_render.on_press(t0 + ms(85)));
     }
 
     #[test]
@@ -153,13 +156,13 @@ mod tests {
         // Hold-SELECT virtual FN emits a clean 60 ms pulse.
         assert!(deb.on_press(t0));
         deb.on_release(t0 + ms(60));
-        // Next hold-SELECT takes 800 ms, well outside the 200 ms cooldown.
-        assert!(deb.on_press(t0 + ms(860)));
+        // Deliberate double-tap 90 ms after release passes cleanly.
+        assert!(deb.on_press(t0 + ms(150)));
+        deb.on_release(t0 + ms(200));
 
         // Screen-off reset clears any active cooldown before suspend/wake.
-        deb.on_release(t0 + ms(920));
-        assert!(!deb.on_press(t0 + ms(950)));
+        assert!(!deb.on_press(t0 + ms(220)));
         deb.reset();
-        assert!(deb.on_press(t0 + ms(950)));
+        assert!(deb.on_press(t0 + ms(220)));
     }
 }

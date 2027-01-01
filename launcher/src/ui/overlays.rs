@@ -428,7 +428,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetDownload { .. }
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
-            | DialogAction::AssetImportPrompt { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            | DialogAction::AssetImportPrompt { .. }
+            | DialogAction::ExportScreenshots { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) | DialogAction::ConfirmStorageMigrateV2 => {
                 icons::restart(p, icon_x, cy, 26.0, ic)
             }
@@ -449,6 +450,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
@@ -539,6 +541,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }

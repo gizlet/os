@@ -412,6 +412,8 @@ pub enum SystemTarget {
     StoreDetail(String),
     /// Settings, or one of [`SETTINGS_CATEGORIES`].
     Settings(Option<&'static str>),
+    /// Built-in My Pocket -> Screenshots subview (`system.open("screenshots")`, alias `"album"`).
+    Screenshots,
     /// Pending app-requested Store install confirmations (`/run/gizlet/confirm`).
     Confirm,
 }
@@ -442,6 +444,7 @@ impl SystemTarget {
             }
             ("settings", None) => SystemTarget::Settings(None),
             ("settings", Some(cat)) => SystemTarget::Settings(Some(SETTINGS_CATEGORIES.into_iter().find(|c| *c == cat)?)),
+            ("screenshots" | "album", None) => SystemTarget::Screenshots,
             ("confirm", None) => SystemTarget::Confirm,
             _ => return None,
         })
@@ -463,6 +466,7 @@ impl SystemTarget {
             SystemTarget::StoreDetail(key) => format!("store/detail/{key}"),
             SystemTarget::Settings(None) => "settings".into(),
             SystemTarget::Settings(Some(cat)) => format!("settings/{cat}"),
+            SystemTarget::Screenshots => "screenshots".into(),
             SystemTarget::Confirm => "confirm".into(),
         }
     }
@@ -2422,5 +2426,14 @@ mod tests {
             .step("", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
         let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn parses_screenshots_system_target_and_album_alias() {
+        assert_eq!(SystemTarget::parse("screenshots"), Some(SystemTarget::Screenshots));
+        assert_eq!(SystemTarget::parse("album"), Some(SystemTarget::Screenshots));
+        assert_eq!(SystemTarget::Screenshots.as_string(), "screenshots");
+        assert!(!SystemTarget::Screenshots.kids_allowed());
+        assert!(SystemTarget::Screenshots.app_openable());
     }
 }

@@ -17,6 +17,7 @@ mod overlays;
 mod panels;
 mod roms;
 mod scene;
+mod screenshots;
 mod settings;
 mod store;
 mod store_community;
@@ -541,6 +542,8 @@ pub struct Ui {
     settings_ui: settings::SettingsUi,
     /// Scroll & animation state for `Page::Roms` (`我的 ROM`).
     roms_ui: roms::RomsUi,
+    /// Scroll & focus-pop state for `我的口袋 → 截图` (`HomeView::Screenshots`).
+    screenshots_ui: screenshots::ScreenshotsUi,
     /// Spring-driven bottom-edge screen indicator for the 44 px top bar.
     top_bar_ind: chrome::TopBarIndicator,
     /// A Home banner or the Store inbox summary was painted in this frame.
@@ -730,7 +733,11 @@ impl Ui {
         }) || (self.page_transition_content_only && self.page_since < CONTENT_TRANSITION_SEC);
         let defer_art = page_sliding
             || (app.page() == Page::Store && self.scene.store_scrolling())
-            || (app.page() == Page::Roms && self.roms_ui.scrolling());
+            || (app.page() == Page::Roms && self.roms_ui.scrolling())
+            || (app.page() == Page::Home && self.screenshots_ui.scrolling());
+        for path in app.drain_screenshot_evictions() {
+            self.art.evict_path(&path);
+        }
         self.art.prepare_frame(app.time, defer_art);
         if app.page() != Page::StoreDetail {
             self.video.stop();
@@ -771,6 +778,7 @@ impl Ui {
         let use_backdrop = (drawer_covering || page_needs_backdrop(app))
             && (uses_top_bar(app.page()) || drawer_covering)
             && !store::fullscreen_viewer_open(app)
+            && !screenshots::fullscreen_viewer_open(app)
             && !app.remote.qr
             && !app.sign_in_qr_open()
             && app.keyboard.is_none();
@@ -1108,7 +1116,9 @@ impl Ui {
             self.page_since += dt;
         }
 
-        let skip_bg = store::fullscreen_viewer_open(app) || matches!(app.page(), Page::DisplayTest | Page::Welcome);
+        let skip_bg = store::fullscreen_viewer_open(app)
+            || screenshots::fullscreen_viewer_open(app)
+            || matches!(app.page(), Page::DisplayTest | Page::Welcome);
         let kb_clip = overlays::keyboard_opaque_top(p, app);
         if let Some(top) = kb_clip {
             p.push_clip(rayui::geom::Rect::new(0.0, 0.0, p.w, top));
@@ -1140,7 +1150,12 @@ impl Ui {
             if uses_top_bar(app.page()) {
                 chrome::draw_top_bar(p, app, &self.top_bar_ind, &self.settings_items_cache.items, true);
             }
-        } else if uses_top_bar(app.page()) && !store::fullscreen_viewer_open(app) && !app.remote.qr && !app.sign_in_qr_open() {
+        } else if uses_top_bar(app.page())
+            && !store::fullscreen_viewer_open(app)
+            && !screenshots::fullscreen_viewer_open(app)
+            && !app.remote.qr
+            && !app.sign_in_qr_open()
+        {
             if let Some(t) = content_t {
                 aura_moving = self.draw_underlying_bg(p, app, dt);
                 let content_h = (p.h - chrome::TOP_H).max(0.0);
@@ -1174,6 +1189,7 @@ impl Ui {
                 Page::AudioTest => audio_test::draw(self, p, app, dt),
                 Page::Diagnostics => diagnostics::draw(self, p, app, dt),
                 Page::StoreDetail => store::detail(self, p, app, dt),
+                Page::Home if screenshots::fullscreen_viewer_open(app) => screenshots::draw_fullscreen(self, p, app, dt),
                 _ => {}
             }
         }

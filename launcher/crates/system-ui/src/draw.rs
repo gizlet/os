@@ -301,6 +301,7 @@ mod icon {
     pub const SKIP_FORWARD: char = '\u{e5a6}';
     pub const STOP: char = '\u{e46c}';
     pub const HOUSE: char = '\u{e2c2}';
+    pub const CAMERA: char = '\u{e10e}';
     pub const GAMEPAD: char = '\u{e26e}';
     pub const X: char = '\u{e4f6}';
     pub const SPEAKER_HIGH: char = '\u{e44a}';
@@ -428,7 +429,7 @@ enum Group {
 
 fn group(row: Row) -> Group {
     match row {
-        Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::DpadStick | Row::Power => Group::Actions,
+        Row::Continue | Row::Screenshot | Row::Home | Row::Exit | Row::ReturnHome | Row::DpadStick | Row::Power => Group::Actions,
         Row::NowPlaying => Group::Session,
         Row::Download => Group::Download,
         Row::Volume | Row::Brightness | Row::MusicVolume => Group::Levels,
@@ -566,6 +567,89 @@ impl Renderer {
         self.fonts.is_some()
     }
 
+    /// Renders a Switch-style top hardware OSD toast capsule (e.g. "Screenshot saved")
+    /// sized to `layout.win_w × layout.win_h` so `OsdController::show_toast` can animate it
+    /// cleanly on both full-screen OSD and legacy 448×128 kernels.
+    pub fn screenshot_toast(
+        &mut self,
+        layout: &gizlet_device::osd::Layout,
+        dark: bool,
+        kids: bool,
+        title: &str,
+        subtitle: Option<&str>,
+        ok: bool,
+    ) -> Canvas {
+        let mut canvas = Canvas::new(layout.win_w, layout.win_h);
+        let pal = match (kids, dark) {
+            (false, true) => &DARK,
+            (false, false) => &LIGHT,
+            (true, true) => &KIDS_DARK,
+            (true, false) => &KIDS_LIGHT,
+        };
+        let s = layout.scale;
+        let rect = Rect {
+            x0: layout.pill_x,
+            y0: layout.pill_y,
+            x1: layout.pill_x + layout.pill_w,
+            y1: layout.pill_y + layout.pill_h,
+        };
+        let r = rect.h() * 0.5;
+        // Soft drop shadow + themed capsule body + 1 px rim.
+        let shadow_rect = Rect {
+            x0: rect.x0,
+            y0: rect.y0 + 3.0 * s,
+            x1: rect.x1,
+            y1: rect.y1 + 3.0 * s,
+        };
+        fill_rrect(&mut canvas, shadow_rect, r, tint(0x0000_0000, pal.shadow.min(96)));
+        fill_rrect(&mut canvas, rect, r, pal.sheet);
+        ring(&mut canvas, rect, r, (1.0 * s).max(1.0), pal.rim);
+
+        // Left circular camera icon badge.
+        let badge_d = (rect.h() - 14.0 * s).max(20.0 * s);
+        let badge = Rect {
+            x0: rect.x0 + 8.0 * s,
+            y0: rect.cy() - badge_d * 0.5,
+            x1: rect.x0 + 8.0 * s + badge_d,
+            y1: rect.cy() + badge_d * 0.5,
+        };
+        let (badge_bg, badge_fg) = if ok {
+            (pal.primary_soft, pal.primary)
+        } else {
+            (tint(pal.power_off, 0x2e), pal.power_off)
+        };
+        fill_rrect(&mut canvas, badge, badge_d * 0.5, badge_bg);
+        self.icon(&mut canvas, icon::CAMERA, ICON_EM * s, badge.cx(), badge.cy(), badge_fg);
+
+        let text_x = badge.x1 + 9.0 * s;
+        let max_w = (rect.x1 - 14.0 * s - text_x).max(24.0);
+        if let Some(sub) = subtitle.filter(|st| !st.is_empty()) {
+            self.text(
+                &mut canvas,
+                Font::bold(13.0 * s),
+                title,
+                At::left(text_x, rect.cy() - 6.5 * s, max_w),
+                pal.text,
+            );
+            self.text(
+                &mut canvas,
+                Font::regular(10.5 * s),
+                sub,
+                At::left(text_x, rect.cy() + 7.5 * s, max_w),
+                pal.dim,
+            );
+        } else {
+            self.text(
+                &mut canvas,
+                Font::bold(13.5 * s),
+                title,
+                At::left(text_x, rect.cy(), max_w),
+                pal.text,
+            );
+        }
+        canvas
+    }
+
     /// A nonmodal warning on the host plane. Leave everything outside the
     /// banner transparent and allow the FN menu to replace it immediately.
     pub fn memory_warning(&mut self, canvas: &mut Canvas, message: &str) {
@@ -622,6 +706,11 @@ impl Renderer {
                     let (bg, fg) = if focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.dim) };
                     let label = if ctx.zh { "继续" } else { "Continue" };
                     self.action(canvas, s, rect, icon::PLAY, (bg, fg), label, pal.text, focused);
+                }
+                Row::Screenshot => {
+                    let (bg, fg) = if focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.primary) };
+                    let label = if ctx.zh { "截屏" } else { "Screenshot" };
+                    self.action(canvas, s, rect, icon::CAMERA, (bg, fg), label, pal.text, focused);
                 }
                 Row::Home => {
                     let label = if ctx.zh { "回主页，继续播放" } else { "Go Home and Keep Playing" };
@@ -1094,6 +1183,7 @@ impl Renderer {
                     hints.push((b, t("关闭", "Close")));
                     hints
                 }
+                (Row::Screenshot, _) => vec![(a, t("截屏", "Capture")), (b, t("关闭", "Close")), ("FN×2", t("快截", "Quick"))],
                 (Row::DpadStick, _) => vec![(a, t("切换", "Toggle")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))],
                 (Row::Volume | Row::Brightness | Row::MusicVolume, _) => {
                     vec![("◀ ▶", t("调节", "Adjust")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))]

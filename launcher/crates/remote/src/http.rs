@@ -634,6 +634,7 @@ impl Server {
         let mut places = Vec::new();
         if cfg!(feature = "gizlet-os") {
             places.push(json!({ "id": "home", "path": "/home" }));
+            places.push(json!({ "id": "screenshots", "path": "/home/Screenshots" }));
             if let Some(tf1) = gizlet_packages::storage_v2::detect_tf1(&self.prefix) {
                 places.push(json!({ "id": "tf1", "path": tf1.public_root }));
             }
@@ -645,6 +646,7 @@ impl Server {
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));
+            places.push(json!({ "id": "screenshots", "path": profile.join("home/Screenshots") }));
             places.push(json!({ "id": "profile", "path": profile }));
             places.push(json!({ "id": "device", "path": self.prefix.join("device") }));
         }
@@ -738,6 +740,8 @@ impl Server {
             (&Method::POST, ["system", what @ ("restart-launcher" | "reboot")]) => self.power(what),
             (&Method::GET, ["diagnostics"]) => self.diagnostics(&query).await,
             (&Method::POST, ["diagnostics", "save"]) => self.save_diagnostics().await,
+            (&Method::GET, ["screenshots"]) => self.screenshots().await,
+            (&Method::POST, ["screenshots", "capture"]) => self.capture_screenshot().await,
             (&Method::GET, ["logs"]) => self.logs(&query),
             _ => fs_error(&FsError::NotFound("no such request".into())),
         }
@@ -1503,6 +1507,37 @@ impl Server {
             let saved = gizlet_diagnostics::report::save_snapshot(&report, &prefix, None)
                 .map_err(|e| FsError::from_io(e, "diagnostics snapshot"))?;
             Ok(json!({ "saved": saved }))
+        })
+        .await;
+        outcome(result)
+    }
+
+    async fn screenshots(self: &Arc<Self>) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let result = blocking(move || {
+            let profile_dir = gizlet_base::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
+            let lib = gizlet_packages::apps::Library::new(prefix.clone());
+            let lang = gizlet_base::settings::Settings::load(&gizlet_base::settings::settings_path(&profile_dir))
+                .language
+                .resolve_with_default(gizlet_base::settings::load_default_language(&prefix))
+                .app_code();
+            let index = gizlet_screenshots::store::list_for_library(&profile_dir, &lib, lang);
+            Ok(json!({
+                "items": index.items,
+                "total_bytes": index.total_bytes,
+            }))
+        })
+        .await;
+        outcome(result)
+    }
+
+    async fn capture_screenshot(self: &Arc<Self>) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let result = blocking(move || {
+            let profile_dir = gizlet_base::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
+            let entry = gizlet_screenshots::capture_and_save(&profile_dir, None)
+                .map_err(|msg| FsError::from_io(std::io::Error::other(msg), "screenshot"))?;
+            Ok(json!({ "ok": true, "item": entry }))
         })
         .await;
         outcome(result)
