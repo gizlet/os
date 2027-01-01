@@ -70,6 +70,24 @@ pub enum MapOutcome {
     Exit,
 }
 
+/// Sub-phase of single-key recording so the activation button (even when
+/// Profile default maps `A` onto a shoulder/face/trigger button like `R1`)
+/// can never self-record on the stale pre-suspend trigger frame or while still
+/// physically held on the first post-suspend Layer 1 frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RecordPhase {
+    #[default]
+    Idle,
+    /// Recording just started in `handle_input` on the current frame; ignore
+    /// this frame's stale pre-suspend `RawPad`.
+    SkipTriggerFrame,
+    /// Wait for a fresh post-suspend Layer 1 `RawPad` with all 16 physical
+    /// buttons released before arming recording.
+    WaitAllReleased,
+    /// Armed: the very next pressed physical button binds immediately.
+    Armed,
+}
+
 /// Interactive state for `Page::AppButtonMap`.
 #[derive(Default)]
 pub struct AppButtonMapState {
@@ -79,8 +97,8 @@ pub struct AppButtonMapState {
     pub b_hold: f32,
     pub exit_hint_flash: f32,
     pub notice: Option<MapNotice>,
-    wait_release: Option<GameButton>,
-    prev_raw_down: [bool; 16],
+    record_phase: RecordPhase,
+    wait_release: bool,
     suspend_lease: Option<InputdSuspendLease>,
 }
 
@@ -92,8 +110,8 @@ impl AppButtonMapState {
         self.b_hold = 0.0;
         self.exit_hint_flash = 0.0;
         self.notice = None;
-        self.wait_release = None;
-        self.prev_raw_down = [false; 16];
+        self.record_phase = RecordPhase::Idle;
+        self.wait_release = false;
         self.suspend_lease = None;
     }
 
@@ -102,12 +120,13 @@ impl AppButtonMapState {
         self.b_hold = 0.0;
         self.exit_hint_flash = 0.0;
         self.notice = None;
-        self.wait_release = None;
+        self.record_phase = RecordPhase::Idle;
+        self.wait_release = false;
         self.suspend_lease = None;
     }
 
     pub fn is_animating(&self) -> bool {
-        self.recording || self.b_hold > 0.0 || self.exit_hint_flash > 0.0
+        self.recording || self.wait_release || self.b_hold > 0.0 || self.exit_hint_flash > 0.0
     }
 
     /// Consumes a frame's `RawPad` to capture any single physical button while
@@ -119,32 +138,53 @@ impl AppButtonMapState {
         profile: &mut AppInputProfile,
     ) -> MapOutcome {
         let now = raw_pad_buttons(pad, unswap_ab);
+        let all_released = now.iter().all(|&d| !d);
         let mut outcome = MapOutcome::None;
 
         if self.recording {
-            if let Some(src_idx) = GameButton::ALL
-                .iter()
-                .enumerate()
-                .find_map(|(i, _)| (now[i] && !self.prev_raw_down[i]).then_some(i))
-            {
-                let src_btn = GameButton::ALL[src_idx];
-                if let MapFocus::Button(target) = self.focus {
-                    profile.set_binding(target, ButtonBinding::Source(src_btn));
+            match self.record_phase {
+                RecordPhase::SkipTriggerFrame => {
+                    // `pad` on the frame `handle_input` started recording was
+                    // sampled before `InputdSuspendLease(All)` switched to pure
+                    // Layer 1; wait for the next frame's fresh snapshot.
+                    self.record_phase = RecordPhase::WaitAllReleased;
                 }
-                self.recording = false;
-                self.suspend_lease = None;
-                self.notice = None;
-                self.wait_release = Some(src_btn);
-                outcome = MapOutcome::Saved;
+                RecordPhase::WaitAllReleased => {
+                    if all_released {
+                        self.record_phase = RecordPhase::Armed;
+                    }
+                }
+                RecordPhase::Armed => {
+                    if let Some(src_idx) = GameButton::ALL
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, _)| now[i].then_some(i))
+                    {
+                        let src_btn = GameButton::ALL[src_idx];
+                        if let MapFocus::Button(target) = self.focus {
+                            let binding = ButtonBinding::Source(src_btn);
+                            if matches!(self.scope, MapScope::ProfileDefault) {
+                                profile.set_profile_default_binding(target, binding);
+                            } else {
+                                profile.set_binding(target, binding);
+                            }
+                        }
+                        self.recording = false;
+                        self.record_phase = RecordPhase::Idle;
+                        self.suspend_lease = None;
+                        self.notice = None;
+                        self.wait_release = true;
+                        outcome = MapOutcome::Saved;
+                    }
+                }
+                RecordPhase::Idle => {
+                    self.record_phase = RecordPhase::WaitAllReleased;
+                }
             }
-        } else if let Some(latched) = self.wait_release {
-            let idx = button_index(latched);
-            if !now[idx] {
-                self.wait_release = None;
-            }
+        } else if self.wait_release && all_released {
+            self.wait_release = false;
         }
 
-        self.prev_raw_down = now;
         outcome
     }
 
@@ -164,7 +204,7 @@ impl AppButtonMapState {
 
         // Ignore browse actions while recording or while the button that just
         // finished recording is still held down (prevents bleed-through).
-        if self.recording || self.wait_release.is_some() {
+        if self.recording || self.wait_release {
             return if changed { MapOutcome::Redraw } else { MapOutcome::None };
         }
 
@@ -181,13 +221,11 @@ impl AppButtonMapState {
             match self.focus {
                 MapFocus::Button(_) => {
                     self.recording = true;
+                    self.record_phase = RecordPhase::SkipTriggerFrame;
                     self.b_hold = 0.0;
                     // Acquire `All` suspend lease so `gizlet-inputd` delivers
                     // pure Layer 1 standard buttons without nesting Layer 2.
                     self.suspend_lease = Some(InputdSuspendLease::acquire(OverrideSuspendMode::All));
-                    // Guard against the triggering `A` press self-recording on the same frame.
-                    self.prev_raw_down[button_index(GameButton::A)] = true;
-                    self.prev_raw_down[button_index(GameButton::B)] = true;
                     return MapOutcome::Redraw;
                 }
                 MapFocus::ResetAll => {
@@ -230,8 +268,15 @@ impl AppButtonMapState {
         if short_tap {
             self.notice = None;
             if let MapFocus::Button(target) = self.focus {
-                if profile.binding_of(target) != ButtonBinding::Source(target) {
+                let reset = if matches!(self.scope, MapScope::ProfileDefault) {
+                    profile.reset_profile_default_binding(target)
+                } else if profile.binding_of(target) != ButtonBinding::Source(target) {
                     profile.reset_binding(target);
+                    true
+                } else {
+                    false
+                };
+                if reset {
                     return MapOutcome::Saved;
                 }
                 self.exit_hint_flash = EXIT_HINT_FLASH_SECONDS;
@@ -320,13 +365,6 @@ fn focus_coords(f: MapFocus) -> (f32, f32) {
     }
 }
 
-pub fn button_index(btn: GameButton) -> usize {
-    GameButton::ALL
-        .iter()
-        .position(|&b| b == btn)
-        .unwrap_or(0)
-}
-
 /// Extracts all 16 physical `GameButton` pressed states from a `RawPad`.
 /// When `unswap_ab` is true (non-`inputd` desktop mode with local `swap_ab`),
 /// restores physical East (`A`) and South (`B`) invariant positions.
@@ -386,6 +424,13 @@ mod tests {
         assert_eq!(st.handle_input(&press(Action::A), 0.016, &mut prof), MapOutcome::Redraw);
         assert!(st.recording);
 
+        // Same frame's stale pre-suspend RawPad (with A still held) is skipped.
+        assert_eq!(st.step_raw_pad(&pad_with(Button::A), false, &mut prof), MapOutcome::None);
+        assert!(st.recording);
+        // Next frame: user releases A -> recording arms.
+        assert_eq!(st.step_raw_pad(&RawPad::default(), false, &mut prof), MapOutcome::None);
+        assert!(st.recording);
+
         // Press physical Start while recording Select -> binds immediately & exits recording.
         let out = st.step_raw_pad(&pad_with(Button::Start), false, &mut prof);
         assert_eq!(out, MapOutcome::Saved);
@@ -398,6 +443,37 @@ mod tests {
         st.step_raw_pad(&RawPad::default(), false, &mut prof);
         assert_eq!(st.handle_input(&press(Action::B), 0.016, &mut prof), MapOutcome::Saved);
         assert_eq!(prof.binding_of(GameButton::Select), ButtonBinding::Source(GameButton::Select));
+    }
+
+    #[test]
+    fn recording_with_a_mapped_to_shoulder_waits_for_fresh_release_before_capturing() {
+        // Profile default maps A -> R1. Pressing physical R1 triggers Action::A.
+        let mut st = AppButtonMapState::default();
+        st.enter(MapScope::ProfileDefault);
+        let mut prof = AppInputProfile::default();
+        prof.set_profile_default_binding(GameButton::A, ButtonBinding::Source(GameButton::R1));
+
+        st.focus = MapFocus::Button(GameButton::Up);
+        // Frame 1: Action::A triggered by physical R1; pre-suspend RawPad still shows A=true.
+        assert_eq!(st.handle_input(&press(Action::A), 0.016, &mut prof), MapOutcome::Redraw);
+        assert!(st.recording);
+        assert_eq!(st.step_raw_pad(&pad_with(Button::A), false, &mut prof), MapOutcome::None);
+        assert!(st.recording, "stale pre-suspend trigger frame must be ignored");
+
+        // Frame 2: InputdSuspendLease(All) is active; fresh Layer 1 RawPad shows R1 still held!
+        assert_eq!(st.step_raw_pad(&pad_with(Button::R1), false, &mut prof), MapOutcome::None);
+        assert!(st.recording, "still-held R1 activation button must NOT self-record");
+        assert_eq!(prof.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Up));
+
+        // Frame 3: User releases R1 -> arms recording.
+        assert_eq!(st.step_raw_pad(&RawPad::default(), false, &mut prof), MapOutcome::None);
+        assert!(st.recording);
+
+        // Frame 4: User presses physical Down -> binds Up -> Down and auto-swaps Down -> Up!
+        assert_eq!(st.step_raw_pad(&pad_with(Button::Down), false, &mut prof), MapOutcome::Saved);
+        assert!(!st.recording);
+        assert_eq!(prof.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Down));
+        assert_eq!(prof.binding_of(GameButton::Down), ButtonBinding::Source(GameButton::Up));
     }
 
     #[test]

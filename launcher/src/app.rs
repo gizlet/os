@@ -23573,6 +23573,11 @@ mod tests {
         app.app_button_map.focus = app_input::MapFocus::Button(GameButton::Start);
         app.update(&press(Action::A), 0.016);
         assert!(app.app_button_map.recording);
+        // Trigger frame's pre-suspend RawPad is skipped, then releasing buttons arms recording.
+        let mut a_pad = RawPad::default();
+        a_pad.buttons[crate::input::Button::A as usize] = true;
+        app.step_app_button_map(&a_pad);
+        app.step_app_button_map(&RawPad::default());
 
         let mut pad = RawPad::default();
         pad.buttons[crate::input::Button::L3 as usize] = true;

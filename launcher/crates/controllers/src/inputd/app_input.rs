@@ -63,10 +63,10 @@ impl GameButton {
         GameButton::Right,
     ];
 
-    /// Navigation-critical buttons that cannot be left `Unbound` in a Profile's
-    /// system-wide `default` mapping (remapping them to another physical key is
-    /// still allowed so a broken button can be routed elsewhere without locking
-    /// the user out of the Launcher).
+    /// Navigation-critical buttons that must always remain bound to 6 distinct
+    /// physical buttons (never `Unbound`, never colliding) in a Profile's
+    /// system-wide `default` mapping so Home, Settings, FN menu, and confirm
+    /// dialogs can never soft-lock on stickless handhelds.
     pub const PROFILE_NAV_LOCKED: [GameButton; 6] = [
         GameButton::A,
         GameButton::B,
@@ -168,7 +168,7 @@ impl<'de> Deserialize<'de> for GameButton {
 }
 
 /// Physical source bound to one virtual target button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ButtonBinding {
     Source(GameButton),
     Unbound,
@@ -229,6 +229,54 @@ impl AppInputProfile {
         self.buttons.remove(&target);
     }
 
+    /// Applies `binding` to `target` in the Profile-wide `default` profile while
+    /// maintaining the navigation safety invariant:
+    /// - Navigation-critical keys (`PROFILE_NAV_LOCKED`) can never be `Unbound`.
+    /// - All 6 navigation-critical keys always map to 6 distinct physical
+    ///   buttons; binding one onto another nav key's current physical source
+    ///   atomically swaps the displaced nav key to `target`'s previous physical
+    ///   source (preventing e.g. `Up` and `Down` sharing physical `Down` and
+    ///   cancelling vertical D-pad navigation to `hat_y = 0`).
+    ///
+    /// Returns `true` if the profile changed, `false` if rejected or unchanged.
+    pub fn set_profile_default_binding(
+        &mut self,
+        target: GameButton,
+        binding: ButtonBinding,
+    ) -> bool {
+        if target.is_profile_nav_locked() {
+            let ButtonBinding::Source(new_phys) = binding else {
+                return false;
+            };
+            let old_binding = match self.binding_of(target) {
+                ButtonBinding::Source(src) => ButtonBinding::Source(src),
+                ButtonBinding::Unbound => ButtonBinding::Source(target),
+            };
+            if old_binding == ButtonBinding::Source(new_phys) {
+                return false;
+            }
+            if let Some(&displaced) = GameButton::PROFILE_NAV_LOCKED.iter().find(|&&other| {
+                other != target && self.binding_of(other) == ButtonBinding::Source(new_phys)
+            }) {
+                self.set_binding(displaced, old_binding);
+            }
+            self.set_binding(target, ButtonBinding::Source(new_phys));
+            true
+        } else {
+            if self.binding_of(target) == binding {
+                return false;
+            }
+            self.set_binding(target, binding);
+            true
+        }
+    }
+
+    /// Resets `target` back to its identity binding in the Profile-wide `default`
+    /// profile, swapping any displaced navigation key cleanly if needed.
+    pub fn reset_profile_default_binding(&mut self, target: GameButton) -> bool {
+        self.set_profile_default_binding(target, ButtonBinding::Source(target))
+    }
+
     pub fn is_ab_swapped(&self) -> bool {
         self.binding_of(GameButton::A) == ButtonBinding::Source(GameButton::B)
             && self.binding_of(GameButton::B) == ButtonBinding::Source(GameButton::A)
@@ -272,13 +320,37 @@ impl AppInputProfile {
         self
     }
 
-    /// Sanitizes a profile for use as the Profile-wide `default`, ensuring
-    /// navigation-critical keys (`A/B/Up/Down/Left/Right`) are never `Unbound`.
+    /// Sanitizes a profile for use as the Profile-wide `default`, ensuring all
+    /// 6 navigation-critical keys (`A/B/Up/Down/Left/Right`) are bound to 6
+    /// distinct physical buttons (never `Unbound`, never colliding).
     pub fn sanitized_for_profile_default(mut self) -> Self {
         self = self.sanitized();
         self.buttons.retain(|&target, &mut binding| {
             !(target.is_profile_nav_locked() && binding == ButtonBinding::Unbound)
         });
+        // Resolve any duplicate physical source among `PROFILE_NAV_LOCKED`
+        // (e.g. from hand-edited or corrupted JSON) by resetting colliding nav
+        // keys to identity until all 6 are pairwise distinct. Guaranteed to
+        // terminate in <= 6 passes because identity is injective and every
+        // collision removes at least one non-identity nav entry.
+        for _ in 0..GameButton::PROFILE_NAV_LOCKED.len() {
+            let mut collided = Vec::new();
+            for (i, &a) in GameButton::PROFILE_NAV_LOCKED.iter().enumerate() {
+                let sa = self.binding_of(a);
+                for &b in &GameButton::PROFILE_NAV_LOCKED[i + 1..] {
+                    if sa == self.binding_of(b) {
+                        collided.push(a);
+                        collided.push(b);
+                    }
+                }
+            }
+            if collided.is_empty() {
+                break;
+            }
+            for btn in collided {
+                self.buttons.remove(&btn);
+            }
+        }
         if self.dpad_as_left_stick == Some(false) {
             self.dpad_as_left_stick = None;
         }
@@ -591,6 +663,50 @@ mod tests {
         assert_eq!(safe.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Up));
         assert_eq!(safe.binding_of(GameButton::B), ButtonBinding::Source(GameButton::R1));
         assert_eq!(safe.binding_of(GameButton::L3), ButtonBinding::Unbound);
+    }
+
+    #[test]
+    fn profile_default_keeps_all_six_nav_keys_distinct_on_edit_and_sanitize() {
+        // 1. Live edit: binding Up -> Down swaps Down -> Up so vertical D-pad never cancels to hat_y = 0.
+        let mut p = AppInputProfile::default();
+        assert!(p.set_profile_default_binding(GameButton::Up, ButtonBinding::Source(GameButton::Down)));
+        assert_eq!(p.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Down));
+        assert_eq!(p.binding_of(GameButton::Down), ButtonBinding::Source(GameButton::Up));
+
+        // Resetting Up swaps Down back to Down cleanly.
+        assert!(p.reset_profile_default_binding(GameButton::Up));
+        assert!(p.is_identity());
+
+        // Binding Up -> L1 then Down -> L1 displaces Up -> Down instead of colliding on L1.
+        assert!(p.set_profile_default_binding(GameButton::Up, ButtonBinding::Source(GameButton::L1)));
+        assert!(p.set_profile_default_binding(GameButton::Down, ButtonBinding::Source(GameButton::L1)));
+        assert_eq!(p.binding_of(GameButton::Down), ButtonBinding::Source(GameButton::L1));
+        assert_eq!(p.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Down));
+
+        // Unbinding a nav key via set_profile_default_binding is rejected.
+        assert!(!p.set_profile_default_binding(GameButton::Left, ButtonBinding::Unbound));
+        assert_eq!(p.binding_of(GameButton::Left), ButtonBinding::Source(GameButton::Left));
+
+        // 2. Sanitize on load: corrupted/hand-edited JSON with Up -> Down (leaving Down -> Down)
+        // resets colliding Up/Down while preserving unrelated valid A <-> B swap.
+        let mut corrupt = AppInputProfile::default();
+        corrupt.toggle_swap_ab();
+        corrupt.set_binding(GameButton::Up, ButtonBinding::Source(GameButton::Down));
+        let safe = corrupt.sanitized_for_profile_default();
+        assert!(safe.is_ab_swapped(), "unrelated valid swap must be preserved");
+        assert_eq!(safe.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Up));
+        assert_eq!(safe.binding_of(GameButton::Down), ButtonBinding::Source(GameButton::Down));
+
+        // Chained collision: Up -> Down, Down -> Down, Left -> Up -> resolves all colliding nav keys cleanly.
+        let mut chain = AppInputProfile::default();
+        chain.set_binding(GameButton::Up, ButtonBinding::Source(GameButton::Down));
+        chain.set_binding(GameButton::Left, ButtonBinding::Source(GameButton::Up));
+        let safe_chain = chain.sanitized_for_profile_default();
+        let nav_sources: std::collections::HashSet<_> = GameButton::PROFILE_NAV_LOCKED
+            .iter()
+            .map(|&b| safe_chain.binding_of(b))
+            .collect();
+        assert_eq!(nav_sources.len(), GameButton::PROFILE_NAV_LOCKED.len());
     }
 
     #[test]
