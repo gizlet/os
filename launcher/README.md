@@ -436,10 +436,10 @@ When `gizlet run` starts an app that gets a permission, or a launcher, it listen
 | `media.command` | `device.control` | `id`, `command` (`play`, `pause`, `next`, `previous`, `stop`, `seek` or `skipto` with `arg`) |
 | `media.set_volume` | `device.control` | `id`, `percent` |
 | `downloads.cancel`, `power.sleep` | `device.control` | `id` of the gizlet; nothing |
-| `fs.external.volumes` | `fs.external` | Returns `volumes` with space information for `home`, `tf1` (4-partition cards), `tf2` and USB drives. In a [desktop session](#desktop-storage), the proxy lists ejectable drives and their current `eject_token`. The file manager gets its other locations from the mount table. |
+| `fs.external.volumes` | `fs.external` | Returns `volumes` with space information and `read_only` flag for `home`, `tf1` (4-partition cards), `tf2` and USB drives. In a [desktop session](#desktop-storage), the proxy lists ejectable drives and their current `eject_token`. The file manager gets its other locations from the mount table. |
 | `fs.external.eject` | `fs.external` | Desktop only. Send `volume` and its opaque `token` from the displayed entry. Only `safe_to_remove: true` confirms safe removal. |
 | `fs.external.ls`, `.stat`, `.mkdir`, `.rm` | `fs.external` | `volume`, `path` relative to it; `.rm` takes `recursive` |
-| `fs.external.copy`, `.move` | `fs.external` | `volume`, `from`, `to`, `overwrite` |
+| `fs.external.copy`, `.move` | `fs.external` | `volume` (source), optional `to_volume` (destination; defaults to `volume`), `from`, `to`, `overwrite`. Supports cross-volume transfers between `home`, `tf1`, `tf2`, and copying out of read-only USB drives; cross-volume `.move` publishes and syncs the destination before removing the source, and refuses read-only sources up front. |
 | `saves.list` | `saves.manage` | → each app's saves and their size |
 | `saves.export`, `saves.import` | `saves.manage` | `app_id`, `dest_in_home` or `src_in_home`: a zip under `/home` |
 | `saves.clear` | `saves.manage` | `app_id` |
@@ -465,7 +465,7 @@ Events come with `status.read`: `status.changed` (checked every 2 seconds), `dow
 
 An answer of `exit_to_run`, `exit_to_resume` or `exit_to_system` means: save and exit now, and the session starts what was asked for, then the launcher again. The same 1.5 seconds apply before it is ended.
 
-Programs that do not speak the socket can run `gizlet host COMMAND [--json]`, which asks through the app's broker (`GIZLET_BROKER`) with the same permissions: `hello`, `apps`, `app ID`, `launch ID [--no-return] [-- ARGS]`, `resume ID [--no-return]`, `status`, `downloads`, `open TARGET [--no-return]`, `volume set N`, `volume mute on|off`, `brightness set N`, `sleep`, `media ID COMMAND`, `media-vol ID N`, `download-cancel ID`, `fs volumes|ls|stat|mkdir|copy|move|rm ...`, `saves list|export|import|clear ...` and `pkg storage|install|uninstall ...`. It prints the result as JSON and exits with 77 when refused and 2 for wrong arguments.
+Programs that do not speak the socket can run `gizlet host COMMAND [--json]`, which asks through the app's broker (`GIZLET_BROKER`) with the same permissions: `hello`, `apps`, `app ID`, `launch ID [--no-return] [-- ARGS]`, `resume ID [--no-return]`, `status`, `downloads`, `open TARGET [--no-return]`, `volume set N`, `volume mute on|off`, `brightness set N`, `sleep`, `media ID COMMAND`, `media-vol ID N`, `download-cancel ID`, `fs volumes|ls|stat|mkdir|copy|move|rm ...` (`copy`/`move` take optional `--to-volume VOLUME` and `--overwrite`), `saves list|export|import|clear ...` and `pkg storage|install|uninstall ...`. It prints the result as JSON and exits with 77 when refused and 2 for wrong arguments.
 
 ### For launcher authors
 

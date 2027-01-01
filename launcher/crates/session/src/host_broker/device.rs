@@ -688,6 +688,7 @@ impl Backend for Device {
                     gizlet_packages::storage_v2::TF1_APPS_DIR.into(),
                     gizlet_base::paths::TF1_SHARED_DIR.into(),
                 ],
+                read_only: false,
             });
         }
         if let Some(path) = tf2.as_ref().filter(|p| gizlet_packages::files::mounted(p)) {

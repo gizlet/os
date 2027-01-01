@@ -174,13 +174,24 @@ pub fn volumes(volumes: &[Volume]) -> Vec<Value> {
         .iter()
         .filter_map(|volume| {
             let start = Start::open(&volume.mount).ok()?;
-            let space = space(start.fd.as_raw_fd());
+            let info = space(start.fd.as_raw_fd());
+            let read_only = if volume.read_only {
+                true
+            } else if let Some(rw) = volume.rw_mount.as_deref() {
+                Start::open(rw)
+                    .ok()
+                    .and_then(|s| space(s.fd.as_raw_fd()))
+                    .is_none_or(|s| s.read_only)
+            } else {
+                info.is_some_and(|s| s.read_only)
+            };
             Some(json!({
                 "id": volume.id,
                 "mount": volume.mount,
-                "fs": space.map(|s| s.kind.label().to_lowercase()),
-                "total_bytes": space.map(|s| s.total),
-                "free_bytes": space.map(|s| s.free),
+                "fs": info.map(|s| s.kind.label().to_lowercase()),
+                "total_bytes": info.map(|s| s.total),
+                "free_bytes": info.map(|s| s.free),
+                "read_only": read_only,
             }))
         })
         .collect()
@@ -269,6 +280,17 @@ fn reject_protected_in(vol: &Volume, root_fd: RawFd, parts: &[String]) -> Result
     Ok(())
 }
 
+fn is_read_only(vol: &Volume, fd: RawFd) -> bool {
+    vol.read_only || space(fd).is_some_and(|s| s.read_only)
+}
+
+fn reject_read_only(vol: &Volume, fd: RawFd, what: &str) -> Result<(), Error> {
+    if is_read_only(vol, fd) {
+        return Err(io_error(io::Error::from_raw_os_error(libc::EROFS), what));
+    }
+    Ok(())
+}
+
 pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let vol = volume(volumes, id)?;
     let parts = parts(path)?;
@@ -276,12 +298,13 @@ pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let start = Start::open(vol.write_mount())?;
     reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
+    let what = rfs::shown(&parts);
+    reject_read_only(vol, dir.as_raw_fd(), &what)?;
     let kind = space(dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
     rfs::check_name(kind, name).map_err(fs_error)?;
     if rfs::stat_at(dir.as_raw_fd(), name).is_ok() {
         return Err(Error::invalid(format!("{} already exists", rfs::shown(&parts))));
     }
-    let what = rfs::shown(&parts);
     if vol.id == "home" {
         rfs::require_space(dir.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, &what))?;
     }
@@ -502,43 +525,116 @@ fn ancestors(start: &Start, parts: &[String]) -> Result<Vec<(u64, u64)>, Error> 
         .collect()
 }
 
-/// `fs.external.copy` and `move` within one volume. What `to` held stays until the copy or move is
-/// complete, so one cut short, or without the room, changes nothing there.
-pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
-    let vol = volume(volumes, id)?;
+/// Summarizes a folder tree for `transfer`: total bytes and largest regular file (leaving out
+/// symbolic links and nested filesystems when copying), validating descendant names against
+/// Windows-named destination filesystems and refusing nested mountpoints when `moved` would later
+/// fail while removing the source tree.
+fn inspect_transfer_tree(
+    dir: RawFd,
+    dev: u64,
+    dst_kind: FsKind,
+    moved: bool,
+    depth: usize,
+) -> Result<(u64, u64), Error> {
+    if depth > 64 {
+        return Err(Error::io("folders nested too deep"));
+    }
+    let (mut bytes, mut largest) = (0u64, 0u64);
+    for name in rfs::names_raw(dir).map_err(|e| io_error(e, "."))? {
+        let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
+        if stat.dir && stat.dev != dev {
+            if moved {
+                return Err(Error::invalid(format!(
+                    "{} has another filesystem mounted in it",
+                    name.to_string_lossy()
+                )));
+            }
+            continue;
+        }
+        if !stat.file && !stat.dir {
+            continue;
+        }
+        if dst_kind.windows_names() {
+            let text = name.to_str().ok_or_else(|| {
+                Error::invalid(format!("{} does not take non-UTF-8 names", dst_kind.label()))
+            })?;
+            rfs::check_fs_chars(dst_kind, text).map_err(fs_error)?;
+        }
+        if stat.file {
+            bytes = bytes.saturating_add(stat.size);
+            largest = largest.max(stat.size);
+        } else {
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .map_err(|e| io_error(e, &name.to_string_lossy()))?;
+            let (b, l) = inspect_transfer_tree(sub.as_raw_fd(), dev, dst_kind, moved, depth + 1)?;
+            bytes = bytes.saturating_add(b);
+            largest = largest.max(l);
+        }
+    }
+    Ok((bytes, largest))
+}
+
+/// `fs.external.copy` and `move` within one volume or across volumes. What `to` held stays until
+/// the copy or move is complete, so one cut short, or without the room, changes nothing there.
+/// Cross-volume `move` removes the source only after the destination has been published and
+/// synced to disk.
+pub fn transfer(
+    volumes: &[Volume],
+    journal: &Journal,
+    from_id: &str,
+    from: &str,
+    to_id: &str,
+    to: &str,
+    overwrite: bool,
+    moved: bool,
+) -> Result<(), Error> {
+    let src_vol = volume(volumes, from_id)?;
+    let dst_vol = volume(volumes, to_id)?;
     let (from_parts, to_parts) = (parts(from)?, parts(to)?);
-    reject_protected(vol, &to_parts)?;
+    reject_protected(dst_vol, &to_parts)?;
     if moved {
-        reject_protected(vol, &from_parts)?;
+        reject_protected(src_vol, &from_parts)?;
     }
-    let mount = vol.write_mount().to_path_buf();
-    let start = Start::open(&mount)?;
-    reject_protected_in(vol, start.fd.as_raw_fd(), &to_parts)?;
+    let dst_mount = dst_vol.write_mount().to_path_buf();
+    let src_start = Start::open(src_vol.write_mount())?;
+    let dst_start = Start::open(&dst_mount)?;
+    reject_protected_in(dst_vol, dst_start.fd.as_raw_fd(), &to_parts)?;
     if moved {
-        reject_protected_in(vol, start.fd.as_raw_fd(), &from_parts)?;
+        reject_protected_in(src_vol, src_start.fd.as_raw_fd(), &from_parts)?;
     }
-    let (from_dir, from_name) = start.parent(&from_parts)?;
-    let (to_dir, to_name) = start.parent(&to_parts)?;
+    let (from_dir, from_name) = src_start.parent(&from_parts)?;
+    let (to_dir, to_name) = dst_start.parent(&to_parts)?;
+    reject_read_only(dst_vol, to_dir.as_raw_fd(), to)?;
+    if moved {
+        reject_read_only(src_vol, from_dir.as_raw_fd(), from)?;
+    }
+    let same_volume = src_vol.id == dst_vol.id && src_start.dev == dst_start.dev;
     // What it makes beside `to`, recorded first.
     let to_folder = &to_parts[..to_parts.len().saturating_sub(1)];
-    let note = |temp: &str, restore: Option<&str>| journal.note(&mount, to_folder, temp, restore);
+    let note = |temp: &str, restore: Option<&str>| journal.note(&dst_mount, to_folder, temp, restore);
     // Neither may hold the other: a folder copied into itself, or replaced by what it holds.
-    if to_parts.starts_with(&from_parts) {
-        return Err(Error::invalid(format!("{to} is inside {from}")));
-    }
-    if from_parts.starts_with(&to_parts) {
-        return Err(Error::invalid(format!("{from} is inside {to}")));
+    if same_volume {
+        if to_parts.starts_with(&from_parts) {
+            return Err(Error::invalid(format!("{to} is inside {from}")));
+        }
+        if from_parts.starts_with(&to_parts) {
+            return Err(Error::invalid(format!("{from} is inside {to}")));
+        }
     }
     let source = rfs::stat_at(from_dir.as_raw_fd(), from_name).map_err(|e| io_error(e, from))?;
     if !source.file && !source.dir {
         return Err(Error::invalid(format!("{from} is neither a file nor a folder")));
     }
-    // By what they are too, for names that differ only in case on a card that ignores it.
-    if source.dir && ancestors(&start, &to_parts)?.contains(&(source.dev, source.ino)) {
+    if moved && source.dir && source.dev != src_start.dev {
+        return Err(Error::invalid(format!("{from} has another filesystem mounted in it")));
+    }
+    // By what they are too, for names that differ only in case on a card that ignores it,
+    // or for two volumes aliasing the same filesystem.
+    if source.dir && ancestors(&dst_start, &to_parts)?.contains(&(source.dev, source.ino)) {
         return Err(Error::invalid(format!("{to} is inside {from}")));
     }
-    let kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
-    rfs::check_name(kind, to_name).map_err(fs_error)?;
+    let dst_kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    rfs::check_name(dst_kind, to_name).map_err(fs_error)?;
     // Whether `to` is to be replaced, or Ok(None) when it is the source itself. Asked again under
     // the names lock right before the result is put there: another request may have made it.
     let destination = || -> Result<Option<bool>, Error> {
@@ -548,7 +644,7 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
                 if !overwrite {
                     return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
                 }
-                if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
+                if existing.dir && ancestors(&src_start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
                     return Err(Error::invalid(format!("{from} is inside {to}")));
                 }
                 Ok(Some(true))
@@ -560,35 +656,38 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
         return Ok(());
     }
     let names = || rfs::NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if moved {
+    if moved && same_volume {
         let _names = names();
         let Some(replacing) = destination()? else { return Ok(()) };
         return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, from));
     }
-    // A copy needs the room, and each file must fit the filesystem.
+    // A copy (or cross-volume move) needs the room, and each file must fit the destination
+    // filesystem.
     let (bytes, largest) = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        let (bytes, _, largest) = tree_size(sub.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, from))?;
-        (bytes, largest)
+        inspect_transfer_tree(sub.as_raw_fd(), src_start.dev, dst_kind, moved, 0)?
     } else {
         (source.size, source.size)
     };
-    if let Some(max) = kind.max_file().filter(|max| largest > *max) {
-        return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", kind.label())));
+    if let Some(max) = dst_kind.max_file().filter(|max| largest > *max) {
+        return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", dst_kind.label())));
     }
-    let reserve = (vol.id == "home").then_some(rfs::DATA_RESERVE);
+    let reserve = (dst_vol.id == "home").then_some(rfs::DATA_RESERVE);
     if let Some(keep) = reserve {
         rfs::require_space(to_dir.as_raw_fd(), bytes.max(1), keep).map_err(|e| io_error(e, to))?;
     } else if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
     }
-    // Copied beside it under a name of its own, then put in its place.
+    // Copied beside it under a name of its own, synced, then put in its place.
     let staged = temp_name("copy");
     let _staged = note(&staged, None).map_err(|e| io_error(e, to))?;
     let name = OsString::from(from_name);
     let copied = if source.dir {
         let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, 0)
+        copy_tree(sub.as_raw_fd(), src_start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, 0).and_then(|()| {
+            let dir = rfs::open_at(to_dir.as_raw_fd(), &staged, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            sync_tree(dir.as_raw_fd(), 0)
+        })
     } else {
         copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged), reserve)
     };
@@ -600,15 +699,33 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
         let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
         return Err(io_error(error, to));
     }
-    let _names = names();
-    let published = destination().and_then(|replacing| match replacing {
-        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, to)),
-        None => Ok(()),
-    });
-    if published.is_err() {
-        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+    let published = {
+        let _names = names();
+        match destination() {
+            Ok(Some(replacing)) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note)
+                .map(|()| true)
+                .map_err(|e| io_error(e, to)),
+            Ok(None) => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    match published {
+        Ok(true) => {
+            if moved {
+                rfs::sync(to_dir.as_raw_fd()).map_err(|e| io_error(e, to))?;
+                rfs::remove(from_dir.as_raw_fd(), from_name).map_err(|e| io_error(e, from))?;
+            }
+            Ok(())
+        }
+        Ok(false) => {
+            let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+            Err(error)
+        }
     }
-    published
 }
 
 pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(), Error> {
@@ -618,6 +735,7 @@ pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(
     let start = Start::open(vol.write_mount())?;
     reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
+    reject_read_only(vol, dir.as_raw_fd(), path)?;
     let stat = rfs::stat_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, path))?;
     if stat.dir && !recursive {
         // The kernel refuses a folder with things in it, put there meanwhile or not.
@@ -1335,5 +1453,42 @@ mod tests {
         drop(journal);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(staging);
+    }
+
+    #[test]
+    fn inspect_transfer_tree_checks_windows_names_and_depth_limit() {
+        let root = std::env::temp_dir().join(format!("gizlet-host-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ok/sub")).unwrap();
+        std::fs::write(root.join("ok/sub/file.sav"), b"12345").unwrap();
+        let start = Start::open(&root).unwrap();
+        let ok_dir = start.dir(&["ok".into()]).unwrap();
+        assert_eq!(inspect_transfer_tree(ok_dir.as_raw_fd(), start.dev, FsKind::Fat32, true, 0).unwrap(), (5, 5));
+
+        std::fs::create_dir_all(root.join("bad/sub")).unwrap();
+        std::fs::write(root.join("bad/sub/what?.sav"), b"x").unwrap();
+        let bad_dir = start.dir(&["bad".into()]).unwrap();
+        assert!(inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Ext4, false, 0).is_ok());
+        assert_eq!(
+            inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Fat32, false, 0).unwrap_err().code,
+            code::INVALID_PARAMS
+        );
+        assert_eq!(
+            inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Exfat, true, 0).unwrap_err().code,
+            code::INVALID_PARAMS
+        );
+
+        let mut deep = root.join("deep");
+        for i in 0..70 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_dir = start.dir(&["deep".into()]).unwrap();
+        assert_eq!(
+            inspect_transfer_tree(deep_dir.as_raw_fd(), start.dev, FsKind::Ext4, false, 0).unwrap_err().code,
+            code::IO_ERROR
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
