@@ -2170,5 +2170,59 @@ fn cross_volume_move_retains_concurrently_replaced_or_mutated_sources() {
     assert!(!tf2.join("album/sub/one.txt").exists(), "copied file was pruned");
     assert_eq!(fs::read(tf2.join("album/sub/two.txt")).unwrap(), b"TWO-LATE", "uncopied file was retained");
 
+    // 4. Non-persistent-inode (FAT32/exFAT) source: a descendant file replaced with different
+    //    content of the exact same size and preserved mtime is caught by SHA-256 and retained,
+    //    while an unchanged sibling is pruned and a clean non-persistent move succeeds whole.
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let _fat_guard = super::files::force_non_persistent_ino();
+
+        fs::create_dir_all(tf2.join("fat-clean/sub")).unwrap();
+        fs::write(tf2.join("fat-clean/sub/rom.gb"), b"GB-ROM").unwrap();
+        ok(call(
+            &files,
+            &backend,
+            "fs.external.move",
+            &json!({ "volume": "tf2", "to_volume": "home", "from": "fat-clean", "to": "fat-clean" }),
+        ));
+        assert_eq!(fs::read(home.join("fat-clean/sub/rom.gb")).unwrap(), b"GB-ROM");
+        assert!(!tf2.join("fat-clean").exists());
+
+        fs::create_dir_all(tf2.join("fat-race/sub")).unwrap();
+        let target = tf2.join("fat-race/sub/save.bin");
+        fs::write(&target, b"OLD1").unwrap();
+        fs::write(tf2.join("fat-race/sub/same.bin"), b"SAME").unwrap();
+        let orig_meta = fs::metadata(&target).unwrap();
+        let orig_mtime = libc::timespec { tv_sec: orig_meta.mtime(), tv_nsec: orig_meta.mtime_nsec() };
+        let race_dir = tf2.join("fat-race/sub");
+        super::files::on_before_move_remove(move || {
+            let tmp = race_dir.join("save.new");
+            let dst = race_dir.join("save.bin");
+            fs::write(&tmp, b"NEW2").unwrap();
+            let c_tmp = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+            let times = [orig_mtime, orig_mtime];
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c_tmp.as_ptr(), times.as_ptr(), 0) }, 0);
+            fs::rename(&tmp, &dst).unwrap();
+        });
+        assert_eq!(
+            code_of(call(
+                &files,
+                &backend,
+                "fs.external.move",
+                &json!({ "volume": "tf2", "to_volume": "home", "from": "fat-race", "to": "fat-race" }),
+            )),
+            code::BUSY
+        );
+        assert_eq!(fs::read(home.join("fat-race/sub/save.bin")).unwrap(), b"OLD1");
+        assert_eq!(fs::read(home.join("fat-race/sub/same.bin")).unwrap(), b"SAME");
+        assert!(!tf2.join("fat-race/sub/same.bin").exists(), "verified identical file was pruned");
+        assert_eq!(
+            fs::read(tf2.join("fat-race/sub/save.bin")).unwrap(),
+            b"NEW2",
+            "same-size same-mtime replacement on FAT/exFAT was retained"
+        );
+    }
+
     let _ = fs::remove_dir_all(root);
 }

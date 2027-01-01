@@ -6,6 +6,7 @@
 //! shell does. Deleting never follows a link, and never descends into another
 //! filesystem mounted below the folder deleted.
 
+use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -808,6 +809,35 @@ impl io::Write for ReservedWriter<'_> {
     }
 }
 
+/// Computes the SHA-256 digest of `reader` to EOF.
+pub fn sha256_reader(reader: &mut impl io::Read) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Copies all bytes from `reader` into `writer`, returning the SHA-256 digest of the copied bytes.
+pub fn copy_with_sha256(reader: &mut impl io::Read, writer: &mut impl io::Write) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// Free and total bytes of the filesystem holding `fd`, its kind, device ID and read-only flag.
 pub fn space_of(fd: RawFd) -> io::Result<Space> {
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -1070,6 +1100,10 @@ mod tests {
         let root = temp("space-ro");
         let space = space_of(Root::new(root.clone()).open_root().unwrap().as_raw_fd()).unwrap();
         assert!(!space.read_only);
+        let mut dst = Vec::new();
+        let copy_hash = copy_with_sha256(&mut &b"hello gizlet"[..], &mut dst).unwrap();
+        assert_eq!(dst, b"hello gizlet");
+        assert_eq!(copy_hash, sha256_reader(&mut &dst[..]).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -343,13 +343,20 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
 fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr, reserve: Option<u64>) -> io::Result<()> {
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
-    let _ = copy_open_file(&mut source, to, to_name, reserve)?;
+    let _ = copy_open_file(&mut source, to, to_name, reserve, false)?;
     Ok(())
 }
 
 /// Copies an already-opened regular file `source` to `to_name` in `to`, returning its `Stat`
-/// before the copy and whether its size or modification time changed while streaming.
-fn copy_open_file(source: &mut File, to: RawFd, to_name: &OsStr, reserve: Option<u64>) -> io::Result<(rfs::Stat, bool)> {
+/// before the copy, whether its size or modification time changed while streaming, and (when
+/// `hash` is true) the SHA-256 digest of the copied bytes.
+fn copy_open_file(
+    source: &mut File,
+    to: RawFd,
+    to_name: &OsStr,
+    reserve: Option<u64>,
+    hash: bool,
+) -> io::Result<(rfs::Stat, bool, Option<[u8; 32]>)> {
     let before = rfs::fstat(source.as_raw_fd())?;
     if !before.file {
         return Err(io::Error::other("expected a regular file"));
@@ -359,24 +366,37 @@ fn copy_open_file(source: &mut File, to: RawFd, to_name: &OsStr, reserve: Option
     }
     let mut dest = rfs::create_private_new_at(to, to_name)?;
     let copied = (|| {
-        if let Some(bytes) = reserve {
+        let digest = if let Some(bytes) = reserve {
             let mut writer = rfs::ReservedWriter::new(&dest, bytes);
-            io::copy(source, &mut writer)?;
+            let digest = if hash {
+                Some(rfs::copy_with_sha256(source, &mut writer)?)
+            } else {
+                io::copy(source, &mut writer)?;
+                None
+            };
             writer.flush()?;
+            digest
+        } else if hash {
+            Some(rfs::copy_with_sha256(source, &mut dest)?)
         } else {
             io::copy(source, &mut dest)?;
-        }
+            None
+        };
         apply_volume_mode(dest.as_raw_fd(), reserve.is_some(), false, before.mode & 0o111 != 0)?;
-        dest.sync_all()
+        dest.sync_all()?;
+        Ok(digest)
     })();
-    if let Err(error) = copied {
-        drop(dest);
-        let _ = rfs::unlink_at(to, to_name, false);
-        return Err(error);
-    }
+    let digest = match copied {
+        Ok(digest) => digest,
+        Err(error) => {
+            drop(dest);
+            let _ = rfs::unlink_at(to, to_name, false);
+            return Err(error);
+        }
+    };
     let after = rfs::fstat(source.as_raw_fd())?;
     let changed = after.size != before.size || after.modified != before.modified;
-    Ok((before, changed))
+    Ok((before, changed, digest))
 }
 
 /// The home volume is on ext4. Changes there must succeed, whereas removable
@@ -393,15 +413,16 @@ fn apply_volume_mode(fd: RawFd, is_home: bool, dir: bool, executable: bool) -> i
 /// only what was actually copied without deleting concurrently added or replaced source entries.
 #[derive(Debug)]
 enum CopiedEntry {
-    File { name: OsString, stat: rfs::Stat, changed: bool },
+    File { name: OsString, stat: rfs::Stat, changed: bool, sha256: Option<[u8; 32]> },
     Dir { name: OsString, stat: rfs::Stat, children: Vec<CopiedEntry> },
 }
 
 /// Copies the folder `from` into the new folder `to_name` in `to`. When `strict` is false (a
 /// copy), links and other filesystems are left out. When `strict` is true (a cross-volume move),
 /// unsupported entries or nested mountpoints fail the transfer so nothing is silently deleted, and
-/// copied entries are recorded for verified source pruning. Names are kept as they are, UTF-8 or
-/// not, so nothing in it is left behind.
+/// copied entries are recorded for verified source pruning (with SHA-256 digests when `hash` is
+/// true for filesystems without persistent inodes such as FAT32/exFAT). Names are kept as they
+/// are, UTF-8 or not, so nothing in it is left behind.
 fn copy_tree(
     from: RawFd,
     dev: u64,
@@ -409,6 +430,7 @@ fn copy_tree(
     to_name: &OsStr,
     reserve: Option<u64>,
     strict: bool,
+    hash: bool,
     depth: usize,
 ) -> io::Result<Vec<CopiedEntry>> {
     if depth > 64 {
@@ -426,9 +448,9 @@ fn copy_tree(
         if stat.file {
             let fd = rfs::open_at(from, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
             let mut file = File::from(fd);
-            let (file_stat, changed) = copy_open_file(&mut file, made.as_raw_fd(), &name, reserve)?;
+            let (file_stat, changed, sha256) = copy_open_file(&mut file, made.as_raw_fd(), &name, reserve, strict && hash)?;
             if strict {
-                copied.push(CopiedEntry::File { name, stat: file_stat, changed });
+                copied.push(CopiedEntry::File { name, stat: file_stat, changed, sha256 });
             }
         } else if stat.dir && stat.dev == dev {
             let sub = rfs::open_at(from, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
@@ -439,7 +461,7 @@ fn copy_tree(
                 }
                 continue;
             }
-            let children = copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, reserve, strict, depth + 1)?;
+            let children = copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, reserve, strict, hash, depth + 1)?;
             if strict {
                 copied.push(CopiedEntry::Dir { name, stat: dir_stat, children });
             }
@@ -458,33 +480,82 @@ fn copy_tree(
 
 /// Removes only the verified entries recorded in `entries` below `dir`, skipping any file or
 /// folder that was concurrently replaced or modified and leaving non-empty folders intact.
+/// On filesystems without persistent inodes (`!persistent_ino`, i.e. FAT32/exFAT), each descendant
+/// file is pinned open and verified by SHA-256 against the copied bytes before unlinking so a
+/// same-size, same-timestamp replacement is never deleted.
 /// Returns `true` if any source item was retained because it changed during the move.
 fn prune_copied_tree(dir: RawFd, entries: &[CopiedEntry], persistent_ino: bool) -> io::Result<bool> {
     let mut retained = false;
     for entry in entries {
         match entry {
-            CopiedEntry::File { name, stat, changed } => {
+            CopiedEntry::File { name, stat, changed, sha256 } => {
                 if *changed {
                     retained = true;
                     continue;
                 }
-                match rfs::stat_at(dir, name) {
-                    Ok(cur)
-                        if cur.file
-                            && cur.dev == stat.dev
-                            && (!persistent_ino || cur.ino == stat.ino)
-                            && cur.size == stat.size
-                            && cur.modified == stat.modified =>
-                    {
-                        if let Err(err) = rfs::unlink_at(dir, name, false) {
-                            if err.raw_os_error() != Some(libc::ENOENT) {
-                                return Err(err);
+                if persistent_ino {
+                    match rfs::stat_at(dir, name) {
+                        Ok(cur)
+                            if cur.file
+                                && (cur.dev, cur.ino) == (stat.dev, stat.ino)
+                                && cur.size == stat.size
+                                && cur.modified == stat.modified =>
+                        {
+                            if let Err(err) = rfs::unlink_at(dir, name, false) {
+                                if err.raw_os_error() != Some(libc::ENOENT) {
+                                    return Err(err);
+                                }
                             }
                         }
+                        Ok(_) => retained = true,
+                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                        Err(err) => return Err(err),
                     }
-                    Ok(_) => retained = true,
-                    Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
-                    Err(err) => return Err(err),
+                } else {
+                    let Some(expected) = sha256 else {
+                        retained = true;
+                        continue;
+                    };
+                    let fd = match rfs::open_at(dir, name, libc::O_NOFOLLOW | libc::O_NONBLOCK) {
+                        Ok(fd) => fd,
+                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+                        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) => {
+                            retained = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let mut file = File::from(fd);
+                    let before = rfs::fstat(file.as_raw_fd())?;
+                    if !before.file
+                        || before.dev != stat.dev
+                        || before.size != stat.size
+                        || before.modified != stat.modified
+                    {
+                        retained = true;
+                        continue;
+                    }
+                    let actual = rfs::sha256_reader(&mut file)?;
+                    let after = rfs::fstat(file.as_raw_fd())?;
+                    // While `file` stays open, its inode stays pinned in icache even on FAT/exFAT.
+                    let still_same_entry = matches!(
+                        rfs::stat_at(dir, name),
+                        Ok(cur) if cur.file && (cur.dev, cur.ino) == (before.dev, before.ino)
+                    );
+                    if actual != *expected
+                        || after.size != before.size
+                        || after.modified != before.modified
+                        || !still_same_entry
+                    {
+                        retained = true;
+                        continue;
+                    }
+                    drop(file);
+                    if let Err(err) = rfs::unlink_at(dir, name, false) {
+                        if err.raw_os_error() != Some(libc::ENOENT) {
+                            return Err(err);
+                        }
+                    }
                 }
             }
             CopiedEntry::Dir { name, stat, children } => {
@@ -529,6 +600,7 @@ fn prune_copied_tree(dir: RawFd, entries: &[CopiedEntry], persistent_ino: bool) 
 #[cfg(test)]
 thread_local! {
     static BEFORE_MOVE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static FORCE_NON_PERSISTENT_INO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -548,6 +620,34 @@ fn run_before_move_remove() {
 fn run_before_move_remove() {}
 
 #[cfg(test)]
+pub(super) struct NonPersistentInoGuard(bool);
+
+#[cfg(test)]
+impl Drop for NonPersistentInoGuard {
+    fn drop(&mut self) {
+        FORCE_NON_PERSISTENT_INO.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn force_non_persistent_ino() -> NonPersistentInoGuard {
+    let prev = FORCE_NON_PERSISTENT_INO.with(|flag| {
+        let prev = flag.get();
+        flag.set(true);
+        prev
+    });
+    NonPersistentInoGuard(prev)
+}
+
+fn has_persistent_inodes(kind: FsKind) -> bool {
+    #[cfg(test)]
+    if FORCE_NON_PERSISTENT_INO.with(std::cell::Cell::get) {
+        return false;
+    }
+    !matches!(kind, FsKind::Fat32 | FsKind::Exfat)
+}
+
+#[cfg(test)]
 #[test]
 fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
     use std::fs;
@@ -561,7 +661,7 @@ fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
     let nested = start.dir(&["saves".into(), "nested".into()]).unwrap();
     let full = Some(u64::MAX);
     let copy = OsStr::new("copy");
-    let err = copy_tree(src.as_raw_fd(), start.dev, to, copy, full, false, 0).unwrap_err();
+    let err = copy_tree(src.as_raw_fd(), start.dev, to, copy, full, false, false, 0).unwrap_err();
     assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
     let err = copy_file(nested.as_raw_fd(), OsStr::new("file"), to, copy, full).unwrap_err();
     assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
@@ -572,7 +672,7 @@ fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
     assert_eq!(out.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
     drop(out);
     assert_eq!(file.metadata().unwrap().len(), 0);
-    copy_tree(src.as_raw_fd(), start.dev, to, copy, Some(0), false, 0).unwrap();
+    copy_tree(src.as_raw_fd(), start.dev, to, copy, Some(0), false, false, 0).unwrap();
     assert_eq!(fs::read(root.join("copy/nested/file")).unwrap(), b"data");
     let _ = fs::remove_dir_all(root);
 }
@@ -857,6 +957,8 @@ pub fn transfer(
     } else if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
     }
+    let src_kind = space(from_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    let persistent_ino = has_persistent_inodes(src_kind);
     // Copied beside it under a name of its own, synced, then put in its place.
     let staged = temp_name("copy");
     let _staged = note(&staged, None).map_err(|e| io_error(e, to))?;
@@ -865,14 +967,23 @@ pub fn transfer(
         Dir(Vec<CopiedEntry>),
     }
     let copied = match &mut pinned {
-        PinnedSource::Dir(sub, _) => copy_tree(sub.as_raw_fd(), src_start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, moved, 0)
-            .and_then(|entries| {
-                let dir = rfs::open_at(to_dir.as_raw_fd(), &staged, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-                sync_tree(dir.as_raw_fd(), 0)?;
-                Ok(CopiedPayload::Dir(entries))
-            }),
-        PinnedSource::File(file, _) => copy_open_file(file, to_dir.as_raw_fd(), OsStr::new(&staged), reserve)
-            .map(|(st, changed)| CopiedPayload::File(st, changed)),
+        PinnedSource::Dir(sub, _) => copy_tree(
+            sub.as_raw_fd(),
+            src_start.dev,
+            to_dir.as_raw_fd(),
+            OsStr::new(&staged),
+            reserve,
+            moved,
+            !persistent_ino,
+            0,
+        )
+        .and_then(|entries| {
+            let dir = rfs::open_at(to_dir.as_raw_fd(), &staged, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            sync_tree(dir.as_raw_fd(), 0)?;
+            Ok(CopiedPayload::Dir(entries))
+        }),
+        PinnedSource::File(file, _) => copy_open_file(file, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, false)
+            .map(|(st, changed, _)| CopiedPayload::File(st, changed)),
     };
     let copied = copied.and_then(|payload| match reserve {
         Some(keep) => rfs::require_space(to_dir.as_raw_fd(), 0, keep).map(|()| payload),
@@ -903,8 +1014,6 @@ pub fn transfer(
             if moved {
                 rfs::sync(to_dir.as_raw_fd()).map_err(|e| io_error(e, to))?;
                 run_before_move_remove();
-                let src_kind = space(from_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
-                let persistent_ino = !matches!(src_kind, FsKind::Fat32 | FsKind::Exfat);
                 let _names = names();
                 match (pinned, payload) {
                     (PinnedSource::File(file, _), CopiedPayload::File(copied_stat, changed)) => {
