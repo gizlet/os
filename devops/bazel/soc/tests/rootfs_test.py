@@ -1969,6 +1969,31 @@ esac
         assert r15_ab.returncode == 0, f"{r15_ab.stdout}{r15_ab.stderr}"
         assert (settings_dir / "system-channel").read_text() == "dev\n"
         assert not (settings_dir / "factory-version").exists()
+
+        # 16) Power-loss / sync failure mid-factory-channel reset: if sync fails before Dev OTA
+        #     pointers are cleared, factory-version and stale slot_a must remain intact so the
+        #     next boot retries and completes the cleanup cleanly.
+        (run_dir / "gizlet-os-slot").write_text("factory\n")
+        if (boot_mnt / "ota_curb.flg").exists():
+            (boot_mnt / "ota_curb.flg").unlink()
+        (os_store / "slot_a").mkdir(parents=True, exist_ok=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-dev-slot-a")
+        (ota_store / "current").symlink_to("v0.43.6-dev.15.dev015")
+        (settings_dir / "system-channel").write_text("dev\n")
+        (settings_dir / "factory-version").write_text("0.43.5\n")
+        sync_fail.write_text("1")
+        r16_fail = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        sync_fail.unlink()
+        assert r16_fail.returncode == 0, f"{r16_fail.stdout}{r16_fail.stderr}"
+        assert (os_store / "slot_a").is_dir(), "failed factory channel sync must preserve slot_a marker for retry"
+        assert (ota_store / "current").is_symlink(), "failed sync before pointer cleanup left current intact"
+
+        r16_retry = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        assert r16_retry.returncode == 0, f"{r16_retry.stdout}{r16_retry.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "stable\n"
+        assert (settings_dir / "factory-version").read_text() == "0.43.5\n"
+        assert not (os_store / "slot_a").exists()
+        assert not (ota_store / "current").exists() and not (ota_store / "current").is_symlink()
     print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
 
 

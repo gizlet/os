@@ -176,6 +176,7 @@ complete_interrupted_os_commit() {
 # Reconciles p1 OS OTA state after a rollback, an interrupted commit cleanup,
 # or a PC flash.sh --update that reset p1 back to factory.
 reconcile_os_boot() {
+    defer_factory_cleanup=${1-}
     os_trial_active && return 0
     [ -d "$os_store" ] || return 0
     cur_slot=$(os_slot)
@@ -221,7 +222,11 @@ reconcile_os_boot() {
             if [ -d "$os_store/slot_a" ] || [ -d "$os_store/slot_b" ]; then
                 pc_reset_os=yes
             fi
-            rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/committing" "$os_store/pending-tag"
+            if [ "$defer_factory_cleanup" = defer ]; then
+                cleanup_factory_os_slots=yes
+            else
+                rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/committing" "$os_store/pending-tag"
+            fi
         elif [ -r "$os_store/committing" ]; then
             complete_interrupted_os_commit "$cur_slot"
         fi
@@ -326,6 +331,9 @@ legacy_overrides_generation() {
 # image changed (fresh card flash or PC keep-data update) or a PC update reset
 # p1 from an A/B OS slot back to factory. Never touches system-channel on A/B
 # slots or when p2 is unchanged, so manual Settings channel choices persist.
+# Crash-safe ordering: (1) write system-channel, (2) clear stale Dev OTA
+# pointers when switching to stable, (3) commit factory-version last so a power
+# loss at any earlier step retries cleanly on the next boot.
 sync_factory_channel() {
     fv=${1-}
     reset_from_ab=${2-}
@@ -344,17 +352,14 @@ sync_factory_channel() {
     fi
     printf '%s\n' "$target_channel" > "$channel_file.new" &&
         chmod 0644 "$channel_file.new" &&
-        mv -fT "$channel_file.new" "$channel_file" &&
-        printf '%s\n' "$fv" > "$factory_version_file.new" &&
-        chmod 0644 "$factory_version_file.new" &&
-        mv -fT "$factory_version_file.new" "$factory_version_file" || {
-        rm -f "$channel_file.new" "$factory_version_file.new" 2>/dev/null || :
+        mv -fT "$channel_file.new" "$channel_file" || {
+        rm -f "$channel_file.new" 2>/dev/null || :
         return 1
     }
-    sync -f "$settings_dir" || :
+    sync -f "$settings_dir" || return 1
     # When a PC keep-data update flashes a Stable p2 over a card that previously
     # ran or staged a higher-numbered Dev OTA generation, clear stale Dev OTA
-    # pointers so the freshly flashed Stable p2 boots immediately.
+    # pointers BEFORE committing factory-version so power loss retries cleanup.
     if [ "$target_channel" = stable ] && [ -d "$store" ]; then
         cleared_ota=
         committed=$(pointer current || :)
@@ -362,7 +367,7 @@ sync_factory_channel() {
             committed_ver=${committed%.*}
             committed_ver=${committed_ver#v}
             if dev_version "$committed_ver" && newer "$committed_ver" "$fv"; then
-                rm -f "$store/current" "$store/previous" "$store/pending" "$store/attempt"
+                rm -f "$store/current" "$store/previous" "$store/pending" "$store/attempt" || return 1
                 cleared_ota=yes
             fi
         fi
@@ -372,13 +377,22 @@ sync_factory_channel() {
                 pend_ver=${pend%.*}
                 pend_ver=${pend_ver#v}
                 if dev_version "$pend_ver" && newer "$pend_ver" "$fv"; then
-                    rm -f "$store/pending" "$store/attempt"
+                    rm -f "$store/pending" "$store/attempt" || return 1
                     cleared_ota=yes
                 fi
             fi
         fi
-        [ -z "$cleared_ota" ] || sync -f "$store" || :
+        if [ -n "$cleared_ota" ]; then
+            sync -f "$store" || return 1
+        fi
     fi
+    printf '%s\n' "$fv" > "$factory_version_file.new" &&
+        chmod 0644 "$factory_version_file.new" &&
+        mv -fT "$factory_version_file.new" "$factory_version_file" || {
+        rm -f "$factory_version_file.new" 2>/dev/null || :
+        return 1
+    }
+    sync -f "$settings_dir" || :
 }
 
 restore() {
@@ -389,8 +403,14 @@ restore() {
         return 0
     fi
     pc_reset_os=
-    reconcile_os_boot || :
-    sync_factory_channel "$fv" "$pc_reset_os" || :
+    cleanup_factory_os_slots=
+    reconcile_os_boot defer || :
+    if sync_factory_channel "$fv" "$pc_reset_os"; then
+        if [ -n "$cleanup_factory_os_slots" ]; then
+            rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/committing" "$os_store/pending-tag"
+            sync -f "$os_store" 2>/dev/null || :
+        fi
+    fi
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
     if ! mount_candidate "$committed" confirmed; then
