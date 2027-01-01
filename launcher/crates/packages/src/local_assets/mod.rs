@@ -3541,11 +3541,7 @@ fn resolve_manual_zip_entry(
     let Some(single) = single else {
         return Err("zip archive must contain exactly one matching ROM file".into());
     };
-    let b64 = if std::str::from_utf8(&single.entry.raw_name).is_ok() {
-        None
-    } else {
-        Some(base64::engine::general_purpose::STANDARD.encode(&single.entry.raw_name))
-    };
+    let b64 = single.entry.raw_name_b64();
     Ok((Some(single.entry.display_name), b64))
 }
 
@@ -4180,6 +4176,33 @@ pub fn rom_cache_entry_path(
     Ok((dest, file_name))
 }
 
+fn find_bound_zip_entry(
+    mut entries: Vec<zip_inspect::ZipEntryInfo>,
+    zip_entry: &str,
+    zip_entry_b64: Option<&str>,
+    zip_path: &Path,
+) -> Result<zip_inspect::ZipEntryInfo, String> {
+    if let Some(b64) = zip_entry_b64 {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("invalid zip_entry_b64: {e}"))?;
+        return entries
+            .into_iter()
+            .find(|e| e.raw_name == raw)
+            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()));
+    }
+    if let Some(idx) = entries.iter().position(|e| e.display_name == zip_entry) {
+        return Ok(entries.swap_remove(idx));
+    }
+    // Pre-fix generic direct-launch bindings omitted `zip_entry_b64` and persisted
+    // `String::from_utf8_lossy(&raw_name)`. Fall back to the exact lossy match so
+    // already-provisioned shells keep launching cleanly after OTA.
+    entries
+        .into_iter()
+        .find(|e| String::from_utf8_lossy(&e.raw_name) == zip_entry)
+        .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))
+}
+
 /// Extracts a `.zip` single-ROM entry into `/data/device/rom-cache/<id>/`
 /// (`root 0711` / `0755` / `0644`, strictly under root-owned ancestors),
 /// using verified no-follow directory descriptors and exclusive temp files.
@@ -4215,21 +4238,7 @@ pub fn ensure_zip_rom_cached(
         let mut file = crate::apps::open_nofollow(zip_path)
             .map_err(|e| format!("{}: {e}", zip_path.display()))?;
         let entries = zip_inspect::read_central_directory(&mut file)?;
-        let target_raw = match zip_entry_b64 {
-            Some(b64) => Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
-            ),
-            None => None,
-        };
-        let entry = entries
-            .into_iter()
-            .find(|e| match &target_raw {
-                Some(raw) => e.raw_name == *raw,
-                None => e.display_name == zip_entry,
-            })
-            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+        let entry = find_bound_zip_entry(entries, zip_entry, zip_entry_b64, zip_path)?;
 
         zip_inspect::extract_zip_entry_into_dir_fd(zip_path, &entry, dir_fd.as_raw_fd(), &file_name)?;
         zip_inspect::prune_dir_fd_by_prefix(dir_fd.as_raw_fd(), &prefix, Some(&file_name));
@@ -4247,21 +4256,7 @@ pub fn ensure_zip_rom_cached(
         let mut file = crate::apps::open_nofollow(zip_path)
             .map_err(|e| format!("{}: {e}", zip_path.display()))?;
         let entries = zip_inspect::read_central_directory(&mut file)?;
-        let target_raw = match zip_entry_b64 {
-            Some(b64) => Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| format!("invalid zip_entry_b64: {e}"))?,
-            ),
-            None => None,
-        };
-        let entry = entries
-            .into_iter()
-            .find(|e| match &target_raw {
-                Some(raw) => e.raw_name == *raw,
-                None => e.display_name == zip_entry,
-            })
-            .ok_or_else(|| format!("entry {zip_entry:?} not found in {}", zip_path.display()))?;
+        let entry = find_bound_zip_entry(entries, zip_entry, zip_entry_b64, zip_path)?;
         zip_inspect::extract_zip_entry_to_file(zip_path, &entry, &dest)?;
         prune_slot_rom_cache(library, app_id, slot_name, Some(&file_name));
         Ok(dest)

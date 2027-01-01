@@ -101,6 +101,7 @@ gizlet-cli = { path = "crates/cli" }
 gizlet-system-ui = { path = "crates/system-ui" }
 base64 = "0.23"
 bytes = "1"
+encoding_rs = "0.8"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false }
 gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.3.0" }
