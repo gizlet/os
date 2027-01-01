@@ -1811,7 +1811,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             let is_done = key == SearchKey::Done;
             let is_lang_on = key == SearchKey::Language && ime.mode() != crate::ime::Mode::Latin;
             let bg = if is_f {
-                pal.primary
+                p.focus_color()
             } else if is_done || is_lang_on {
                 alpha(pal.primary, 0.22)
             } else if is_slash {
@@ -1824,7 +1824,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
                 focus_rect = Some((kx, ry, kw, key_h));
             }
             let fg = if is_f {
-                pal.on_primary
+                pal.on_focus
             } else if is_done || is_lang_on {
                 tone(p, pal.primary)
             } else if is_slash {

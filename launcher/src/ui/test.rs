@@ -71,7 +71,7 @@ impl Look {
                 label: mix(pal.on_surface_variant, pal.on_surface, 0.3),
                 drop: alpha(black, 0.4),
                 on: p.focus_color(),
-                ink: pal.on_primary,
+                ink: pal.on_focus,
             }
         } else {
             let key = mix(pal.outline, pal.on_surface, 0.62);
@@ -86,7 +86,7 @@ impl Look {
                 label: alpha(pal.surface, 0.95),
                 drop: alpha(pal.shadow, 0.6),
                 on: p.focus_color(),
-                ink: pal.on_primary,
+                ink: pal.on_focus,
             }
         }
     }

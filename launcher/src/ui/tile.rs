@@ -10,7 +10,7 @@
 use rayui::ffi::{self, Color, Rectangle, Vector2};
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, mix, rgb};
+use rayui::theme::{alpha, rgb};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -449,12 +449,18 @@ impl TileMask {
         self.draw(p, shape, 1, 0.0, color);
     }
 
-    /// Draws the focus ring + outer halo in a single 4-vertex quad with a crisp
-    /// one-shot arrival sheen brightening the ring during `pop`.
+    /// Draws the three-layer focus stroke around the tile contour via `Painter::focus_stroke`.
     pub fn focus(self, p: &Painter, shape: &Tile, pop: f32) {
-        let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
-        let color = mix(p.focus_color(), rgb(0xffffff), sheen * 0.42);
-        self.draw(p, shape, 3, pop.max(0.0) * 2.0, color);
+        let _ = self;
+        p.focus_stroke(
+            shape.x,
+            shape.y,
+            shape.size,
+            shape.size,
+            shape.size * CORNER_SPAN,
+            2.5 + pop.max(0.0) * 2.0,
+            4.0,
+        );
     }
 }
 
@@ -531,15 +537,15 @@ impl Tile {
     }
 
     pub fn focus(&self, p: &Painter, pop: f32) {
-        self.focus_with(p, pop, p.focus_color());
-    }
-
-    pub fn focus_with(&self, p: &Painter, pop: f32, color: Color) {
-        let gap = 2.5 + pop * 2.0;
-        let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
-        let color = mix(color, rgb(0xffffff), sheen * 0.42);
-        self.stroke(p, gap + 3.0, gap + 9.0, alpha(color, 0.18));
-        self.stroke(p, gap, gap + 5.0, color);
+        p.focus_stroke(
+            self.x,
+            self.y,
+            self.size,
+            self.size,
+            self.size * CORNER_SPAN,
+            2.5 + pop.max(0.0) * 2.0,
+            4.0,
+        );
     }
 }
 

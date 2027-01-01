@@ -9,7 +9,7 @@ use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
 use rayui::platform::fonts::Weight;
-use rayui::theme::{alpha, mix, rgb};
+use rayui::theme::{alpha, rgb};
 
 const GAP: f32 = 22.0;
 
@@ -23,31 +23,13 @@ const BUTTON_GAP: f32 = 30.0;
 /// The focused row of a list: a card with a ring around it.
 pub(super) fn focus_card(p: &Painter, x: f32, y: f32, width: f32, height: f32, radius: f32) {
     p.rect(x, y, width, height, radius, p.theme.colors.surface_variant);
-    p.outline(x - 4.0, y - 4.0, width + 8.0, height + 8.0, radius + 4.0, 5.0, alpha(p.focus_color(), 0.18));
-    p.outline(x, y, width, height, radius, 3.0, p.focus_color());
+    p.focus_stroke(x, y, width, height, radius, 0.0, 3.0);
 }
 
-/// The focus ring around a rounded rectangle, with a short pop and one-shot
-/// arrival gleam when focus lands.
+/// The focus ring around a rounded rectangle, with a short pop when focus lands.
 pub fn focus_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, radius: f32, pop: f32) {
-    let gap = 5.0 + pop * 4.0;
-    let thick = 5.0;
-    let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
-    let c = mix(p.focus_color(), rgb(0xffffff), sheen * 0.35);
-    if gap > 0.0 {
-        // Cover the shadow inside the gap so the ring reads as separate.
-        let bg = mix(p.theme.colors.background_top, p.theme.colors.background_bottom, 0.5);
-        p.outline(x - gap, y - gap, w + 2.0 * gap, h + 2.0 * gap, radius + gap, gap + 0.5, bg);
-    }
-    let (x, y, w, h, r) = (
-        x - gap - thick,
-        y - gap - thick,
-        w + 2.0 * (gap + thick),
-        h + 2.0 * (gap + thick),
-        radius + gap + thick,
-    );
-    p.outline(x - 4.0, y - 4.0, w + 8.0, h + 8.0, r + 4.0, 6.0, alpha(c, 0.18));
-    p.outline(x, y, w, h, r, thick, c);
+    let gap = (5.0 + pop * 4.0).max(0.0);
+    p.focus_stroke(x, y, w, h, radius, gap, 4.0);
 }
 
 fn dock_icon(p: &mut Painter, button: HomeButton, cx: f32, cy: f32, size: f32, hole: Color) {
@@ -255,7 +237,7 @@ fn needs_update_banner(p: &mut Painter, app: &App, heading_end: f32) {
     let bh = h - 12.0;
     let (bx, by) = (right - 8.0 - button_w, cy - bh / 2.0);
     if focused {
-        p.outline(bx - 3.0, by - 3.0, button_w + 6.0, bh + 6.0, bh / 2.0 + 3.0, 2.5, p.focus_color());
+        p.focus_stroke(bx, by, button_w, bh, bh / 2.0, 1.5, 2.5);
     }
     p.rect(bx, by, button_w, bh, bh / 2.0, if focused { pal.primary } else { pal.surface_variant });
     p.text_center(label, bx + button_w / 2.0, cy, 19.0, Weight::Bold, if focused { pal.on_primary } else { pal.on_surface });
@@ -364,10 +346,8 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         let adjusting = app.kids_adjust == Some(*b);
         if focused {
-            let g = 5.0 + pop * 3.0;
-            let c = p.focus_color();
-            p.ring(cx, cy, r + g, r + g + 5.0, 0.0, 360.0, c);
-            p.ring(cx, cy, r + g + 5.0, r + g + 10.0, 0.0, 360.0, alpha(c, 0.18));
+            let g = 5.0 + pop.max(0.0) * 3.0;
+            p.focus_stroke(cx - r, cy - r, d, d, r, g, 4.5);
             let label = match level {
                 Some(level) => format!("{} {}%", app.t(b.title()), (level * 100.0).round()),
                 None => app.t(b.title()).to_string(),
@@ -375,7 +355,7 @@ pub fn kids(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             p.text_center(&label, cx, cy + r + 34.0, 23.0, Weight::Regular, pal.on_surface);
         }
         if adjusting {
-            let c = p.focus_color();
+            let c = pal.focus_text;
             icons::chevron(p, cx - r - 30.0, cy, 18.0, false, c);
             icons::chevron(p, cx + r + 30.0, cy, 18.0, true, c);
         }

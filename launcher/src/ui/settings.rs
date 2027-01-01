@@ -960,6 +960,9 @@ fn draw_split_row(
                 p.rect(x, ty - 3.0, fw.max(6.0), 6.0, 3.0, pal.primary);
             }
             let kx = (x + fw).clamp(x + 8.5, right - 8.5);
+            if focused && pal.focus_keyline != pal.background_bottom {
+                p.circle(kx, ty, 11.0, pal.focus_keyline);
+            }
             p.circle(kx, ty, 9.5, if focused { p.focus_color() } else { pal.primary });
             p.circle(kx, ty, 7.5, WHITE);
         }
@@ -1251,13 +1254,7 @@ fn draw_split_row(
             }
         }
         ItemValue::AudioGainBar { summary, labels, fraction, warn_from, warn, bypassed } => {
-            let accent = if *bypassed {
-                pal.success
-            } else if *warn {
-                pal.error
-            } else {
-                pal.primary
-            };
+            let style = audio_gain_bar_style(&pal, *warn, *bypassed);
             let interactive = item.id != ItemId::None;
             let value_text = if interactive && (!*bypassed || focused) {
                 format!("‹ {summary} ›")
@@ -1268,7 +1265,7 @@ fn draw_split_row(
             let sw = p.measure(&vf, SMALL, Weight::Bold);
             let lf = p.fit(&item.label, (w - sw - 10.0).max(60.0), CAPTION, Weight::Bold);
             p.text_mid(&lf, x, y + 20.0, CAPTION, Weight::Bold, pal.on_surface);
-            p.text_right(&vf, right, y + 20.0, SMALL, Weight::Bold, accent);
+            p.text_right(&vf, right, y + 20.0, SMALL, Weight::Bold, style.accent);
             let n = labels.len();
             if n >= 2 {
                 let by = y + 45.0;
@@ -1277,12 +1274,12 @@ fn draw_split_row(
                 p.rect(tx0, by - 3.0, tw, 6.0, 3.0, alpha(pal.on_surface, 0.14));
                 if let Some(wf) = *warn_from {
                     let wx = tx0 + tw * wf.clamp(0.0, 1.0);
-                    p.rect(wx, by - 3.0, (tx0 + tw - wx).max(0.0), 6.0, 3.0, alpha(pal.error, 0.25));
+                    p.rect(wx, by - 3.0, (tx0 + tw - wx).max(0.0), 6.0, 3.0, style.warn_zone);
                 }
                 let frac = fraction.clamp(0.0, 1.0);
                 let knob_x = tx0 + tw * frac;
                 if knob_x > tx0 {
-                    p.rect(tx0, by - 3.0, (knob_x - tx0).max(6.0), 6.0, 3.0, accent);
+                    p.rect(tx0, by - 3.0, (knob_x - tx0).max(6.0), 6.0, 3.0, style.fill);
                 }
                 let dense = (tw / (n - 1) as f32) < 30.0;
                 let cur_idx = (0..n).min_by(|&a, &b| {
@@ -1298,9 +1295,9 @@ fn draw_split_row(
                     let is_cur = (tf - frac).abs() < 0.02;
                     if !is_cur {
                         let (r, dc) = if inside {
-                            (3.5, accent)
+                            (3.5, style.dot_fill)
                         } else if is_warn {
-                            (2.8, alpha(pal.error, 0.55))
+                            (2.8, style.warn_dot)
                         } else {
                             (2.8, alpha(pal.on_surface, 0.25))
                         };
@@ -1311,9 +1308,9 @@ fn draw_split_row(
                     }
                     let wt = if is_cur { Weight::Bold } else { Weight::Regular };
                     let lc = if is_cur {
-                        if *bypassed { pal.success } else if is_warn { pal.error } else { accent }
+                        style.accent
                     } else if is_warn {
-                        alpha(pal.error, 0.65)
+                        style.warn_label
                     } else {
                         pal.faint
                     };
@@ -1328,11 +1325,15 @@ fn draw_split_row(
                 if interactive {
                     let outer_r = if focused { 9.0 } else { 7.5 };
                     let inner_r = if focused { 6.5 } else { 5.2 };
-                    let ring_col = if focused && !*warn && !*bypassed { p.focus_color() } else { accent };
+                    let is_focus_ring = focused && !*warn;
+                    if is_focus_ring && pal.focus_keyline != pal.background_bottom {
+                        p.circle(knob_x, by, outer_r + 1.5, pal.focus_keyline);
+                    }
+                    let ring_col = if is_focus_ring { p.focus_color() } else { style.accent };
                     p.circle(knob_x, by, outer_r, ring_col);
-                    p.circle(knob_x, by, inner_r, WHITE);
+                    p.circle(knob_x, by, inner_r, style.knob_inner);
                 } else {
-                    p.circle(knob_x, by, 6.0, accent);
+                    p.circle(knob_x, by, 6.0, style.accent);
                 }
             }
         }
@@ -1344,6 +1345,45 @@ fn draw_split_row(
         ItemValue::Section | ItemValue::Notice { .. } => {}
     }
     let _ = BODY;
+}
+
+struct AudioGainBarStyle {
+    accent: Color,
+    fill: Color,
+    dot_fill: Color,
+    warn_zone: Color,
+    warn_dot: Color,
+    warn_label: Color,
+    knob_inner: Color,
+}
+
+fn audio_gain_bar_style(
+    pal: &rayui::theme::ColorScheme,
+    warn: bool,
+    bypassed: bool,
+) -> AudioGainBarStyle {
+    if bypassed {
+        AudioGainBarStyle {
+            accent: pal.on_surface_variant,
+            fill: alpha(pal.on_surface_variant, 0.35),
+            dot_fill: alpha(pal.on_surface_variant, 0.50),
+            warn_zone: alpha(pal.error, 0.14),
+            warn_dot: alpha(pal.error, 0.35),
+            warn_label: alpha(pal.error, 0.45),
+            knob_inner: pal.surface_variant,
+        }
+    } else {
+        let accent = if warn { pal.error } else { pal.primary };
+        AudioGainBarStyle {
+            accent,
+            fill: accent,
+            dot_fill: accent,
+            warn_zone: alpha(pal.error, 0.25),
+            warn_dot: alpha(pal.error, 0.55),
+            warn_label: alpha(pal.error, 0.65),
+            knob_inner: WHITE,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Full-screen detail lists
@@ -1926,6 +1966,39 @@ mod tests {
                 unwrapped.len()
             );
             assert!(lines.len() <= 5);
+        }
+    }
+
+    #[test]
+    fn audio_gain_bar_bypass_style_distinct_across_themes() {
+        for theme in [gizlet_base::settings::Theme::Dark, gizlet_base::settings::Theme::Light] {
+            for kids in [false, true] {
+                let pal = crate::theme::colors(theme, kids);
+                let active = audio_gain_bar_style(&pal, false, false);
+                let active_warn = audio_gain_bar_style(&pal, true, false);
+                assert_eq!(active.accent, pal.primary);
+                assert_eq!(active.fill, pal.primary);
+                assert_eq!(active.knob_inner, WHITE);
+                assert_eq!(active_warn.accent, pal.error);
+                assert_eq!(active_warn.knob_inner, WHITE);
+
+                for warn in [false, true] {
+                    let bypassed = audio_gain_bar_style(&pal, warn, true);
+                    assert_eq!(bypassed.accent, pal.on_surface_variant, "theme={theme:?} kids={kids}");
+                    assert_ne!(bypassed.accent, pal.success);
+                    assert_ne!(bypassed.accent, pal.error);
+                    assert_eq!(bypassed.knob_inner, pal.surface_variant);
+                    assert_ne!(
+                        bypassed.knob_inner, WHITE,
+                        "bypassed knob core must differ from active WHITE on theme={theme:?} kids={kids}"
+                    );
+                    assert!(bypassed.fill.a < active.fill.a);
+                    assert!(bypassed.dot_fill.a < active.dot_fill.a);
+                    assert!(bypassed.warn_zone.a < active.warn_zone.a);
+                    assert!(bypassed.warn_dot.a < active.warn_dot.a);
+                    assert!(bypassed.warn_label.a < active.warn_label.a);
+                }
+            }
         }
     }
 }

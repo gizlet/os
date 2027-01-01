@@ -708,7 +708,9 @@ pub fn keyboard(p: &mut Painter, app: &App) {
     p.rect(fx, fy, fw, kl.field_h, 14.0, pal.surface_variant);
 
     let key_fg = |focused: bool, key: Key| {
-        if focused || matches!(key, Key::Done) {
+        if focused {
+            pal.on_focus
+        } else if matches!(key, Key::Done) {
             pal.on_primary
         } else {
             pal.on_surface
@@ -734,6 +736,9 @@ pub fn keyboard(p: &mut Painter, app: &App) {
                 rgb(0xe9ecf1)
             };
             p.rect(center - kw / 2.0, ky, kw, key_h, 12.0, bg);
+            if focused && pal.focus_keyline != pal.background_bottom {
+                p.outline(center - kw / 2.0, ky, kw, key_h, 12.0, 1.5, pal.focus_keyline);
+            }
         }
     }
 
@@ -746,10 +751,11 @@ pub fn keyboard(p: &mut Painter, app: &App) {
                 continue;
             }
             let center = p.w / 2.0 + key_center(row, c) * (unit + gap);
-            let fg = key_fg(r == kb.row && c == kb.col, key);
+            let focused = r == kb.row && c == kb.col;
+            let fg = key_fg(focused, key);
             match key {
                 Key::Backspace => icons::backspace(p, center, cy, 30.0, fg),
-                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift { pal.primary } else { fg }),
+                Key::Shift => icons::shift(p, center, cy, 26.0, kb.shift, if kb.shift && !focused { pal.primary } else { fg }),
                 _ => {}
             }
         }

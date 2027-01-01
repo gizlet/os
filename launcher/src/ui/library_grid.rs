@@ -517,8 +517,7 @@ fn draw_tag_drawer(
         if focused {
             let fill = alpha(pal.primary, if pal.dark { 0.22 } else { 0.14 });
             p.rect(rx, ry, rw, DRAWER_ROW_H, 12.0, fill);
-            let ring_c = mix(p.focus_color(), WHITE, (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0) * 0.3);
-            p.outline(rx, ry, rw, DRAWER_ROW_H, 12.0, 2.5, ring_c);
+            p.focus_stroke(rx, ry, rw, DRAWER_ROW_H, 12.0, pop.max(0.0) * 1.5, 2.5);
         } else if is_active {
             p.rect(rx, ry, rw, DRAWER_ROW_H, 12.0, alpha(pal.surface_variant, 0.85));
         }

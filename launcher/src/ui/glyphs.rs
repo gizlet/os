@@ -78,21 +78,15 @@ impl Spring {
     }
 }
 
-/// Standard focus ring: 3 px stroke past a 4 px solid halo gap (`+7 px` / `+10 px` pop).
+/// Standard focus ring: 3 px stroke past a 4 px solid halo gap, with a 1.5 px
+/// outer keyline on light themes (`Painter::focus_stroke`).
 pub fn ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
-    let c = p.focus_color();
-    let gap = 4.0 + pop * 3.0;
-    let fill = if p.colors().dark { alpha(INK, 0.9) } else { alpha(WHITE, 0.95) };
-    p.outline(x - gap, y - gap, w + 2.0 * gap, h + 2.0 * gap, r + gap, gap, fill);
-    let o = gap + 3.0;
-    p.outline(x - o, y - o, w + 2.0 * o, h + 2.0 * o, r + o, 3.0, c);
+    p.focus_stroke(x, y, w, h, r, 4.0 + pop.max(0.0) * 3.0, 3.0);
 }
 
 /// Tight focus ring for compact split-pane rows and scrollable lists.
 pub fn tight_ring(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, pop: f32) {
-    let c = p.focus_color();
-    let pad = pop * 1.5;
-    p.outline(x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad, r + pad, 2.5, c);
+    p.focus_stroke(x, y, w, h, r, pop.max(0.0) * 1.5, 2.5);
 }
 
 #[allow(clippy::too_many_arguments)]
