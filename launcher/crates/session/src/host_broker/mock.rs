@@ -247,17 +247,17 @@ impl Backend for Mock {
     }
 
     fn return_context(&self) -> Option<ReturnContext> {
-        None
+        self.paths.as_ref().and_then(|paths| paths.read_state().return_context)
     }
 
     fn return_to(&self) -> Option<Target> {
-        None
+        self.paths.as_ref().and_then(|paths| paths.read_state().return_to)
     }
 
     fn handoff(&self, next: Target, return_to: Option<Target>) -> Result<(), Error> {
         eprintln!("mock: hand the screen to {} (then {})", serde_json::to_string(&next).unwrap_or_default(), serde_json::to_string(&return_to).unwrap_or_default());
         if let Some(paths) = &self.paths {
-            paths.request(next.clone(), return_to.clone()).map_err(|e| Error::io(e.to_string()))?;
+            paths.handoff_with(next.clone(), return_to.clone()).map_err(|e| Error::io(e.to_string()))?;
         }
         self.state.lock().unwrap().handoffs.push((next, return_to));
         Ok(())
@@ -375,31 +375,6 @@ impl Backend for Mock {
         eprintln!("mock: confirm_store_install {:?} of {} by {}: {answer:?}", request.action, request.target_name, request.requester_name);
         self.state.lock().unwrap().confirmations.push(request);
         answer
-    }
-
-    fn handoff_confirm(&self, ctx: &Ctx) -> Result<(), Error> {
-        let next = Target::System { target: crate::handoff::SystemTarget::Confirm.as_string() };
-        let return_to = match ctx.mode {
-            Mode::Launcher => Target::Launcher {
-                id: ctx.app_id.clone(),
-                mode: crate::handoff::LauncherMode::Launcher,
-            },
-            Mode::Preview => Target::Launcher {
-                id: ctx.app_id.clone(),
-                mode: crate::handoff::LauncherMode::Preview,
-            },
-            Mode::App => Target::App { id: ctx.app_id.clone(), args: Vec::new() },
-        };
-        eprintln!(
-            "mock: hand the screen to {} (then {})",
-            serde_json::to_string(&next).unwrap_or_default(),
-            serde_json::to_string(&return_to).unwrap_or_default()
-        );
-        if let Some(paths) = &self.paths {
-            paths.push_handoff(next.clone(), return_to.clone()).map_err(|e| Error::io(e.to_string()))?;
-        }
-        self.state.lock().unwrap().handoffs.push((next, Some(return_to)));
-        Ok(())
     }
 
     fn storage(&self) -> Value {
@@ -613,6 +588,7 @@ pub fn command(args: &[String]) -> i32 {
     let ctx = Ctx {
         app_id: id,
         mode,
+        args: Vec::new(),
         desktop_session: None,
         kids,
         profile_id: "0123456789abcdef".into(),

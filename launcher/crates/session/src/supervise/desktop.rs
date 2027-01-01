@@ -80,6 +80,7 @@ pub(super) fn run(
         started(app.id(), Some(&foreground.path));
         let entry = PidFd::open(app.id());
         let mut user_quit = false;
+        let mut return_home = false;
         let mut next_sample = Instant::now();
         let mut session = groups::Session::new(app.id(), scope.budget, scope.desktop_cgroup.clone());
         reason = Notice::Closed;
@@ -109,6 +110,11 @@ pub(super) fn run(
                     // Never detach a desktop session, even from an older system UI.
                     system_ui::Said::Exit | system_ui::Said::Home => {
                         user_quit = true;
+                        break;
+                    }
+                    system_ui::Said::ReturnHome => {
+                        user_quit = true;
+                        return_home = true;
                         break;
                     }
                     system_ui::Said::Gone => {
@@ -157,7 +163,9 @@ pub(super) fn run(
                 reason = Notice::Failed;
             }
         }
-        Ok(if user_quit {
+        Ok(if return_home {
+            Outcome::ReturnHome(status)
+        } else if user_quit {
             Outcome::Quit(status)
         } else {
             Outcome::Ended(status)

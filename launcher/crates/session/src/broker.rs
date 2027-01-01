@@ -44,6 +44,8 @@ pub struct Caller {
     pub swap_ab: bool,
     /// How it runs, for `gizlet host`: the profile's launcher, one tried out, or an app.
     pub mode: gizlet_packages::permissions::Mode,
+    /// CLI arguments the caller was launched with, forwarded to `gizlet host` for return-stack handoffs.
+    pub args: Vec<String>,
     /// Declared desktop session mode, if any.
     pub desktop_session: Option<apps::DesktopSession>,
 }
@@ -320,6 +322,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
         .current_dir("/")
         .env_remove(BROKER_ENV)
         .env_remove(gizlet_base::names::UINPUT_SOCK_ENV)
+        .env_remove(crate::host_broker::ARGS_ENV)
         .env(FOR_ENV, &caller.id)
         .env(crate::host_broker::MODE_ENV, caller.mode.as_str())
         .env("GIZLET_APP_ID", &caller.id)
@@ -328,6 +331,11 @@ fn serve(shared: &Shared, stream: UnixStream) {
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
+    if !caller.args.is_empty() {
+        if let Ok(encoded) = serde_json::to_string(&caller.args) {
+            cmd.env(crate::host_broker::ARGS_ENV, encoded);
+        }
+    }
     if let Some(foreground) = shared.foreground.lock().unwrap().as_ref() {
         cmd.env("GIZLET_SUPERVISOR_LOCK", foreground);
     }
@@ -597,6 +605,7 @@ mod tests {
             lang: "en".into(),
             swap_ab: false,
             mode: gizlet_packages::permissions::Mode::App,
+            args: Vec::new(),
             desktop_session: None,
         }
     }

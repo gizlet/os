@@ -43,8 +43,6 @@ pub struct Device {
     checking: Arc<std::sync::atomic::AtomicBool>,
     /// Optional mounted-volume override for tests (otherwise detects host volumes live).
     asset_volumes: Option<MountedVolumes>,
-    /// CLI arguments the running app was started with, preserved across `--open confirm` handoffs.
-    caller_args: Vec<String>,
     /// Local fallback serial install queue when not running on Gizlet OS Linux (`store_jobs::Remote`).
     #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
     local_queue: gizlet_packages::store_jobs::Queue,
@@ -67,15 +65,9 @@ impl Device {
             updates: Arc::new(Mutex::new(None)),
             checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asset_volumes: None,
-            caller_args: Vec::new(),
             #[cfg(not(all(feature = "gizlet-os", target_os = "linux")))]
             local_queue,
         }
-    }
-
-    pub fn with_caller_args(mut self, args: Vec<String>) -> Self {
-        self.caller_args = args;
-        self
     }
 
     #[cfg(test)]
@@ -540,7 +532,7 @@ impl Backend for Device {
     }
 
     fn handoff(&self, next: Target, return_to: Option<Target>) -> Result<(), Error> {
-        self.paths.request(next, return_to).map_err(|e| Error::io(format!("cannot hand the screen over: {e}")))
+        self.paths.handoff_with(next, return_to).map_err(|e| Error::io(format!("cannot hand the screen over: {e}")))
     }
 
     fn backgrounded(&self) -> Option<String> {
@@ -743,29 +735,6 @@ impl Backend for Device {
         items: &[crate::confirm::InstallItem],
     ) -> crate::confirm::HostAnswer {
         crate::confirm::ask_host_install(&crate::confirm::queue_dir(&self.prefix), &request, items)
-    }
-
-    fn handoff_confirm(&self, ctx: &Ctx) -> Result<(), Error> {
-        let return_to = match ctx.mode {
-            gizlet_packages::permissions::Mode::Launcher => Target::Launcher {
-                id: ctx.app_id.clone(),
-                mode: crate::handoff::LauncherMode::Launcher,
-            },
-            gizlet_packages::permissions::Mode::Preview => Target::Launcher {
-                id: ctx.app_id.clone(),
-                mode: crate::handoff::LauncherMode::Preview,
-            },
-            gizlet_packages::permissions::Mode::App => Target::App {
-                id: ctx.app_id.clone(),
-                args: self.caller_args.clone(),
-            },
-        };
-        self.paths
-            .push_handoff(
-                Target::System { target: crate::handoff::SystemTarget::Confirm.as_string() },
-                return_to,
-            )
-            .map_err(|e| Error::io(format!("cannot hand the screen over for confirmation: {e}")))
     }
 
     fn storage(&self) -> Value {

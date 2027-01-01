@@ -428,21 +428,49 @@ enum Group {
 
 fn group(row: Row) -> Group {
     match row {
-        Row::Continue | Row::Home | Row::Exit | Row::DpadStick | Row::Power => Group::Actions,
+        Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::DpadStick | Row::Power => Group::Actions,
         Row::NowPlaying => Group::Session,
         Row::Download => Group::Download,
         Row::Volume | Row::Brightness | Row::MusicVolume => Group::Levels,
     }
 }
 
-fn row_height(row: Row) -> f32 {
-    match row {
-        Row::NowPlaying => NP_H,
-        Row::Download => DOWNLOAD_H,
-        Row::Volume | Row::Brightness | Row::MusicVolume => SLIDER_H,
-        Row::Power => POWER_H,
-        Row::Continue | Row::Home | Row::Exit | Row::DpadStick => ROW_H,
+fn layout_rows(rows: &[Row], row_h: f32, slider_h: f32, gap: f32) -> (Vec<(Row, f32, f32, f32)>, Option<(f32, f32)>, f32) {
+    let mut y = 0.0;
+    let mut last = None;
+    let mut levels: Option<(f32, f32)> = None;
+    let mut placed: Vec<(Row, f32, f32, f32)> = Vec::with_capacity(rows.len());
+    for &row in rows.iter().filter(|&&r| r != Row::Power) {
+        let g = group(row);
+        if last.is_some_and(|l| l != g) {
+            if last == Some(Group::Levels) {
+                y += CARD_PAD;
+            }
+            y += gap;
+        }
+        if g == Group::Levels {
+            let top = *levels.get_or_insert_with(|| {
+                y += CARD_PAD;
+                (y - CARD_PAD, 0.0)
+            });
+            placed.push((row, CARD_PAD, y, slider_h));
+            y += slider_h;
+            levels = Some((top.0, y + CARD_PAD));
+        } else {
+            let h = match row {
+                Row::NowPlaying => NP_H,
+                Row::Download => DOWNLOAD_H,
+                _ => row_h,
+            };
+            placed.push((row, 0.0, y, h));
+            y += h;
+        }
+        last = Some(g);
     }
+    if last == Some(Group::Levels) {
+        y += CARD_PAD;
+    }
+    (placed, levels, y)
 }
 
 impl Layout {
@@ -450,52 +478,46 @@ impl Layout {
     pub fn new(rows: &[Row], w: u32, h: u32) -> Layout {
         let f = Frame::new(w, h);
         let (lw, lh) = (w as f32 / f.s, h as f32 / f.s);
-
-        // The rows above the power row, from the top of the body: (row, x inset, y, height).
-        let mut y = 0.0;
-        let mut last = None;
-        let mut levels: Option<(f32, f32)> = None;
-        let mut placed: Vec<(Row, f32, f32, f32)> = Vec::with_capacity(rows.len());
-        for &row in rows.iter().filter(|&&r| r != Row::Power) {
-            let g = group(row);
-            if last.is_some_and(|l| l != g) {
-                if last == Some(Group::Levels) {
-                    y += CARD_PAD;
-                }
-                y += GAP;
-            }
-            if g == Group::Levels {
-                let top = *levels.get_or_insert_with(|| {
-                    y += CARD_PAD;
-                    (y - CARD_PAD, 0.0)
-                });
-                placed.push((row, CARD_PAD, y, SLIDER_H));
-                y += SLIDER_H;
-                levels = Some((top.0, y + CARD_PAD));
-            } else {
-                placed.push((row, 0.0, y, row_height(row)));
-                y += row_height(row);
-            }
-            last = Some(g);
-        }
-        if last == Some(Group::Levels) {
-            y += CARD_PAD;
-        }
         let power = rows.contains(&Row::Power);
+        let max_sh = lh - 2.0 * SHEET_M;
+
+        let (mut placed, mut levels, mut y) = layout_rows(rows, ROW_H, SLIDER_H, GAP);
+        let mut pad = PAD;
+        let mut power_above = POWER_ABOVE;
+        let mut power_h = POWER_H;
         // As tall as what it holds (but room for the question), centred on the right edge.
-        let content = HEAD_H + 1.0 + PAD + y + if power { POWER_ABOVE + POWER_H } else { 0.0 } + PAD + FOOT_H;
-        let sh = content.max(SHEET_MIN_H).min(lh - 2.0 * SHEET_M);
+        let mut content = HEAD_H + 1.0 + pad + y + if power { power_above + power_h } else { 0.0 } + pad + FOOT_H;
+        // When every optional row is present at once on 480p / 320p displays, smoothly compress
+        // only the flexible row heights and vertical gaps so cards never clip or hit the power row.
+        if content > max_sh {
+            let fixed_rows: f32 = placed
+                .iter()
+                .filter_map(|&(row, _, _, rh)| matches!(row, Row::NowPlaying | Row::Download).then_some(rh))
+                .sum();
+            let fixed_card = if levels.is_some() { 2.0 * CARD_PAD } else { 0.0 };
+            let fixed = HEAD_H + 1.0 + FOOT_H + fixed_rows + fixed_card;
+            let flex = (content - fixed).max(1.0);
+            let k = ((max_sh - fixed).max(0.0) / flex).clamp(0.65, 1.0);
+            pad = PAD * k;
+            power_above = POWER_ABOVE * k;
+            power_h = POWER_H * k;
+            (placed, levels, y) = layout_rows(rows, ROW_H * k, SLIDER_H * k, GAP * k);
+            content = HEAD_H + 1.0 + pad + y + if power { power_above + power_h } else { 0.0 } + pad + FOOT_H;
+        }
+
+        let sh = content.max(SHEET_MIN_H).min(max_sh);
         let (sx, sy) = (lw - SHEET_M - SHEET_W, (lh - sh) * 0.5);
         let (cx, cw) = (sx + PAD, SHEET_W - 2.0 * PAD);
-        let top = sy + HEAD_H + 1.0 + PAD;
-        let bottom = sy + sh - FOOT_H - PAD;
+        let top = sy + HEAD_H + 1.0 + pad;
+        let bottom = sy + sh - FOOT_H - pad;
+        let power_div = ((power_above - 1.0) * 0.5).max(2.0);
 
         let mut rects: Vec<(Row, Rect)> =
             placed.into_iter().map(|(row, inset, y, h)| (row, f.rect(cx + inset, top + y, cw - 2.0 * inset, h))).collect();
         let levels = levels.map_or_else(Rect::default, |(t, b)| f.rect(cx, top + t, cw, b - t));
         let power_line = power.then(|| {
-            rects.push((Row::Power, f.rect(cx, bottom - POWER_H, cw, POWER_H)));
-            f.line(cx, bottom - POWER_H - 7.0, cw)
+            rects.push((Row::Power, f.rect(cx, bottom - power_h, cw, power_h)));
+            f.line(cx, bottom - power_h - power_div, cw)
         });
         Layout {
             scale: f.s,
@@ -609,6 +631,11 @@ impl Renderer {
                     let app = ctx.foreground.as_deref().unwrap_or_default();
                     let label = if ctx.zh { format!("退出 {app}") } else { format!("Quit {app}") };
                     self.action(canvas, s, rect, icon::X, (tint(pal.power_off, 0x29), pal.power_off), &label, pal.text, focused);
+                }
+                Row::ReturnHome => {
+                    let (bg, fg) = if focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.dim) };
+                    let label = if ctx.zh { "返回主页" } else { "Return to Home" };
+                    self.action(canvas, s, rect, icon::HOUSE, (bg, fg), label, pal.text, focused);
                 }
                 Row::DpadStick => {
                     let on = ctx.dpad_as_left_stick;
@@ -2251,14 +2278,28 @@ mod tests {
     fn the_full_menu_fits_every_screen_in_both_languages() {
         let mut ctx = live_in_front();
         ctx.download = Some(downloading());
-        for zh in [true, false] {
-            ctx.zh = zh;
-            for (w, h) in SIZES.into_iter().chain([(480, 320), (960, 544), (854, 480)]) {
-                let layout = Layout::new(&ctx.rows(), w, h);
-                assert!(layout.sheet.x0 > w as f32 * 0.25 && layout.sheet.y1 <= h as f32, "{w}x{h}: {:?}", layout.sheet);
-                assert!(layout.levels.y1 < layout.power_line.unwrap().y0, "{w}x{h}");
-                let canvas = render(&mut Renderer::with_fonts(None), &at(&ctx, Row::Power), &ctx, (w, h));
-                assert_eq!(canvas.px.len(), (w * h) as usize);
+        for (can_return_home, can_dpad_stick) in [(false, false), (true, false), (true, true)] {
+            ctx.can_return_home = can_return_home;
+            ctx.can_dpad_stick = can_dpad_stick;
+            for zh in [true, false] {
+                ctx.zh = zh;
+                for (w, h) in SIZES.into_iter().chain([(480, 320), (960, 544), (854, 480)]) {
+                    let layout = Layout::new(&ctx.rows(), w, h);
+                    assert!(layout.sheet.x0 > w as f32 * 0.25 && layout.sheet.y1 <= h as f32, "{w}x{h}: {:?}", layout.sheet);
+                    for pair in layout.rows.windows(2) {
+                        assert!(pair[0].1.y1 <= pair[1].1.y0, "{w}x{h} overlap: {:?} vs {:?}", pair[0], pair[1]);
+                    }
+                    for &(row, rect) in &layout.rows {
+                        assert!(
+                            rect.x0 >= layout.body.x0 && rect.x1 <= layout.body.x1
+                                && rect.y0 >= layout.body.y0 && rect.y1 <= layout.body.y1,
+                            "{w}x{h} {row:?} outside body"
+                        );
+                    }
+                    assert!(layout.levels.y1 < layout.power_line.unwrap().y0, "{w}x{h} return_home={can_return_home} dpad={can_dpad_stick}");
+                    let canvas = render(&mut Renderer::with_fonts(None), &at(&ctx, Row::Power), &ctx, (w, h));
+                    assert_eq!(canvas.px.len(), (w * h) as usize);
+                }
             }
         }
     }

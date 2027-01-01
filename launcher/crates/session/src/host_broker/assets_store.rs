@@ -540,7 +540,10 @@ pub fn store_install(ctx: &Ctx, backend: &dyn Backend, params: &Map<String, Valu
     match backend.confirm_store_install(ctx, ask, &items) {
         crate::confirm::HostAnswer::Accepted => {}
         crate::confirm::HostAnswer::Deferred => {
-            backend.handoff_confirm(ctx)?;
+            backend.handoff(
+                crate::handoff::Target::System { target: crate::handoff::SystemTarget::Confirm.as_string() },
+                Some(ctx.as_target()),
+            )?;
             return Ok(json!({
                 "accepted": false,
                 "deferred": true,

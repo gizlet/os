@@ -170,7 +170,7 @@ impl Drop for PidFd {
 #[allow(dead_code)]
 pub fn run(cmd: &mut Command) -> io::Result<ExitStatus> {
     match supervise(cmd, None, None, false, |_, _| {})? {
-        Outcome::Ended(status) | Outcome::Quit(status) => Ok(status),
+        Outcome::Ended(status) | Outcome::Quit(status) | Outcome::ReturnHome(status) => Ok(status),
         // Without the system UI service nothing goes to the background.
         Outcome::Background | Outcome::EndedAway => Ok(exit_status(0)),
     }
@@ -183,6 +183,10 @@ pub enum Outcome {
     /// The player ended it, from the FN menu's 退出 (or FN without the system UI service), and it
     /// ended with this status.
     Quit(ExitStatus),
+    /// The player chose 返回主页 (or a system action requested unwinding the app return stack),
+    /// and it ended with this status.
+    #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+    ReturnHome(ExitStatus),
     /// It ended after coming back from the background; its status went to
     /// the supervisor that started it.
     #[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
@@ -361,8 +365,9 @@ fn supervise(
     let mut compat_auto_ended = false;
     let mut force_killed = false;
     let mut termed: Option<Instant> = None;
-    // The player asked to end it: 退出 in the FN menu, or FN itself without the menu.
+    // The player asked to end it: 退出 / 返回主页 in the FN menu, or FN itself without the menu.
     let mut quit = false;
+    let mut return_home = false;
     #[cfg(target_os = "linux")]
     let mut nested = false;
     let outcome = loop {
@@ -391,6 +396,11 @@ fn supervise(
                 }
                 system_ui::Said::Exit => {
                     asked = true;
+                    break;
+                }
+                system_ui::Said::ReturnHome => {
+                    asked = true;
+                    return_home = true;
                     break;
                 }
                 system_ui::Said::Home => {
@@ -427,7 +437,10 @@ fn supervise(
                     compat_auto_ended = true;
                     eprintln!("gizlet: compatibility test ending foreground program cleanly");
                 } else {
-                    eprintln!("gizlet: {}, ending the foreground program", if asked { "Quit chosen" } else { "Fn pressed" });
+                    eprintln!(
+                        "gizlet: {}, ending the foreground program",
+                        if return_home { "Return Home chosen" } else if asked { "Quit chosen" } else { "Fn pressed" }
+                    );
                 }
                 signal_pid_group(running.id(), Signal::Term);
                 termed = Some(now);
@@ -458,7 +471,10 @@ fn supervise(
         }
     }
     Ok(match outcome {
+        Outcome::Ended(status) if return_home => Outcome::ReturnHome(status),
+        Outcome::EndedAway if return_home => Outcome::ReturnHome(exit_status(0)),
         Outcome::Ended(status) if quit => Outcome::Quit(status),
+        Outcome::EndedAway if quit => Outcome::Quit(exit_status(0)),
         outcome => outcome,
     })
 }
@@ -471,7 +487,7 @@ fn supervise(
 /// after the `KILL_AFTER` grace period are reported as abnormal (`clean_stop = false`).
 fn classify_compat_outcome(outcome: &Outcome, stop_requested: bool, force_killed: bool) -> (i32, bool) {
     match outcome {
-        Outcome::Ended(status) | Outcome::Quit(status) => {
+        Outcome::Ended(status) | Outcome::Quit(status) | Outcome::ReturnHome(status) => {
             if let Some(code) = status.code() {
                 return (code, !force_killed && code == 0);
             }
@@ -582,6 +598,7 @@ mod system_ui {
         Nothing,
         Fn(bool),
         Exit,
+        ReturnHome,
         Home,
         Gone,
     }
@@ -700,6 +717,7 @@ mod system_ui {
         fn parse_said(line: &str) -> Option<Said> {
             match line {
                 "exit" => Some(Said::Exit),
+                "return-home" => Some(Said::ReturnHome),
                 "home" => Some(Said::Home),
                 _ => line.strip_prefix("fn ").map(|answer| Said::Fn(answer == "1")),
             }
@@ -776,6 +794,7 @@ mod system_ui {
         Nothing,
         Fn(bool),
         Exit,
+        ReturnHome,
         Home,
         Gone,
     }
@@ -1477,6 +1496,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(got, system_ui::Said::Fn(true));
+
+        // 5. "return-home" parses to Said::ReturnHome cleanly.
+        server.write_all(b"return-home\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got = system_ui::Said::Nothing;
+        while Instant::now() < deadline {
+            got = ctrl.poll();
+            if got != system_ui::Said::Nothing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, system_ui::Said::ReturnHome);
 
         drop(listener);
         let _ = fs::remove_dir_all(&dir);

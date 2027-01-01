@@ -28,6 +28,7 @@ fn ctx(root: &Path, mode: Mode, kids: bool, granted: &[Permission]) -> Ctx {
     Ctx {
         app_id: HALL.into(),
         mode,
+        args: Vec::new(),
         desktop_session: None,
         kids,
         profile_id: "0123456789abcdef".into(),
@@ -300,10 +301,60 @@ fn launching_hands_the_screen_over_flat_and_comes_back() {
             (Target::App { id: "io.gizlet.live".into(), args: vec![] }, back),
         ]
     );
-    // An ordinary app's launches keep whatever comes back after it.
-    let app_ctx = Ctx { mode: Mode::App, ..launcher.clone() };
+    // Launchers cannot pass return: false (they use system.open("home")).
+    assert_eq!(code_of(call(&launcher, &backend, "apps.launch", &json!({ "id": GAME, "return": false }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&launcher, &backend, "apps.resume", &json!({ "id": "io.gizlet.live", "return": false }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&launcher, &backend, "system.open", &json!({ "target": "settings/wifi", "return": false }))), code::INVALID_PARAMS);
+    assert_eq!(code_of(call(&launcher, &backend, "apps.launch", &json!({ "id": GAME, "return": "no" }))), code::INVALID_PARAMS);
+
+    // An ordinary app pushes itself onto the return stack by default (preserving launch args),
+    // and can pass return: false to replace its layer without pushing.
+    let app_ctx = Ctx { mode: Mode::App, args: vec!["--pane=left".into()], ..launcher.clone() };
+    let app_self = Some(Target::App { id: HALL.into(), args: vec!["--pane=left".into()] });
     ok(call(&app_ctx, &backend, "apps.launch", &json!({ "id": GAME })));
+    assert_eq!(backend.handoffs().last().unwrap().1, app_self);
+    ok(call(&app_ctx, &backend, "apps.launch", &json!({ "id": GAME, "return": false })));
     assert_eq!(backend.handoffs().last().unwrap().1, None);
+    ok(call(&app_ctx, &backend, "apps.resume", &json!({ "id": "io.gizlet.live" })));
+    assert_eq!(backend.handoffs().last().unwrap().1, app_self);
+    ok(call(&app_ctx, &backend, "apps.resume", &json!({ "id": "io.gizlet.live", "return": false })));
+    assert_eq!(backend.handoffs().last().unwrap().1, None);
+    ok(call(&app_ctx, &backend, "system.open", &json!({ "target": "settings/wifi" })));
+    assert_eq!(backend.handoffs().last().unwrap().1, app_self);
+    ok(call(&app_ctx, &backend, "system.open", &json!({ "target": "settings/wifi", "return": false })));
+    assert_eq!(backend.handoffs().last().unwrap().1, None);
+    // system.open("home") never pushes a return target regardless of return flag.
+    ok(call(&app_ctx, &backend, "system.open", &json!({ "target": "home" })));
+    assert_eq!(backend.handoffs().last().unwrap().1, None);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn ordinary_app_receives_return_context_in_hello_when_authorized() {
+    let root = temp("app-return-ctx");
+    let run = root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    let ret = ReturnContext {
+        reason: "app_exit".into(),
+        app_id: Some(GAME.into()),
+        duration_secs: 42,
+        exit_code: Some(0),
+        backgrounded: false,
+    };
+    paths
+        .write_state(&crate::handoff::State { return_context: Some(ret.clone()), ..Default::default() })
+        .unwrap();
+    let backend = mock(&root).handing_off_in(paths);
+
+    for perm in [Permission::AppsRead, Permission::AppsLaunch] {
+        let app = ctx(&root, Mode::App, false, &[perm]);
+        let h = hello(&app, &backend);
+        assert_eq!(h["return_context"]["app_id"], GAME, "{perm:?} receives return_context");
+        assert_eq!(h["return_context"]["duration_secs"], 42);
+    }
+    let fs_only = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+    assert_eq!(hello(&fs_only, &backend)["return_context"], Value::Null);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -1061,6 +1112,21 @@ fn the_cli_reads_like_the_socket() {
     let parse = |line: &str| parse_command(&line.split_whitespace().map(String::from).collect::<Vec<_>>());
     assert_eq!(parse("apps --json").unwrap(), ("apps.list", json!({})));
     assert_eq!(parse("launch io.gizlet.overeaten -- --level 2").unwrap(), ("apps.launch", json!({ "id": GAME, "args": ["--level", "2"] })));
+    assert_eq!(parse("launch io.gizlet.overeaten --no-return").unwrap(), ("apps.launch", json!({ "id": GAME, "return": false })));
+    assert_eq!(parse("launch --no-return io.gizlet.overeaten").unwrap(), ("apps.launch", json!({ "id": GAME, "return": false })));
+    assert_eq!(
+        parse("launch io.gizlet.overeaten --no-return -- --no-return --level 2").unwrap(),
+        ("apps.launch", json!({ "id": GAME, "args": ["--no-return", "--level", "2"], "return": false }))
+    );
+    assert_eq!(
+        parse("launch io.gizlet.overeaten -- --no-return").unwrap(),
+        ("apps.launch", json!({ "id": GAME, "args": ["--no-return"] }))
+    );
+    assert_eq!(parse("resume io.gizlet.live --no-return").unwrap(), ("apps.resume", json!({ "id": "io.gizlet.live", "return": false })));
+    assert_eq!(parse("open settings/wifi --no-return").unwrap(), ("system.open", json!({ "target": "settings/wifi", "return": false })));
+    assert!(parse("launch --no-return").is_err());
+    assert!(parse("resume --no-return").is_err());
+    assert!(parse("open --no-return").is_err());
     // After `--`, every word is the app's, `--json` too; before it, `--json` is the host's.
     assert_eq!(parse("launch io.gizlet.overeaten --json -- --json --level 2").unwrap(), ("apps.launch", json!({ "id": GAME, "args": ["--json", "--level", "2"] })));
     let words = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
@@ -1728,7 +1794,7 @@ fn clearing_saves_does_not_restore_legacy_progress_on_the_next_launch() {
     let home = home::prepare(&saves, &game, true, "Game").unwrap();
     assert_eq!(fs::read(home.join(slot)).unwrap(), b"level 8");
     let manager = Ctx {
-        app_id: "dev.example.manager".into(), mode: Mode::App, desktop_session: None, kids: false,
+        app_id: "dev.example.manager".into(), mode: Mode::App, args: Vec::new(), desktop_session: None, kids: false,
         profile_dir: root.clone(), profile_id: "0123456789abcdef".into(), lang: "en".into(),
         effective: [Permission::SavesManage].into(), without_kids: Default::default(),
     };
