@@ -139,6 +139,7 @@ _RK3566_PATCHES = [
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
     "patches/rockchip/rk817-codec-audio-fixes.patch",
     "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
+    "patches/rk3566/rockchip-vop2-gizlet-osd.patch",
 ]
 
 patched_archive(
@@ -319,4 +320,11 @@ sh_test(
         "patches/a133/0005-asoc-sun4i-codec-add-a100-support.patch",
         "patches/a133/0017-clk-sunxi-ng-a100-audio-set-rate-parent.patch",
     ],
+)
+
+sh_test(
+    name = "rockchip_vop2_osd_test",
+    srcs = ["rockchip_vop2_osd_test.sh"],
+    args = ["$(rootpath patches/rk3566/rockchip-vop2-gizlet-osd.patch)"],
+    data = ["patches/rk3566/rockchip-vop2-gizlet-osd.patch"],
 )
