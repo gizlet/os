@@ -246,6 +246,68 @@ impl CanonicalState {
             rt: eval_trigger(GameButton::R2),
         }
     }
+
+    /// Computes intermediate virtual-gamepad reports required by `SelectPreSync`
+    /// (`PressSelectFirst` / `TapSelectFirst` / `ReleaseSelectFirst`), passing
+    /// the synthetic physical `SELECT` pulse through the active Layer 2 profile
+    /// so every `SELECT`-derived button, trigger, hat direction, or left-stick
+    /// axis (`dpad_as_left_stick`) is cleanly pulsed or released before the
+    /// companion report.
+    pub fn select_pre_sync_reports(
+        base: CanonicalState,
+        pre_sync: SelectPreSync,
+        active_profile: Option<&AppInputProfile>,
+    ) -> Vec<CanonicalState> {
+        if pre_sync == SelectPreSync::None {
+            return Vec::new();
+        }
+        let raw = CanonicalState { select: true, ..CanonicalState::default() };
+        let pulse = match active_profile {
+            Some(prof) => raw.apply_app_profile(prof),
+            None => raw,
+        };
+        match pre_sync {
+            SelectPreSync::PressSelectFirst => {
+                let mut pre = base;
+                pre.merge(&pulse);
+                vec![pre]
+            }
+            SelectPreSync::TapSelectFirst => {
+                let mut pre = base;
+                pre.merge(&pulse);
+                vec![pre, base]
+            }
+            SelectPreSync::ReleaseSelectFirst => {
+                let mut pre = base;
+                if pulse.select { pre.select = false; }
+                if pulse.south { pre.south = false; }
+                if pulse.east { pre.east = false; }
+                if pulse.north { pre.north = false; }
+                if pulse.west { pre.west = false; }
+                if pulse.l1 { pre.l1 = false; }
+                if pulse.r1 { pre.r1 = false; }
+                if pulse.start { pre.start = false; }
+                if pulse.l3 { pre.l3 = false; }
+                if pulse.r3 { pre.r3 = false; }
+                if pulse.lt > 0 { pre.lt = 0; }
+                if pulse.rt > 0 { pre.rt = 0; }
+                if pulse.hat_x != 0 && pre.hat_x == pulse.hat_x {
+                    pre.hat_x = 0;
+                }
+                if pulse.hat_y != 0 && pre.hat_y == pulse.hat_y {
+                    pre.hat_y = 0;
+                }
+                if pulse.lx != 0 && pre.lx.signum() == pulse.lx.signum() {
+                    pre.lx = 0;
+                }
+                if pulse.ly != 0 && pre.ly.signum() == pulse.ly.signum() {
+                    pre.ly = 0;
+                }
+                vec![pre]
+            }
+            SelectPreSync::None => Vec::new(),
+        }
+    }
 }
 
 fn pick_stronger_axis(a: i16, b: i16) -> i16 {
@@ -1305,5 +1367,56 @@ mod tests {
         let out = base.apply_app_profile(&prof);
         assert_eq!((out.hat_x, out.hat_y), (0, 0));
         assert_eq!((out.lx, out.ly), (0, -32767));
+    }
+
+    #[test]
+    fn select_pre_sync_releases_select_derived_hat_stick_trigger_and_button() {
+        // 1. D-pad Up bound to physical SELECT -> ReleaseSelectFirst clears hat_y
+        //    so a subsequent SELECT+companion press delivers a clean rising edge.
+        let mut up_prof = AppInputProfile::default();
+        up_prof.set_binding(GameButton::Up, ButtonBinding::Source(GameButton::Select));
+        up_prof.set_binding(GameButton::Select, ButtonBinding::Unbound);
+        let held_up = CanonicalState { hat_y: -1, hat_x: 1, ..CanonicalState::default() };
+        let rel_up = CanonicalState::select_pre_sync_reports(
+            held_up,
+            SelectPreSync::ReleaseSelectFirst,
+            Some(&up_prof),
+        );
+        assert_eq!(rel_up.len(), 1);
+        assert_eq!(rel_up[0].hat_y, 0, "SELECT-derived hat_y must release");
+        assert_eq!(rel_up[0].hat_x, 1, "unrelated hat_x must stay intact");
+
+        // Opposing held hat_y (+1) is NOT clobbered when SELECT maps to Up (-1).
+        let held_down = CanonicalState { hat_y: 1, ..CanonicalState::default() };
+        let rel_down = CanonicalState::select_pre_sync_reports(
+            held_down,
+            SelectPreSync::ReleaseSelectFirst,
+            Some(&up_prof),
+        );
+        assert_eq!(rel_down[0].hat_y, 1);
+
+        // 2. D-pad Left bound to physical SELECT with dpad_as_left_stick -> clears lx.
+        let mut stick_prof = AppInputProfile::default();
+        stick_prof.set_binding(GameButton::Left, ButtonBinding::Source(GameButton::Select));
+        stick_prof.set_binding(GameButton::Select, ButtonBinding::Unbound);
+        stick_prof.dpad_as_left_stick = Some(true);
+        let held_stick = CanonicalState { lx: -32767, ly: 16000, ..CanonicalState::default() };
+        let rel_stick = CanonicalState::select_pre_sync_reports(
+            held_stick,
+            SelectPreSync::ReleaseSelectFirst,
+            Some(&stick_prof),
+        );
+        assert_eq!(rel_stick[0].lx, 0, "SELECT-derived left-stick lx must release");
+        assert_eq!(rel_stick[0].ly, 16000, "unrelated left-stick ly must stay intact");
+
+        // 3. TapSelectFirst pulses the remapped output and restores base.
+        let tap = CanonicalState::select_pre_sync_reports(
+            CanonicalState::default(),
+            SelectPreSync::TapSelectFirst,
+            Some(&stick_prof),
+        );
+        assert_eq!(tap.len(), 2);
+        assert_eq!(tap[0].lx, -32767);
+        assert_eq!(tap[1].lx, 0);
     }
 }

@@ -23613,6 +23613,82 @@ mod tests {
     }
 
     #[test]
+    fn profile_default_a_remapped_to_r1_or_select_confirms_in_settings_without_shortcut_conflict() {
+        use gizlet_controllers::inputd::{AppInputProfile, ButtonBinding, CanonicalState, GameButton};
+
+        fn input_from_canonical(c: CanonicalState) -> Input {
+            let mut pressed = Vec::new();
+            if c.east { pressed.push(Action::A); }
+            if c.south { pressed.push(Action::B); }
+            if c.north { pressed.push(Action::X); }
+            if c.west { pressed.push(Action::Y); }
+            if c.l1 { pressed.push(Action::L); }
+            if c.r1 { pressed.push(Action::R); }
+            if c.select { pressed.push(Action::Select); }
+            if c.start { pressed.push(Action::Start); }
+            if c.hat_y < 0 { pressed.push(Action::Up); }
+            if c.hat_y > 0 { pressed.push(Action::Down); }
+            if c.hat_x < 0 { pressed.push(Action::Left); }
+            if c.hat_x > 0 { pressed.push(Action::Right); }
+            Input { pressed, ..Input::default() }
+        }
+
+        let prefix = test_prefix("profile-nav-shortcut-exclusivity");
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.open_settings_category(Category::Controls);
+        assert_eq!(app.page(), Page::Settings);
+
+        // Case 1: Profile default A -> R1 displaces R1 -> A.
+        let mut prof = AppInputProfile::default();
+        assert!(prof.set_profile_default_binding(GameButton::A, ButtonBinding::Source(GameButton::R1)));
+        app.persist_profile_default_input(prof);
+        assert_eq!(app.app_input.default.binding_of(GameButton::R1), ButtonBinding::Source(GameButton::A));
+
+        // Pressing physical R1 emits ONLY Action::A (NOT Action::R), so in Settings it confirms
+        // the focused ProfileButtonMap item instead of switching top-level modules!
+        let out_r1 = CanonicalState { r1: true, ..CanonicalState::default() }
+            .apply_app_profile(&app.app_input.default);
+        assert!(out_r1.east && !out_r1.r1, "physical R1 must emit only A, not R1");
+
+        // Focus ProfileButtonMap in Settings -> Controls and press physical R1.
+        let ctrl_idx = app
+            .settings_items(Category::Controls)
+            .iter()
+            .position(|i| i.id == ItemId::ProfileButtonMap)
+            .expect("ProfileButtonMap setting present");
+        app.focus.in_content = true;
+        app.focus.item = ctrl_idx;
+        app.update(&input_from_canonical(out_r1), 0.016);
+        assert_eq!(
+            app.page(),
+            Page::AppButtonMap,
+            "remapped physical R1 must confirm ProfileButtonMap instead of firing R module switch"
+        );
+        app.app_button_map.leave();
+        app.pages.pop();
+        assert_eq!(app.page(), Page::Settings);
+
+        // Case 2: Profile default A -> Select displaces Select -> A.
+        let mut prof2 = AppInputProfile::default();
+        assert!(prof2.set_profile_default_binding(GameButton::A, ButtonBinding::Source(GameButton::Select)));
+        app.persist_profile_default_input(prof2);
+        let out_sel = CanonicalState { select: true, ..CanonicalState::default() }
+            .apply_app_profile(&app.app_input.default);
+        assert!(out_sel.east && !out_sel.select, "physical Select must emit only A, not Select");
+
+        app.focus.in_content = true;
+        app.focus.item = ctrl_idx;
+        app.update(&input_from_canonical(out_sel), 0.016);
+        assert_eq!(
+            app.page(),
+            Page::AppButtonMap,
+            "remapped physical Select must confirm ProfileButtonMap instead of being eaten by global Select"
+        );
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
     fn suspend_resume_advances_boot_time_and_arms_deferred_refresh() {
         let prefix = test_prefix("suspend-resume");
         let mut app = App::with_prefix(prefix.clone(), None);

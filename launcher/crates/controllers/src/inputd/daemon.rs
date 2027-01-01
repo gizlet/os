@@ -788,43 +788,12 @@ impl Daemon {
             }
             if let Some(vpad) = self.vpads.get_mut(&slot) {
                 if slot == 0 && !created_this && pre_sync != SelectPreSync::None {
-                    let select_pulse = {
-                        let raw = CanonicalState { select: true, ..CanonicalState::default() };
-                        match active_profile.as_ref() {
-                            Some(prof) => raw.apply_app_profile(prof),
-                            None => raw,
-                        }
-                    };
-                    match pre_sync {
-                        SelectPreSync::PressSelectFirst => {
-                            let mut pre = vpad.last_state();
-                            pre.merge(&select_pulse);
-                            let _ = vpad.sync_state(&pre);
-                        }
-                        SelectPreSync::TapSelectFirst => {
-                            let base = vpad.last_state();
-                            let mut pre = base;
-                            pre.merge(&select_pulse);
-                            let _ = vpad.sync_state(&pre);
-                            let _ = vpad.sync_state(&base);
-                        }
-                        SelectPreSync::ReleaseSelectFirst => {
-                            let mut pre = vpad.last_state();
-                            if select_pulse.select { pre.select = false; }
-                            if select_pulse.south { pre.south = false; }
-                            if select_pulse.east { pre.east = false; }
-                            if select_pulse.north { pre.north = false; }
-                            if select_pulse.west { pre.west = false; }
-                            if select_pulse.l1 { pre.l1 = false; }
-                            if select_pulse.r1 { pre.r1 = false; }
-                            if select_pulse.start { pre.start = false; }
-                            if select_pulse.l3 { pre.l3 = false; }
-                            if select_pulse.r3 { pre.r3 = false; }
-                            if select_pulse.lt > 0 { pre.lt = 0; }
-                            if select_pulse.rt > 0 { pre.rt = 0; }
-                            let _ = vpad.sync_state(&pre);
-                        }
-                        SelectPreSync::None => {}
+                    for pre in CanonicalState::select_pre_sync_reports(
+                        vpad.last_state(),
+                        pre_sync,
+                        active_profile.as_ref(),
+                    ) {
+                        let _ = vpad.sync_state(&pre);
                     }
                 }
                 let _ = vpad.sync_state(state);
