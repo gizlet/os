@@ -9,6 +9,8 @@
 //! frames still counts as a press.
 
 pub use rayui::platform::input::{Button, Capabilities, LedPosition, LedZone, RawPad, TextInput};
+use gizlet_device::fn_debounce::FnDebounce;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -137,6 +139,7 @@ fn actions_of(pad: &RawPad, stick: f32, out: &mut Vec<Action>) {
 #[derive(Default)]
 struct Repeater {
     held_for: Vec<(Action, f32, f32)>,
+    fn_debounce: FnDebounce,
 }
 
 impl Repeater {
@@ -145,11 +148,45 @@ impl Repeater {
     /// and as pressed when it starts and when a held direction repeats. Actions
     /// come in [`Action::ALL`]'s order whatever reported them, moves first.
     fn step(&mut self, presses: &[Action], down: &[Action], dt: f32, input: &mut Input) {
+        self.step_at(presses, down, dt, Instant::now(), input);
+    }
+
+    fn step_at(&mut self, presses: &[Action], down: &[Action], dt: f32, now: Instant, input: &mut Input) {
         let mut held_for = Vec::new();
         for a in Action::ALL {
             let held = down.contains(&a);
             if held {
                 input.held.push(a);
+            }
+            if a == Action::Home {
+                let was_held = self.held_for.iter().any(|(h, _, _)| *h == Action::Home);
+                let tapped = presses.contains(&Action::Home);
+                let triggered = if tapped {
+                    // A fresh press while already held last frame implies a
+                    // release-and-remake bounce occurred between frames.
+                    if was_held {
+                        self.fn_debounce.on_release(now);
+                    }
+                    let ok = self.fn_debounce.on_press(now);
+                    if !held {
+                        self.fn_debounce.on_release(now);
+                    }
+                    ok
+                } else if held {
+                    !was_held && self.fn_debounce.on_press(now)
+                } else {
+                    if was_held {
+                        self.fn_debounce.on_release(now);
+                    }
+                    false
+                };
+                if triggered {
+                    input.pressed.push(Action::Home);
+                }
+                if held {
+                    held_for.push((Action::Home, 0.0, REPEAT_DELAY));
+                }
+                continue;
             }
             if presses.contains(&a) {
                 input.pressed.push(a);
@@ -461,5 +498,49 @@ mod tests {
         repeater.step(&[], &[Action::Right], 0.016, &mut resumed);
         assert_eq!(resumed.pressed, [Action::Right]);
         assert_eq!(resumed.repeated, [Action::Right]);
+    }
+
+    #[test]
+    fn home_action_debounces_release_and_interframe_bounce_without_affecting_other_buttons() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut repeater = Repeater::default();
+
+        // 1. First Home press fires immediately; A on the same frame also fires.
+        let mut f1 = Input::default();
+        repeater.step_at(&[Action::Home, Action::A], &[Action::Home], 0.016, t0, &mut f1);
+        assert_eq!(f1.pressed, [Action::A, Action::Home]);
+        assert_eq!(f1.held, [Action::Home]);
+
+        // 2. Inter-frame bounce (was_held=true and tapped=true) is suppressed while A still passes.
+        let mut f2 = Input::default();
+        repeater.step_at(&[Action::Home, Action::A], &[Action::Home], 0.016, t0 + ms(16), &mut f2);
+        assert_eq!(f2.pressed, [Action::A]);
+
+        // 3. Release arms the 200 ms cooldown; bounce 20 ms later is suppressed.
+        let mut f3 = Input::default();
+        repeater.step_at(&[], &[], 0.016, t0 + ms(80), &mut f3);
+        assert!(f3.pressed.is_empty());
+
+        let mut f4 = Input::default();
+        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(100), &mut f4);
+        assert!(f4.pressed.is_empty(), "single-frame release bounce must be suppressed");
+
+        // 4. Cooldown extended to t0 + 300 ms; still blocked at 299 ms, allowed at 300 ms.
+        let mut f5 = Input::default();
+        repeater.step_at(&[Action::Home], &[Action::Home], 0.016, t0 + ms(299), &mut f5);
+        assert!(f5.pressed.is_empty());
+
+        // Release the suppressed hold at 310 ms -> cooldown until 510 ms.
+        repeater.step_at(&[], &[], 0.016, t0 + ms(310), &mut Input::default());
+        let mut f6 = Input::default();
+        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(510), &mut f6);
+        assert_eq!(f6.pressed, [Action::Home], "single-frame clean tap (e.g. pulse_mode) fires at 200 ms boundary");
+
+        // 5. Immediate follow-up bounce after single-frame tap is suppressed.
+        let mut f7 = Input::default();
+        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(530), &mut f7);
+        assert!(f7.pressed.is_empty());
     }
 }

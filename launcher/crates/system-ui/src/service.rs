@@ -14,6 +14,7 @@ use gizlet_device::audio_tuning::AudioTuning;
 use gizlet_device::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_device::backlight::Backlight;
 use gizlet_device::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
+use gizlet_device::fn_debounce::{FnDebounce, FnEdge};
 use gizlet_device::osd::{Canvas, VolumeOsd};
 use gizlet_device::pipewire::{self, SinkKind};
 use gizlet_device::rgb_leds::{RgbLedConfig, RgbLedWorker};
@@ -333,8 +334,8 @@ struct Device {
     /// It has Home: `Some(true)` when its KEY_HOMEPAGE is Home too, as on a
     /// controller but not on a keyboard.
     home: Option<bool>,
-    /// Home is down, as the device's events said.
-    home_down: bool,
+    /// Bitmask of Home keys currently down (bit 0 = BTN_MODE, bit 1 = KEY_HOMEPAGE).
+    home_mask: u8,
     /// Home was down in the key state at the last probe.
     probe_down: bool,
     /// A second handle on the device, only to ask which keys are down:
@@ -346,12 +347,18 @@ struct Device {
     held_at_grab: Vec<u16>,
     /// Home presses the service sent itself on letting go, not to act on.
     skip_home: u8,
+    /// Paired Home releases matching consumed `skip_home` replays.
+    skip_home_release: u8,
 }
 
 /// What the input devices asked for in one read.
 #[derive(Default)]
 struct Events {
+    /// Raw Home press seen in the evdev stream (kept truthful for `probe_home`
+    /// so suppressed bounces never look like an app `EVIOCGRAB` swallowing FN).
     fn_pressed: bool,
+    /// Ordered Home press/release edges for post-release debounce filtering.
+    fn_edges: Vec<FnEdge>,
     volume: Vec<KeyAction>,
     media: Vec<u16>,
     jack: Option<bool>,
@@ -400,6 +407,9 @@ struct Service {
     warm_at: Option<Instant>,
     /// When to look for FN in the controllers' key state next.
     probe_at: Instant,
+    /// Post-release debounce filter preventing physical FN bounce from
+    /// immediately toggling the OSD menu open and closed.
+    fn_debounce: FnDebounce,
     /// The player Bluetooth devices control and show, once on the system bus.
     avrcp: Option<Player>,
     /// When to connect it next.
@@ -481,6 +491,7 @@ impl Service {
             desktop_check: Instant::now(),
             warm_at: Some(Instant::now() + WARM_AFTER),
             probe_at: Instant::now(),
+            fn_debounce: FnDebounce::default(),
             avrcp: None,
             avrcp_at: Instant::now() + AVRCP_AFTER,
             volume_state: VolumeState::default(),
@@ -749,6 +760,7 @@ impl Service {
                 match events.screen_on {
                     Some(false) => {
                         self.screen_off = true;
+                        self.fn_debounce.reset();
                         self.close_menu_for_screen_off();
                         if let Some(rgb) = self.rgb_leds.as_ref() {
                             rgb.on_screen_off();
@@ -756,6 +768,7 @@ impl Service {
                     }
                     Some(true) => {
                         self.screen_off = false;
+                        self.fn_debounce.reset();
                         // Wait past gizlet-power's 1000 ms post-wake settle window
                         // before probing EVIOCGKEY for FN so a wake-time EVIOCGRAB
                         // never looks like an app swallowing FN and terminates it.
@@ -769,6 +782,7 @@ impl Service {
                     None if self.power.stream.is_none() && self.screen_off => {
                         // Fail open if gizlet-power restarted while screen was off.
                         self.screen_off = false;
+                        self.fn_debounce.reset();
                         self.probe_at = Instant::now() + Duration::from_millis(1200);
                     }
                     None => {}
@@ -849,18 +863,18 @@ impl Service {
         for device in &mut self.devices {
             let Some(held) = device.home_held() else { continue };
             if !held {
-                device.home_down = false;
+                device.clear_home_down();
                 device.probe_down = false;
                 continue;
             }
-            if device.probe_down || device.home_down {
+            if device.probe_down || device.home_down() {
                 device.probe_down = true;
                 continue;
             }
             device.probe_down = true;
             // A press after the last read shows in the key state first.
             device.read(&mut events);
-            missed |= !device.home_down;
+            missed |= !device.home_down();
         }
         let pressed = events.fn_pressed;
         self.handle_events(events);
@@ -1852,7 +1866,8 @@ impl Service {
     }
 
     fn handle_events(&mut self, events: Events) {
-        if events.fn_pressed && self.shutdown.is_none() {
+        let fn_triggered = self.fn_debounce.apply(&events.fn_edges, Instant::now());
+        if fn_triggered && self.shutdown.is_none() {
             if self.menu.is_some() {
                 self.close_menu();
             } else if self.launch.is_some() {
@@ -3013,13 +3028,32 @@ impl Device {
             tapped_keys: 0,
             grabbed: false,
             home,
-            home_down: false,
+            home_mask: 0,
             probe_down: false,
             probe,
             seen: Vec::new(),
             held_at_grab: Vec::new(),
             skip_home: 0,
+            skip_home_release: 0,
         })
+    }
+
+    fn home_bit(&self, code: u16) -> u8 {
+        if code == BTN_MODE {
+            1
+        } else if self.home == Some(true) && code == KEY_HOMEPAGE {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn home_down(&self) -> bool {
+        self.home_mask != 0
+    }
+
+    fn clear_home_down(&mut self) {
+        self.home_mask = 0;
     }
 
     /// Controllers and keyboards; not the volume keys, the headphone jack or other switches.
@@ -3083,8 +3117,7 @@ impl Device {
         if moved.is_empty() && released.is_empty() {
             return;
         }
-        let home = |key: &u16| *key == BTN_MODE || (self.home == Some(true) && *key == KEY_HOMEPAGE);
-        self.skip_home = self.skip_home.saturating_add(released.iter().filter(|key| home(key)).count() as u8);
+        let skip = released.iter().filter(|key| self.home_bit(**key) != 0).count() as u8;
         let mut events: Vec<libc::input_event> = moved.iter().map(|(code, before, _)| input_event(EV_ABS, *code, *before)).collect();
         events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 1)));
         events.push(input_event(EV_SYN, 0, 0));
@@ -3092,7 +3125,9 @@ impl Device {
         events.extend(released.iter().map(|key| input_event(EV_KEY, *key, 0)));
         events.push(input_event(EV_SYN, 0, 0));
         let bytes = unsafe { std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events.as_slice())) };
-        let _ = (&self.file).write(bytes);
+        if (&self.file).write(bytes).is_ok() {
+            self.skip_home = self.skip_home.saturating_add(skip);
+        }
     }
 
     /// The keys down now, from the probe so no event is lost.
@@ -3143,14 +3178,28 @@ impl Device {
         match event.type_ {
             EV_KEY => {
                 let down = event.value != 0;
-                let home = event.code == BTN_MODE || (self.home == Some(true) && event.code == KEY_HOMEPAGE);
-                if home && event.value != 2 {
-                    self.home_down = down;
-                    if down && self.skip_home > 0 {
-                        // The service's own replay on letting go.
-                        self.skip_home -= 1;
-                    } else if down {
-                        events.fn_pressed = true;
+                let home_bit = self.home_bit(event.code);
+                if home_bit != 0 && event.value != 2 {
+                    if down {
+                        if self.skip_home > 0 {
+                            // The service's own replay on letting go.
+                            self.skip_home -= 1;
+                            self.skip_home_release = self.skip_home_release.saturating_add(1);
+                        } else {
+                            let was_down = self.home_mask != 0;
+                            self.home_mask |= home_bit;
+                            events.fn_pressed = true;
+                            if !was_down {
+                                events.fn_edges.push(FnEdge::Press);
+                            }
+                        }
+                    } else if self.skip_home_release > 0 {
+                        self.skip_home_release -= 1;
+                    } else {
+                        self.home_mask &= !home_bit;
+                        if self.home_mask == 0 {
+                            events.fn_edges.push(FnEdge::Release);
+                        }
                     }
                 }
                 if self.volume {
@@ -3852,12 +3901,13 @@ mod tests {
             tapped_keys: 0,
             grabbed: false,
             home: None,
-            home_down: false,
+            home_mask: 0,
             probe_down: false,
             probe: None,
             seen: Vec::new(),
             held_at_grab: Vec::new(),
             skip_home: 0,
+            skip_home_release: 0,
         }
     }
 
@@ -4307,5 +4357,59 @@ mod tests {
         let long = format!("{} arg", "a".repeat(64));
         assert_eq!(unknown_control_verb(&long).len(), 32);
         assert_eq!(unknown_control_verb("bad\x07verb rest"), "bad verb");
+    }
+
+    #[test]
+    fn fn_device_events_preserve_edge_order_raw_press_and_paired_resync_skips() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut dev = pad_device();
+        dev.home = Some(true);
+        let mut deb = FnDebounce::default();
+
+        // Poll #1: real BTN_MODE press opens menu.
+        let mut ev1 = Events::default();
+        dev.event(&key_event(BTN_MODE, 1), &mut ev1);
+        assert!(ev1.fn_pressed);
+        assert_eq!(ev1.fn_edges, vec![FnEdge::Press]);
+        assert!(dev.home_down());
+        assert!(deb.apply(&ev1.fn_edges, t0));
+
+        // Poll #2: single-batch [UP, DOWN, UP] bounce keeps fn_pressed true for
+        // probe_home while FnDebounce suppresses the toggle.
+        let mut ev2 = Events::default();
+        for (code, val) in [(BTN_MODE, 0), (BTN_MODE, 1), (BTN_MODE, 0)] {
+            dev.event(&key_event(code, val), &mut ev2);
+        }
+        assert!(ev2.fn_pressed, "raw fn_pressed stays true so probe_home never misclassifies as EVIOCGRAB");
+        assert_eq!(ev2.fn_edges, vec![FnEdge::Release, FnEdge::Press, FnEdge::Release]);
+        assert!(!dev.home_down());
+        assert!(!deb.apply(&ev2.fn_edges, t0 + ms(25)));
+
+        // Self-replayed resync (1 then 0) is skipped as a pair and does not arm cooldown.
+        dev.skip_home = 1;
+        let mut ev_resync = Events::default();
+        dev.event(&key_event(BTN_MODE, 1), &mut ev_resync);
+        dev.event(&key_event(BTN_MODE, 0), &mut ev_resync);
+        assert!(!ev_resync.fn_pressed);
+        assert!(ev_resync.fn_edges.is_empty());
+        assert_eq!(dev.skip_home, 0);
+        assert_eq!(dev.skip_home_release, 0);
+        assert!(!deb.apply(&ev_resync.fn_edges, t0 + ms(210)));
+
+        // After 200 ms from the last real release (t0 + 25 ms), a dual-code BT
+        // press (BTN_MODE + KEY_HOMEPAGE) emits only one Press and one Release.
+        let mut ev3 = Events::default();
+        for (code, val) in [
+            (BTN_MODE, 1),
+            (KEY_HOMEPAGE, 1),
+            (BTN_MODE, 0),
+            (KEY_HOMEPAGE, 0),
+        ] {
+            dev.event(&key_event(code, val), &mut ev3);
+        }
+        assert!(ev3.fn_pressed);
+        assert_eq!(ev3.fn_edges, vec![FnEdge::Press, FnEdge::Release]);
+        assert!(deb.apply(&ev3.fn_edges, t0 + ms(225)));
     }
 }

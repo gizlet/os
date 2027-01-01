@@ -13,6 +13,7 @@ pub mod cast_status;
 pub mod device_levels;
 pub mod drm;
 pub mod drm_reset;
+pub mod fn_debounce;
 pub mod freq;
 pub mod gpu_driver;
 pub mod input_resolve;
