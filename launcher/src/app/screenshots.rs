@@ -31,6 +31,7 @@ pub enum ShotAction {
 
 enum ShotOpResult {
     Scanned {
+        profile_dir: PathBuf,
         index: ScreenshotIndex,
         targets: Vec<ExportTarget>,
     },
@@ -42,6 +43,7 @@ enum ShotOpResult {
 }
 
 pub struct ScreenshotsState {
+    pub profile_dir: Option<PathBuf>,
     pub index: ScreenshotIndex,
     pub targets: Vec<ExportTarget>,
     pub loaded: bool,
@@ -64,6 +66,7 @@ pub struct ScreenshotsState {
 impl Default for ScreenshotsState {
     fn default() -> Self {
         Self {
+            profile_dir: None,
             index: ScreenshotIndex::default(),
             targets: Vec::new(),
             loaded: false,
@@ -255,7 +258,7 @@ impl App {
                 let profile_dir = Profiles::new(prefix.clone()).current_dir_or_mount();
                 let index = store::list_screenshots(&profile_dir, &app_names);
                 let targets = export::detect_export_targets(&prefix);
-                let _ = tx.send(ShotOpResult::Scanned { index, targets });
+                let _ = tx.send(ShotOpResult::Scanned { profile_dir, index, targets });
             })
             .ok();
     }
@@ -360,9 +363,10 @@ impl App {
         });
         for res in results {
             match res {
-                ShotOpResult::Scanned { index, targets } => {
+                ShotOpResult::Scanned { profile_dir, index, targets } => {
                     self.screenshots.scanning = false;
                     self.screenshots.loaded = true;
+                    self.screenshots.profile_dir = Some(profile_dir);
                     self.screenshots.index = index;
                     self.screenshots.targets = targets;
                     self.screenshots.clamp_selection();

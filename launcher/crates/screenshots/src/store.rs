@@ -18,7 +18,7 @@ use gizlet_packages::files::{self, DATA_RESERVE};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -742,6 +742,58 @@ pub fn open_screenshot_for_read(profile_dir: &Path, target: &Path) -> Result<(Fi
     Ok((file, size))
 }
 
+/// An open, containment-verified, dimension-checked screenshot file handle ready for
+/// bounded decoding without re-opening the path.
+pub struct ValidatedScreenshot {
+    file: File,
+    pub ext: String,
+    pub stamp: (u64, u32, u64),
+}
+
+impl ValidatedScreenshot {
+    /// Reads the already-opened screenshot descriptor up to [`MAX_IMAGE_BYTES`].
+    pub fn read_bounded(self) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::with_capacity((self.stamp.2 as usize).min(1 << 20));
+        self.file
+            .take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading screenshot: {e}"))?;
+        if buf.is_empty() || buf.len() as u64 > MAX_IMAGE_BYTES {
+            return Err("screenshot size exceeded bounds during read".to_string());
+        }
+        Ok(buf)
+    }
+}
+
+/// Opens `target` under `profile_dir` using `O_NOFOLLOW` + same-`st_dev` + `S_IFREG`
+/// containment checks, validates its image header and dimensions directly on that open
+/// descriptor (`<= 4096x4096`, `<= 16 MiB`), and returns the rewound handle + file stamp.
+pub fn open_validated_screenshot(profile_dir: &Path, target: &Path) -> Result<ValidatedScreenshot, String> {
+    let (mut file, size) = open_screenshot_for_read(profile_dir, target)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat open screenshot: {e}"))?;
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let stamp = (dur.as_secs(), dur.subsec_nanos(), size);
+
+    let dims = image_size::dimensions(BufReader::new(&file));
+    if !image_size::fits(dims, MAX_IMAGE_PIXELS) {
+        return Err("screenshot image dimensions exceed bounds or header is invalid".to_string());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("cannot rewind screenshot: {e}"))?;
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_else(|| ".png".to_string());
+    Ok(ValidatedScreenshot { file, ext, stamp })
+}
+
 /// Safely deletes one screenshot file via `openat(..., O_NOFOLLOW)` + `unlinkat(parent, name, 0)`.
 /// Never follows symlinks and refuses paths outside allowed screenshot trees.
 pub fn delete_screenshot(profile_dir: &Path, target: &Path) -> Result<(), String> {
@@ -926,5 +978,17 @@ mod tests {
         assert_eq!(index.items.len(), 1);
         assert_eq!(index.items[0].app_id, "io.demo.png");
         assert_eq!(index.items[0].path, saved.path);
+
+        // Validated descriptor read succeeds for real PNG and rejects decode-bomb replacement.
+        let validated = open_validated_screenshot(&profile, &saved.path).unwrap();
+        assert_eq!(validated.ext, ".png");
+        assert_eq!(validated.read_bounded().unwrap(), png);
+
+        let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        bomb.extend_from_slice(&10000u32.to_be_bytes());
+        bomb.extend_from_slice(&10000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(&saved.path, &bomb).unwrap();
+        assert!(open_validated_screenshot(&profile, &saved.path).is_err());
     }
 }

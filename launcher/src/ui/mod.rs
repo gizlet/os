@@ -136,26 +136,41 @@ pub(super) fn quantized_frame_max_dim(phys_w: u32) -> u32 {
 /// Detail headers, Screenshot thumbnails, and the Fullscreen viewer with zero CPU `powf`.
 fn prepare_frame(path: &Path, max_dim: u32) -> Option<Image> {
     let c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
-    unsafe {
-        let mut owned = Image(ffi::LoadImage(c.as_ptr()));
-        let image = &mut owned.0;
-        if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
-            return None;
-        }
-        let max_dim = max_dim as f32;
-        let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
-        if scale < 1.0 {
-            let width = (image.width as f32 * scale).round().max(1.0) as i32;
-            let height = (image.height as f32 * scale).round().max(1.0) as i32;
-            ffi::ImageResize(image, width, height);
-        }
-        let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
-        ffi::ImageFormat(image, rgba);
-        if !ffi::IsImageValid(*image) || image.format != rgba {
-            return None;
-        }
-        Some(owned)
+    unsafe { finish_frame_image(Image(ffi::LoadImage(c.as_ptr())), max_dim) }
+}
+
+fn prepare_frame_from_memory(ext: &str, bytes: &[u8], max_dim: u32) -> Option<Image> {
+    let cext = CString::new(ext).ok()?;
+    let len = i32::try_from(bytes.len()).ok()?;
+    if len <= 0 {
+        return None;
     }
+    unsafe {
+        finish_frame_image(
+            Image(ffi::LoadImageFromMemory(cext.as_ptr(), bytes.as_ptr(), len)),
+            max_dim,
+        )
+    }
+}
+
+unsafe fn finish_frame_image(mut owned: Image, max_dim: u32) -> Option<Image> {
+    let image = &mut owned.0;
+    if !ffi::IsImageValid(*image) || image.width < 2 || image.height < 2 {
+        return None;
+    }
+    let max_dim = max_dim as f32;
+    let scale = (max_dim / image.width.max(image.height) as f32).min(1.0);
+    if scale < 1.0 {
+        let width = (image.width as f32 * scale).round().max(1.0) as i32;
+        let height = (image.height as f32 * scale).round().max(1.0) as i32;
+        ffi::ImageResize(image, width, height);
+    }
+    let rgba = ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32;
+    ffi::ImageFormat(image, rgba);
+    if !ffi::IsImageValid(*image) || image.format != rgba {
+        return None;
+    }
+    Some(owned)
 }
 
 #[cfg(test)]

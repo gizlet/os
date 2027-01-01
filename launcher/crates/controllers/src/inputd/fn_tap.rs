@@ -127,8 +127,16 @@ impl DeviceTapState {
                     // Contact chatter inside the 60 ms post-release debounce window: ignore.
                     return FnTapOutput::default();
                 }
-                if !raw_mode && now >= until {
-                    self.phase = TapPhase::ModePulse { until: now + SINGLE_TAP_MODE_PULSE };
+                if !raw_mode {
+                    if now >= until {
+                        self.phase = TapPhase::ModePulse { until: now + SINGLE_TAP_MODE_PULSE };
+                        return FnTapOutput { mode_out: true, ..FnTapOutput::default() };
+                    }
+                    FnTapOutput::default()
+                } else if now >= until {
+                    // A bounced second press stayed held past the double-tap window:
+                    // transition cleanly to hold passthrough so poll_timeout_ms never spins.
+                    self.phase = TapPhase::PassedThrough { min_until: Some(now + SINGLE_TAP_MODE_PULSE) };
                     FnTapOutput { mode_out: true, ..FnTapOutput::default() }
                 } else {
                     FnTapOutput::default()
@@ -340,5 +348,30 @@ mod tests {
         assert!(f.update("builtin", false, false, t_hold + ms(50)).mode_out);
         assert_eq!(f.update("builtin", false, false, t_hold + SINGLE_TAP_MODE_PULSE), FnTapOutput::default());
         assert_eq!(f.next_deadline(), None);
+    }
+
+    #[test]
+    fn rejected_second_press_held_past_deadline_transitions_cleanly_without_spinning() {
+        let mut f = FnTapFilter::default();
+        let t0 = Instant::now();
+
+        assert!(f.update("builtin", true, false, t0).pre_capture);
+        assert_eq!(f.update("builtin", false, false, t0 + ms(60)), FnTapOutput::default());
+
+        // Bounced rising edge at +20 ms after release (inside 60 ms debounce) stays held down.
+        let t_bounce = t0 + ms(80);
+        assert_eq!(f.update("builtin", true, false, t_bounce), FnTapOutput::default());
+
+        // When the double-tap deadline expires while raw_mode is still held, transition cleanly
+        // into hold passthrough (emitting BTN_MODE and clearing the expired WaitSecond deadline).
+        let t_due = t0 + ms(60) + DOUBLE_TAP_WINDOW;
+        let out = f.update("builtin", true, false, t_due);
+        assert!(out.mode_out && !out.commit_screenshot);
+        assert_eq!(f.next_deadline(), None, "no expired deadline should remain to cause busy-polling");
+        assert_eq!(f.poll_timeout_ms(500, t_due), 500);
+
+        // Releasing shortly after still guarantees the 60 ms minimum output pulse.
+        assert!(f.update("builtin", false, false, t_due + ms(10)).mode_out);
+        assert_eq!(f.update("builtin", false, false, t_due + SINGLE_TAP_MODE_PULSE), FnTapOutput::default());
     }
 }

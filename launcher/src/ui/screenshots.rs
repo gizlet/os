@@ -1,7 +1,7 @@
 //! Renders the `我的口袋 → 截图` (`HomeView::Screenshots`) thumbnail grid and
 //! pure-black fullscreen lightbox viewer using `ArtCache(Shape::Frame)`.
 
-use super::art::{FrameDraw, Shape};
+use super::art::FrameDraw;
 use super::chrome::{self, BAND_H, SIDE, TOP_H};
 use super::glyphs::{
     approach_unit, draw_key, draw_scrollbar, glyph as draw_glyph, ink_on, key_w, pop_at, ring,
@@ -139,6 +139,7 @@ pub(super) fn draw_home_screenshots(ui: &mut Ui, p: &mut Painter, app: &App, dt:
     p.push_clip(rayui::geom::Rect::new(0.0, top - 6.0, p.w, (bottom - top + 12.0).max(0.0)));
 
     let mut focused_rect: Option<(f32, f32)> = None;
+    let profile_dir = app.screenshots.profile_dir.as_deref();
     for (vis_idx, &item_idx) in filtered.iter().enumerate() {
         let col = vis_idx % cols;
         let row = vis_idx / cols;
@@ -151,7 +152,9 @@ pub(super) fn draw_home_screenshots(ui: &mut Ui, p: &mut Painter, app: &App, dt:
             continue;
         }
         if y >= bottom || y + card_h <= top {
-            ui.art.prefetch(&entry.path, Shape::Frame, app.time);
+            if let Some(pdir) = profile_dir {
+                ui.art.prefetch_screenshot(pdir, &entry.path, app.time);
+            }
             continue;
         }
 
@@ -161,7 +164,7 @@ pub(super) fn draw_home_screenshots(ui: &mut Ui, p: &mut Painter, app: &App, dt:
         }
 
         p.rect(x, y, card_w, card_h, CARD_R, alpha(pal.surface, 0.92));
-        if let Some((tex, fade)) = ui.art.get(&entry.path, Shape::Frame, app.time) {
+        if let Some((tex, fade)) = profile_dir.and_then(|pdir| ui.art.get_screenshot(pdir, &entry.path, app.time)) {
             ui.art.draw_frame(
                 p,
                 tex,
@@ -233,15 +236,18 @@ pub(super) fn draw_fullscreen(ui: &mut Ui, p: &mut Painter, app: &App, _dt: f32)
     let cur = app.screenshots.grid_sel.min(total - 1);
     let entry = &app.screenshots.index.items[filtered[cur]];
 
+    let profile_dir = app.screenshots.profile_dir.as_deref();
     // Prefetch adjacent neighbors for seamless L/R or Left/Right stepping.
     if total > 1 {
-        let prev = &app.screenshots.index.items[filtered[(cur + total - 1) % total]];
-        let next = &app.screenshots.index.items[filtered[(cur + 1) % total]];
-        ui.art.prefetch(&prev.path, Shape::Frame, app.time);
-        ui.art.prefetch(&next.path, Shape::Frame, app.time);
+        if let Some(pdir) = profile_dir {
+            let prev = &app.screenshots.index.items[filtered[(cur + total - 1) % total]];
+            let next = &app.screenshots.index.items[filtered[(cur + 1) % total]];
+            ui.art.prefetch_screenshot(pdir, &prev.path, app.time);
+            ui.art.prefetch_screenshot(pdir, &next.path, app.time);
+        }
     }
 
-    if let Some((tex, fade)) = ui.art.get(&entry.path, Shape::Frame, app.time) {
+    if let Some((tex, fade)) = profile_dir.and_then(|pdir| ui.art.get_screenshot(pdir, &entry.path, app.time)) {
         if tex.id != 0 && tex.width > 0 && tex.height > 0 {
             let tw = tex.width as f32;
             let th = tex.height as f32;
