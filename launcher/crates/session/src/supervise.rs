@@ -605,6 +605,7 @@ mod system_ui {
             let path = crate::system_ui::control_socket();
             match Self::connect_at(&path) {
                 Ok(control) => Some(control),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
                     eprintln!(
                         "gizlet: system-ui control socket unavailable for {id} ({error}); FN will exit directly"
@@ -682,10 +683,8 @@ mod system_ui {
             }
             let _ = self.stream.set_nonblocking(true);
             match reply {
-                RegisterReply::OwnsFn(true) => {}
-                RegisterReply::OwnsFn(false) => {
-                    eprintln!("gizlet: system-ui reported fn 0 for {id}; FN will exit directly");
-                }
+                // `fn 0` is the normal reply on devices without a full-screen hardware OSD.
+                RegisterReply::OwnsFn(_) => {}
                 RegisterReply::Disconnected => {
                     eprintln!("gizlet: system-ui disconnected during registration for {id}; FN will exit directly");
                 }
