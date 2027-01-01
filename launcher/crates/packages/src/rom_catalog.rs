@@ -3927,6 +3927,136 @@ pub fn provision_direct_launch_shell(
     Ok(game.id.clone())
 }
 
+/// Computes the catalog-projected primary ROM binding for `app_id` using the same
+/// global 1-to-1 `build_rom_games_full` projection (Defenses A/B/C + `additional_bindings`)
+/// shown in "My ROMs", so Store online installs and post-install auto-binding always pick
+/// the exact same ROM file as the catalog.
+///
+/// Returns `None` when no cached `rom-rules.json` / `rom-matches/*.json` projection exists
+/// for `app_id` (or the projected file is currently unmounted/missing), allowing callers
+/// to fall back to single-app matching.
+pub fn projected_primary_binding_for_app_id(
+    prefix: &Path,
+    app_id: &str,
+    mounted: &MountedVolumes,
+) -> Option<(String, local_assets::SlotBinding)> {
+    let rules = load_rom_rules(prefix);
+    if rules.entries.is_empty() {
+        return None;
+    }
+    let mut cards: Vec<RomCard> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for vol in mounted
+        .scannable_volumes(prefix)
+        .into_iter()
+        .chain(mounted.volumes.iter().cloned())
+    {
+        if local_assets::is_forbidden_path(&vol.mount_root, true)
+            || !seen_keys.insert(vol.key.clone())
+        {
+            continue;
+        }
+        cards.push(RomCard {
+            volume_key: vol.key.clone(),
+            label: vol.label.clone(),
+            display_name: vol.label.clone(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: None,
+            files_count: 0,
+            zips_count: 0,
+            mount_root: Some(vol.mount_root.clone()),
+            matched_games: 0,
+        });
+    }
+    for sum in file_index::list_volume_file_index_summaries(prefix) {
+        if !local_assets::is_uuid_volume_key(&sum.volume_key)
+            || !seen_keys.insert(sum.volume_key.clone())
+        {
+            continue;
+        }
+        cards.push(RomCard {
+            volume_key: sum.volume_key,
+            label: sum.label.clone(),
+            display_name: sum.label,
+            online: false,
+            indexed: true,
+            indexed_at: Some(sum.indexed_at),
+            scan_mode: Some(sum.scan_mode),
+            files_count: sum.files_count,
+            zips_count: sum.zips_count,
+            mount_root: None,
+            matched_games: 0,
+        });
+    }
+    if cards.is_empty() {
+        return None;
+    }
+
+    let mut match_caches: HashMap<String, VolumeMatchCache> = HashMap::new();
+    for card in &cards {
+        if let Some(mc) = load_volume_match_cache(prefix, &card.volume_key) {
+            match_caches.insert(card.volume_key.clone(), mc);
+        }
+    }
+    if match_caches.is_empty() {
+        return None;
+    }
+
+    let installed_apps = Library::new(prefix.to_path_buf()).scan();
+    let bindings = local_assets::load_bindings(prefix);
+    let overrides = crate::rom_overrides::load(prefix);
+    let built = build_rom_games_full(
+        &rules,
+        &cards,
+        &match_caches,
+        None,
+        &installed_apps,
+        &HashSet::new(),
+        &HashSet::new(),
+        &bindings,
+        &overrides,
+        "en",
+    );
+    let row = built.games.into_iter().find(|g| g.id == app_id)?;
+    let ex = row.exact_source?;
+    if !file_index::is_safe_relative_path(&ex.display_path) {
+        return None;
+    }
+    let vol = mounted.volumes.iter().find(|v| v.key == ex.volume_key)?;
+    let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
+        .map(|fi| local_assets::resolve_file_index_root(vol, &fi))
+        .unwrap_or_else(|| vol.mount_root.clone());
+    let full_path = resolve_root.join(&ex.display_path);
+    if !full_path.is_file() {
+        return None;
+    }
+    let vol_root = if !local_assets::is_forbidden_path(&vol.mount_root, true) {
+        vol.mount_root.to_string_lossy().into_owned()
+    } else {
+        resolve_root.to_string_lossy().into_owned()
+    };
+    let mode = if ex.is_additional_binding {
+        local_assets::BindingMode::Manual
+    } else {
+        local_assets::BindingMode::Auto
+    };
+    Some((
+        ex.slot_name,
+        local_assets::SlotBinding {
+            mode,
+            kind: AssetKind::File,
+            volume: Some(vol.key.clone()),
+            volume_root: Some(vol_root),
+            path: full_path.to_string_lossy().into_owned(),
+            zip_entry: ex.zip_entry,
+            zip_entry_b64: ex.zip_entry_b64,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

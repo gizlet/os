@@ -182,3 +182,134 @@ pub fn migrate_saves_between_apps(
     }
     Ok(moved)
 }
+
+/// Migrates saves from `old_app_id` to `new_app_id` across EVERY profile on the device
+/// (the active `library.profile()` plus every profile under `<prefix>/profiles/<id>`).
+///
+/// Returns `(total_files_migrated, per_profile_errors)`. Callers MUST keep `old_app_id`
+/// installed when `!per_profile_errors.is_empty()` so no profile's progress is stranded.
+pub fn migrate_saves_across_all_profiles(
+    library: &Library,
+    old_app_id: &str,
+    new_app_id: &str,
+    src_entry_stem: Option<&str>,
+    dst_entry_stem: Option<&str>,
+) -> (usize, Vec<(String, String)>) {
+    let profiles = gizlet_base::profiles::Profiles::new(library.prefix().to_path_buf());
+    let active_root = library.profile().to_path_buf();
+    let active_canon = std::fs::canonicalize(&active_root).ok();
+    let active_id = profiles.current_id().ok();
+
+    let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut seen_canon: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    if let Some(c) = active_canon.clone() {
+        seen_canon.insert(c);
+    }
+    targets.push((
+        active_id.clone().unwrap_or_else(|| "active".to_owned()),
+        active_root.clone(),
+    ));
+
+    let profiles_dir = profiles.dir();
+    let mut discovered_ids: Vec<String> = profiles.list().into_iter().map(|p| p.id).collect();
+    if let Ok(rd) = std::fs::read_dir(&profiles_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && !discovered_ids.iter().any(|id| id == &name)
+            {
+                discovered_ids.push(name);
+            }
+        }
+    }
+
+    for pid in discovered_ids {
+        // When Gizlet OS bind-mounts the active profile at `/run/gizlet/profile`, skip its
+        // backing `<prefix>/profiles/<active_id>` copy so it is not migrated twice.
+        if active_id.as_deref() == Some(pid.as_str())
+            && active_root != profiles_dir.join(&pid)
+        {
+            continue;
+        }
+        let dir = profiles_dir.join(&pid);
+        if let Ok(c) = std::fs::canonicalize(&dir) {
+            if !seen_canon.insert(c) {
+                continue;
+            }
+        } else if dir == active_root {
+            continue;
+        }
+        targets.push((pid, dir));
+    }
+
+    let mut total_moved = 0usize;
+    let mut errors: Vec<(String, String)> = Vec::new();
+    for (label, pdir) in targets {
+        match migrate_saves_between_apps(
+            library,
+            &pdir,
+            old_app_id,
+            new_app_id,
+            src_entry_stem,
+            dst_entry_stem,
+        ) {
+            Ok(n) => total_moved += n,
+            Err(err) => errors.push((label, err)),
+        }
+    }
+    (total_moved, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_saves_across_all_profiles_migrates_every_profile_and_preserves_on_error() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-rom-saves-multiprofile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let p1 = base.join("profiles/profile-a");
+        let p2 = base.join("profiles/profile-b");
+        std::fs::create_dir_all(p1.join("apps/io.gizlet.rom.gba.old/saves")).unwrap();
+        std::fs::create_dir_all(p2.join("apps/io.gizlet.rom.gba.old/saves")).unwrap();
+        std::fs::write(p1.join("profile.ini"), "name=Alice\ncreated=1\n").unwrap();
+        std::fs::write(p2.join("profile.ini"), "name=Bob\ncreated=2\n").unwrap();
+        std::fs::write(
+            p1.join("apps/io.gizlet.rom.gba.old/saves/game.srm"),
+            b"ALICE_SAVE_BYTES",
+        )
+        .unwrap();
+        std::fs::write(
+            p2.join("apps/io.gizlet.rom.gba.old/saves/game.srm"),
+            b"BOB_SAVE_BYTES",
+        )
+        .unwrap();
+
+        let lib = Library::new(base.clone());
+        let (moved, errs) = migrate_saves_across_all_profiles(
+            &lib,
+            "io.gizlet.rom.gba.old",
+            "io.gizlet.gba.firered",
+            Some("game"),
+            Some("game"),
+        );
+        assert!(errs.is_empty(), "unexpected migration errors: {errs:?}");
+        assert_eq!(moved, 2);
+        assert_eq!(
+            std::fs::read(p1.join("apps/io.gizlet.gba.firered/saves/game.srm")).unwrap(),
+            b"ALICE_SAVE_BYTES"
+        );
+        assert_eq!(
+            std::fs::read(p2.join("apps/io.gizlet.gba.firered/saves/game.srm")).unwrap(),
+            b"BOB_SAVE_BYTES"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

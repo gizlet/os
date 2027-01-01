@@ -1558,6 +1558,8 @@ strings! {
     RomsManualPickFile => "第 2 步：选择 ROM 文件", "Step 2: Choose ROM File";
     RomsManualShowAllFiles => "显示全部文件", "Show All Files";
     RomsManualFilterSupported => "仅显示支持的格式", "Supported Formats Only";
+    RomsManualPrevPage => "◀ 上一页（{}/{}）", "◀ Previous ({}/{})";
+    RomsManualNextPage => "下一页（{}/{}）▶", "Next ({}/{}) ▶";
     RomsManualInstalledTag => "已安装", "Installed";
     RomsManualDownloadTag => "需下载", "Download";
     RomsManualAddedToast => "已添加「{}」", "Added {}";

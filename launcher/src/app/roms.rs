@@ -3359,17 +3359,25 @@ impl App {
                     rom_saves::rom_filename_stem(fname)
                 })
                 .or_else(|| Some("game".to_owned()));
-            let _ = rom_saves::migrate_saves_between_apps(
+            let (_, migration_errors) = rom_saves::migrate_saves_across_all_profiles(
                 &self.library,
-                self.library.profile(),
                 &picker.old_app_id,
                 &chosen.id,
                 src_stem.as_deref(),
                 dst_stem.as_deref(),
             );
-            if self.apps.iter().any(|a| a.id() == picker.old_app_id) {
-                let _ = self.library.remove(&picker.old_app_id);
-                self.force_apps_refresh();
+            if migration_errors.is_empty() {
+                if self.apps.iter().any(|a| a.id() == picker.old_app_id) {
+                    let _ = self.library.remove(&picker.old_app_id);
+                    self.force_apps_refresh();
+                }
+            } else {
+                let reason = migration_errors
+                    .iter()
+                    .map(|(p, e)| format!("{p}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.toast(T::Failed.fmt(self.lang(), &[&reason]));
             }
         }
 
@@ -3539,7 +3547,7 @@ impl App {
         if vols.len() == 1 {
             let v = &vols[0];
             let start = self.manual_browser_start_dir(&descriptor_id, &v.mount_root);
-            self.open_manual_file_browser(descriptor_id, v.key.clone(), start, false);
+            self.open_manual_file_browser(descriptor_id, v.key.clone(), start, false, 0);
             return;
         }
         let mut buttons: Vec<(String, DialogAction)> = vols
@@ -3595,14 +3603,16 @@ impl App {
         vol_root.to_path_buf()
     }
 
-    /// Step 2 of `手动添加`: extension-filtered directory browser inside one mounted card.
+    /// Step 2 of `手动添加`: paginated extension-filtered directory browser inside one mounted card.
     pub(super) fn open_manual_file_browser(
         &mut self,
         descriptor_id: String,
         volume_key: String,
         dir: PathBuf,
         show_all: bool,
+        page: usize,
     ) {
+        const PAGE_SIZE: usize = 60;
         let l = self.lang();
         let Some(vol) = self
             .mounted_volumes
@@ -3639,6 +3649,7 @@ impl App {
                         volume_key: volume_key.clone(),
                         dir: parent.to_path_buf(),
                         show_all,
+                        page: 0,
                     },
                 ));
             }
@@ -3655,6 +3666,7 @@ impl App {
                 volume_key: volume_key.clone(),
                 dir: safe_dir.clone(),
                 show_all: !show_all,
+                page: 0,
             },
         ));
 
@@ -3690,31 +3702,66 @@ impl App {
             .collect();
         entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
 
-        for (is_dir, name, path) in entries.into_iter().take(120) {
-            if is_dir {
+        let total_pages = entries.len().div_ceil(PAGE_SIZE).max(1);
+        let cur_page = page.min(total_pages - 1);
+        let start_idx = cur_page * PAGE_SIZE;
+        let end_idx = (start_idx + PAGE_SIZE).min(entries.len());
+
+        if cur_page > 0 {
+            buttons.push((
+                T::RomsManualPrevPage.fmt(l, &[&cur_page.to_string(), &total_pages.to_string()]),
+                DialogAction::RomManualBrowse {
+                    descriptor_id: descriptor_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    show_all,
+                    page: cur_page - 1,
+                },
+            ));
+        }
+
+        for (is_dir, name, path) in &entries[start_idx..end_idx] {
+            if *is_dir {
                 buttons.push((
                     format!("{name}/"),
                     DialogAction::RomManualBrowse {
                         descriptor_id: descriptor_id.clone(),
                         volume_key: volume_key.clone(),
-                        dir: path,
+                        dir: path.clone(),
                         show_all,
+                        page: 0,
                     },
                 ));
             } else {
                 buttons.push((
-                    name,
+                    name.clone(),
                     DialogAction::RomManualSelectFile {
                         descriptor_id: descriptor_id.clone(),
                         volume_key: volume_key.clone(),
-                        path,
+                        path: path.clone(),
                     },
                 ));
             }
         }
+
+        if cur_page + 1 < total_pages {
+            buttons.push((
+                T::RomsManualNextPage.fmt(
+                    l,
+                    &[&(cur_page + 2).to_string(), &total_pages.to_string()],
+                ),
+                DialogAction::RomManualBrowse {
+                    descriptor_id: descriptor_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    show_all,
+                    page: cur_page + 1,
+                },
+            ));
+        }
         buttons.push((T::Cancel.get(l).into(), DialogAction::Close));
 
-        let rel_title = safe_dir
+        let base_title = safe_dir
             .strip_prefix(&vol.mount_root)
             .ok()
             .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -3727,6 +3774,11 @@ impl App {
                     vol.label.clone()
                 }
             });
+        let rel_title = if total_pages > 1 {
+            format!("{base_title} ({}/{total_pages})", cur_page + 1)
+        } else {
+            base_title
+        };
         self.dialog = Some(Dialog {
             title: rel_title,
             details: Vec::new(),
@@ -6207,5 +6259,114 @@ mod tests {
         assert!(off_items.iter().any(|i| matches!(i.value, ItemValue::Notice { .. })));
 
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn manual_file_browser_paginates_beyond_120_and_opens_uninstalled_manual_detail() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-roms-manual-page-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        let gba_dir = card.join("roms/gba");
+        std::fs::create_dir_all(&gba_dir).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        for i in 0..145 {
+            std::fs::write(gba_dir.join(format!("game_{i:03}.gba")), b"GBA").unwrap();
+        }
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+        app.mounted_volumes = gizlet_packages::local_assets::MountedVolumes::from_volumes(vec![
+            gizlet_packages::local_assets::VolumeInfo {
+                key: "uuid:TF2-PAGE".into(),
+                label: "TF2".into(),
+                mount_root: card_canon.clone(),
+            },
+        ]);
+        let gba_desc = rom_catalog::builtin_generic_descriptors()
+            .iter()
+            .find(|d| d.platform.as_deref() == Some("gba"))
+            .expect("builtin gba descriptor")
+            .id
+            .clone();
+
+        // Page 0: has game_000..game_059 + Next button, no Prev button.
+        app.open_manual_file_browser(
+            gba_desc.clone(),
+            "uuid:TF2-PAGE".into(),
+            card_canon.join("roms/gba"),
+            false,
+            0,
+        );
+        let dlg0 = app.dialog.as_ref().expect("page 0 dialog");
+        assert!(dlg0.title.contains("(1/3)"), "title={}", dlg0.title);
+        assert!(dlg0.buttons.iter().any(|(lbl, _)| lbl == "game_000.gba"));
+        assert!(!dlg0.buttons.iter().any(|(lbl, _)| lbl == "game_144.gba"));
+        assert!(dlg0.buttons.iter().any(|(_, a)| matches!(a, DialogAction::RomManualBrowse { page: 1, .. })));
+
+        // Page 2: reaches game_144.gba (beyond 120) and exposes Prev button.
+        app.open_manual_file_browser(
+            gba_desc.clone(),
+            "uuid:TF2-PAGE".into(),
+            card_canon.join("roms/gba"),
+            false,
+            2,
+        );
+        let dlg2 = app.dialog.as_ref().expect("page 2 dialog");
+        assert!(dlg2.title.contains("(3/3)"), "title={}", dlg2.title);
+        assert!(dlg2.buttons.iter().any(|(lbl, _)| lbl == "game_144.gba"));
+        assert!(dlg2.buttons.iter().any(|(_, a)| matches!(a, DialogAction::RomManualBrowse { page: 1, .. })));
+
+        // Shared `open_rom_game_detail` opens an uninstalled manual game cleanly (e.g. from search list).
+        let manual_row = RomGameRow {
+            repo: String::new(),
+            id: "io.gizlet.manual.gba.deadbeef1234".into(),
+            platform: Some("gba".into()),
+            name: "game_144".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("github.com/gizlet/runtime-rag".into()),
+            runner_id: None,
+            runtimes: Vec::new(),
+            args: vec!["--core".into(), "mgba".into()],
+            entry: Some("rom/game.gba".into()),
+            can_direct_launch: true,
+            slots: Arc::from([]),
+            state: RomGameState::NeedPrepare,
+            installed: false,
+            runtime_installed: false,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec!["uuid:TF2-PAGE".into()],
+            primary_card_name: "TF2".into(),
+            primary_path: "roms/gba/game_144.gba".into(),
+            online: true,
+            generic_source: None,
+            exact_source: None,
+            manual_source: Some(ManualRomEntry {
+                id: "io.gizlet.manual.gba.deadbeef1234".into(),
+                platform: "gba".into(),
+                runner: "github.com/gizlet/runtime-rag".into(),
+                runner_id: None,
+                args: vec!["--core".into(), "mgba".into()],
+                entry: Some("rom/game.gba".into()),
+                volume_key: "uuid:TF2-PAGE".into(),
+                display_path: "roms/gba/game_144.gba".into(),
+                zip_entry: None,
+                zip_entry_b64: None,
+                title: None,
+            }),
+        };
+        app.open_rom_game_detail(&manual_row);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert!(app.selected_pending_rom().is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

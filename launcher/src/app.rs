@@ -1142,12 +1142,13 @@ pub enum DialogAction {
     RomManualPickRuntime { descriptor_id: String },
     /// Step 1.5 of Manual Add: chose storage card.
     RomManualPickCard { descriptor_id: String, volume_key: String },
-    /// Step 2 of Manual Add: navigate directory or toggle extension filter.
+    /// Step 2 of Manual Add: navigate directory, paginate, or toggle extension filter.
     RomManualBrowse {
         descriptor_id: String,
         volume_key: String,
         dir: PathBuf,
         show_all: bool,
+        page: usize,
     },
     /// Step 2 of Manual Add: finalize chosen ROM file.
     RomManualSelectFile {
@@ -11062,15 +11063,16 @@ impl App {
                                 .find(|v| v.key == volume_key)
                                 .map(|v| self.manual_browser_start_dir(&descriptor_id, &v.mount_root))
                                 .unwrap_or_default();
-                            self.open_manual_file_browser(descriptor_id, volume_key, start, false);
+                            self.open_manual_file_browser(descriptor_id, volume_key, start, false, 0);
                         }
                         DialogAction::RomManualBrowse {
                             descriptor_id,
                             volume_key,
                             dir,
                             show_all,
+                            page,
                         } => {
-                            self.open_manual_file_browser(descriptor_id, volume_key, dir, show_all);
+                            self.open_manual_file_browser(descriptor_id, volume_key, dir, show_all, page);
                         }
                         DialogAction::RomManualSelectFile {
                             descriptor_id,

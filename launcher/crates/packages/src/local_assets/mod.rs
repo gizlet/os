@@ -1837,6 +1837,7 @@ where
                     asset.kind,
                     mounted,
                     Some(&scanned_volumes),
+                    Some((&pkg.manifest.name, &pkg.manifest.names)),
                 ) {
                     if existing.as_ref() != Some(&new_binding) {
                         bindings
@@ -1957,9 +1958,15 @@ pub fn remove_volume_index(
                         continue;
                     }
                     let kind = slots[&slot_name].kind;
-                    if let Some(replacement) =
-                        pick_best_index_binding(index, &app_id, &slot_name, kind, mounted, None)
-                    {
+                    if let Some(replacement) = pick_best_index_binding(
+                        index,
+                        &app_id,
+                        &slot_name,
+                        kind,
+                        mounted,
+                        None,
+                        None,
+                    ) {
                         slots.insert(slot_name, replacement);
                     } else {
                         slots.remove(&slot_name);
@@ -2161,10 +2168,12 @@ pub fn bind_installed_app_from_cache(
         return Ok(0);
     }
     let id = &manifest.id;
+    let title_meta = Some((manifest.name.as_str(), &manifest.names));
     let before = load_index(prefix);
     if before.volumes.is_empty() {
         return bind_single_app_from_file_index(prefix, manifest, mounted);
     }
+    let projected_primary = crate::rom_catalog::projected_primary_binding_for_app_id(prefix, id, mounted);
     let bindings = load_bindings(prefix);
     let slots = manifest
         .assets
@@ -2178,7 +2187,7 @@ pub fn bind_installed_app_from_cache(
             // Recheck required local files. Preserve the existing fast path for optional
             // and hosted assets already selected during download planning.
             (a.required && !a.download)
-                || pick_best_index_binding(&before, id, &a.name, a.kind, mounted, None).is_none()
+                || pick_best_index_binding(&before, id, &a.name, a.kind, mounted, None, title_meta).is_none()
         })
         .map(|a| (a.name.as_str(), a.kind, a.mount.as_str(), a.detect.as_slice()));
     let checked = match_indexed_package(
@@ -2204,7 +2213,38 @@ pub fn bind_installed_app_from_cache(
             if existing.is_some_and(|b| b.mode.is_protected()) {
                 continue;
             }
-            if let Some(binding) = pick_best_index_binding(index, id, &asset.name, asset.kind, mounted, None) {
+            // Sticky Auto affinity: keep an already-valid Auto binding so installing or
+            // re-indexing never switches an already-played game's ROM under its existing save.
+            if let Some(prev) = existing {
+                if prev.mode == BindingMode::Auto
+                    && mounted
+                        .resolve_bound_path(
+                            prev.volume.as_deref(),
+                            prev.volume_root.as_deref(),
+                            &prev.path,
+                        )
+                        .is_some_and(|p| matches_path_kind(&p, prev.kind))
+                {
+                    count += 1;
+                    continue;
+                }
+            }
+            let chosen = projected_primary
+                .as_ref()
+                .filter(|(slot_name, _)| slot_name == &asset.name && asset.kind == AssetKind::File)
+                .map(|(_, b)| b.clone())
+                .or_else(|| {
+                    pick_best_index_binding(
+                        index,
+                        id,
+                        &asset.name,
+                        asset.kind,
+                        mounted,
+                        None,
+                        title_meta,
+                    )
+                });
+            if let Some(binding) = chosen {
                 if existing != Some(&binding) {
                     bindings.apps.entry(id.clone()).or_default().insert(asset.name.clone(), binding.clone());
                     changed = true;
@@ -2880,10 +2920,13 @@ pub fn bind_single_app_from_file_index(
     }
     let id = &manifest.id;
     let current_bindings = load_bindings(prefix);
+    let projected_primary =
+        crate::rom_catalog::projected_primary_binding_for_app_id(prefix, id, mounted);
+    let mut projected_slots: BTreeMap<String, SlotBinding> = BTreeMap::new();
     let mut sources: Vec<RuleSource> = Vec::new();
     let mut candidate_slots: Vec<&ManifestAsset> = Vec::new();
     for asset in &manifest.assets {
-        if !asset.is_local_capable() || asset.detect.is_empty() {
+        if !asset.is_local_capable() {
             continue;
         }
         if current_bindings
@@ -2892,6 +2935,15 @@ pub fn bind_single_app_from_file_index(
             .and_then(|s| s.get(&asset.name))
             .is_some_and(|b| b.mode.is_protected())
         {
+            continue;
+        }
+        if let Some((ref proj_slot, ref proj_binding)) = projected_primary {
+            if proj_slot == &asset.name && asset.kind == AssetKind::File {
+                projected_slots.insert(asset.name.clone(), proj_binding.clone());
+                continue;
+            }
+        }
+        if asset.detect.is_empty() {
             continue;
         }
         candidate_slots.push(asset);
@@ -2906,7 +2958,7 @@ pub fn bind_single_app_from_file_index(
             });
         }
     }
-    if sources.is_empty() {
+    if sources.is_empty() && projected_slots.is_empty() {
         return Ok(0);
     }
 
@@ -2930,7 +2982,7 @@ pub fn bind_single_app_from_file_index(
             candidate_volumes.push(vol.clone());
         }
     }
-    if candidate_volumes.is_empty() {
+    if candidate_volumes.is_empty() && projected_slots.is_empty() {
         return Ok(0);
     }
 
@@ -2954,14 +3006,22 @@ pub fn bind_single_app_from_file_index(
     let cancel = AtomicBool::new(false);
     let empty_known: HashSet<String> = HashSet::new();
 
-    // Ranked best binding per slot name: (!hash_verified, rule_index, hack_penalty, path, SlotBinding).
-    let mut best_by_slot: BTreeMap<String, (bool, usize, u8, String, SlotBinding)> = BTreeMap::new();
+    // Ranked best binding per slot name matching `gizlet_rom::matcher` Defense A/B/C:
+    // (!hash_verified, hack_penalty, !title_affinity, rule_index, path, SlotBinding).
+    let mut best_by_slot: BTreeMap<String, (bool, u8, bool, usize, String, SlotBinding)> =
+        BTreeMap::new();
+    for (slot_name, binding) in projected_slots {
+        best_by_slot.insert(
+            slot_name,
+            (false, 0, false, 0, binding.path.clone(), binding),
+        );
+    }
     let slot_kind: HashMap<&str, AssetKind> = candidate_slots
         .iter()
         .map(|a| (a.name.as_str(), a.kind))
         .collect();
 
-    let record_hits = |best_by_slot: &mut BTreeMap<String, (bool, usize, u8, String, SlotBinding)>,
+    let record_hits = |best_by_slot: &mut BTreeMap<String, (bool, u8, bool, usize, String, SlotBinding)>,
                        vol: &VolumeInfo,
                        resolve_root: &Path,
                        hits: BTreeMap<String, Vec<IndexMatch>>| {
@@ -2981,6 +3041,13 @@ pub fn bind_single_app_from_file_index(
                     continue;
                 }
                 let penalty = match_hack_penalty(&m);
+                let title_affinity = rule_tree::filename_matches_game_title(
+                    &eff,
+                    m.zip_entry.as_deref(),
+                    id,
+                    &manifest.name,
+                    &manifest.names,
+                );
                 let binding = SlotBinding {
                     mode: BindingMode::Auto,
                     kind,
@@ -2992,15 +3059,28 @@ pub fn bind_single_app_from_file_index(
                 };
                 let take = match best_by_slot.get(&slot_name) {
                     None => true,
-                    Some((best_unverified, best_rule, best_penalty, best_path, _)) => {
-                        (!m.hash_verified, m.rule_index, penalty, m.path.as_str())
-                            < (*best_unverified, *best_rule, *best_penalty, best_path.as_str())
+                    Some((best_unverified, best_penalty, best_no_title, best_rule, best_path, _)) => {
+                        (!m.hash_verified, penalty, !title_affinity, m.rule_index, m.path.as_str())
+                            < (
+                                *best_unverified,
+                                *best_penalty,
+                                *best_no_title,
+                                *best_rule,
+                                best_path.as_str(),
+                            )
                     }
                 };
                 if take {
                     best_by_slot.insert(
                         slot_name.clone(),
-                        (!m.hash_verified, m.rule_index, penalty, m.path.clone(), binding),
+                        (
+                            !m.hash_verified,
+                            penalty,
+                            !title_affinity,
+                            m.rule_index,
+                            m.path.clone(),
+                            binding,
+                        ),
                     );
                 }
             }
@@ -3091,7 +3171,7 @@ pub fn bind_single_app_from_file_index(
                 {
                     best_by_slot.insert(
                         asset.name.clone(),
-                        (false, 0, 0, slot_binding.path.clone(), slot_binding.clone()),
+                        (false, 0, false, 0, slot_binding.path.clone(), slot_binding.clone()),
                     );
                     break;
                 }
@@ -3122,7 +3202,7 @@ pub fn bind_single_app_from_file_index(
     update_bindings(prefix, |bindings| {
         let mut changed = false;
         let mut bound = 0usize;
-        for (slot_name, (_, _, _, _, binding)) in best_by_slot {
+        for (slot_name, (_, _, _, _, _, binding)) in best_by_slot {
             let existing = bindings.apps.get(id).and_then(|s| s.get(&slot_name));
             if existing.is_some_and(|b| b.mode.is_protected()) {
                 continue;
@@ -3344,8 +3424,9 @@ fn pick_best_index_binding(
     kind: AssetKind,
     mounted: &MountedVolumes,
     preferred_volumes: Option<&BTreeSet<String>>,
+    title_meta: Option<(&str, &BTreeMap<String, String>)>,
 ) -> Option<SlotBinding> {
-    let mut best: Option<(u8, bool, usize, u8, String, SlotBinding)> = None;
+    let mut best: Option<(u8, bool, u8, bool, usize, String, SlotBinding)> = None;
     for (vol_key, vol_idx) in &index.volumes {
         let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(slot_name)) else {
             continue;
@@ -3362,36 +3443,69 @@ fn pick_best_index_binding(
         for m in matches {
             // On inserted storage a cached match whose file was since deleted or replaced is
             // skipped, so a surviving copy wins instead of a binding that cannot launch.
+            let eff = m.effective_path();
             if is_mounted
                 && !mounted
-                    .resolve_bound_path(Some(vol_key), vol_root, &m.effective_path())
+                    .resolve_bound_path(Some(vol_key), vol_root, &eff)
                     .is_some_and(|p| matches_path_kind(&p, kind))
             {
                 continue;
             }
             let penalty = match_hack_penalty(m);
+            let title_affinity = title_meta.is_some_and(|(name, names)| {
+                rule_tree::filename_matches_game_title(
+                    &eff,
+                    m.zip_entry.as_deref(),
+                    app_id,
+                    name,
+                    names,
+                )
+            });
             let candidate = SlotBinding {
                 mode: BindingMode::Auto,
                 kind,
                 volume: Some(vol_key.clone()),
                 volume_root: vol_root.map(str::to_owned),
-                path: m.effective_path(),
+                path: eff,
                 zip_entry: m.zip_entry.clone(),
                 zip_entry_b64: m.zip_entry_b64.clone(),
             };
             let take = match &best {
                 None => true,
-                Some((best_tier, best_unverified, best_rule, best_penalty, best_path, _)) => {
-                    (tier, !m.hash_verified, m.rule_index, penalty, m.path.as_str())
-                        < (*best_tier, *best_unverified, *best_rule, *best_penalty, best_path.as_str())
+                Some((
+                    best_tier,
+                    best_unverified,
+                    best_penalty,
+                    best_no_title,
+                    best_rule,
+                    best_path,
+                    _,
+                )) => {
+                    (tier, !m.hash_verified, penalty, !title_affinity, m.rule_index, m.path.as_str())
+                        < (
+                            *best_tier,
+                            *best_unverified,
+                            *best_penalty,
+                            *best_no_title,
+                            *best_rule,
+                            best_path.as_str(),
+                        )
                 }
             };
             if take {
-                best = Some((tier, !m.hash_verified, m.rule_index, penalty, m.path.clone(), candidate));
+                best = Some((
+                    tier,
+                    !m.hash_verified,
+                    penalty,
+                    !title_affinity,
+                    m.rule_index,
+                    m.path.clone(),
+                    candidate,
+                ));
             }
         }
     }
-    best.map(|(_, _, _, _, _, b)| b)
+    best.map(|(_, _, _, _, _, _, b)| b)
 }
 
 /// Resolves an [`crate::rom_overrides::AdditionalBinding`] into a concrete [`SlotBinding`]
@@ -4089,7 +4203,17 @@ pub fn probe_store_package_readiness(
             && !slot.mount.to_ascii_lowercase().starts_with("bios/");
         let selected = protected
             .cloned()
-            .or_else(|| pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None))
+            .or_else(|| {
+                pick_best_index_binding(
+                    &index,
+                    app_id,
+                    &slot.name,
+                    slot.kind,
+                    mounted,
+                    None,
+                    Some((app_name, app_names)),
+                )
+            })
             .or_else(|| is_primary_file.then(|| additional_binding.clone()).flatten());
         if let Some(binding) = selected {
             if let Some(key) = binding.volume.as_deref() {
@@ -7418,5 +7542,101 @@ mod rules_v2_tests {
         // Compound `.p8.png` extension preserved in rom-cache filename generation.
         assert_eq!(extract_file_ext_lower("cart/Celeste.P8.PNG").as_deref(), Some(".p8.png"));
         assert_eq!(extract_file_ext_lower(".p8.png"), None);
+    }
+
+    #[test]
+    fn store_online_install_binding_matches_catalog_title_affinity() {
+        let tmp = TempPrefix::new("store-bind-title-affinity");
+        let card = tmp.path().join("tf2");
+        fs::create_dir_all(card.join("roms/gba")).unwrap();
+
+        // Two GBA ROMs sharing the same BPRE header without sha256:
+        // lexicographically `0001.gba` comes first, while `Pokemon FireRed.gba` has title affinity.
+        let mut rom = vec![0u8; 256];
+        rom[172..176].copy_from_slice(b"BPRE");
+        fs::write(card.join("roms/gba/0001.gba"), &rom).unwrap();
+        fs::write(card.join("roms/gba/Pokemon FireRed.gba"), &rom).unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:TF2-AFFINITY".into(),
+            label: "TF2".into(),
+            mount_root: fs::canonicalize(&card).unwrap(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        refresh_volume_file_index(
+            tmp.path(),
+            &[vol.clone()],
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let manifest = Manifest::parse(
+            r#"{
+                "schema": 5,
+                "kind": "app",
+                "runtime": 1,
+                "id": "io.gizlet.gba.pokemon-firered",
+                "name": "Pokemon FireRed",
+                "version": "1.0.0",
+                "tier": "lite",
+                "target": "aarch64-unknown-linux-gnu",
+                "category": "game",
+                "platform": "gba",
+                "runner": "github.com/gizlet/runtime-rag",
+                "entry": "rom/game.gba",
+                "assets": [{
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.gba",
+                    "download": false,
+                    "required": true,
+                    "detect": [{
+                        "extensions": [".gba"],
+                        "checks": [{"offset": 172, "equals": "BPRE"}]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        // Path 1: `bind_single_app_from_file_index` (no L2 cache) must pick title-affine ROM.
+        let bound = bind_single_app_from_file_index(tmp.path(), &manifest, &mounted).unwrap();
+        assert_eq!(bound, 1);
+        let b1 = &load_bindings(tmp.path()).apps["io.gizlet.gba.pokemon-firered"]["rom"];
+        assert!(
+            b1.path.ends_with("Pokemon FireRed.gba"),
+            "bind_single_app_from_file_index must prefer title-affine ROM over 0001.gba, got {}",
+            b1.path
+        );
+
+        // Path 2: `bind_installed_app_from_cache` (with populated L2 cache) must also pick title-affine ROM.
+        let _ = update_bindings(tmp.path(), |b| {
+            b.apps.clear();
+            Ok((true, ()))
+        });
+        let _ = update_index_and_bindings(tmp.path(), |idx, _| {
+            idx.volumes.insert(
+                vol.key.clone(),
+                VolumeIndex {
+                    label: vol.label.clone(),
+                    root: vol.mount_root.to_string_lossy().into_owned(),
+                    ..VolumeIndex::default()
+                },
+            );
+            Ok((true, false, ()))
+        });
+        let bound2 = bind_installed_app_from_cache(tmp.path(), &manifest, &mounted).unwrap();
+        assert_eq!(bound2, 1);
+        let b2 = &load_bindings(tmp.path()).apps["io.gizlet.gba.pokemon-firered"]["rom"];
+        assert!(
+            b2.path.ends_with("Pokemon FireRed.gba"),
+            "bind_installed_app_from_cache must prefer title-affine ROM over 0001.gba, got {}",
+            b2.path
+        );
     }
 }
