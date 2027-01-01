@@ -6,6 +6,7 @@
 //! shell does. Deleting never follows a link, and never descends into another
 //! filesystem mounted below the folder deleted.
 
+use sha2::{Digest, Sha256};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -122,13 +123,14 @@ pub struct Root {
     pub reserve_dev: Option<u64>,
 }
 
-/// Free and total bytes, the filesystem, and its device ID.
+/// Free and total bytes, the filesystem, its device ID and whether it is mounted read-only.
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
     pub free: u64,
     pub total: u64,
     pub kind: FsKind,
     pub dev: u64,
+    pub read_only: bool,
 }
 
 impl Root {
@@ -278,6 +280,16 @@ pub fn shown(parts: &[String]) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Whether `name` uses only characters allowed on a `kind` filesystem.
+pub fn check_fs_chars(kind: FsKind, name: &str) -> Result<()> {
+    if kind.windows_names() {
+        if let Some(c) = name.chars().find(|c| r#"\:*?"<>|"#.contains(*c) || (*c as u32) < 0x20) {
+            return Err(FsError::Name(format!("{} does not take {c:?} in a name", kind.label())));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `name` can be created on a `kind` filesystem.
 pub fn check_name(kind: FsKind, name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -289,12 +301,7 @@ pub fn check_name(kind: FsKind, name: &str) -> Result<()> {
     if name.ends_with(PART_SUFFIX) {
         return Err(FsError::Name(format!("names ending in {PART_SUFFIX} are kept for unfinished uploads")));
     }
-    if kind.windows_names() {
-        if let Some(c) = name.chars().find(|c| r#"\:*?"<>|"#.contains(*c) || (*c as u32) < 0x20) {
-            return Err(FsError::Name(format!("{} does not take {c:?} in a name", kind.label())));
-        }
-    }
-    Ok(())
+    check_fs_chars(kind, name)
 }
 
 /// What `stat` says of a file.
@@ -802,14 +809,44 @@ impl io::Write for ReservedWriter<'_> {
     }
 }
 
-/// Free and total bytes of the filesystem holding `fd`, its kind and device ID.
+/// Computes the SHA-256 digest of `reader` to EOF.
+pub fn sha256_reader(reader: &mut impl io::Read) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Copies all bytes from `reader` into `writer`, returning the SHA-256 digest of the copied bytes.
+pub fn copy_with_sha256(reader: &mut impl io::Read, writer: &mut impl io::Write) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Free and total bytes of the filesystem holding `fd`, its kind, device ID and read-only flag.
 pub fn space_of(fd: RawFd) -> io::Result<Space> {
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatvfs(fd, &mut vfs) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let unit = vfs.f_frsize as u64;
-    Ok(Space { free: vfs.f_bavail as u64 * unit, total: vfs.f_blocks as u64 * unit, kind: fs_kind(fd), dev: fstat(fd)?.dev })
+    let read_only = vfs.f_flag & (libc::ST_RDONLY as libc::c_ulong) != 0;
+    Ok(Space { free: vfs.f_bavail as u64 * unit, total: vfs.f_blocks as u64 * unit, kind: fs_kind(fd), dev: fstat(fd)?.dev, read_only })
 }
 
 #[cfg(target_os = "linux")]
@@ -1051,12 +1088,23 @@ mod tests {
     #[test]
     fn windows_filesystems_refuse_their_reserved_characters() {
         assert!(check_name(FsKind::Ext4, "what?.txt").is_ok());
+        assert!(check_fs_chars(FsKind::Ext4, "what?.txt").is_ok());
         assert_eq!(check_name(FsKind::Fat32, "what?.txt").unwrap_err().code(), "name");
+        assert_eq!(check_fs_chars(FsKind::Fat32, "what?.txt").unwrap_err().code(), "name");
         assert_eq!(check_name(FsKind::Exfat, "a:b").unwrap_err().code(), "name");
+        assert_eq!(check_fs_chars(FsKind::Ntfs, "a<b").unwrap_err().code(), "name");
         assert_eq!(check_name(FsKind::Ext4, "x.gizlet-part").unwrap_err().code(), "name");
         assert!(check_name(FsKind::Fat32, "小王子 第1章.mp3").is_ok());
         assert_eq!(FsKind::Fat32.max_file(), Some(4294967295));
         assert_eq!(FsKind::Exfat.max_file(), None);
+        let root = temp("space-ro");
+        let space = space_of(Root::new(root.clone()).open_root().unwrap().as_raw_fd()).unwrap();
+        assert!(!space.read_only);
+        let mut dst = Vec::new();
+        let copy_hash = copy_with_sha256(&mut &b"hello gizlet"[..], &mut dst).unwrap();
+        assert_eq!(dst, b"hello gizlet");
+        assert_eq!(copy_hash, sha256_reader(&mut &dst[..]).unwrap());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

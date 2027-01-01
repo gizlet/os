@@ -576,9 +576,23 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         mount: tf1_pub.clone(),
         rw_mount: Some(tf1_rw.clone()),
         protected_dirs: vec!["apps".into(), "shared".into()],
+        read_only: false,
     };
+    let tf2_root = root.join("tf2");
+    let usb_root = root.join("usb-sda1");
+    fs::create_dir_all(tf2_root.join("Roms")).unwrap();
+    fs::write(tf2_root.join("Roms/tf2.gba"), b"GBA-ON-TF2").unwrap();
+    fs::create_dir_all(usb_root.join("Drop")).unwrap();
+    fs::write(usb_root.join("Drop/usb.sfc"), b"SNES-ON-USB").unwrap();
+    let tf2_vol = Volume::new("tf2", tf2_root.clone());
     let home_vol = Volume::new("home", root.join("home"));
-    let backend = Mock::new(Vec::new(), vec![tf1_vol, home_vol], root.join("home"), root.join("saves"));
+    let usb_vol = Volume::read_only("usb-sda1", usb_root.clone());
+    let backend = Mock::new(
+        Vec::new(),
+        vec![tf1_vol, tf2_vol, home_vol, usb_vol],
+        root.join("home"),
+        root.join("saves"),
+    );
     let ctx = Ctx {
         app_id: "io.gizlet.files".into(),
         mode: Mode::App,
@@ -592,10 +606,13 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         without_kids: [Permission::FsExternal].into(),
     };
 
-    // Volume list exposes `tf1` with public mount path.
+    // Volume list exposes `tf1` with public mount path and accurate read_only flags.
     let vols = call(&ctx, &backend, "fs.external.volumes", &json!({})).unwrap();
     assert_eq!(vols["volumes"][0]["id"], "tf1");
     assert_eq!(vols["volumes"][0]["mount"], tf1_pub.to_string_lossy().as_ref());
+    assert_eq!(vols["volumes"][0]["read_only"], false);
+    assert_eq!(vols["volumes"][3]["id"], "usb-sda1");
+    assert_eq!(vols["volumes"][3]["read_only"], true);
 
     // Free space writes succeed and land on `tf1_rw` (NOT `tf1_pub`).
     call(&ctx, &backend, "fs.external.mkdir", &json!({ "volume": "tf1", "path": "Roms/GBA" })).unwrap();
@@ -643,11 +660,61 @@ fn host_broker_fs_external_routes_tf1_writes_to_rw_mount_and_blocks_apps_dir() {
         ("fs.external.rm", json!({ "volume": "tf1", "path": "shared/launcher", "recursive": true })),
         ("fs.external.copy", json!({ "volume": "tf1", "from": "Roms/game.nes", "to": "shared/evil.nes" })),
         ("fs.external.move", json!({ "volume": "tf1", "from": "shared/other", "to": "Roms/stolen" })),
+        // Cross-volume mutations targeting or moving out of TF1 protected dirs are equally DENIED.
+        ("fs.external.copy", json!({ "volume": "tf2", "to_volume": "tf1", "from": "Roms/tf2.gba", "to": "apps/evil.gba" })),
+        ("fs.external.copy", json!({ "volume": "tf2", "to_volume": "tf1", "from": "Roms/tf2.gba", "to": "Apps./evil.gba" })),
+        ("fs.external.move", json!({ "volume": "tf2", "to_volume": "tf1", "from": "Roms/tf2.gba", "to": "shared/evil.gba" })),
+        ("fs.external.move", json!({ "volume": "tf1", "to_volume": "tf2", "from": "apps/dev.example.demo", "to": "Roms/stolen" })),
+        ("fs.external.move", json!({ "volume": "tf1", "to_volume": "home", "from": "apps./dev.example.demo", "to": "stolen" })),
+        ("fs.external.move", json!({ "volume": "tf1", "to_volume": "tf2", "from": "shared/other", "to": "Roms/stolen" })),
+        ("fs.external.copy", json!({ "volume": "usb-sda1", "to_volume": "tf1", "from": "Drop/usb.sfc", "to": "Shared./evil.sfc" })),
     ] {
         let err = call(&ctx, &backend, method, &params)
             .expect_err(&format!("{method} {params} must be blocked"));
         assert_eq!(err.code, code::PERMISSION_DENIED, "{method} {params}: {err:?}");
     }
+
+    // Cross-volume TF1 <-> TF2 <-> home and read-only USB -> TF1 route TF1 mutations to `tf1_rw`.
+    call(
+        &ctx,
+        &backend,
+        "fs.external.copy",
+        &json!({ "volume": "tf1", "to_volume": "tf2", "from": "Roms/game.nes", "to": "Roms/from-tf1.nes" }),
+    )
+    .unwrap();
+    assert_eq!(fs::read(tf2_root.join("Roms/from-tf1.nes")).unwrap(), b"NES-ROM");
+    assert!(tf1_rw.join("Roms/game.nes").is_file());
+
+    call(
+        &ctx,
+        &backend,
+        "fs.external.move",
+        &json!({ "volume": "tf2", "to_volume": "tf1", "from": "Roms/tf2.gba", "to": "Roms/GBA/tf2.gba" }),
+    )
+    .unwrap();
+    assert_eq!(fs::read(tf1_rw.join("Roms/GBA/tf2.gba")).unwrap(), b"GBA-ON-TF2");
+    assert!(!tf1_pub.join("Roms/GBA/tf2.gba").exists());
+    assert!(!tf2_root.join("Roms/tf2.gba").exists());
+
+    call(
+        &ctx,
+        &backend,
+        "fs.external.copy",
+        &json!({ "volume": "usb-sda1", "to_volume": "tf1", "from": "Drop/usb.sfc", "to": "Roms/usb.sfc" }),
+    )
+    .unwrap();
+    assert_eq!(fs::read(tf1_rw.join("Roms/usb.sfc")).unwrap(), b"SNES-ON-USB");
+    assert!(usb_root.join("Drop/usb.sfc").is_file());
+
+    call(
+        &ctx,
+        &backend,
+        "fs.external.move",
+        &json!({ "volume": "tf1", "to_volume": "home", "from": "Roms/usb.sfc", "to": "usb.sfc" }),
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("home/usb.sfc")).unwrap(), b"SNES-ON-USB");
+    assert!(!tf1_rw.join("Roms/usb.sfc").exists());
 
     // `home` volume is manageable via `fs.external` (and blocked in kids mode).
     call(&ctx, &backend, "fs.external.mkdir", &json!({ "volume": "home", "path": "Music" })).unwrap();
@@ -2154,6 +2221,7 @@ fn bulk_download_staging_uses_protected_tf1_root_and_survives_library_recover() 
         mount: tf1.public_root.clone(),
         rw_mount: Some(tf1.rw_root.clone()),
         protected_dirs: vec!["apps".into()],
+        read_only: false,
     };
     assert!(vol.is_protected_path(&["apps".into(), ".gizlet-staging".into(), "store-downloads".into()]));
     assert!(vol.is_protected_path(&["apps.".into(), ".gizlet-staging".into(), "downloads".into()]));

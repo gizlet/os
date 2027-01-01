@@ -174,13 +174,24 @@ pub fn volumes(volumes: &[Volume]) -> Vec<Value> {
         .iter()
         .filter_map(|volume| {
             let start = Start::open(&volume.mount).ok()?;
-            let space = space(start.fd.as_raw_fd());
+            let info = space(start.fd.as_raw_fd());
+            let read_only = if volume.read_only {
+                true
+            } else if let Some(rw) = volume.rw_mount.as_deref() {
+                Start::open(rw)
+                    .ok()
+                    .and_then(|s| space(s.fd.as_raw_fd()))
+                    .is_none_or(|s| s.read_only)
+            } else {
+                info.is_some_and(|s| s.read_only)
+            };
             Some(json!({
                 "id": volume.id,
                 "mount": volume.mount,
-                "fs": space.map(|s| s.kind.label().to_lowercase()),
-                "total_bytes": space.map(|s| s.total),
-                "free_bytes": space.map(|s| s.free),
+                "fs": info.map(|s| s.kind.label().to_lowercase()),
+                "total_bytes": info.map(|s| s.total),
+                "free_bytes": info.map(|s| s.free),
+                "read_only": read_only,
             }))
         })
         .collect()
@@ -269,6 +280,17 @@ fn reject_protected_in(vol: &Volume, root_fd: RawFd, parts: &[String]) -> Result
     Ok(())
 }
 
+fn is_read_only(vol: &Volume, fd: RawFd) -> bool {
+    vol.read_only || space(fd).is_some_and(|s| s.read_only)
+}
+
+fn reject_read_only(vol: &Volume, fd: RawFd, what: &str) -> Result<(), Error> {
+    if is_read_only(vol, fd) {
+        return Err(io_error(io::Error::from_raw_os_error(libc::EROFS), what));
+    }
+    Ok(())
+}
+
 pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let vol = volume(volumes, id)?;
     let parts = parts(path)?;
@@ -276,12 +298,13 @@ pub fn mkdir(volumes: &[Volume], id: &str, path: &str) -> Result<(), Error> {
     let start = Start::open(vol.write_mount())?;
     reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
+    let what = rfs::shown(&parts);
+    reject_read_only(vol, dir.as_raw_fd(), &what)?;
     let kind = space(dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
     rfs::check_name(kind, name).map_err(fs_error)?;
     if rfs::stat_at(dir.as_raw_fd(), name).is_ok() {
         return Err(Error::invalid(format!("{} already exists", rfs::shown(&parts))));
     }
-    let what = rfs::shown(&parts);
     if vol.id == "home" {
         rfs::require_space(dir.as_raw_fd(), 1, rfs::DATA_RESERVE).map_err(|e| io_error(e, &what))?;
     }
@@ -316,34 +339,64 @@ fn tree_size(dir: RawFd, dev: u64, depth: usize) -> io::Result<(u64, u64, u64)> 
 /// Copies the regular file `name` in `from` to `to_name` in `to`, made anew: on removable volumes
 /// a program stays one (0755) and any other file is 0644; in `home`, files are 0640 (never
 /// executable) and owned by `1000:1000` on Gizlet OS.
+#[cfg(test)]
 fn copy_file(from: RawFd, name: &OsStr, to: RawFd, to_name: &OsStr, reserve: Option<u64>) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let source = rfs::open_at(from, name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
     let mut source = File::from(source);
-    let meta = source.metadata()?;
-    if !meta.is_file() {
+    let _ = copy_open_file(&mut source, to, to_name, reserve, false)?;
+    Ok(())
+}
+
+/// Copies an already-opened regular file `source` to `to_name` in `to`, returning its `Stat`
+/// before the copy, whether its size or modification time changed while streaming, and (when
+/// `hash` is true) the SHA-256 digest of the copied bytes.
+fn copy_open_file(
+    source: &mut File,
+    to: RawFd,
+    to_name: &OsStr,
+    reserve: Option<u64>,
+    hash: bool,
+) -> io::Result<(rfs::Stat, bool, Option<[u8; 32]>)> {
+    let before = rfs::fstat(source.as_raw_fd())?;
+    if !before.file {
         return Err(io::Error::other("expected a regular file"));
     }
     if let Some(bytes) = reserve {
-        rfs::require_space(to, meta.len().max(1), bytes)?;
+        rfs::require_space(to, before.size.max(1), bytes)?;
     }
     let mut dest = rfs::create_private_new_at(to, to_name)?;
     let copied = (|| {
-        if let Some(bytes) = reserve {
+        let digest = if let Some(bytes) = reserve {
             let mut writer = rfs::ReservedWriter::new(&dest, bytes);
-            io::copy(&mut source, &mut writer)?;
+            let digest = if hash {
+                Some(rfs::copy_with_sha256(source, &mut writer)?)
+            } else {
+                io::copy(source, &mut writer)?;
+                None
+            };
             writer.flush()?;
+            digest
+        } else if hash {
+            Some(rfs::copy_with_sha256(source, &mut dest)?)
         } else {
-            io::copy(&mut source, &mut dest)?;
-        }
-        apply_volume_mode(dest.as_raw_fd(), reserve.is_some(), false, meta.permissions().mode() & 0o111 != 0)?;
-        dest.sync_all()
+            io::copy(source, &mut dest)?;
+            None
+        };
+        apply_volume_mode(dest.as_raw_fd(), reserve.is_some(), false, before.mode & 0o111 != 0)?;
+        dest.sync_all()?;
+        Ok(digest)
     })();
-    if copied.is_err() {
-        drop(dest);
-        let _ = rfs::unlink_at(to, to_name, false);
-    }
-    copied
+    let digest = match copied {
+        Ok(digest) => digest,
+        Err(error) => {
+            drop(dest);
+            let _ = rfs::unlink_at(to, to_name, false);
+            return Err(error);
+        }
+    };
+    let after = rfs::fstat(source.as_raw_fd())?;
+    let changed = after.size != before.size || after.modified != before.modified;
+    Ok((before, changed, digest))
 }
 
 /// The home volume is on ext4. Changes there must succeed, whereas removable
@@ -356,9 +409,30 @@ fn apply_volume_mode(fd: RawFd, is_home: bool, dir: bool, executable: bool) -> i
     Ok(())
 }
 
-/// Copies the folder `from` into the new folder `to_name` in `to`, links and other filesystems
-/// left out. Names are kept as they are, UTF-8 or not, so nothing in it is left behind.
-fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, reserve: Option<u64>, depth: usize) -> io::Result<()> {
+/// Entries copied from a source directory during a cross-volume `move`, used to verify and prune
+/// only what was actually copied without deleting concurrently added or replaced source entries.
+#[derive(Debug)]
+enum CopiedEntry {
+    File { name: OsString, stat: rfs::Stat, changed: bool, sha256: Option<[u8; 32]> },
+    Dir { name: OsString, stat: rfs::Stat, children: Vec<CopiedEntry> },
+}
+
+/// Copies the folder `from` into the new folder `to_name` in `to`. When `strict` is false (a
+/// copy), links and other filesystems are left out. When `strict` is true (a cross-volume move),
+/// unsupported entries or nested mountpoints fail the transfer so nothing is silently deleted, and
+/// copied entries are recorded for verified source pruning (with SHA-256 digests when `hash` is
+/// true for filesystems without persistent inodes such as FAT32/exFAT). Names are kept as they
+/// are, UTF-8 or not, so nothing in it is left behind.
+fn copy_tree(
+    from: RawFd,
+    dev: u64,
+    to: RawFd,
+    to_name: &OsStr,
+    reserve: Option<u64>,
+    strict: bool,
+    hash: bool,
+    depth: usize,
+) -> io::Result<Vec<CopiedEntry>> {
     if depth > 64 {
         return Err(io::Error::other("folders nested too deep"));
     }
@@ -368,16 +442,209 @@ fn copy_tree(from: RawFd, dev: u64, to: RawFd, to_name: &OsStr, reserve: Option<
     rfs::mkdir_at(to, to_name)?;
     let made = rfs::open_at(to, to_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
     apply_volume_mode(made.as_raw_fd(), reserve.is_some(), true, false)?;
+    let mut copied = Vec::new();
     for name in rfs::names_raw(from)? {
         let Ok(stat) = rfs::stat_at(from, &name) else { continue };
         if stat.file {
-            copy_file(from, &name, made.as_raw_fd(), &name, reserve)?;
+            let fd = rfs::open_at(from, &name, libc::O_NOFOLLOW | libc::O_NONBLOCK)?;
+            let mut file = File::from(fd);
+            let (file_stat, changed, sha256) = copy_open_file(&mut file, made.as_raw_fd(), &name, reserve, strict && hash)?;
+            if strict {
+                copied.push(CopiedEntry::File { name, stat: file_stat, changed, sha256 });
+            }
         } else if stat.dir && stat.dev == dev {
             let sub = rfs::open_at(from, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
-            copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, reserve, depth + 1)?;
+            let dir_stat = rfs::fstat(sub.as_raw_fd())?;
+            if dir_stat.dev != dev {
+                if strict {
+                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                }
+                continue;
+            }
+            let children = copy_tree(sub.as_raw_fd(), dev, made.as_raw_fd(), &name, reserve, strict, hash, depth + 1)?;
+            if strict {
+                copied.push(CopiedEntry::Dir { name, stat: dir_stat, children });
+            }
+        } else if strict {
+            if stat.link {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            if stat.dir {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
     }
-    Ok(())
+    Ok(copied)
+}
+
+/// Removes only the verified entries recorded in `entries` below `dir`, skipping any file or
+/// folder that was concurrently replaced or modified and leaving non-empty folders intact.
+/// On filesystems without persistent inodes (`!persistent_ino`, i.e. FAT32/exFAT), each descendant
+/// file is pinned open and verified by SHA-256 against the copied bytes before unlinking so a
+/// same-size, same-timestamp replacement is never deleted.
+/// Returns `true` if any source item was retained because it changed during the move.
+fn prune_copied_tree(dir: RawFd, entries: &[CopiedEntry], persistent_ino: bool) -> io::Result<bool> {
+    let mut retained = false;
+    for entry in entries {
+        match entry {
+            CopiedEntry::File { name, stat, changed, sha256 } => {
+                if *changed {
+                    retained = true;
+                    continue;
+                }
+                if persistent_ino {
+                    match rfs::stat_at(dir, name) {
+                        Ok(cur)
+                            if cur.file
+                                && (cur.dev, cur.ino) == (stat.dev, stat.ino)
+                                && cur.size == stat.size
+                                && cur.modified == stat.modified =>
+                        {
+                            if let Err(err) = rfs::unlink_at(dir, name, false) {
+                                if err.raw_os_error() != Some(libc::ENOENT) {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        Ok(_) => retained = true,
+                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let Some(expected) = sha256 else {
+                        retained = true;
+                        continue;
+                    };
+                    let fd = match rfs::open_at(dir, name, libc::O_NOFOLLOW | libc::O_NONBLOCK) {
+                        Ok(fd) => fd,
+                        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+                        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) => {
+                            retained = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let mut file = File::from(fd);
+                    let before = rfs::fstat(file.as_raw_fd())?;
+                    if !before.file
+                        || before.dev != stat.dev
+                        || before.size != stat.size
+                        || before.modified != stat.modified
+                    {
+                        retained = true;
+                        continue;
+                    }
+                    let actual = rfs::sha256_reader(&mut file)?;
+                    let after = rfs::fstat(file.as_raw_fd())?;
+                    // While `file` stays open, its inode stays pinned in icache even on FAT/exFAT.
+                    let still_same_entry = matches!(
+                        rfs::stat_at(dir, name),
+                        Ok(cur) if cur.file && (cur.dev, cur.ino) == (before.dev, before.ino)
+                    );
+                    if actual != *expected
+                        || after.size != before.size
+                        || after.modified != before.modified
+                        || !still_same_entry
+                    {
+                        retained = true;
+                        continue;
+                    }
+                    drop(file);
+                    if let Err(err) = rfs::unlink_at(dir, name, false) {
+                        if err.raw_os_error() != Some(libc::ENOENT) {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            CopiedEntry::Dir { name, stat, children } => {
+                match rfs::stat_at(dir, name) {
+                    Ok(cur) if cur.dir && cur.dev == stat.dev && (!persistent_ino || cur.ino == stat.ino) => {
+                        let sub = match rfs::open_at(dir, name, libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+                            Ok(fd) => fd,
+                            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => continue,
+                            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                                retained = true;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let sub_stat = rfs::fstat(sub.as_raw_fd())?;
+                        if sub_stat.dev != stat.dev || (persistent_ino && sub_stat.ino != stat.ino) {
+                            retained = true;
+                            continue;
+                        }
+                        if prune_copied_tree(sub.as_raw_fd(), children, persistent_ino)? {
+                            retained = true;
+                        }
+                        drop(sub);
+                        if let Err(err) = rfs::unlink_at(dir, name, true) {
+                            match err.raw_os_error() {
+                                Some(libc::ENOENT) => {}
+                                Some(libc::ENOTEMPTY | libc::EEXIST | libc::EBUSY) => retained = true,
+                                _ => return Err(err),
+                            }
+                        }
+                    }
+                    Ok(_) => retained = true,
+                    Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+    Ok(retained)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_MOVE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static FORCE_NON_PERSISTENT_INO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn on_before_move_remove(hook: impl FnOnce() + 'static) {
+    BEFORE_MOVE_REMOVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn run_before_move_remove() {
+    let hook = BEFORE_MOVE_REMOVE.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+fn run_before_move_remove() {}
+
+#[cfg(test)]
+pub(super) struct NonPersistentInoGuard(bool);
+
+#[cfg(test)]
+impl Drop for NonPersistentInoGuard {
+    fn drop(&mut self) {
+        FORCE_NON_PERSISTENT_INO.with(|flag| flag.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn force_non_persistent_ino() -> NonPersistentInoGuard {
+    let prev = FORCE_NON_PERSISTENT_INO.with(|flag| {
+        let prev = flag.get();
+        flag.set(true);
+        prev
+    });
+    NonPersistentInoGuard(prev)
+}
+
+fn has_persistent_inodes(kind: FsKind) -> bool {
+    #[cfg(test)]
+    if FORCE_NON_PERSISTENT_INO.with(std::cell::Cell::get) {
+        return false;
+    }
+    !matches!(kind, FsKind::Fat32 | FsKind::Exfat)
 }
 
 #[cfg(test)]
@@ -394,7 +661,7 @@ fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
     let nested = start.dir(&["saves".into(), "nested".into()]).unwrap();
     let full = Some(u64::MAX);
     let copy = OsStr::new("copy");
-    let err = copy_tree(src.as_raw_fd(), start.dev, to, copy, full, 0).unwrap_err();
+    let err = copy_tree(src.as_raw_fd(), start.dev, to, copy, full, false, false, 0).unwrap_err();
     assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
     let err = copy_file(nested.as_raw_fd(), OsStr::new("file"), to, copy, full).unwrap_err();
     assert_eq!(io_error(err, "copy").code, code::SPACE_EXHAUSTED);
@@ -405,7 +672,7 @@ fn home_copy_checks_the_reserve_for_folders_files_and_buffered_writes() {
     assert_eq!(out.flush().unwrap_err().raw_os_error(), Some(libc::ENOSPC));
     drop(out);
     assert_eq!(file.metadata().unwrap().len(), 0);
-    copy_tree(src.as_raw_fd(), start.dev, to, copy, Some(0), 0).unwrap();
+    copy_tree(src.as_raw_fd(), start.dev, to, copy, Some(0), false, false, 0).unwrap();
     assert_eq!(fs::read(root.join("copy/nested/file")).unwrap(), b"data");
     let _ = fs::remove_dir_all(root);
 }
@@ -502,53 +769,138 @@ fn ancestors(start: &Start, parts: &[String]) -> Result<Vec<(u64, u64)>, Error> 
         .collect()
 }
 
-/// `fs.external.copy` and `move` within one volume. What `to` held stays until the copy or move is
-/// complete, so one cut short, or without the room, changes nothing there.
-pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to: &str, overwrite: bool, moved: bool) -> Result<(), Error> {
-    let vol = volume(volumes, id)?;
+/// Summarizes a folder tree for `transfer`: total bytes and largest regular file (leaving out
+/// symbolic links and nested filesystems when copying), validating descendant names against
+/// Windows-named destination filesystems and refusing nested mountpoints when `moved` would later
+/// fail while removing the source tree.
+fn inspect_transfer_tree(
+    dir: RawFd,
+    dev: u64,
+    dst_kind: FsKind,
+    moved: bool,
+    depth: usize,
+) -> Result<(u64, u64), Error> {
+    if depth > 64 {
+        return Err(Error::io("folders nested too deep"));
+    }
+    let (mut bytes, mut largest) = (0u64, 0u64);
+    for name in rfs::names_raw(dir).map_err(|e| io_error(e, "."))? {
+        let Ok(stat) = rfs::stat_at(dir, &name) else { continue };
+        if stat.dir && stat.dev != dev {
+            if moved {
+                return Err(Error::invalid(format!(
+                    "{} has another filesystem mounted in it",
+                    name.to_string_lossy()
+                )));
+            }
+            continue;
+        }
+        if !stat.file && !stat.dir {
+            if moved {
+                if stat.link {
+                    return Err(Error::invalid(format!(
+                        "{} is a symbolic link and cannot be moved across volumes",
+                        name.to_string_lossy()
+                    )));
+                }
+                return Err(Error::invalid(format!(
+                    "{} is neither a file nor a folder and cannot be moved across volumes",
+                    name.to_string_lossy()
+                )));
+            }
+            continue;
+        }
+        if dst_kind.windows_names() {
+            let text = name.to_str().ok_or_else(|| {
+                Error::invalid(format!("{} does not take non-UTF-8 names", dst_kind.label()))
+            })?;
+            rfs::check_fs_chars(dst_kind, text).map_err(fs_error)?;
+        }
+        if stat.file {
+            bytes = bytes.saturating_add(stat.size);
+            largest = largest.max(stat.size);
+        } else {
+            let sub = rfs::open_at(dir, &name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .map_err(|e| io_error(e, &name.to_string_lossy()))?;
+            let (b, l) = inspect_transfer_tree(sub.as_raw_fd(), dev, dst_kind, moved, depth + 1)?;
+            bytes = bytes.saturating_add(b);
+            largest = largest.max(l);
+        }
+    }
+    Ok((bytes, largest))
+}
+
+/// `fs.external.copy` and `move` within one volume or across volumes. What `to` held stays until
+/// the copy or move is complete, so one cut short, or without the room, changes nothing there.
+/// Cross-volume `move` removes the source only after the destination has been published and
+/// synced to disk.
+pub fn transfer(
+    volumes: &[Volume],
+    journal: &Journal,
+    from_id: &str,
+    from: &str,
+    to_id: &str,
+    to: &str,
+    overwrite: bool,
+    moved: bool,
+) -> Result<(), Error> {
+    let src_vol = volume(volumes, from_id)?;
+    let dst_vol = volume(volumes, to_id)?;
     let (from_parts, to_parts) = (parts(from)?, parts(to)?);
-    reject_protected(vol, &to_parts)?;
+    reject_protected(dst_vol, &to_parts)?;
     if moved {
-        reject_protected(vol, &from_parts)?;
+        reject_protected(src_vol, &from_parts)?;
     }
-    let mount = vol.write_mount().to_path_buf();
-    let start = Start::open(&mount)?;
-    reject_protected_in(vol, start.fd.as_raw_fd(), &to_parts)?;
+    let dst_mount = dst_vol.write_mount().to_path_buf();
+    let src_start = Start::open(src_vol.write_mount())?;
+    let dst_start = Start::open(&dst_mount)?;
+    reject_protected_in(dst_vol, dst_start.fd.as_raw_fd(), &to_parts)?;
     if moved {
-        reject_protected_in(vol, start.fd.as_raw_fd(), &from_parts)?;
+        reject_protected_in(src_vol, src_start.fd.as_raw_fd(), &from_parts)?;
     }
-    let (from_dir, from_name) = start.parent(&from_parts)?;
-    let (to_dir, to_name) = start.parent(&to_parts)?;
+    let (from_dir, from_name) = src_start.parent(&from_parts)?;
+    let (to_dir, to_name) = dst_start.parent(&to_parts)?;
+    reject_read_only(dst_vol, to_dir.as_raw_fd(), to)?;
+    if moved {
+        reject_read_only(src_vol, from_dir.as_raw_fd(), from)?;
+    }
+    let same_volume = src_vol.id == dst_vol.id && src_start.dev == dst_start.dev;
     // What it makes beside `to`, recorded first.
     let to_folder = &to_parts[..to_parts.len().saturating_sub(1)];
-    let note = |temp: &str, restore: Option<&str>| journal.note(&mount, to_folder, temp, restore);
+    let note = |temp: &str, restore: Option<&str>| journal.note(&dst_mount, to_folder, temp, restore);
     // Neither may hold the other: a folder copied into itself, or replaced by what it holds.
-    if to_parts.starts_with(&from_parts) {
-        return Err(Error::invalid(format!("{to} is inside {from}")));
-    }
-    if from_parts.starts_with(&to_parts) {
-        return Err(Error::invalid(format!("{from} is inside {to}")));
+    if same_volume {
+        if to_parts.starts_with(&from_parts) {
+            return Err(Error::invalid(format!("{to} is inside {from}")));
+        }
+        if from_parts.starts_with(&to_parts) {
+            return Err(Error::invalid(format!("{from} is inside {to}")));
+        }
     }
     let source = rfs::stat_at(from_dir.as_raw_fd(), from_name).map_err(|e| io_error(e, from))?;
     if !source.file && !source.dir {
         return Err(Error::invalid(format!("{from} is neither a file nor a folder")));
     }
-    // By what they are too, for names that differ only in case on a card that ignores it.
-    if source.dir && ancestors(&start, &to_parts)?.contains(&(source.dev, source.ino)) {
+    if moved && source.dir && source.dev != src_start.dev {
+        return Err(Error::invalid(format!("{from} has another filesystem mounted in it")));
+    }
+    // By what they are too, for names that differ only in case on a card that ignores it,
+    // or for two volumes aliasing the same filesystem.
+    if source.dir && ancestors(&dst_start, &to_parts)?.contains(&(source.dev, source.ino)) {
         return Err(Error::invalid(format!("{to} is inside {from}")));
     }
-    let kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
-    rfs::check_name(kind, to_name).map_err(fs_error)?;
+    let dst_kind = space(to_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    rfs::check_name(dst_kind, to_name).map_err(fs_error)?;
     // Whether `to` is to be replaced, or Ok(None) when it is the source itself. Asked again under
     // the names lock right before the result is put there: another request may have made it.
-    let destination = || -> Result<Option<bool>, Error> {
+    let destination = |src_id: (u64, u64)| -> Result<Option<bool>, Error> {
         match rfs::stat_at(to_dir.as_raw_fd(), to_name) {
-            Ok(existing) if (existing.dev, existing.ino) == (source.dev, source.ino) => Ok(None),
+            Ok(existing) if (existing.dev, existing.ino) == src_id => Ok(None),
             Ok(existing) => {
                 if !overwrite {
                     return Err(Error::invalid(format!("{to} already exists; ask to overwrite it")));
                 }
-                if existing.dir && ancestors(&start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
+                if existing.dir && ancestors(&src_start, &from_parts)?.contains(&(existing.dev, existing.ino)) {
                     return Err(Error::invalid(format!("{from} is inside {to}")));
                 }
                 Ok(Some(true))
@@ -556,59 +908,174 @@ pub fn transfer(volumes: &[Volume], journal: &Journal, id: &str, from: &str, to:
             Err(_) => Ok(Some(false)),
         }
     };
-    if destination()?.is_none() {
+    if destination((source.dev, source.ino))?.is_none() {
         return Ok(());
     }
     let names = || rfs::NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if moved {
+    if moved && same_volume {
         let _names = names();
-        let Some(replacing) = destination()? else { return Ok(()) };
+        let Some(replacing) = destination((source.dev, source.ino))? else { return Ok(()) };
         return put(from_dir.as_raw_fd(), from_name, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, from));
     }
-    // A copy needs the room, and each file must fit the filesystem.
-    let (bytes, largest) = if source.dir {
-        let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        let (bytes, _, largest) = tree_size(sub.as_raw_fd(), start.dev, 0).map_err(|e| io_error(e, from))?;
-        (bytes, largest)
-    } else {
-        (source.size, source.size)
-    };
-    if let Some(max) = kind.max_file().filter(|max| largest > *max) {
-        return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", kind.label())));
+    // Pin the exact source inode across inspection, copy, publish, and (for cross-volume move)
+    // verified source removal so concurrent replacement cannot be deleted and FAT/exFAT inodes
+    // stay pinned in kernel icache until removal completes.
+    enum PinnedSource {
+        File(File, rfs::Stat),
+        Dir(OwnedFd, rfs::Stat),
     }
-    let reserve = (vol.id == "home").then_some(rfs::DATA_RESERVE);
+    let mut pinned = if source.dir {
+        let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .map_err(|e| io_error(e, from))?;
+        let st = rfs::fstat(sub.as_raw_fd()).map_err(|e| io_error(e, from))?;
+        if moved && st.dev != src_start.dev {
+            return Err(Error::invalid(format!("{from} has another filesystem mounted in it")));
+        }
+        PinnedSource::Dir(sub, st)
+    } else {
+        let fd = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .map_err(|e| io_error(e, from))?;
+        let file = File::from(fd);
+        let st = rfs::fstat(file.as_raw_fd()).map_err(|e| io_error(e, from))?;
+        if !st.file {
+            return Err(Error::invalid(format!("{from} is not a regular file")));
+        }
+        PinnedSource::File(file, st)
+    };
+    // A copy (or cross-volume move) needs the room, and each file must fit the destination
+    // filesystem.
+    let (bytes, largest) = match &pinned {
+        PinnedSource::Dir(sub, _) => inspect_transfer_tree(sub.as_raw_fd(), src_start.dev, dst_kind, moved, 0)?,
+        PinnedSource::File(_, st) => (st.size, st.size),
+    };
+    if let Some(max) = dst_kind.max_file().filter(|max| largest > *max) {
+        return Err(Error::new(code::TOO_LARGE, format!("{} takes files of at most {max} bytes", dst_kind.label())));
+    }
+    let reserve = (dst_vol.id == "home").then_some(rfs::DATA_RESERVE);
     if let Some(keep) = reserve {
         rfs::require_space(to_dir.as_raw_fd(), bytes.max(1), keep).map_err(|e| io_error(e, to))?;
     } else if space(to_dir.as_raw_fd()).is_some_and(|s| s.free < bytes) {
         return Err(Error::new(code::SPACE_EXHAUSTED, format!("{to} needs {bytes} bytes free")));
     }
-    // Copied beside it under a name of its own, then put in its place.
+    let src_kind = space(from_dir.as_raw_fd()).map_or(FsKind::Other, |s| s.kind);
+    let persistent_ino = has_persistent_inodes(src_kind);
+    // Copied beside it under a name of its own, synced, then put in its place.
     let staged = temp_name("copy");
     let _staged = note(&staged, None).map_err(|e| io_error(e, to))?;
-    let name = OsString::from(from_name);
-    let copied = if source.dir {
-        let sub = rfs::open_at(from_dir.as_raw_fd(), from_name, libc::O_DIRECTORY | libc::O_NOFOLLOW).map_err(|e| io_error(e, from))?;
-        copy_tree(sub.as_raw_fd(), start.dev, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, 0)
-    } else {
-        copy_file(from_dir.as_raw_fd(), &name, to_dir.as_raw_fd(), OsStr::new(&staged), reserve)
+    enum CopiedPayload {
+        File(rfs::Stat, bool),
+        Dir(Vec<CopiedEntry>),
+    }
+    let copied = match &mut pinned {
+        PinnedSource::Dir(sub, _) => copy_tree(
+            sub.as_raw_fd(),
+            src_start.dev,
+            to_dir.as_raw_fd(),
+            OsStr::new(&staged),
+            reserve,
+            moved,
+            !persistent_ino,
+            0,
+        )
+        .and_then(|entries| {
+            let dir = rfs::open_at(to_dir.as_raw_fd(), &staged, libc::O_DIRECTORY | libc::O_NOFOLLOW)?;
+            sync_tree(dir.as_raw_fd(), 0)?;
+            Ok(CopiedPayload::Dir(entries))
+        }),
+        PinnedSource::File(file, _) => copy_open_file(file, to_dir.as_raw_fd(), OsStr::new(&staged), reserve, false)
+            .map(|(st, changed, _)| CopiedPayload::File(st, changed)),
     };
-    let copied = copied.and_then(|()| match reserve {
-        Some(keep) => rfs::require_space(to_dir.as_raw_fd(), 0, keep),
-        None => Ok(()),
+    let copied = copied.and_then(|payload| match reserve {
+        Some(keep) => rfs::require_space(to_dir.as_raw_fd(), 0, keep).map(|()| payload),
+        None => Ok(payload),
     });
-    if let Err(error) = copied {
-        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
-        return Err(io_error(error, to));
+    let payload = match copied {
+        Ok(payload) => payload,
+        Err(error) => {
+            let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+            return Err(io_error(error, to));
+        }
+    };
+    let pinned_id = match &pinned {
+        PinnedSource::Dir(_, st) | PinnedSource::File(_, st) => (st.dev, st.ino),
+    };
+    let published = {
+        let _names = names();
+        match destination(pinned_id) {
+            Ok(Some(replacing)) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note)
+                .map(|()| true)
+                .map_err(|e| io_error(e, to)),
+            Ok(None) => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    match published {
+        Ok(true) => {
+            if moved {
+                rfs::sync(to_dir.as_raw_fd()).map_err(|e| io_error(e, to))?;
+                run_before_move_remove();
+                let _names = names();
+                match (pinned, payload) {
+                    (PinnedSource::File(file, _), CopiedPayload::File(copied_stat, changed)) => {
+                        let after = rfs::fstat(file.as_raw_fd()).map_err(|e| io_error(e, from))?;
+                        let current = rfs::stat_at(from_dir.as_raw_fd(), from_name);
+                        let unchanged = !changed
+                            && matches!(
+                                current,
+                                Ok(cur)
+                                    if cur.file
+                                        && (cur.dev, cur.ino) == (copied_stat.dev, copied_stat.ino)
+                                        && cur.size == copied_stat.size
+                                        && cur.modified == copied_stat.modified
+                                        && after.size == copied_stat.size
+                                        && after.modified == copied_stat.modified
+                            );
+                        if !unchanged {
+                            return Err(Error::new(code::BUSY, format!("{from} changed during move; source was kept")));
+                        }
+                        drop(file);
+                        rfs::unlink_at(from_dir.as_raw_fd(), from_name, false).map_err(|e| io_error(e, from))?;
+                    }
+                    (PinnedSource::Dir(sub, dir_stat), CopiedPayload::Dir(entries)) => {
+                        let current = rfs::stat_at(from_dir.as_raw_fd(), from_name);
+                        let same_dir = matches!(
+                            current,
+                            Ok(cur) if cur.dir && (cur.dev, cur.ino) == (dir_stat.dev, dir_stat.ino)
+                        );
+                        if !same_dir {
+                            return Err(Error::new(code::BUSY, format!("{from} changed during move; source was kept")));
+                        }
+                        let mut retained = prune_copied_tree(sub.as_raw_fd(), &entries, persistent_ino)
+                            .map_err(|e| io_error(e, from))?;
+                        drop(sub);
+                        if let Err(err) = rfs::unlink_at(from_dir.as_raw_fd(), from_name, true) {
+                            match err.raw_os_error() {
+                                Some(libc::ENOENT) => {}
+                                Some(libc::ENOTEMPTY | libc::EEXIST | libc::EBUSY) => retained = true,
+                                _ => return Err(io_error(err, from)),
+                            }
+                        }
+                        if retained {
+                            return Err(Error::new(
+                                code::BUSY,
+                                format!("{from} changed during move; remaining source items were kept"),
+                            ));
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(())
+        }
+        Ok(false) => {
+            let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
+            Err(error)
+        }
     }
-    let _names = names();
-    let published = destination().and_then(|replacing| match replacing {
-        Some(replacing) => put(to_dir.as_raw_fd(), &staged, to_dir.as_raw_fd(), to_name, replacing, &note).map_err(|e| io_error(e, to)),
-        None => Ok(()),
-    });
-    if published.is_err() {
-        let _ = rfs::remove(to_dir.as_raw_fd(), &staged);
-    }
-    published
 }
 
 pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(), Error> {
@@ -618,6 +1085,7 @@ pub fn rm(volumes: &[Volume], id: &str, path: &str, recursive: bool) -> Result<(
     let start = Start::open(vol.write_mount())?;
     reject_protected_in(vol, start.fd.as_raw_fd(), &parts)?;
     let (dir, name) = start.parent(&parts)?;
+    reject_read_only(vol, dir.as_raw_fd(), path)?;
     let stat = rfs::stat_at(dir.as_raw_fd(), name).map_err(|e| io_error(e, path))?;
     if stat.dir && !recursive {
         // The kernel refuses a folder with things in it, put there meanwhile or not.
@@ -1335,5 +1803,42 @@ mod tests {
         drop(journal);
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(staging);
+    }
+
+    #[test]
+    fn inspect_transfer_tree_checks_windows_names_and_depth_limit() {
+        let root = std::env::temp_dir().join(format!("gizlet-host-inspect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ok/sub")).unwrap();
+        std::fs::write(root.join("ok/sub/file.sav"), b"12345").unwrap();
+        let start = Start::open(&root).unwrap();
+        let ok_dir = start.dir(&["ok".into()]).unwrap();
+        assert_eq!(inspect_transfer_tree(ok_dir.as_raw_fd(), start.dev, FsKind::Fat32, true, 0).unwrap(), (5, 5));
+
+        std::fs::create_dir_all(root.join("bad/sub")).unwrap();
+        std::fs::write(root.join("bad/sub/what?.sav"), b"x").unwrap();
+        let bad_dir = start.dir(&["bad".into()]).unwrap();
+        assert!(inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Ext4, false, 0).is_ok());
+        assert_eq!(
+            inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Fat32, false, 0).unwrap_err().code,
+            code::INVALID_PARAMS
+        );
+        assert_eq!(
+            inspect_transfer_tree(bad_dir.as_raw_fd(), start.dev, FsKind::Exfat, true, 0).unwrap_err().code,
+            code::INVALID_PARAMS
+        );
+
+        let mut deep = root.join("deep");
+        for i in 0..70 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_dir = start.dir(&["deep".into()]).unwrap();
+        assert_eq!(
+            inspect_transfer_tree(deep_dir.as_raw_fd(), start.dev, FsKind::Ext4, false, 0).unwrap_err().code,
+            code::IO_ERROR
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

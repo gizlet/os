@@ -21,6 +21,12 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
     fs::create_dir_all(home.join("docs")).unwrap();
     fs::write(home.join("docs/run.sh"), b"#!/bin/sh\n").unwrap();
     fs::set_permissions(home.join("docs/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(home.join("docs/readme.txt"), b"notes").unwrap();
+    fs::set_permissions(home.join("docs/readme.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+    let usb = root.join("usb-sda1");
+    fs::create_dir_all(usb.join("roms")).unwrap();
+    fs::write(usb.join("roms/tool.sh"), b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(usb.join("roms/tool.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     let saves = root.join("saves");
     fs::create_dir_all(saves.join("io.gizlet.game")).unwrap();
     fs::write(saves.join("io.gizlet.game/slot1.sav"), b"save").unwrap();
@@ -28,7 +34,11 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
     unsafe { libc::umask(0o077) };
     let backend = Mock::new(
         Vec::new(),
-        vec![Volume::new("tf2", tf2.clone()), Volume::new("home", home.clone())],
+        vec![
+            Volume::new("tf2", tf2.clone()),
+            Volume::new("home", home.clone()),
+            Volume::read_only("usb-sda1", usb.clone()),
+        ],
         home.clone(),
         saves,
     );
@@ -51,6 +61,14 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
         ("fs.external.copy", json!({ "volume": "tf2", "from": "roms/run.sh", "to": "run.sh" })),
         ("fs.external.mkdir", json!({ "volume": "home", "path": "copied" })),
         ("fs.external.copy", json!({ "volume": "home", "from": "docs/run.sh", "to": "copied/run.sh" })),
+        // Cross-volume: executable from tf2 into home strips +x (0640 / 0750).
+        ("fs.external.copy", json!({ "volume": "tf2", "to_volume": "home", "from": "roms", "to": "from-tf2" })),
+        ("fs.external.move", json!({ "volume": "tf2", "to_volume": "home", "from": "run.sh", "to": "moved-run.sh" })),
+        // Cross-volume: home into tf2 becomes app-readable (0644 / 0755).
+        ("fs.external.copy", json!({ "volume": "home", "to_volume": "tf2", "from": "docs", "to": "from-home" })),
+        // Cross-volume: read-only USB into tf2 (0755) and into home (0640, non-executable).
+        ("fs.external.copy", json!({ "volume": "usb-sda1", "to_volume": "tf2", "from": "roms", "to": "from-usb" })),
+        ("fs.external.copy", json!({ "volume": "usb-sda1", "to_volume": "home", "from": "roms/tool.sh", "to": "usb-tool.sh" })),
         ("saves.export", json!({ "app_id": "io.gizlet.game", "dest_in_home": "Backups/game.zip" })),
     ] {
         call(&ctx, &backend, method, &params).unwrap_or_else(|error| panic!("{method} {params}: {error:?}"));
@@ -63,13 +81,24 @@ fn what_the_host_proxy_makes_on_a_volume_apps_may_read_under_the_sessions_umask(
         (tf2.join("backup/roms/nes/mario.nes"), 0o644),
         (tf2.join("backup/roms/run.sh"), 0o755),
         (tf2.join("mario.nes"), 0o644),
-        (tf2.join("run.sh"), 0o755),
+        (tf2.join("from-home"), 0o755),
+        (tf2.join("from-home/readme.txt"), 0o644),
+        (tf2.join("from-home/run.sh"), 0o755),
+        (tf2.join("from-usb"), 0o755),
+        (tf2.join("from-usb/tool.sh"), 0o755),
         (home.join("copied"), 0o750),
         (home.join("copied/run.sh"), 0o640),
+        (home.join("from-tf2"), 0o750),
+        (home.join("from-tf2/nes"), 0o750),
+        (home.join("from-tf2/nes/mario.nes"), 0o640),
+        (home.join("from-tf2/run.sh"), 0o640),
+        (home.join("moved-run.sh"), 0o640),
+        (home.join("usb-tool.sh"), 0o640),
         (home.join("Backups"), 0o750),
         (home.join("Backups/game.zip"), 0o640),
     ] {
         assert_eq!(mode(&path), expected, "{}: {:o}", path.display(), mode(&path));
     }
+    assert!(!tf2.join("run.sh").exists());
     let _ = fs::remove_dir_all(root);
 }

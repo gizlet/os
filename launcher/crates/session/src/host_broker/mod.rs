@@ -206,11 +206,18 @@ pub struct Volume {
     /// Top-level directory names protected against `fs.external` mutations (case-insensitive,
     /// e.g. `["apps"]` on `/media/tf1`; apps must be managed via `packages.manage`).
     pub protected_dirs: Vec<String>,
+    /// Marks the volume read-only even on filesystems without `ST_RDONLY` (e.g. in tests).
+    /// On mounted filesystems, `fstatvfs` `ST_RDONLY` also marks a volume read-only.
+    pub read_only: bool,
 }
 
 impl Volume {
     pub fn new(id: impl Into<String>, mount: PathBuf) -> Self {
-        Self { id: id.into(), mount, rw_mount: None, protected_dirs: Vec::new() }
+        Self { id: id.into(), mount, rw_mount: None, protected_dirs: Vec::new(), read_only: false }
+    }
+
+    pub fn read_only(id: impl Into<String>, mount: PathBuf) -> Self {
+        Self { read_only: true, ..Self::new(id, mount) }
     }
 
     pub fn write_mount(&self) -> &Path {
@@ -647,11 +654,17 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             files::mkdir(&backend.volumes(), string(&p, "volume")?, string(&p, "path")?).map(|()| json!({}))
         }
         "fs.external.copy" | "fs.external.move" => {
-            let p = object(params, &["volume", "from", "to", "overwrite"])?;
-            let (volume, from, to, overwrite) = (string(&p, "volume")?, string(&p, "from")?, string(&p, "to")?, flag(&p, "overwrite")?);
+            let p = object(params, &["volume", "to_volume", "from", "to", "overwrite"])?;
+            let volume = string(&p, "volume")?;
+            let to_volume = match p.get("to_volume") {
+                None | Some(Value::Null) => volume,
+                Some(Value::String(v)) => v.as_str(),
+                Some(_) => return Err(Error::invalid("to_volume must be a string")),
+            };
+            let (from, to, overwrite) = (string(&p, "from")?, string(&p, "to")?, flag(&p, "overwrite")?);
             let moved = method == "fs.external.move";
             let journal = files::Journal::hold(backend.staging())?;
-            files::transfer(&backend.volumes(), &journal, volume, from, to, overwrite, moved).map(|()| json!({}))
+            files::transfer(&backend.volumes(), &journal, volume, from, to_volume, to, overwrite, moved).map(|()| json!({}))
         }
         "fs.external.rm" => {
             let p = object(params, &["volume", "path", "recursive"])?;
@@ -1149,10 +1162,33 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
             },
             json!({ "volume": volume, "path": path }),
         ),
-        ["fs", op @ ("copy" | "move"), volume, from, to, rest @ ..] if rest.is_empty() || rest == ["--overwrite"] => (
-            if *op == "copy" { "fs.external.copy" } else { "fs.external.move" },
-            json!({ "volume": volume, "from": from, "to": to, "overwrite": !rest.is_empty() }),
-        ),
+        ["fs", op @ ("copy" | "move"), volume, from, to, rest @ ..] if !volume.starts_with("--") => {
+            let mut to_volume: Option<&str> = None;
+            let mut overwrite = false;
+            let mut it = rest.iter();
+            while let Some(&flag) = it.next() {
+                match flag {
+                    "--overwrite" if !overwrite => overwrite = true,
+                    "--to-volume" if to_volume.is_none() => {
+                        let v = it.next().ok_or_else(|| USAGE.to_string())?;
+                        if v.starts_with("--") {
+                            return Err(USAGE.into());
+                        }
+                        to_volume = Some(*v);
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            let mut map = Map::new();
+            map.insert("volume".into(), json!(volume));
+            if let Some(dst) = to_volume {
+                map.insert("to_volume".into(), json!(dst));
+            }
+            map.insert("from".into(), json!(from));
+            map.insert("to".into(), json!(to));
+            map.insert("overwrite".into(), json!(overwrite));
+            (if *op == "copy" { "fs.external.copy" } else { "fs.external.move" }, Value::Object(map))
+        }
         ["fs", "rm", volume, path, rest @ ..] if rest.is_empty() || rest == ["--recursive"] => {
             ("fs.external.rm", json!({ "volume": volume, "path": path, "recursive": !rest.is_empty() }))
         }
@@ -1253,8 +1289,8 @@ usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
   volume set N | volume mute on|off | brightness set N | sleep
   media ID play|pause|next|previous|stop | media ID seek SECONDS | media ID skipto N
   media-vol ID N | download-cancel ID
-  fs volumes | fs eject VOLUME TOKEN | fs ls|stat|mkdir VOLUME PATH | fs copy|move VOLUME FROM TO [--overwrite]
-  fs rm VOLUME PATH [--recursive]
+  fs volumes | fs eject VOLUME TOKEN | fs ls|stat|mkdir VOLUME PATH
+  fs copy|move VOLUME FROM TO [--to-volume VOLUME] [--overwrite] | fs rm VOLUME PATH [--recursive]
   saves list | saves export ID DEST | saves import ID SRC | saves clear ID
   pkg storage | pkg install PATH [--external VOLUME] | pkg uninstall ID
   assets volumes | assets refresh-index [--volume KEY] [--mode fast|deep]
