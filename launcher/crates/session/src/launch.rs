@@ -434,7 +434,8 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
         .env_remove(gizlet_base::names::DESKTOP_CGROUP_ENV)
         .env_remove(gizlet_base::names::DESKTOP_PRESSURE_ENV)
         .env_remove(gizlet_base::names::DESKTOP_MEDIA_ENV)
-        .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV);
+        .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV)
+        .env_remove(crate::host_broker::ARGS_FILE_ENV);
     if run_as.is_some() && package.manifest.desktop_session == Some(apps::DesktopSession::Container) {
         cmd.env(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV, "1");
     }

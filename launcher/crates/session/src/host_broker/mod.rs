@@ -50,8 +50,8 @@ use std::time::{Duration, Instant};
 pub const HOST_SOCK_ENV: &str = "GIZLET_HOST_SOCK";
 /// How the broker tells `gizlet host` the mode the app runs in.
 pub const MODE_ENV: &str = "GIZLET_HOST_MODE";
-/// How the broker tells `gizlet host` the arguments the app started with (JSON string array).
-pub const ARGS_ENV: &str = "GIZLET_HOST_ARGS";
+/// Root-only 0600 JSON file carrying the caller's launch arguments to `gizlet host` without hitting `MAX_ARG_STRLEN`.
+pub const ARGS_FILE_ENV: &str = "GIZLET_HOST_ARGS_FILE";
 /// Where the sockets are: root's, 0711, so each app reaches only its own by name.
 const DIR: &str = "/run/gizlet/host";
 /// The protocol's version in `hello`.
@@ -1366,9 +1366,11 @@ pub fn command(args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Ok(raw) = std::env::var(ARGS_ENV) {
-        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-            ctx.args = parsed;
+    if let Some(path) = std::env::var_os(ARGS_FILE_ENV) {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(parsed) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                ctx.args = parsed;
+            }
         }
     }
     let backend = device::Device::new(library.prefix().to_path_buf(), crate::handoff::Paths::system());
