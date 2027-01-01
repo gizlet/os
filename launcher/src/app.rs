@@ -965,6 +965,8 @@ pub enum ItemValue {
         warn: bool,
     },
     /// A stepped audio gain/level bar with an optional high-gain warning zone; focusable when bound to an `ItemId`.
+    /// `fraction` always reflects the saved onboard-speaker preset (matching `summary`), while `bypassed` dims
+    /// the bar visually when headphones or an external audio output are active.
     AudioGainBar {
         summary: String,
         labels: Vec<String>,
@@ -9851,7 +9853,7 @@ impl App {
                 ItemValue::AudioGainBar {
                     summary,
                     labels,
-                    fraction: if bypassed { 0.0 } else { frac },
+                    fraction: frac,
                     warn_from,
                     warn,
                     bypassed,
@@ -9876,11 +9878,7 @@ impl App {
                 ItemValue::AudioGainBar {
                     summary,
                     labels: lo.tick_labels(),
-                    fraction: if bypassed {
-                        lo.fraction(lo.headphone_level)
-                    } else {
-                        lo.fraction(cur)
-                    },
+                    fraction: lo.fraction(cur),
                     warn_from,
                     warn,
                     bypassed,
@@ -9926,7 +9924,7 @@ impl App {
                 ItemValue::AudioGainBar {
                     summary,
                     labels,
-                    fraction: if bypassed { 1.0 } else { frac },
+                    fraction: frac,
                     warn_from,
                     warn,
                     bypassed,
@@ -18902,15 +18900,42 @@ mod tests {
         assert_eq!(AudioTuning::load(&prefix), expected_lo);
         assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_lo)));
 
-        // Headphones inserted bypasses the gain bars visually.
+        // Headphones inserted bypasses the gain bars visually while keeping
+        // each slider's fraction synchronized with its saved speaker preset.
         let mut hp_snap = snap.clone();
         hp_snap.local_audio = Some(LocalAudioOutput::Headphones);
         hp_snap.audio_tuning = Some(AudioTuningState::new(h700_caps.clone(), expected_lo));
         app.on_event(Event::Snapshot(Box::new(hp_snap)));
         let hp_items = app.settings_items(Category::Performance);
-        assert!(hp_items.iter().any(|i| matches!(
+        let expected_boost_frac = 4.0 / 6.0; // +8 dB in [0, 2, 4, 6, 8, 10, 12]
+        let expected_lo_frac = h700_caps.line_out.as_ref().unwrap().fraction(30);
+        assert!(hp_items.iter().any(|i| i.id == ItemId::AudioBoostMax && matches!(
             &i.value,
-            ItemValue::AudioGainBar { bypassed: true, warn: false, fraction, .. } if *fraction == 0.0
+            ItemValue::AudioGainBar { bypassed: true, warn: false, summary, fraction, .. }
+                if summary.starts_with("+8 dB") && (*fraction - expected_boost_frac).abs() < 1e-4
+        )));
+        assert!(hp_items.iter().any(|i| i.id == ItemId::AudioLineOut && matches!(
+            &i.value,
+            ItemValue::AudioGainBar { bypassed: true, warn: false, summary, fraction, .. }
+                if summary.starts_with("30/31") && (*fraction - expected_lo_frac).abs() < 1e-4
+        )));
+
+        // Stepping boost while bypassed moves its fraction in lockstep with summary.
+        app.focus.item = hp_items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
+        app.settings_input(&press(Action::Left)); // +8 -> +6 dB
+        app.flush_writes();
+        let expected_bypass_step = AudioTuning {
+            speaker_boost_max_db: Some(6),
+            line_out_level: Some(30),
+            ..AudioTuning::default()
+        };
+        assert_eq!(AudioTuning::load(&prefix), expected_bypass_step);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_bypass_step)));
+        let hp_stepped = app.settings_items(Category::Performance);
+        assert!(hp_stepped.iter().any(|i| i.id == ItemId::AudioBoostMax && matches!(
+            &i.value,
+            ItemValue::AudioGainBar { bypassed: true, warn: false, summary, fraction, .. }
+                if summary.starts_with("+6 dB") && (*fraction - 3.0 / 6.0).abs() < 1e-4
         )));
 
         // Reset button removes audio-tuning.json and clears reset row.
@@ -18970,7 +18995,7 @@ mod tests {
             line_out: None,
         };
         let mut rk_snap = snap.clone();
-        rk_snap.audio_tuning = Some(AudioTuningState::new(rk_caps, AudioTuning::default()));
+        rk_snap.audio_tuning = Some(AudioTuningState::new(rk_caps.clone(), AudioTuning::default()));
         app.on_event(Event::Snapshot(Box::new(rk_snap)));
         let rk_items = app.settings_items(Category::Performance);
         assert!(rk_items.iter().any(|i| matches!(
@@ -18978,12 +19003,39 @@ mod tests {
             ItemValue::AudioGainBar { labels, warn_from: None, .. } if labels.last().map(String::as_str) == Some("+8")
         )));
         app.focus.item = rk_items.iter().position(|i| i.id == ItemId::AudioHeadroom).unwrap();
-        app.settings_input(&press(Action::Right)); // -2 dB -> 0 dB
+        app.settings_input(&press(Action::Right)); // -4 dB -> -2 dB (below stock_min 4 dB -> warns)
         assert!(app.settings_items(Category::Performance).contains(&Item::danger_notice(
             app.t(T::AudioTuningWarnTitle),
             app.t(T::AudioTuningWarnBody),
         )));
         let _ = requests.try_recv();
+
+        // Bypassed AudioHeadroom also tracks its saved preset fraction and steps in lockstep.
+        let mut rk_hp_snap = snap.clone();
+        rk_hp_snap.local_audio = Some(LocalAudioOutput::Headphones);
+        rk_hp_snap.audio_tuning = Some(AudioTuningState::new(
+            rk_caps,
+            AudioTuning { speaker_headroom_db: Some(6), ..AudioTuning::default() },
+        ));
+        app.audio_tuning_pending = None;
+        app.on_event(Event::Snapshot(Box::new(rk_hp_snap)));
+        let rk_hp_items = app.settings_items(Category::Performance);
+        assert!(rk_hp_items.iter().any(|i| i.id == ItemId::AudioHeadroom && matches!(
+            &i.value,
+            ItemValue::AudioGainBar { bypassed: true, warn: false, summary, fraction, .. }
+                if summary.starts_with("-6 dB") && (*fraction - 0.25).abs() < 1e-4
+        )));
+        app.focus.item = rk_hp_items.iter().position(|i| i.id == ItemId::AudioHeadroom).unwrap();
+        app.settings_input(&press(Action::Right)); // -6 dB -> -4 dB (index 2 / 4 = 0.5)
+        app.flush_writes();
+        let _ = requests.try_recv();
+        let rk_hp_stepped = app.settings_items(Category::Performance);
+        assert!(rk_hp_stepped.iter().any(|i| i.id == ItemId::AudioHeadroom && matches!(
+            &i.value,
+            ItemValue::AudioGainBar { bypassed: true, warn: false, summary, fraction, .. }
+                if summary.starts_with("-4 dB") && (*fraction - 0.5).abs() < 1e-4
+        )));
+        let _ = std::fs::remove_file(audio_tuning_path(&prefix));
 
         // 3. Multi-SoC Page::AudioTest on H700 hides RK817 rows, preserves untouched tuning
         //    (including headphone bypass), and reapplies saved tuning at the pre-diag volume on exit.
