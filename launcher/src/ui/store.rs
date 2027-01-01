@@ -1736,10 +1736,18 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let target = MARGIN - (focus as f32 * step + sw / 2.0 - view_w / 2.0).clamp(0.0, (row_w - view_w).max(0.0));
         ui.shots_x = if ui.shots_x.is_nan() { target } else { approach(ui.shots_x, target, 14.0, dt) };
         let strip_visible = y + 30.0 + sh + 20.0 >= 0.0 && y - 20.0 <= p.h;
+        let card_onscreen = |idx: usize| -> bool {
+            let x = ui.shots_x + idx as f32 * step;
+            x + sw >= 0.0 && x <= p.w
+        };
         let active_inline_video = if strip_visible && crate::ui::video::VideoPlayer::available() {
             let preferred = match media.get(focus) {
-                Some(DetailMedia::Video(clip)) => Some(*clip),
-                _ => mp4_videos.first(),
+                Some(DetailMedia::Video(clip)) if card_onscreen(focus) => Some(*clip),
+                _ => mp4_videos
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, _)| card_onscreen(*idx))
+                    .map(|(_, clip)| clip),
             };
             preferred.and_then(|clip| {
                 let path = app.store.video_path(&clip.url)?;
