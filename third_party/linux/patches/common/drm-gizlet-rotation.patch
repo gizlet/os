@@ -73,7 +73,7 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  		if (mode_status != MODE_OK)
 --- /dev/null
 +++ b/drivers/gpu/drm/drm_gizlet_rot.c
-@@ -0,0 +1,810 @@
+@@ -0,0 +1,833 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Transparent kernel-level DRM panel rotation helper.
@@ -131,6 +131,17 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +static bool drm_gizlet_rot_swaps_axes_pure(u16 angle)
 +{
 +	return angle == 90 || angle == 270;
++}
++
++static void drm_gizlet_rot_adjust_max_size_pure(u16 angle,
++						u32 *max_x, u32 *max_y)
++{
++	if (drm_gizlet_rot_swaps_axes_pure(angle)) {
++		u32 tmp = *max_x;
++
++		*max_x = *max_y;
++		*max_y = tmp;
++	}
 +}
 +
 +static void drm_gizlet_rot_swap_timings(struct drm_gizlet_rot_timings *t)
@@ -722,6 +733,18 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +	return NULL;
 +}
 +
++void drm_gizlet_rot_adjust_max_size(struct drm_connector *connector,
++				    u32 *max_x, u32 *max_y)
++{
++	struct drm_gizlet_rot *rot = drm_gizlet_rot_for_connector(connector);
++
++	if (!rot || !max_x || !max_y)
++		return;
++
++	drm_gizlet_rot_adjust_max_size_pure(rot->angle, max_x, max_y);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_adjust_max_size);
++
 +void drm_gizlet_rot_fixup_connector(struct drm_connector *connector)
 +{
 +	struct drm_gizlet_rot *rot = drm_gizlet_rot_for_connector(connector);
@@ -894,7 +917,21 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  #include <drm/drm_managed.h>
  #include <drm/drm_modeset_helper_vtables.h>
  #include <drm/drm_print.h>
-@@ -696,6 +697,8 @@
+@@ -460,6 +461,13 @@
+ 	if (connector->stereo_allowed)
+ 		mode_flags |= DRM_MODE_FLAG_3D_MASK;
+ 
++	/*
++	 * maxX/maxY are logical bounds (e.g. fbdev's rotated fb->width x
++	 * fb->height on hotplug reprobe), while probed modes remain in
++	 * physical orientation until drm_gizlet_rot_fixup_connector().
++	 */
++	drm_gizlet_rot_adjust_max_size(connector, &maxX, &maxY);
++
+ 	list_for_each_entry(mode, &connector->modes, head) {
+ 		if (mode->status != MODE_OK)
+ 			continue;
+@@ -696,6 +704,8 @@
  	if (list_empty(&connector->modes))
  		return 0;
  
@@ -928,7 +965,7 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
  /**
 --- /dev/null
 +++ b/include/drm/drm_gizlet_rot.h
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,229 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Transparent kernel-level DRM panel rotation helper.
@@ -1019,6 +1056,8 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +			       drm_gizlet_hw_rotate_fn hw_rotate);
 +void drm_gizlet_rot_cleanup_crtc(struct drm_crtc *crtc);
 +bool drm_gizlet_rot_prepare_device(struct drm_device *drm);
++void drm_gizlet_rot_adjust_max_size(struct drm_connector *connector,
++				    u32 *max_x, u32 *max_y);
 +void drm_gizlet_rot_fixup_connector(struct drm_connector *connector);
 +const struct drm_display_mode *
 +drm_gizlet_rot_phys_mode(struct drm_crtc *crtc,
@@ -1088,6 +1127,12 @@ scanout memory. Zero allocations and zero overhead on 0-degree panels.
 +static inline bool drm_gizlet_rot_prepare_device(struct drm_device *drm)
 +{
 +	return false;
++}
++
++static inline void
++drm_gizlet_rot_adjust_max_size(struct drm_connector *connector,
++			       u32 *max_x, u32 *max_y)
++{
 +}
 +
 +static inline void
