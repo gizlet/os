@@ -36,6 +36,7 @@ enum {
     GIZLET_BOOST_TP_TAPS = 12,
     GIZLET_BOOST_TP_RING = 16,
     GIZLET_BOOST_TP_MASK = 15,
+    GIZLET_BOOST_TP_DELAY_MARGIN = 8,
 };
 
 #define GIZLET_BOOST_MIN_DB (-12.0f)
@@ -91,8 +92,10 @@ typedef struct gizlet_boost_state {
     /* Cached sample rate and lookahead ring geometry. */
     unsigned int sample_rate;
     size_t lookahead;
+    size_t smooth_len;
     size_t tree_base;
     size_t pos;
+    size_t g_pos;
 
     /* 2nd-order Butterworth HPF (TDF-II) coefficients and stereo state. */
     float hpf_hz;
@@ -157,13 +160,18 @@ static inline size_t gizlet_boost_next_pow2(size_t n) {
 static inline void gizlet_boost_init_ring(gizlet_boost_state_t *state, unsigned int sample_rate) {
     unsigned int rate = sample_rate > 0 ? sample_rate : GIZLET_BOOST_DEFAULT_RATE;
     size_t lookahead = gizlet_boost_lookahead_for_rate(rate);
+    size_t smooth_len = lookahead > GIZLET_BOOST_TP_DELAY_MARGIN
+        ? (lookahead - GIZLET_BOOST_TP_DELAY_MARGIN)
+        : lookahead;
     state->sample_rate = rate;
     state->lookahead = lookahead;
+    state->smooth_len = smooth_len;
     state->tree_base = gizlet_boost_next_pow2(lookahead);
     state->pos = 0;
+    state->g_pos = 0;
     state->tp_pos = 0;
     state->env = 0.0f;
-    state->g_sum = (double)lookahead;
+    state->g_sum = (double)smooth_len;
     memset(state->tp_hist_l, 0, sizeof(state->tp_hist_l));
     memset(state->tp_hist_r, 0, sizeof(state->tp_hist_r));
     memset(state->delay_l, 0, sizeof(state->delay_l));
@@ -363,8 +371,9 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
     }
 
     const size_t lookahead = state->lookahead;
+    const size_t smooth_len = state->smooth_len;
     const size_t tree_base = state->tree_base;
-    const float inv_lookahead = 1.0f / (float)lookahead;
+    const float inv_smooth = 1.0f / (float)smooth_len;
     const float release_coef = 1.0f - 1.0f / (1.0f + ((float)GIZLET_BOOST_RELEASE_MS * 0.001f) * (float)rate);
 
     const int hpf_on = state->hpf_active;
@@ -384,6 +393,7 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
     size_t ramp_rem = state->ramp_rem;
 
     size_t pos = state->pos;
+    size_t g_pos = state->g_pos;
     size_t tp_pos = state->tp_pos;
     float env = state->env;
     double g_sum = state->g_sum;
@@ -454,22 +464,26 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
         }
 
         float g_raw = env > GIZLET_BOOST_CEIL ? (GIZLET_BOOST_CEIL / env) : 1.0f;
-        g_sum -= (double)state->g_hist[pos];
-        state->g_hist[pos] = g_raw;
+        g_sum -= (double)state->g_hist[g_pos];
+        state->g_hist[g_pos] = g_raw;
         g_sum += (double)g_raw;
 
         pos++;
         if (pos == lookahead) {
             pos = 0;
-            /* Re-accumulate once per lookahead period to eliminate FP drift. */
+        }
+        g_pos++;
+        if (g_pos == smooth_len) {
+            g_pos = 0;
+            /* Re-accumulate once per smoother period to eliminate FP drift. */
             double exact = 0.0;
-            for (size_t k = 0; k < lookahead; k++) {
+            for (size_t k = 0; k < smooth_len; k++) {
                 exact += (double)state->g_hist[k];
             }
             g_sum = exact;
         }
 
-        float g_apply = (float)(g_sum * (double)inv_lookahead);
+        float g_apply = (float)(g_sum * (double)inv_smooth);
         if (g_apply > 1.0f) g_apply = 1.0f;
         if (d_peak * g_apply > GIZLET_BOOST_CEIL && d_peak > 1e-12f) {
             g_apply = GIZLET_BOOST_CEIL / d_peak;
@@ -492,6 +506,7 @@ static inline void gizlet_boost_process_f32_stereo_hpf(
     state->gain_cur = gain_cur;
     state->ramp_rem = ramp_rem;
     state->pos = pos;
+    state->g_pos = g_pos;
     state->tp_pos = tp_pos;
     state->env = env;
     state->g_sum = g_sum;

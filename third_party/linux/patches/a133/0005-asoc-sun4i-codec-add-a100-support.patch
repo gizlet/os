@@ -56,7 +56,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  /* TODO H3 DAP (Digital Audio Processing) bits */
  
  #define SUN4I_DMA_MAX_BURST			(8)
-@@ -333,6 +361,8 @@
+@@ -333,6 +361,8 @@ struct sun4i_codec {
  	struct reset_control *rst;
  	struct gpio_desc *gpio_pa;
  	struct gpio_desc *gpio_hp;
@@ -65,7 +65,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  
  	/* ADC_FIFOC register is at different offset on different SoCs */
  	struct regmap_field *reg_adc_fifoc;
-@@ -1590,7 +1620,82 @@
+@@ -1590,7 +1620,82 @@ static struct snd_soc_jack_pin sun4i_headphone_jack_pi
  static struct snd_soc_jack_pin sun4i_headphone_jack_pins[] = {
  	{ .pin = "Headphone", .mask = SND_JACK_HEADPHONE },
  };
@@ -148,7 +148,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  static struct snd_soc_jack_gpio sun4i_headphone_jack_gpio = {
  	.name = "hp-det",
  	.report = SND_JACK_HEADPHONE,
-@@ -1603,6 +1708,14 @@
+@@ -1603,6 +1708,14 @@ static int sun4i_codec_machine_init(struct snd_soc_pcm
  	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(card);
  	int ret;
  
@@ -163,7 +163,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  	if (scodec->gpio_hp) {
  		ret = snd_soc_card_jack_new_pins(card, "Headphone Jack",
  						 SND_JACK_HEADPHONE,
-@@ -1626,6 +1739,14 @@
+@@ -1626,6 +1739,14 @@ static int sun4i_codec_machine_init(struct snd_soc_pcm
  	}
  
  	return 0;
@@ -178,7 +178,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  }
  
  static struct snd_soc_dai_link *sun4i_codec_create_link(struct device *dev,
-@@ -1654,6 +1775,7 @@
+@@ -1654,6 +1775,7 @@ static struct snd_soc_dai_link *sun4i_codec_create_lin
  	link->platforms->name	= dev_name(dev);
  	link->dai_fmt		= SND_SOC_DAIFMT_I2S;
  	link->init		= sun4i_codec_machine_init;
@@ -186,10 +186,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  
  	*num_links = 1;
  
-@@ -1663,19 +1785,20 @@
- static int sun4i_codec_spk_event(struct snd_soc_dapm_widget *w,
- 				 struct snd_kcontrol *k, int event)
- {
+@@ -1666,16 +1788,17 @@ static int sun4i_codec_spk_event(struct snd_soc_dapm_w
  	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
  	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(card);
  
@@ -215,7 +212,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  	}
  
  	return 0;
-@@ -2029,8 +2152,194 @@
+@@ -2029,8 +2152,194 @@ static struct snd_soc_card *sun50i_h616_codec_create_c
  		dev_warn(dev, "failed to parse audio-routing: %d\n", ret);
  
  	return card;
@@ -410,7 +407,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  static const struct snd_soc_dapm_widget suniv_codec_card_dapm_widgets[] = {
  	SND_SOC_DAPM_HP("Headphone", NULL),
  	SND_SOC_DAPM_LINE("Line In", NULL),
-@@ -2131,6 +2440,14 @@
+@@ -2131,6 +2440,14 @@ static const struct regmap_config sun50i_h616_codec_re
  	.cache_type	= REGCACHE_NONE,
  };
  
@@ -425,7 +422,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  static const struct regmap_config suniv_codec_regmap_config = {
  	.reg_bits	= 32,
  	.reg_stride	= 4,
-@@ -2148,6 +2465,7 @@
+@@ -2148,6 +2465,7 @@ struct sun4i_codec_quirks {
  	unsigned int reg_adc_rxdata;	/* RX FIFO offset for DMA config */
  	bool has_reset;
  	bool playback_only;
@@ -433,7 +430,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  	u32 dma_max_burst;
  };
  
-@@ -2240,6 +2558,18 @@
+@@ -2240,6 +2558,18 @@ static const struct sun4i_codec_quirks sun50i_h616_cod
  	.dma_max_burst	= SUN4I_DMA_MAX_BURST,
  };
  
@@ -452,7 +449,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  static const struct sun4i_codec_quirks suniv_f1c100s_codec_quirks = {
  	.regmap_config	= &suniv_codec_regmap_config,
  	.codec		= &suniv_codec_codec,
-@@ -2282,6 +2612,10 @@
+@@ -2282,6 +2612,10 @@ static const struct of_device_id sun4i_codec_of_match[
  		.data = &sun50i_h616_codec_quirks,
  	},
  	{
@@ -463,7 +460,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  		.compatible = "allwinner,suniv-f1c100s-codec",
  		.data = &suniv_f1c100s_codec_quirks,
  	},
-@@ -2355,6 +2689,24 @@
+@@ -2355,6 +2689,24 @@ static int sun4i_codec_probe(struct platform_device *p
  		ret = PTR_ERR(scodec->gpio_hp);
  		dev_err_probe(&pdev->dev, ret, "Failed to get hp-det gpio\n");
  		return ret;
@@ -488,7 +485,7 @@ sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
  	}
  
  	/* reg_field setup */
-@@ -2437,13 +2789,20 @@
+@@ -2437,13 +2789,20 @@ static void sun4i_codec_remove(struct platform_device 
  	snd_soc_unregister_card(card);
  }
  

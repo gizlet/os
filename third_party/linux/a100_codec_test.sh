@@ -49,6 +49,7 @@ grep -q '^\+.*snd_soc_poweroff(&pdev->dev)' "$codec_patch"
 
 # Verify sun4i_codec_spk_event waits before raising gpio_pa and drops gpio_pa before waiting.
 awk '
+in_fn && /^@@ / { exit }
 /static int sun4i_codec_spk_event\(/ { in_fn = 1 }
 in_fn && /^\+[[:space:]]*msleep\(100\);/ { saw_pre_delay = 1 }
 in_fn && /^\+[[:space:]]*gpiod_set_value_cansleep\(scodec->gpio_pa, 1\);/ {

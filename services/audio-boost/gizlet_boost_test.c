@@ -555,6 +555,43 @@ static void test_inter_sample_true_peak_limiting(void) {
     assert(max_tp >= 0.955f);
     assert(max_sample > 0.675f && max_sample < 0.695f);
 
+    /* Isolated 4-sample burst [0.95, 0.95, -0.95, -0.95] surrounded by silence:
+     * because the gain smoother accounts for the 6-sample FIR detector delay,
+     * even the very first attack transient stays <= GIZLET_BOOST_CEIL.
+     */
+    memset(in_l, 0, sizeof(in_l));
+    memset(in_r, 0, sizeof(in_r));
+    in_l[256] = 0.95f;
+    in_l[257] = 0.95f;
+    in_l[258] = -0.95f;
+    in_l[259] = -0.95f;
+    in_r[256] = -0.95f;
+    in_r[257] = -0.95f;
+    in_r[258] = 0.95f;
+    in_r[259] = 0.95f;
+    gizlet_boost_state_reset(&state);
+    gizlet_boost_process_f32_stereo(
+        &state, out_l, out_r, in_l, in_r, 640, 0.0f, TEST_RATE);
+    memset(ring_l, 0, sizeof(ring_l));
+    memset(ring_r, 0, sizeof(ring_r));
+    tp_pos = 0;
+    float burst_tp = 0.0f;
+    for (size_t i = 0; i < 640; i++) {
+        tp_pos = (tp_pos + 1u) & GIZLET_BOOST_TP_MASK;
+        ring_l[tp_pos] = out_l[i];
+        ring_r[tp_pos] = out_r[i];
+        float tpl = gizlet_boost_true_peak_mono(ring_l, tp_pos);
+        float tpr = gizlet_boost_true_peak_mono(ring_r, tp_pos);
+        float sl = gizlet_boost_fabsf(out_l[i]);
+        float sr = gizlet_boost_fabsf(out_r[i]);
+        if (tpl > burst_tp) burst_tp = tpl;
+        if (tpr > burst_tp) burst_tp = tpr;
+        if (sl > burst_tp) burst_tp = sl;
+        if (sr > burst_tp) burst_tp = sr;
+    }
+    assert(burst_tp <= GIZLET_BOOST_CEIL + 1e-3f);
+    assert(burst_tp > 0.85f);
+
     /* Meanwhile, a smooth 1 kHz sine at 0.90 (true peak 0.90 < 0.966) still
      * passes through bit-exact at 0 dB gain.
      */
