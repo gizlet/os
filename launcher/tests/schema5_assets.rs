@@ -471,8 +471,32 @@ fn compiled_rule_tree_and_zip_single_rom_inspection() {
     let aria_hits = &matches["io.gizlet.aria"]["rom"];
     assert_eq!(aria_hits.len(), 2, "expected bare .gba + valid GBK .zip only: {aria_hits:?}");
     let zip_hit = aria_hits.iter().find(|m| m.zip_entry.is_some()).expect("GBK zip hit");
+    assert_eq!(zip_hit.zip_entry.as_deref(), Some("恶魔城.GBA"), "GBK member name must decode cleanly");
     assert!(zip_hit.zip_entry_b64.is_some(), "GBK non-UTF-8 entry must store raw base64");
     assert_eq!(fs::read(&gba_zip_path).unwrap(), zip_before_bytes, "TF2 .zip must never be mutated");
+    // Verify extraction works both with raw `zip_entry_b64` and with legacy pre-OTA lossy `zip_entry` (no `b64`).
+    let cache_lib = Library::new(tmp.0.join("gbk-cache-prefix"));
+    let cached_b64 = local_assets::ensure_zip_rom_cached(
+        &cache_lib,
+        "io.gizlet.aria",
+        "rom",
+        &gba_zip_path,
+        zip_hit.zip_entry.as_deref().unwrap(),
+        zip_hit.zip_entry_b64.as_deref(),
+    )
+    .expect("extract GBK entry via zip_entry_b64");
+    assert_eq!(fs::read(&cached_b64).unwrap(), gba_zip_rom);
+    let legacy_lossy = String::from_utf8_lossy(gbk_rom_name).into_owned();
+    let cached_legacy = local_assets::ensure_zip_rom_cached(
+        &cache_lib,
+        "io.gizlet.aria",
+        "rom-legacy",
+        &gba_zip_path,
+        &legacy_lossy,
+        None,
+    )
+    .expect("extract GBK entry via legacy pre-OTA lossy zip_entry fallback");
+    assert_eq!(fs::read(&cached_legacy).unwrap(), gba_zip_rom);
     // Multi-match: same paths also matched `io.gizlet.aria-plus`!
     assert_eq!(matches["io.gizlet.aria-plus"]["rom"].len(), 2);
 
