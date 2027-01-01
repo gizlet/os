@@ -2302,4 +2302,25 @@ mod tests {
         assert!(state.should_report(t4 + Duration::from_secs(1), &ip1));
         assert!(state.should_report(t4 + Duration::from_secs(1), &empty));
     }
+
+    #[test]
+    fn web_ui_covers_all_place_and_storage_ids_with_guide_mount() {
+        assert!(INDEX.contains(r#"id="guide""#), "index.html exposes the directory guide container");
+        // Every place id emitted by Server::places() and storage id emitted by system::info()
+        // must have localized labels (zh + en) and metadata entries in web/app.js.
+        let (zh, en) = SCRIPT.split_once("\n  en: {").expect("app.js defines zh and en string tables");
+        for id in ["home", "tf1", "tf2", "profile", "device", "root"] {
+            let key = format!("{id}: '");
+            assert!(zh.contains(&key), "STR.zh missing place label {key}");
+            assert!(en.contains(&key), "STR.en missing place label {key}");
+            assert!(SCRIPT.contains(&format!("{id}: {{icon:")), "PLACE_META missing {id}");
+        }
+        for key in ["tf1Note: '", "tf2Note: '", "profileNote: '", "sData: '", "sTf1: '", "sTf2: '", "gTf1Root: '", "gTf2Root: '", "gRomsDir: '", "gTf1Apps: '", "gTf1Shared: '"] {
+            assert!(zh.contains(key), "STR.zh missing {key}");
+            assert!(en.contains(key), "STR.en missing {key}");
+        }
+        for guide_key in ["'tf1:'", "'tf2:'", "'tf1:roms'", "'tf2:roms'", "'tf1:apps'", "'tf1:shared'"] {
+            assert!(SCRIPT.contains(guide_key), "DIR_GUIDES missing {guide_key}");
+        }
+    }
 }

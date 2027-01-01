@@ -16,8 +16,14 @@ const CLIENT = rid();
 const STR = {
   zh: {
     title: '远程连接', tabFiles: '文件', tabApps: '程序', tabSystem: '系统', tabLogs: '日志',
-    home: '主文件夹', tf2: 'TF2 卡', profile: '当前 profile', device: '设备数据', root: '根目录',
-    profileNote: '各 app 的存档在 apps/ 里',
+    home: '主文件夹', tf1: 'TF1 卡', tf2: 'TF2 卡', profile: '当前 profile', device: '设备数据', root: '根目录',
+    tf1Note: 'ROM 放 roms/，应用在 apps/', tf2Note: '放 ROM（如 roms/）', profileNote: '各 app 的存档在 apps/ 里',
+    gTf1Root: '**放游戏 ROM：**放到 `roms/<平台名>/`（如 `gba`、`nes`、`sfc`、`psp`，或避开 `apps/`、`shared/` 的任意目录），传完回掌机「我的 ROM」扫盘。**装 .gzl 程序：**建议切到「程序」页直接安装，或放进 `apps/` 开机自动解压。',
+    gTf2Root: '**TF2 卡任意目录都会被扫描：**建议把复古游戏 ROM 放到 `roms/<平台名>/`（如 `gba`、`nes`、`sfc`、`psp`）或任意文件夹，传完回掌机「我的 ROM」扫盘即可游玩。',
+    gRomsDir: '按平台建子目录更易自动识别，例如 `gba`、`nes`、`sfc`、`md`、`psx`、`psp`、`nds`、`arcade`（也可直接放 ROM）；传完回掌机打开「我的 ROM」执行扫描。',
+    gTf1Apps: '**注意：**这里存放已安装程序与待解压的 `.gzl` 包，**不会被「我的 ROM」扫描**。游戏 ROM 请放回上一级 `roms/`；安装 `.gzl` 推荐用「程序」页。',
+    gTf1Shared: '各应用共享数据目录（`shared/launcher/` 可放自定义启动器音乐与音效），**不会被「我的 ROM」扫描**。游戏 ROM 请放回上一级 `roms/`。',
+    gOpenRoms: '打开 roms/', gCreateRoms: '新建并进入 roms/', gGoApps: '去「程序」页装 .gzl', gGoAppsShort: '去「程序」页', gBackTf1: '返回 TF1 根目录',
     sideHint: '远程连接以 root 运行，整个文件系统都能看到；只读的地方写不进去。在掌机的 设置 → 远程连接 里关掉后，这里就连不上了。',
     newFolder: '新建文件夹', uploadFolder: '上传文件夹', upload: '上传', up: '上一级', goTo: '输入路径', showHidden: '显示隐藏文件', selectAll: '全选',
     count: v => (v.d || v.f ? v.d + ' 个文件夹，' + v.f + ' 个文件' : '') + (v.h ? (v.d || v.f ? '，另有 ' : '') + v.h + ' 个隐藏项' : ''),
@@ -46,7 +52,7 @@ const STR = {
     removed: '已卸载 {name}', opened: '掌机正在打开 {name}', started: '{name} 已启动', stopped: '{name} 已停止', bootOn: '{name} 开机自启', bootOff: '{name} 开机不再启动',
     notGzl: '{name} 不是 .gzl 包',
     sVersions: '版本', sBase: '基础系统', sLauncher: 'Launcher', sRuntime: 'Runtime', sChannel: '系统更新通道', sHost: '主机名', sModel: '型号', sKernel: '内核',
-    rLocal: '本地镜像', sStorage: '存储', sData: '数据分区', sTf2: 'TF2 卡', sFree: '{free} 可用 / {total}',
+    rLocal: '本地镜像', sStorage: '存储', sData: '数据分区', sTf1: 'TF1 卡', sTf2: 'TF2 卡', sFree: '{free} 可用 / {total}',
     sRuntimeT: '更新 Runtime', sRuntimeB: '上传 runtime 1 镜像（.sqfs），执行 gizlet system reload-runtime。之后打开的 app 用它，正在运行的不受影响，重启后保持。', pickSqfs: '选择 .sqfs',
     sLauncherT: '更新 Launcher', sLauncherB: '上传签过名的 Launcher 包（.gizlet），执行 gizlet update。掌机每次开机时选 Launcher 版本，所以重启掌机后用新版本。', pickGizlet: '选择 .gizlet',
     sPowerT: '电源', sPowerB: '都先确认。重启掌机时网页会断开，掌机回来后自动重新连上。', restartL: '重启 Launcher', reboot: '重启掌机',
@@ -72,8 +78,14 @@ const STR = {
   },
   en: {
     title: 'Remote Connection', tabFiles: 'Files', tabApps: 'Programs', tabSystem: 'System', tabLogs: 'Logs',
-    home: 'Home folder', tf2: 'TF2 card', profile: 'Current profile', device: 'Device data', root: 'Root',
-    profileNote: 'Apps keep their saves in apps/',
+    home: 'Home folder', tf1: 'TF1 card', tf2: 'TF2 card', profile: 'Current profile', device: 'Device data', root: 'Root',
+    tf1Note: 'ROMs: roms/ · Apps: apps/', tf2Note: 'ROMs in roms/ or any folder', profileNote: 'Apps keep their saves in apps/',
+    gTf1Root: '**ROMs & local game data:** put them in `roms/<platform>/` (such as `gba`, `nes`, `sfc`, `psp`, or any folder outside `apps/` and `shared/`), then scan in My ROMs on the handheld. **.gzl packages:** install directly in Programs, or drop into `apps/` to unpack at boot.',
+    gTf2Root: '**Every folder on the TF2 card is scanned:** put ROMs in `roms/<platform>/` (such as `gba`, `nes`, `sfc`, `psp`) or any folder, then scan in My ROMs on the handheld.',
+    gRomsDir: 'Organize by platform folder for automatic recognition — such as `gba`, `nes`, `sfc`, `md`, `psx`, `psp`, `nds`, `arcade` (or drop ROMs directly). Then scan in My ROMs on the handheld.',
+    gTf1Apps: '**Heads up:** this folder holds installed apps and queued `.gzl` packages and is **skipped by My ROMs scans**. Put ROMs in `roms/` one level up, or install `.gzl` packages in Programs.',
+    gTf1Shared: 'Cross-profile shared app data (put custom launcher BGM/SFX in `shared/launcher/`). **Skipped by My ROMs scans** — put ROMs in `roms/` one level up.',
+    gOpenRoms: 'Open roms/', gCreateRoms: 'Create & open roms/', gGoApps: 'Install .gzl in Programs', gGoAppsShort: 'Open Programs', gBackTf1: 'Back to TF1 root',
     sideHint: 'Remote Connection runs as root and sees the whole file system; read-only places can’t be written. Turning it off in Settings → Remote Connection on the handheld ends this page.',
     newFolder: 'New folder', uploadFolder: 'Upload folder', upload: 'Upload', up: 'Up one level', goTo: 'Type a path', showHidden: 'Show hidden files', selectAll: 'Select all',
     count: v => [v.d || v.f ? pl(v.d, 'folder') + ', ' + pl(v.f, 'file') : '', v.h ? v.h + ' hidden' : ''].filter(Boolean).join(', '),
@@ -102,7 +114,7 @@ const STR = {
     removed: 'Uninstalled {name}', opened: 'The handheld is opening {name}', started: '{name} started', stopped: '{name} stopped', bootOn: '{name} starts at boot', bootOff: '{name} no longer starts at boot',
     notGzl: '{name} isn’t a .gzl package',
     sVersions: 'Versions', sBase: 'Base system', sLauncher: 'Launcher', sRuntime: 'Runtime', sChannel: 'Update channel', sHost: 'Host name', sModel: 'Model', sKernel: 'Kernel',
-    rLocal: 'local image', sStorage: 'Storage', sData: 'Data partition', sTf2: 'TF2 card', sFree: '{free} free of {total}',
+    rLocal: 'local image', sStorage: 'Storage', sData: 'Data partition', sTf1: 'TF1 card', sTf2: 'TF2 card', sFree: '{free} free of {total}',
     sRuntimeT: 'Update the runtime', sRuntimeB: 'Uploads a runtime 1 image (.sqfs) and runs gizlet system reload-runtime. Apps opened afterwards use it; running ones are unaffected. It stays after a restart.', pickSqfs: 'Choose .sqfs',
     sLauncherT: 'Update the Launcher', sLauncherB: 'Uploads a signed Launcher bundle (.gizlet) and runs gizlet update. The handheld chooses its Launcher when it starts, so the new version runs after the handheld restarts.', pickGizlet: 'Choose .gizlet',
     sPowerT: 'Power', sPowerB: 'Both ask first. While the handheld restarts this page waits, then reconnects by itself.', restartL: 'Restart Launcher', reboot: 'Restart handheld',
@@ -260,7 +272,23 @@ const S = {
   open: null, acts: {}, flash: new Set()
 };
 const placeLabel = id => t(id);
-const PLACE_ICON = {home: 'home', tf2: 'card', profile: 'person', device: 'hh', root: 'drive'};
+const PLACE_META = {
+  home: {icon: 'home'},
+  tf1: {icon: 'card', note: 'tf1Note'},
+  tf2: {icon: 'card', note: 'tf2Note'},
+  profile: {icon: 'person', note: 'profileNote'},
+  device: {icon: 'hh'},
+  root: {icon: 'drive'}
+};
+const STORAGE_LABEL = {data: 'sData', tf1: 'sTf1', tf2: 'sTf2'};
+const DIR_GUIDES = {
+  'tf1:': {key: 'gTf1Root', roms: true, apps: 'gGoApps'},
+  'tf2:': {key: 'gTf2Root', roms: true},
+  'tf1:roms': {key: 'gRomsDir'},
+  'tf2:roms': {key: 'gRomsDir'},
+  'tf1:apps': {key: 'gTf1Apps', warn: true, back: 'gBackTf1', apps: 'gGoAppsShort'},
+  'tf1:shared': {key: 'gTf1Shared', warn: true, back: 'gBackTf1'}
+};
 const fileUrl = name => '/api/file?path=' + enc(abs(S.path, name));
 const zipUrl = (names, zip) => '/api/zip?' + names.map(n => 'p=' + enc(abs(S.path, n))).join('&') + '&name=' + enc(zip);
 const hashFor = path => '#/files/' + path.map(enc).join('/');
@@ -479,12 +507,68 @@ function renderPlaces() {
   const side = $('side'), pills = $('pills'), act = activePlace();
   side.textContent = ''; pills.textContent = '';
   S.places.forEach(p => {
-    const on = p === act, lab = placeLabel(p.id), segs = segsOf(p.path);
+    const on = p === act, lab = placeLabel(p.id), segs = segsOf(p.path), meta = PLACE_META[p.id] || {};
+    const icon = meta.icon || 'drive', note = meta.note ? t(meta.note) : null;
     const pick = () => go(segs);
     side.append(h('button', {type: 'button', class: 'place' + (on ? ' on' : ''), 'aria-current': on ? 'true' : null, onclick: pick},
-      I(PLACE_ICON[p.id] || 'drive', 20), h('span', {class: 'pl'}, h('b', null, lab), h('small', {class: 'mono'}, p.path), p.id === 'profile' ? h('small', null, t('profileNote')) : null)));
-    pills.append(h('button', {type: 'button', class: on ? 'on' : null, 'aria-pressed': String(on), onclick: pick}, I(PLACE_ICON[p.id] || 'drive', 16), lab));
+      I(icon, 20), h('span', {class: 'pl'}, h('b', null, lab), h('small', {class: 'mono'}, p.path), note ? h('small', {title: note}, note) : null)));
+    pills.append(h('button', {type: 'button', class: on ? 'on' : null, 'aria-pressed': String(on), onclick: pick}, I(icon, 16), lab));
   });
+}
+
+function activePlaceGuide() {
+  const p = activePlace();
+  if (!p) return null;
+  const base = segsOf(p.path);
+  const rel = S.path.slice(base.length);
+  const key = rel.length === 0 ? p.id + ':' : rel.length === 1 ? p.id + ':' + rel[0].toLowerCase() : '';
+  const spec = DIR_GUIDES[key];
+  return spec ? {place: p, base, spec} : null;
+}
+
+function guideNodes(s) {
+  return s.split(/(`[^`]+`|\*\*[^*]+\*\*)/).filter(Boolean).map(p => {
+    if (p.charAt(0) === '`') return h('code', null, p.slice(1, -1));
+    if (p.slice(0, 2) === '**') return h('b', null, p.slice(2, -2));
+    return p;
+  });
+}
+
+function renderGuide() {
+  const el = $('guide'), g = activePlaceGuide();
+  if (!g) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.className = 'guide' + (g.spec.warn ? ' warn' : '');
+  el.textContent = '';
+  el.append(h('div', {class: 'gtext'}, guideNodes(t(g.spec.key))));
+  const acts = [];
+  if (g.spec.roms && S.loaded) {
+    const romsDir = S.entries.find(e => e.dir && e.name.toLowerCase() === 'roms');
+    if (romsDir) {
+      acts.push(h('button', {type: 'button', class: 'fbtn sm gpri', onclick: () => go(S.path.concat(romsDir.name))}, t('gOpenRoms')));
+    } else if (!S.info.readonly && !S.entries.some(e => e.name.toLowerCase() === 'roms')) {
+      acts.push(h('button', {type: 'button', class: 'fbtn sm gpri', onclick: ev => ensureRomsDir(ev.currentTarget)}, t('gCreateRoms')));
+    }
+  }
+  if (g.spec.back) acts.push(h('button', {type: 'button', class: 'fbtn sm', onclick: () => go(g.base)}, t(g.spec.back)));
+  if (g.spec.apps) acts.push(h('button', {type: 'button', class: 'fbtn sm' + (g.spec.warn ? ' gpri' : ''), onclick: () => showTab('apps')}, t(g.spec.apps)));
+  if (acts.length) el.append(h('div', {class: 'gacts'}, acts));
+}
+
+async function ensureRomsDir(btn) {
+  if (btn && btn.disabled) return;
+  const base = S.path.slice();
+  if (btn) btn.disabled = true;
+  try {
+    await api('POST', '/api/mkdir', {path: abs(base, 'roms')});
+    toast(t('created', {name: 'roms'}));
+  } catch (e) {
+    if (handled(e)) return;
+    if (e.code !== 'exists') { toast(errText(e), true); return; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+  if (here(base)) go(base.concat('roms'));
 }
 
 /* ---------- navigation ---------- */
@@ -498,7 +582,7 @@ function go(path, how, force) {
   const url = hashFor(path);
   if (how === 'replace') history.replaceState(null, '', url);
   else if (how !== 'none' && !same) history.pushState(null, '', url);
-  renderPlaces(); renderCrumbs();
+  renderPlaces(); renderCrumbs(); renderGuide();
   if (!same) { renderList(true); window.scrollTo(0, 0); }
   if (!same || force) loadList();
 }
@@ -582,6 +666,7 @@ function renderList(force) {
     list.append(h('div', {class: 'empty'}, I('dir', 56), h('b', null, t('empty')),
       h('span', null, onlyHidden ? t('onlyHidden') : t(touchMode() ? 'emptyTap' : 'emptyDrop'))));
   }
+  renderGuide();
   renderCount(items);
   renderSelbar();
   if (S.focusEd) {
@@ -1267,7 +1352,7 @@ function renderSystem() {
     [t('sHost'), S.device], [t('sModel'), s.model], [t('sKernel'), s.kernel]])));
   box.append(card(t('sStorage'), (s.storage || []).map(st => {
     const used = st.total ? Math.min(1, Math.max(0, (st.total - st.free) / st.total)) : 0;
-    return h('div', {class: 'smeter'}, h('div', {class: 'smt'}, h('span', null, t(st.id === 'tf2' ? 'sTf2' : 'sData'), h('em', null, st.fs)), h('span', null, t('sFree', {free: fmt(st.free), total: fmt(st.total)}))),
+    return h('div', {class: 'smeter'}, h('div', {class: 'smt'}, h('span', null, t(STORAGE_LABEL[st.id] || 'sData'), h('em', null, st.fs)), h('span', null, t('sFree', {free: fmt(st.free), total: fmt(st.total)}))),
       h('span', {class: 'meter' + (used > 0.9 ? ' hi' : '')}, h('i', {style: 'width:' + (used * 100).toFixed(1) + '%'})));
   })));
   const os = !!s.gizlet_os;
