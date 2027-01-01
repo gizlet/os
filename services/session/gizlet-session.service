@@ -6,6 +6,8 @@ StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/lib/gizlet/boot-session
+OOMScoreAdjust=-500
+OOMPolicy=continue
 Restart=always
 RestartSec=0
 StandardInput=tty

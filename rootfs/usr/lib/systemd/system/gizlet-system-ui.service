@@ -5,6 +5,7 @@ Before=gizlet-session.service
 
 [Service]
 ExecStart=/usr/lib/gizlet/launcher-release start --system-ui
+OOMScoreAdjust=-500
 Restart=always
 RestartSec=1
 

@@ -276,6 +276,7 @@ fn ensure_running_linux(prefix: &Path) -> Result<(), String> {
             &format!("--unit={UNIT}"),
             "--description=Gizlet unified virtual gamepad input daemon",
             "--property=Type=simple",
+            "--property=OOMScoreAdjust=-500",
             "--property=Restart=always",
             "--property=RestartSec=200ms",
             "--collect",
