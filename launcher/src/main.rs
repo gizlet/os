@@ -479,7 +479,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     }
     let mut boot_splash = boot_splash;
     let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
-    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
+    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::AppButtonMap | app::Page::DisplayTest | app::Page::UsbGamepad) {
         1.0
     } else {
         ZOOM
@@ -607,15 +607,26 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             app.on_suspend_resume(slept_secs);
         }
         last_boot = now_boot;
-        // Button, display, and USB gamepad screens render without logical UI zoom.
-        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
+        // Button, button-map, display, and USB gamepad screens render without logical UI zoom.
+        let zoom = if matches!(
+            app.page(),
+            app::Page::ButtonTest | app::Page::AppButtonMap | app::Page::DisplayTest | app::Page::UsbGamepad
+        ) {
             1.0
         } else {
             ZOOM
         };
         painter.zoom = landscape_zoom(zoom);
         painter.resize();
-        let (mut input, mut pad) = controls.read(dt, app.time, app.settings.swap_ab);
+        // When `gizlet-inputd` is active on Gizlet OS, it already applies Profile
+        // default remapping at the virtual gamepad layer; skip local `swap_ab` to
+        // avoid swapping A/B a second time.
+        let local_swap_ab = if gizlet_controllers::inputd::is_active() {
+            false
+        } else {
+            app.settings.swap_ab
+        };
+        let (mut input, mut pad) = controls.read(dt, app.time, local_swap_ab);
         home_released |= !pad.down(input::Button::Home);
         if !home_released {
             input.pressed.retain(|action| *action != input::Action::Home);
@@ -691,6 +702,12 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             cmd.apply(&mut controls);
         }
         was_in_button_test = in_button_test;
+
+        if app.page() == app::Page::AppButtonMap {
+            app.step_app_button_map(&pad);
+        } else if app.app_button_map.is_animating() {
+            app.app_button_map.leave();
+        }
 
         let in_usb_gamepad = app.page() == app::Page::UsbGamepad;
         if in_usb_gamepad {
@@ -888,7 +905,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if let Some(t) = timer.as_mut() {
             t.mark_update();
         }
-        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::DisplayTest | app::Page::UsbGamepad) {
+        let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::AppButtonMap | app::Page::DisplayTest | app::Page::UsbGamepad) {
             1.0
         } else {
             ZOOM

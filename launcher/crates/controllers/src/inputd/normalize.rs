@@ -7,6 +7,7 @@
 //! Pure Rust with zero OS syscalls so the entire state machine runs under `cargo test`
 //! on every host platform.
 
+use super::app_input::{AppInputProfile, ButtonBinding, GameButton};
 use super::config::{DeviceProfile, InputdConfig, MAX_SLOTS};
 use super::virtual_fn::{SelectHoldFilter, SelectPreSync};
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,100 @@ impl CanonicalState {
         self.ry = pick_stronger_axis(self.ry, other.ry);
         self.lt = self.lt.max(other.lt);
         self.rt = self.rt.max(other.rt);
+    }
+
+    /// Reads one canonical digital button (analog triggers threshold at 128).
+    pub fn read_button(&self, button: GameButton) -> bool {
+        match button {
+            GameButton::A => self.east,
+            GameButton::B => self.south,
+            GameButton::X => self.north,
+            GameButton::Y => self.west,
+            GameButton::L1 => self.l1,
+            GameButton::R1 => self.r1,
+            GameButton::L2 => self.lt >= 128,
+            GameButton::R2 => self.rt >= 128,
+            GameButton::L3 => self.l3,
+            GameButton::R3 => self.r3,
+            GameButton::Select => self.select,
+            GameButton::Start => self.start,
+            GameButton::Up => self.hat_y < 0,
+            GameButton::Down => self.hat_y > 0,
+            GameButton::Left => self.hat_x < 0,
+            GameButton::Right => self.hat_x > 0,
+        }
+    }
+
+    /// Applies Layer 2 (`AppInputProfile`) onto this Layer 1 normalized canonical
+    /// state: remaps all 16 game buttons (preserving smooth `0..255` analog values
+    /// for `L2`/`R2`), applies post-remap `dpad_as_left_stick`, and never touches
+    /// system-reserved `mode` (`FN`) or right stick axes.
+    pub fn apply_app_profile(&self, profile: &AppInputProfile) -> CanonicalState {
+        let eval_digital = |target: GameButton| -> bool {
+            match profile.binding_of(target) {
+                ButtonBinding::Unbound => false,
+                ButtonBinding::Source(src) => self.read_button(src),
+            }
+        };
+        let eval_trigger = |target: GameButton| -> u8 {
+            match profile.binding_of(target) {
+                ButtonBinding::Unbound => 0,
+                ButtonBinding::Source(GameButton::L2) => self.lt,
+                ButtonBinding::Source(GameButton::R2) => self.rt,
+                ButtonBinding::Source(src) => {
+                    if self.read_button(src) {
+                        255
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+
+        let up = eval_digital(GameButton::Up);
+        let down = eval_digital(GameButton::Down);
+        let left = eval_digital(GameButton::Left);
+        let right = eval_digital(GameButton::Right);
+        let hx = (i8::from(right) - i8::from(left)).clamp(-1, 1);
+        let hy = (i8::from(down) - i8::from(up)).clamp(-1, 1);
+
+        let (hat_x, hat_y, lx, ly) = if profile.effective_dpad_stick() {
+            let lx = if hx != 0 || hy != 0 {
+                if hx < 0 { -32767 } else if hx > 0 { 32767 } else { 0 }
+            } else {
+                self.lx
+            };
+            let ly = if hx != 0 || hy != 0 {
+                if hy < 0 { -32767 } else if hy > 0 { 32767 } else { 0 }
+            } else {
+                self.ly
+            };
+            (0, 0, lx, ly)
+        } else {
+            (hx, hy, self.lx, self.ly)
+        };
+
+        CanonicalState {
+            east: eval_digital(GameButton::A),
+            south: eval_digital(GameButton::B),
+            north: eval_digital(GameButton::X),
+            west: eval_digital(GameButton::Y),
+            l1: eval_digital(GameButton::L1),
+            r1: eval_digital(GameButton::R1),
+            select: eval_digital(GameButton::Select),
+            start: eval_digital(GameButton::Start),
+            mode: self.mode,
+            l3: eval_digital(GameButton::L3),
+            r3: eval_digital(GameButton::R3),
+            hat_x,
+            hat_y,
+            lx,
+            ly,
+            rx: self.rx,
+            ry: self.ry,
+            lt: eval_trigger(GameButton::L2),
+            rt: eval_trigger(GameButton::R2),
+        }
     }
 }
 
@@ -785,6 +880,64 @@ impl SlotRouter {
         (slots, pre_sync)
     }
 
+    /// Computes active virtual slots with Layer 1 per-device hardware normalization,
+    /// `SelectHoldFilter` on physical `Select` before remapping, and optional Layer 2
+    /// (`AppInputProfile`) stacked across all active slots (`0..MAX_SLOTS`) after merge.
+    ///
+    /// When `active_profile` is `None` (e.g. `OverrideSuspendMode::All` while recording
+    /// keys), outputs pure Layer 1 normalized states with `dpad_as_left_stick = false`.
+    pub fn compute_slots_filtered_with_profile(
+        &self,
+        cfg: &InputdConfig,
+        active_profile: Option<&AppInputProfile>,
+        filter: &mut SelectHoldFilter,
+        bypass: bool,
+        now: Instant,
+    ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync) {
+        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
+        let mut slot0_ids: Vec<&str> = Vec::new();
+        let mut pre_sync = SelectPreSync::None;
+        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
+
+        for dev in self.devices.values() {
+            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
+            let Some(slot) = prof.slot_mode.target_slot() else {
+                continue;
+            };
+            if slot >= MAX_SLOTS {
+                continue;
+            }
+            // D-Pad -> Left Stick is handled post-remap inside `apply_app_profile`.
+            let mut state = dev.resolve(&prof, false);
+            if slot == 0 {
+                slot0_ids.push(&dev.info.id);
+                let out = filter.update(&dev.info.id, &state, bypass, now);
+                state.select = out.select_out;
+                state.mode |= out.mode_out;
+                if out.select_out && out.pre_sync != SelectPreSync::ReleaseSelectFirst {
+                    non_releasing_select = true;
+                }
+                pre_sync = pre_sync.merge(out.pre_sync);
+            }
+            slots.entry(slot).or_default().merge(&state);
+        }
+        filter.retain_devices(&slot0_ids);
+        if let Some(remote) = self.remote_state {
+            slots.entry(0).or_default().merge(&remote);
+        }
+        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
+            && non_releasing_select
+        {
+            pre_sync = SelectPreSync::None;
+        }
+        if let Some(profile) = active_profile {
+            for state in slots.values_mut() {
+                *state = state.apply_app_profile(profile);
+            }
+        }
+        (slots, pre_sync)
+    }
+
     /// Whether the built-in handheld controller lacks physical analog sticks.
     pub fn builtin_is_stickless(&self) -> bool {
         self.devices
@@ -1091,5 +1244,66 @@ mod tests {
         assert!(!recovered.south, "dropped release must not leave south stuck");
         assert!(recovered.start, "currently held button must be preserved");
         assert_eq!(recovered.lx, 0, "dropped axis return must recenter stick");
+    }
+
+    #[test]
+    fn apply_app_profile_stacks_on_hardware_normalization_and_preserves_analog_and_fn() {
+        // Layer 1: hardware-inverted builtin pad (swap_ab = true fixes inverted hardware to standard).
+        let mut dev = PhysicalDeviceState::new(
+            mk_info("builtin", "r36s_Gamepad", Transport::Builtin, BUS_HOST, 0, 0),
+            BTreeMap::new(),
+        );
+        // Press physical BTN_SOUTH; hardware swap_ab turns it into canonical East (A).
+        dev.apply_event(EV_KEY, BTN_SOUTH, 1);
+        dev.apply_event(EV_KEY, BTN_MODE, 1);
+
+        let mut cfg = InputdConfig::default();
+        let mut hw = DeviceProfile::default_for("builtin", "r36s_Gamepad");
+        hw.swap_ab = true;
+        cfg.upsert_profile(hw);
+
+        let mut router = SlotRouter::default();
+        router.upsert_device(dev);
+
+        // Layer 2: player profile also swaps A/B -> double stack lands back on BTN_SOUTH (B),
+        // while FN (`mode`) is permanently untouched.
+        let mut player = AppInputProfile::default();
+        player.toggle_swap_ab();
+        let mut filter = SelectHoldFilter::default();
+        let (slots, _) = router.compute_slots_filtered_with_profile(
+            &cfg,
+            Some(&player),
+            &mut filter,
+            true,
+            Instant::now(),
+        );
+        let s0 = slots[&0];
+        assert!(s0.south && !s0.east, "Layer 1 + Layer 2 swap_ab stack independently");
+        assert!(s0.mode, "FN/mode must never be remapped");
+
+        // Analog triggers preserve 0..255 fidelity across L2<->R2 swap and digital cross-maps.
+        let analog = CanonicalState { lt: 180, rt: 64, l1: true, mode: true, ..CanonicalState::default() };
+        let mut p2 = AppInputProfile::default();
+        p2.set_binding(GameButton::L2, ButtonBinding::Source(GameButton::R2));
+        p2.set_binding(GameButton::R2, ButtonBinding::Source(GameButton::L2));
+        p2.set_binding(GameButton::A, ButtonBinding::Source(GameButton::L2));
+        p2.set_binding(GameButton::L1, ButtonBinding::Unbound);
+        let out = analog.apply_app_profile(&p2);
+        assert_eq!(out.lt, 64);
+        assert_eq!(out.rt, 180);
+        assert!(out.east, "lt=180 >= 128 activates digital target A");
+        assert!(!out.l1, "Unbound suppresses target L1");
+        assert!(out.mode, "FN stays active");
+    }
+
+    #[test]
+    fn apply_app_profile_dpad_as_left_stick_runs_after_dpad_remap() {
+        let base = CanonicalState { l1: true, ..CanonicalState::default() };
+        let mut prof = AppInputProfile::default();
+        prof.set_binding(GameButton::Up, ButtonBinding::Source(GameButton::L1));
+        prof.dpad_as_left_stick = Some(true);
+        let out = base.apply_app_profile(&prof);
+        assert_eq!((out.hat_x, out.hat_y), (0, 0));
+        assert_eq!((out.lx, out.ly), (0, -32767));
     }
 }

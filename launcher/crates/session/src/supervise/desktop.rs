@@ -77,6 +77,8 @@ pub(super) fn run(
                 system_ui::RegisterReply::TimedOut => {}
             }
         }
+        let mut inputd_lease = (!launcher)
+            .then(|| gizlet_controllers::inputd::InputdForegroundLease::acquire(id));
         started(app.id(), Some(&foreground.path));
         let entry = PidFd::open(app.id());
         let mut user_quit = false;
@@ -132,6 +134,9 @@ pub(super) fn run(
             }
             if Instant::now() >= next_sample {
                 next_sample = Instant::now() + SAMPLE;
+                if let Some(lease) = &mut inputd_lease {
+                    lease.poll_reconnect();
+                }
                 match scope.tick(&mut session) {
                     Ok(None) => {}
                     Ok(Some(why)) => {
@@ -151,6 +156,7 @@ pub(super) fn run(
                 }
             }
         };
+        drop(inputd_lease);
         let result = scope.finish(&mut app);
         if let Some(c) = &mut control {
             c.done();

@@ -4,7 +4,7 @@ use crate::ai_ui::{AiUi, Provider};
 use crate::cast_ui::{CastToast, CastUi};
 use crate::fs_watch::{AppsRefresh, FsEvent, FsWatcher, InboxPoll};
 use crate::i18n::{human_size, T};
-use crate::input::{Action, Input, TextInput};
+use crate::input::{Action, Input, RawPad, TextInput};
 use crate::keyboard::{self, Keyboard};
 use crate::lan_ui::{LanToast, LanUi};
 use crate::printers::PrintersUi;
@@ -32,8 +32,8 @@ use gizlet_controllers::bt_remote::{
     BtRemoteClient, DaemonCommand, DaemonEvent,
 };
 use gizlet_controllers::inputd::{
-    DeviceProfile, ExtAction, InputdClient, InputdCommand, InputdConfig, InputdEvent,
-    InputdSnapshot, SlotMode, Transport,
+    AppInputConfig, AppInputProfile, DeviceProfile, ExtAction, InputdClient, InputdCommand,
+    InputdConfig, InputdEvent, InputdSnapshot, SlotMode, Transport,
 };
 use gizlet_device::cast_status::{CastAudioMode, CastDevice, CastMode, CastPhase, CastQuality};
 use gizlet_device::rgb_leds::{self, RgbLedColor, RgbLedConfig, RgbLedMode};
@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
+pub mod app_input;
 pub mod audio_test;
 pub mod button_test;
 pub mod diagnostics;
@@ -82,6 +83,7 @@ pub use search::{
     DenseListSearchState, SearchInputMode, SearchKey, SearchPrefixMode, StoreListRow, SEARCH_KB_ROWS,
 };
 
+pub use app_input::{AppButtonMapState, MapOutcome, MapScope};
 pub use audio_test::{AudioTestRow, AudioTestState, Gpio3Pa7Override};
 pub use button_test::{ButtonTestState, FeedbackCommand, LedTestPattern, RumbleMode};
 #[cfg(test)]
@@ -136,6 +138,7 @@ pub enum Page {
     BtRemoteConfig,
     GamepadConfig,
     ButtonTest,
+    AppButtonMap,
     UsbGamepad,
     DisplayTest,
     AudioTest,
@@ -167,6 +170,7 @@ impl Page {
             Page::BtRemoteConfig => "BtRemoteConfig",
             Page::GamepadConfig => "GamepadConfig",
             Page::ButtonTest => "ButtonTest",
+            Page::AppButtonMap => "AppButtonMap",
             Page::UsbGamepad => "UsbGamepad",
             Page::DisplayTest => "DisplayTest",
             Page::AudioTest => "AudioTest",
@@ -791,7 +795,14 @@ pub enum ItemId {
     WifiPowerSave,
     GpuDriver,
     SwapAb,
+    SwapXy,
+    ProfileButtonMap,
     DpadAsLeftStick,
+    AppSwapAb(String),
+    AppSwapXy(String),
+    AppDpadAsLeftStick(String),
+    AppButtonMap(String),
+    AppControlsReset(String),
     RumbleEnabled,
     ExtraKeyF1,
     ExtraKeyF2,
@@ -2299,6 +2310,8 @@ pub struct App {
     pub usb_gamepad_hold: f32,
     usb_gamepad_request_seq: u64,
     pub button_test: ButtonTestState,
+    pub app_input: AppInputConfig,
+    pub app_button_map: AppButtonMapState,
     pub display_test: DisplayTestState,
     pub audio_test: AudioTestState,
     pub diagnostics: DiagnosticsState,
@@ -2537,7 +2550,6 @@ impl App {
         };
         let bt_input_swap_override =
             input_config.from_file.then(|| gizlet_device::input_resolve::swap_ab_resolved(input_config));
-        let swap_ab_hints = gizlet_device::input_resolve::effective_swap_ab(input_config, settings.swap_ab);
         let print_prefs = gizlet_print::Preferences::load(&gizlet_print::Preferences::path(library.profile()));
         let grants = gizlet_packages::permissions::Grants::load(&gizlet_packages::permissions::Grants::path(library.profile()));
         let bg_writer = Arc::new(BgWriter::start());
@@ -2545,7 +2557,14 @@ impl App {
         let bt_device_dir = library.device_dir();
         let bt_remotes = RemoteConfig::load(&bt_device_dir);
         let inputd_cfg = InputdConfig::load(&InputdConfig::config_path(&bt_device_dir));
-        let inputd_snapshot = InputdSnapshot { config: inputd_cfg, ..InputdSnapshot::default() };
+        let app_input = AppInputConfig::load_or_migrate(library.profile(), inputd_cfg.dpad_as_left_stick);
+        let effective_profile_swap_ab = app_input.default.is_ab_swapped();
+        let swap_ab_hints = gizlet_device::input_resolve::effective_swap_ab(input_config, effective_profile_swap_ab);
+        let inputd_snapshot = InputdSnapshot {
+            config: inputd_cfg,
+            app_input: app_input.clone(),
+            ..InputdSnapshot::default()
+        };
         let inputd_ipc = InputdClient::connect_background();
         let rgb_leds_path = prefix.join("device/settings/rgb-leds.ini");
         let rgb_leds = RgbLedConfig::load(&rgb_leds_path);
@@ -2703,6 +2722,8 @@ impl App {
                 .map(|r| r.seq)
                 .unwrap_or(0),
             button_test: ButtonTestState::default(),
+            app_input,
+            app_button_map: AppButtonMapState::default(),
             display_test: DisplayTestState::default(),
             audio_test: AudioTestState::default(),
             diagnostics: DiagnosticsState::default(),
@@ -3241,6 +3262,7 @@ impl App {
             || self.bt_voice != BtVoiceUi::Idle
             || !self.toasts.is_empty()
             || self.page() == Page::ButtonTest
+            || (self.page() == Page::AppButtonMap && self.app_button_map.is_animating())
             || self.page() == Page::UsbGamepad
             || (self.page() == Page::DisplayTest && self.display_test.show_hud)
             || (self.page() == Page::AudioTest && (self.audio_test.playing || self.audio_test.loading))
@@ -5046,6 +5068,13 @@ impl App {
         self.library = Library::new(self.prefix.clone());
         self.settings_path = gizlet_base::settings::settings_path(self.library.profile());
         self.settings = Settings::load(&self.settings_path);
+        self.app_input = AppInputConfig::load_or_migrate(
+            self.library.profile(),
+            self.inputd_snapshot.config.dpad_as_left_stick,
+        );
+        self.settings.swap_ab = self.app_input.default.is_ab_swapped();
+        let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+        self.sync_resolved_swap_ab(resolved);
         self.print_prefs = gizlet_print::Preferences::load(&gizlet_print::Preferences::path(self.library.profile()));
         inbox::discard_legacy_stars(&self.prefix, Some(self.library.profile()));
         self.apps_stamp = self.library.stamp();
@@ -5479,7 +5508,7 @@ impl App {
             return true;
         }
         self.redesign.up_repeated = input.repeated.contains(&Action::Up);
-        if !matches!(self.page(), Page::ButtonTest | Page::AudioTest | Page::UsbGamepad) {
+        if !matches!(self.page(), Page::ButtonTest | Page::AppButtonMap | Page::AudioTest | Page::UsbGamepad) {
             for (a, step) in [(Action::VolumeUp, 0.05), (Action::VolumeDown, -0.05)] {
                 if input.pressed(a) {
                     self.nudge_volume(step);
@@ -5490,6 +5519,7 @@ impl App {
             self.page(),
             Page::Welcome
                 | Page::ButtonTest
+                | Page::AppButtonMap
                 | Page::UsbGamepad
                 | Page::DisplayTest
                 | Page::AudioTest
@@ -5709,6 +5739,7 @@ impl App {
             Page::Kids => self.kids_input(input),
             Page::NowPlaying => self.now_playing_input(input),
             Page::ButtonTest => self.button_test_input(input, dt),
+            Page::AppButtonMap => self.app_button_map_input(input, dt),
             Page::UsbGamepad => self.usb_gamepad_input(input, dt),
             Page::DisplayTest => self.display_test_input(input),
             Page::AudioTest => self.audio_test_input(input),
@@ -6055,6 +6086,104 @@ impl App {
             }
         } else {
             self.test_hold = 0.0;
+        }
+    }
+
+    pub fn open_button_map(&mut self, scope: MapScope) {
+        self.app_button_map.enter(scope);
+        self.push(Page::AppButtonMap);
+        self.revision += 1;
+    }
+
+    pub fn current_button_map_profile(&self) -> AppInputProfile {
+        match &self.app_button_map.scope {
+            MapScope::ProfileDefault => self.app_input.default.clone(),
+            MapScope::App { app_id, .. } => self.app_input.effective(Some(app_id)),
+        }
+    }
+
+    fn persist_profile_default_input(&mut self, profile: AppInputProfile) {
+        self.app_input.set_default_profile(profile);
+        let _ = self.app_input.save(self.library.profile());
+        self.settings.swap_ab = self.app_input.default.is_ab_swapped();
+        let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+        self.sync_resolved_swap_ab(resolved);
+        self.save();
+        self.inputd_snapshot.app_input = self.app_input.clone();
+        self.inputd_ipc.send(InputdCommand::SetProfileDefaultInput {
+            profile: self.app_input.default.clone(),
+        });
+        self.revision += 1;
+    }
+
+    fn persist_app_input(&mut self, app_id: &str, profile: AppInputProfile) {
+        self.app_input.set_app_profile(app_id, profile);
+        let _ = self.app_input.save(self.library.profile());
+        self.inputd_snapshot.app_input = self.app_input.clone();
+        if let Some(saved) = self.app_input.apps.get(app_id).cloned() {
+            self.inputd_ipc.send(InputdCommand::SetAppInputProfile {
+                app_id: app_id.to_string(),
+                profile: saved,
+            });
+        } else {
+            self.inputd_ipc.send(InputdCommand::ResetAppInputProfile {
+                app_id: app_id.to_string(),
+            });
+        }
+        self.revision += 1;
+    }
+
+    fn reset_app_input(&mut self, app_id: &str) {
+        self.app_input.reset_app_profile(app_id);
+        let _ = self.app_input.save(self.library.profile());
+        self.inputd_snapshot.app_input = self.app_input.clone();
+        self.inputd_ipc.send(InputdCommand::ResetAppInputProfile {
+            app_id: app_id.to_string(),
+        });
+        self.revision += 1;
+    }
+
+    fn commit_button_map_profile(&mut self, profile: AppInputProfile) {
+        match self.app_button_map.scope.clone() {
+            MapScope::ProfileDefault => self.persist_profile_default_input(profile),
+            MapScope::App { app_id, .. } => self.persist_app_input(&app_id, profile),
+        }
+    }
+
+    fn app_button_map_input(&mut self, input: &Input, dt: f32) {
+        let mut profile = self.current_button_map_profile();
+        match self.app_button_map.handle_input(input, dt, &mut profile) {
+            MapOutcome::None => {}
+            MapOutcome::Redraw => self.revision += 1,
+            MapOutcome::Saved => self.commit_button_map_profile(profile),
+            MapOutcome::ResetAll => match self.app_button_map.scope.clone() {
+                MapScope::ProfileDefault => {
+                    let mut next = self.app_input.default.clone();
+                    next.buttons.clear();
+                    self.persist_profile_default_input(next);
+                }
+                MapScope::App { app_id, .. } => self.reset_app_input(&app_id),
+            },
+            MapOutcome::Exit => {
+                self.app_button_map.leave();
+                self.pages.pop();
+                self.revision += 1;
+            }
+        }
+    }
+
+    /// Consumes a live `RawPad` frame while on `Page::AppButtonMap` to record
+    /// any single physical button (including `Select`, `Start`, `L3`, `R3`).
+    pub fn step_app_button_map(&mut self, pad: &RawPad) {
+        if self.page() != Page::AppButtonMap {
+            return;
+        }
+        let unswap_ab = !gizlet_controllers::inputd::is_active() && self.swap_ab_hints;
+        let mut profile = self.current_button_map_profile();
+        match self.app_button_map.step_raw_pad(pad, unswap_ab, &mut profile) {
+            MapOutcome::Saved => self.commit_button_map_profile(profile),
+            MapOutcome::Redraw => self.revision += 1,
+            MapOutcome::None | MapOutcome::ResetAll | MapOutcome::Exit => {}
         }
     }
 
@@ -7027,7 +7156,7 @@ impl App {
     }
 
     fn update_inputd(&mut self) {
-        let want_raw = self.page() == Page::ButtonTest;
+        let want_raw = matches!(self.page(), Page::ButtonTest | Page::AppButtonMap);
         if want_raw != self.inputd_raw_subscribed {
             self.inputd_raw_subscribed = want_raw;
             self.inputd_ipc.send(InputdCommand::SubscribeRaw { active: want_raw });
@@ -7040,6 +7169,12 @@ impl App {
             match ev {
                 InputdEvent::State(snap) => {
                     if self.inputd_snapshot != snap {
+                        if gizlet_controllers::inputd::is_active() {
+                            self.app_input = snap.app_input.clone();
+                            self.settings.swap_ab = self.app_input.default.is_ab_swapped();
+                            let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
+                            self.sync_resolved_swap_ab(resolved);
+                        }
                         self.inputd_snapshot = snap;
                         self.revision += 1;
                     }
@@ -10543,17 +10678,55 @@ impl App {
                 self.ui_sound(Sfx::Confirm);
             }
             ItemId::SwapAb => {
-                self.settings.swap_ab = !self.settings.swap_ab;
-                let resolved = self.bt_input_swap_override.unwrap_or(self.settings.swap_ab);
-                self.sync_resolved_swap_ab(resolved);
-                self.save();
+                let mut def = self.app_input.default.clone();
+                def.toggle_swap_ab();
+                self.persist_profile_default_input(def);
+            }
+            ItemId::SwapXy => {
+                let mut def = self.app_input.default.clone();
+                def.toggle_swap_xy();
+                self.persist_profile_default_input(def);
+            }
+            ItemId::ProfileButtonMap => {
+                self.open_button_map(MapScope::ProfileDefault);
             }
             ItemId::DpadAsLeftStick => {
-                let next = !self.inputd_snapshot.config.dpad_as_left_stick;
-                self.inputd_snapshot.config.dpad_as_left_stick = next;
-                let _ = self.inputd_snapshot.config.save(&InputdConfig::config_path(&self.library.device_dir()));
-                self.inputd_ipc.send(InputdCommand::SetDpadAsLeftStick { enabled: next });
-                self.revision += 1;
+                let mut def = self.app_input.default.clone();
+                let next = !def.effective_dpad_stick();
+                def.dpad_as_left_stick = if next { Some(true) } else { None };
+                self.persist_profile_default_input(def);
+            }
+            ItemId::AppSwapAb(id) => {
+                let id = id.clone();
+                let mut prof = self.app_input.effective(Some(&id));
+                prof.toggle_swap_ab();
+                self.persist_app_input(&id, prof);
+            }
+            ItemId::AppSwapXy(id) => {
+                let id = id.clone();
+                let mut prof = self.app_input.effective(Some(&id));
+                prof.toggle_swap_xy();
+                self.persist_app_input(&id, prof);
+            }
+            ItemId::AppDpadAsLeftStick(id) => {
+                let id = id.clone();
+                let mut prof = self.app_input.effective(Some(&id));
+                prof.dpad_as_left_stick = Some(!prof.effective_dpad_stick());
+                self.persist_app_input(&id, prof);
+            }
+            ItemId::AppButtonMap(id) => {
+                let id = id.clone();
+                let title = self
+                    .apps
+                    .iter()
+                    .find(|a| a.id() == id)
+                    .map(|a| a.manifest.name_for(self.lang_code()).to_string())
+                    .unwrap_or_else(|| id.clone());
+                self.open_button_map(MapScope::App { app_id: id, title });
+            }
+            ItemId::AppControlsReset(id) => {
+                let id = id.clone();
+                self.reset_app_input(&id);
             }
             ItemId::RumbleEnabled => {
                 let next = !self.inputd_snapshot.config.rumble_enabled;
@@ -11536,17 +11709,30 @@ impl App {
         let t = |k: T| k.get(l).to_string();
         let mut items = Vec::new();
         if cat == Category::Controls {
-            items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(self.settings.swap_ab)));
+            let def = &self.app_input.default;
+            items.push(Item::new(ItemId::SwapAb, t(T::SwapAb), ItemValue::Toggle(def.is_ab_swapped())));
+            items.push(Item::new(ItemId::SwapXy, t(T::SwapXy), ItemValue::Toggle(def.is_xy_swapped())));
+            let custom_count = def.custom_button_count();
+            let map_label = if custom_count == 0 {
+                format!("{} · {}", t(T::ProfileButtonMap), t(T::ButtonMapStatusDefault))
+            } else {
+                format!(
+                    "{} · {}",
+                    t(T::ProfileButtonMap),
+                    T::ButtonMapStatusCustom.fmt(l, &[&custom_count.to_string()])
+                )
+            };
+            items.push(Item::new(ItemId::ProfileButtonMap, map_label, ItemValue::Button));
             items.push(Item::new(
                 ItemId::RumbleEnabled,
                 t(T::RumbleEnabled),
                 ItemValue::Toggle(self.inputd_snapshot.config.rumble_enabled),
             ));
-            if self.inputd_snapshot.builtin_stickless || self.inputd_snapshot.config.dpad_as_left_stick {
+            if self.inputd_snapshot.builtin_stickless || def.effective_dpad_stick() {
                 items.push(Item::new(
                     ItemId::DpadAsLeftStick,
                     t(T::DpadAsLeftStick),
-                    ItemValue::Toggle(self.inputd_snapshot.config.dpad_as_left_stick),
+                    ItemValue::Toggle(def.effective_dpad_stick()),
                 ));
             }
             if self.inputd_snapshot.has_extra_controls {
@@ -13393,10 +13579,64 @@ impl App {
             && self.inbox_unpack_status(package.id()).is_none()
         {
             items.push(Item::new(ItemId::PackageOpen(package.id().into()), self.t(T::Open), ItemValue::Button));
+            if !self.kids {
+                self.app_control_items(&mut items, package.id());
+            }
         }
         self.app_launcher_items(&mut items, package);
         self.package_items(&mut items, package);
         items
+    }
+
+    fn app_control_items(&self, items: &mut Vec<Item>, id: &str) {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let overridden = self.app_input.is_app_overridden(id);
+        let eff = self.app_input.effective(Some(id));
+        items.push(Item::section(t(if overridden {
+            T::AppControlsSectionOverride
+        } else {
+            T::AppControlsSectionDefault
+        })));
+        items.push(Item::new(
+            ItemId::AppSwapAb(id.into()),
+            t(T::SwapAb),
+            ItemValue::Toggle(eff.is_ab_swapped()),
+        ));
+        items.push(Item::new(
+            ItemId::AppSwapXy(id.into()),
+            t(T::SwapXy),
+            ItemValue::Toggle(eff.is_xy_swapped()),
+        ));
+        if self.inputd_snapshot.builtin_stickless
+            || eff.effective_dpad_stick()
+            || self.app_input.default.effective_dpad_stick()
+        {
+            items.push(Item::new(
+                ItemId::AppDpadAsLeftStick(id.into()),
+                t(T::DpadAsLeftStick),
+                ItemValue::Toggle(eff.effective_dpad_stick()),
+            ));
+        }
+        let custom_count = eff.custom_button_count();
+        let map_label = if custom_count == 0 {
+            format!("{} · {}", t(T::ProfileButtonMap), t(T::ButtonMapStatusDefault))
+        } else {
+            format!(
+                "{} · {}",
+                t(T::ProfileButtonMap),
+                T::ButtonMapStatusCustom.fmt(l, &[&custom_count.to_string()])
+            )
+        };
+        items.push(Item::new(ItemId::AppButtonMap(id.into()), map_label, ItemValue::Button));
+        if overridden {
+            items.push(Item::new(
+                ItemId::AppControlsReset(id.into()),
+                t(T::AppControlsReset),
+                ItemValue::Button,
+            ));
+        }
+        items.push(Item::notice(t(T::AppControlsHint), ""));
     }
 
     /// An installed gizlet's name and version, then its description if it has one.
@@ -16167,6 +16407,9 @@ mod tests {
         let actions: Vec<_> = items.iter().map(|item| item.id.clone()).filter(|id| *id != ItemId::None).collect();
         assert_eq!(actions, [
             ItemId::PackageOpen(stored.into()),
+            ItemId::AppSwapAb(stored.into()),
+            ItemId::AppSwapXy(stored.into()),
+            ItemId::AppButtonMap(stored.into()),
             ItemId::PackageChannel(stored.into(), gizlet_packages::store::Channel::Stable),
             ItemId::PackageChannel(stored.into(), gizlet_packages::store::Channel::Dev),
             ItemId::PackageStorePage("github.com/example/stored".into()),
@@ -16180,11 +16423,11 @@ mod tests {
         let size = apps::disk_size(&app.selected_app().unwrap().dir);
         assert!(size >= 3000);
         assert_eq!(info(&app, &app.app_items(), T::StoreSize), Some(human_size(size)), "measured off the UI thread");
-        for _ in 0..12 {
+        for _ in 0..24 {
             app.handle_input(&press(Action::Down), 0.01);
         }
         assert_eq!(app.app_items()[app.focus.item].label, app.t(T::PackageId), "Down reaches the information at the end");
-        for _ in 0..12 {
+        for _ in 0..24 {
             app.handle_input(&press(Action::Up), 0.01);
         }
         assert_eq!(app.focus.item, 0, "Up past Open leaves the page at its top, above any description");
@@ -23247,9 +23490,9 @@ mod tests {
         assert!(items.iter().any(|i| i.id == ItemId::GamepadDevice("builtin".into())));
         assert!(items.iter().any(|i| i.id == ItemId::GamepadDevice("bt:AA:BB:CC:DD:EE:FF".into())));
 
-        // Toggle stickless mode and cycle F1 binding -> persisted to input-devices.json.
+        // Toggle stickless mode (now persisted per-profile in app-input.json) and cycle F1 binding (input-devices.json).
         app.activate(&Item::new(ItemId::DpadAsLeftStick, "", ItemValue::Toggle(false)));
-        assert!(app.inputd_snapshot.config.dpad_as_left_stick);
+        assert!(app.app_input.default.effective_dpad_stick());
         let prev_f1 = app.inputd_snapshot.config.extra_bindings.f1;
         app.cycle_extra_binding(&ItemId::ExtraKeyF1, 1);
         assert_ne!(app.inputd_snapshot.config.extra_bindings.f1, prev_f1);
@@ -23276,8 +23519,9 @@ mod tests {
         app.cycle_gamepad_config_item(&ItemId::GamepadSlot, 1);
         app.cycle_gamepad_config_item(&ItemId::GamepadDeadzoneLeft, 1);
         let saved = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
-        assert!(saved.dpad_as_left_stick);
         assert_eq!(saved.extra_bindings.f1, ExtAction::DpadStickToggle);
+        let saved_app_input = AppInputConfig::load(app.library.profile());
+        assert!(saved_app_input.default.effective_dpad_stick());
         let prof = saved.effective_profile("bt:AA:BB:CC:DD:EE:FF", "Pro Controller");
         assert!(prof.swap_xy);
         assert_eq!(prof.slot_mode, SlotMode::Slot(1));
@@ -23286,6 +23530,79 @@ mod tests {
         app.reset_gamepad_config();
         let after_reset = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
         assert!(!after_reset.devices.contains_key("bt:AA:BB:CC:DD:EE:FF"));
+
+        let _ = std::fs::remove_dir_all(prefix);
+    }
+
+    #[test]
+    fn profile_default_and_per_app_input_mapping_persist_inherit_and_record_end_to_end() {
+        use gizlet_controllers::inputd::{ButtonBinding, GameButton};
+        let prefix = test_prefix("profile-app-input-e2e");
+        let app_id = "io.gizlet.easyj2me";
+        install_app(&prefix, app_id);
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        // 1. Profile default SwapAb + SwapXy persist in app-input.json and mirror settings.swap_ab.
+        let ctrl_items = app.settings_items(Category::Controls);
+        assert!(ctrl_items.iter().any(|i| i.id == ItemId::SwapAb));
+        assert!(ctrl_items.iter().any(|i| i.id == ItemId::SwapXy));
+        assert!(ctrl_items.iter().any(|i| i.id == ItemId::ProfileButtonMap));
+
+        app.activate(&Item::new(ItemId::SwapAb, "", ItemValue::Toggle(false)));
+        assert!(app.app_input.default.is_ab_swapped());
+        assert!(app.settings.swap_ab);
+        assert!(app.swap_ab_hints);
+
+        // 2. AppDetails inherits Profile default SwapAb until overridden, and can override back to standard.
+        app.app_id = Some(app_id.into());
+        app.push(Page::AppDetails);
+        let items = app.app_items();
+        let ab_item = items.iter().find(|i| i.id == ItemId::AppSwapAb(app_id.into())).unwrap();
+        assert_eq!(ab_item.value, ItemValue::Toggle(true));
+        assert!(!items.iter().any(|i| i.id == ItemId::AppControlsReset(app_id.into())));
+
+        // Toggle AppSwapAb -> explicitly overrides EasyJ2me back to standard A/B.
+        app.activate(ab_item);
+        assert!(app.app_input.is_app_overridden(app_id));
+        assert!(!app.app_input.effective(Some(app_id)).is_ab_swapped());
+        assert!(app.app_items().iter().any(|i| i.id == ItemId::AppControlsReset(app_id.into())));
+
+        // 3. Open Page::AppButtonMap for EasyJ2me, record Start -> L3, verify saved, hold B to exit.
+        app.activate(&Item::new(ItemId::AppButtonMap(app_id.into()), "", ItemValue::Button));
+        assert_eq!(app.page(), Page::AppButtonMap);
+        app.app_button_map.focus = app_input::MapFocus::Button(GameButton::Start);
+        app.update(&press(Action::A), 0.016);
+        assert!(app.app_button_map.recording);
+
+        let mut pad = RawPad::default();
+        pad.buttons[crate::input::Button::L3 as usize] = true;
+        app.step_app_button_map(&pad);
+        assert!(!app.app_button_map.recording);
+        assert_eq!(
+            AppInputConfig::load(app.library.profile())
+                .effective(Some(app_id))
+                .binding_of(GameButton::Start),
+            ButtonBinding::Source(GameButton::L3)
+        );
+        // Release L3, then hold B to exit back to AppDetails without resetting Start.
+        app.step_app_button_map(&RawPad::default());
+        let hold_b = Input { held: vec![Action::B], ..Input::default() };
+        app.update(&hold_b, TEST_EXIT_SECONDS + 0.05);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(
+            app.app_input.effective(Some(app_id)).binding_of(GameButton::Start),
+            ButtonBinding::Source(GameButton::L3)
+        );
+
+        // 4. Kids mode suppresses app control customization in AppDetails.
+        app.kids = true;
+        assert!(!app.app_items().iter().any(|i| matches!(i.id, ItemId::AppSwapAb(_) | ItemId::AppButtonMap(_))));
+        app.kids = false;
+
+        // 5. Reset app override returns EasyJ2me to following Profile default (swapped A/B).
+        app.activate(&Item::new(ItemId::AppControlsReset(app_id.into()), "", ItemValue::Button));
+        assert!(!app.app_input.is_app_overridden(app_id));
+        assert!(app.app_input.effective(Some(app_id)).is_ab_swapped());
 
         let _ = std::fs::remove_dir_all(prefix);
     }

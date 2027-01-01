@@ -1693,6 +1693,13 @@ mod overlay {
             eprintln!("gizlet: no controls to answer the confirmation bar; the Launcher asks instead");
             return None;
         }
+        // Suspend only per-app remapping while grabbed so the hardware confirm bar
+        // follows Profile defaults cleanly. Declared after `pads` so Rust drops the
+        // lease (with synchronous State ACK) before `pads` releases EVIOCGRAB.
+        #[cfg(target_os = "linux")]
+        let _inputd_suspend = gizlet_controllers::inputd::InputdSuspendLease::acquire(
+            gizlet_controllers::inputd::OverrideSuspendMode::AppOnly,
+        );
         let mut osd = open_osd()?;
         let info = osd.refresh_info().ok()?;
         let geometry = Geometry::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h)?;
@@ -1716,7 +1723,13 @@ mod overlay {
             std::thread::sleep(FRAME);
         }
         let mut config = InputConfig::load_mapping();
-        config.swap_ab(swap_ab);
+        // When `gizlet-inputd` is active, it already applies Profile defaults on the
+        // virtual gamepad; avoid applying `swap_ab` a second time.
+        #[cfg(target_os = "linux")]
+        let apply_local_swap = !gizlet_controllers::inputd::is_active() && swap_ab;
+        #[cfg(not(target_os = "linux"))]
+        let apply_local_swap = swap_ab;
+        config.swap_ab(apply_local_swap);
         pads.arm();
         let answer = 'answered: loop {
             for index in pads.wait(Duration::from_millis(100)) {

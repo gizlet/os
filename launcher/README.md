@@ -175,8 +175,9 @@ The installer accepts stored or deflated entries with canonical relative names. 
 | `/data/device/packages/apps/<id>/` | The installed package on 3-partition cards |
 | `/run/gizlet/profile/apps/<id>/` | The app's own files in the current profile, kept across updates and uninstalls |
 | `/run/gizlet/profile/launcher/recent.ini` | When each app last ran in the current profile, for the shelf's order |
+| `/run/gizlet/profile/launcher/app-input.json` | Per-profile Layer 2 button remapping (`default` applies system-wide to Home, FN menu, confirm bar and apps; `apps.<id>` overrides while that app holds a foreground lease in `gizlet-inputd`), stacked on top of Layer 1 hardware calibration in `/data/device/settings/input-devices.json` |
 
-An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_SHARED_DIR` (its content shared between profiles), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
+An app runs with its folder as the working directory and `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR` (its folder in the current profile), `GIZLET_SHARED_DIR` (its content shared between profiles), `GIZLET_LANG` (`zh-CN` or `en`, from the profile's language) and `GIZLET_SWAP_AB` (`1` or `0`; forced to `0` on Gizlet OS when `gizlet-inputd` is active so Layer 2 remapping is never double-applied). A dynamically linked entry runs through Gizlet runtime 1's `gizlet-run`, so it gets the runtime's glibc, raylib and Mesa; scripts and static executables run as they are.
 
 ### Users and permissions
 

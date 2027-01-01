@@ -1,0 +1,709 @@
+//! Per-profile player input remapping (`<profile>/launcher/app-input.json`) and
+//! pure-Rust foreground / suspend lease tracking for `gizlet-inputd`.
+//!
+//! Architectural layering:
+//! - Layer 1 (`/data/device/settings/input-devices.json`): hardware normalization
+//!   per physical controller (`DeviceProfile` fixes inverted hardware buttons,
+//!   deadzones, and player slot routing into a standard canonical virtual pad).
+//! - Layer 2 (`<profile>/launcher/app-input.json`): player habit layer stacked on
+//!   top of Layer 1's merged canonical output, with two tiers:
+//!   1. `default` (Profile default): applies system-wide to Home/Launcher, FN menu,
+//!      confirm bar, and every app under this profile.
+//!   2. `apps[app_id]` (Per-app override): applies only while `app_id` holds a
+//!      foreground lease, falling back to `default` on exit or system overlays.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const APP_INPUT_VERSION: u32 = 1;
+
+/// All 16 user-remappable canonical gamepad buttons.
+///
+/// `FN` (`BTN_MODE`) is permanently reserved by the OS and intentionally absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GameButton {
+    A,
+    B,
+    X,
+    Y,
+    L1,
+    R1,
+    L2,
+    R2,
+    L3,
+    R3,
+    Select,
+    Start,
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl GameButton {
+    pub const ALL: [GameButton; 16] = [
+        GameButton::A,
+        GameButton::B,
+        GameButton::X,
+        GameButton::Y,
+        GameButton::L1,
+        GameButton::R1,
+        GameButton::L2,
+        GameButton::R2,
+        GameButton::L3,
+        GameButton::R3,
+        GameButton::Select,
+        GameButton::Start,
+        GameButton::Up,
+        GameButton::Down,
+        GameButton::Left,
+        GameButton::Right,
+    ];
+
+    /// Navigation-critical buttons that cannot be left `Unbound` in a Profile's
+    /// system-wide `default` mapping (remapping them to another physical key is
+    /// still allowed so a broken button can be routed elsewhere without locking
+    /// the user out of the Launcher).
+    pub const PROFILE_NAV_LOCKED: [GameButton; 6] = [
+        GameButton::A,
+        GameButton::B,
+        GameButton::Up,
+        GameButton::Down,
+        GameButton::Left,
+        GameButton::Right,
+    ];
+
+    pub const fn is_profile_nav_locked(self) -> bool {
+        matches!(
+            self,
+            GameButton::A
+                | GameButton::B
+                | GameButton::Up
+                | GameButton::Down
+                | GameButton::Left
+                | GameButton::Right
+        )
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GameButton::A => "a",
+            GameButton::B => "b",
+            GameButton::X => "x",
+            GameButton::Y => "y",
+            GameButton::L1 => "l1",
+            GameButton::R1 => "r1",
+            GameButton::L2 => "l2",
+            GameButton::R2 => "r2",
+            GameButton::L3 => "l3",
+            GameButton::R3 => "r3",
+            GameButton::Select => "select",
+            GameButton::Start => "start",
+            GameButton::Up => "up",
+            GameButton::Down => "down",
+            GameButton::Left => "left",
+            GameButton::Right => "right",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "a" => Some(GameButton::A),
+            "b" => Some(GameButton::B),
+            "x" => Some(GameButton::X),
+            "y" => Some(GameButton::Y),
+            "l1" => Some(GameButton::L1),
+            "r1" => Some(GameButton::R1),
+            "l2" => Some(GameButton::L2),
+            "r2" => Some(GameButton::R2),
+            "l3" => Some(GameButton::L3),
+            "r3" => Some(GameButton::R3),
+            "select" => Some(GameButton::Select),
+            "start" => Some(GameButton::Start),
+            "up" => Some(GameButton::Up),
+            "down" => Some(GameButton::Down),
+            "left" => Some(GameButton::Left),
+            "right" => Some(GameButton::Right),
+            _ => None,
+        }
+    }
+
+    /// Compact ASCII/symbol label suitable for handheld button diagrams.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            GameButton::A => "A",
+            GameButton::B => "B",
+            GameButton::X => "X",
+            GameButton::Y => "Y",
+            GameButton::L1 => "L1",
+            GameButton::R1 => "R1",
+            GameButton::L2 => "L2",
+            GameButton::R2 => "R2",
+            GameButton::L3 => "L3",
+            GameButton::R3 => "R3",
+            GameButton::Select => "SEL",
+            GameButton::Start => "STA",
+            GameButton::Up => "UP",
+            GameButton::Down => "DN",
+            GameButton::Left => "LT",
+            GameButton::Right => "RT",
+        }
+    }
+}
+
+impl Serialize for GameButton {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for GameButton {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        GameButton::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown game button: {s}")))
+    }
+}
+
+/// Physical source bound to one virtual target button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonBinding {
+    Source(GameButton),
+    Unbound,
+}
+
+impl Serialize for ButtonBinding {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            ButtonBinding::Source(btn) => serializer.serialize_str(btn.as_str()),
+            ButtonBinding::Unbound => serializer.serialize_str("unbound"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ButtonBinding {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        if s == "unbound" {
+            return Ok(ButtonBinding::Unbound);
+        }
+        GameButton::parse(&s)
+            .map(ButtonBinding::Source)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown button binding: {s}")))
+    }
+}
+
+/// Single-source-of-truth remapping profile shared by both Profile default and
+/// per-app overrides.
+///
+/// Missing entries in `buttons` imply identity (`target -> Source(target)`).
+/// Quick A/B and X/Y toggles are pure projections over `buttons`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppInputProfile {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub buttons: BTreeMap<GameButton, ButtonBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dpad_as_left_stick: Option<bool>,
+}
+
+impl AppInputProfile {
+    pub fn binding_of(&self, target: GameButton) -> ButtonBinding {
+        self.buttons
+            .get(&target)
+            .copied()
+            .unwrap_or(ButtonBinding::Source(target))
+    }
+
+    pub fn set_binding(&mut self, target: GameButton, binding: ButtonBinding) {
+        if binding == ButtonBinding::Source(target) {
+            self.buttons.remove(&target);
+        } else {
+            self.buttons.insert(target, binding);
+        }
+    }
+
+    pub fn reset_binding(&mut self, target: GameButton) {
+        self.buttons.remove(&target);
+    }
+
+    pub fn is_ab_swapped(&self) -> bool {
+        self.binding_of(GameButton::A) == ButtonBinding::Source(GameButton::B)
+            && self.binding_of(GameButton::B) == ButtonBinding::Source(GameButton::A)
+    }
+
+    pub fn toggle_swap_ab(&mut self) {
+        let a = self.binding_of(GameButton::A);
+        let b = self.binding_of(GameButton::B);
+        self.set_binding(GameButton::A, b);
+        self.set_binding(GameButton::B, a);
+    }
+
+    pub fn is_xy_swapped(&self) -> bool {
+        self.binding_of(GameButton::X) == ButtonBinding::Source(GameButton::Y)
+            && self.binding_of(GameButton::Y) == ButtonBinding::Source(GameButton::X)
+    }
+
+    pub fn toggle_swap_xy(&mut self) {
+        let x = self.binding_of(GameButton::X);
+        let y = self.binding_of(GameButton::Y);
+        self.set_binding(GameButton::X, y);
+        self.set_binding(GameButton::Y, x);
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.buttons.is_empty() && self.dpad_as_left_stick.is_none()
+    }
+
+    pub fn custom_button_count(&self) -> usize {
+        self.buttons.len()
+    }
+
+    pub fn effective_dpad_stick(&self) -> bool {
+        self.dpad_as_left_stick.unwrap_or(false)
+    }
+
+    /// Removes redundant identity bindings (`target -> Source(target)`).
+    pub fn sanitized(mut self) -> Self {
+        self.buttons
+            .retain(|&target, &mut binding| binding != ButtonBinding::Source(target));
+        self
+    }
+
+    /// Sanitizes a profile for use as the Profile-wide `default`, ensuring
+    /// navigation-critical keys (`A/B/Up/Down/Left/Right`) are never `Unbound`.
+    pub fn sanitized_for_profile_default(mut self) -> Self {
+        self = self.sanitized();
+        self.buttons.retain(|&target, &mut binding| {
+            !(target.is_profile_nav_locked() && binding == ButtonBinding::Unbound)
+        });
+        if self.dpad_as_left_stick == Some(false) {
+            self.dpad_as_left_stick = None;
+        }
+        self
+    }
+
+    /// Semantic equivalence check treating `dpad_as_left_stick: None` and `Some(false)`
+    /// equivalently when comparing against a baseline profile.
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        self.effective_dpad_stick() == other.effective_dpad_stick()
+            && GameButton::ALL
+                .iter()
+                .all(|&b| self.binding_of(b) == other.binding_of(b))
+    }
+}
+
+fn default_version() -> u32 {
+    APP_INPUT_VERSION
+}
+
+/// Persisted per-profile remapping file (`/data/profiles/<id>/launcher/app-input.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppInputConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "AppInputProfile::is_identity")]
+    pub default: AppInputProfile,
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppInputProfile>,
+}
+
+impl Default for AppInputConfig {
+    fn default() -> Self {
+        Self {
+            version: APP_INPUT_VERSION,
+            default: AppInputProfile::default(),
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppInputConfig {
+    pub fn config_path(profile_dir: &Path) -> PathBuf {
+        profile_dir.join("launcher/app-input.json")
+    }
+
+    pub fn lock_path(profile_dir: &Path) -> PathBuf {
+        profile_dir.join("launcher/app-input.lock")
+    }
+
+    /// Resolves the active profile folder for `prefix` (mounted `/run/gizlet/profile`
+    /// on Gizlet OS, or `<prefix>/profiles/<id>` on desktop/tests).
+    pub fn profile_dir_for_prefix(prefix: &Path) -> Option<PathBuf> {
+        gizlet_base::profiles::Profiles::new(prefix.to_path_buf())
+            .current_dir()
+            .ok()
+    }
+
+    pub fn load(profile_dir: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(Self::config_path(profile_dir)) else {
+            return Self::default();
+        };
+        Self::parse(&text)
+    }
+
+    /// Loads `app-input.json`, or on first upgrade before `app-input.json` exists,
+    /// migrates legacy `launcher/settings.ini` (`swap_ab`) and legacy device-wide
+    /// `dpad_as_left_stick` into `default` in memory.
+    pub fn load_or_migrate(profile_dir: &Path, legacy_device_dpad_stick: bool) -> Self {
+        let path = Self::config_path(profile_dir);
+        if path.is_file() {
+            return Self::load(profile_dir);
+        }
+        let mut cfg = Self::default();
+        let settings = gizlet_base::settings::Settings::load(
+            &gizlet_base::settings::settings_path(profile_dir),
+        );
+        if settings.swap_ab {
+            cfg.default.toggle_swap_ab();
+        }
+        if legacy_device_dpad_stick {
+            cfg.default.dpad_as_left_stick = Some(true);
+        }
+        cfg
+    }
+
+    pub fn parse(text: &str) -> Self {
+        match serde_json::from_str::<Self>(text) {
+            Ok(mut cfg) => {
+                cfg.version = APP_INPUT_VERSION;
+                cfg.default = cfg.default.sanitized_for_profile_default();
+                let mut clean = BTreeMap::new();
+                for (id, prof) in cfg.apps {
+                    if !gizlet_base::names::is_valid_id(&id) {
+                        continue;
+                    }
+                    let prof = prof.sanitized();
+                    if !prof.semantically_eq(&cfg.default) {
+                        clean.insert(id, prof);
+                    }
+                }
+                cfg.apps = clean;
+                cfg
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Atomically writes `<profile>/launcher/app-input.json` (`0600`) under an
+    /// exclusive sibling `app-input.lock`.
+    pub fn save(&self, profile_dir: &Path) -> io::Result<()> {
+        let path = Self::config_path(profile_dir);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let _lock = gizlet_base::FileLock::lock(&Self::lock_path(profile_dir))?;
+        let mut normalized = self.clone();
+        normalized.version = APP_INPUT_VERSION;
+        normalized.default = normalized.default.sanitized_for_profile_default();
+        normalized.apps.retain(|id, prof| {
+            gizlet_base::names::is_valid_id(id) && !prof.semantically_eq(&normalized.default)
+        });
+        let body = serde_json::to_string_pretty(&normalized)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        gizlet_base::write_atomic(&path, format!("{body}\n").as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Returns the effective profile for `app_id` (per-app override if present,
+    /// otherwise the Profile-wide `default`).
+    pub fn effective(&self, app_id: Option<&str>) -> AppInputProfile {
+        if let Some(id) = app_id {
+            if let Some(app_prof) = self.apps.get(id) {
+                let mut out = app_prof.clone();
+                if out.dpad_as_left_stick.is_none() {
+                    out.dpad_as_left_stick = self.default.dpad_as_left_stick;
+                }
+                return out;
+            }
+        }
+        self.default.clone()
+    }
+
+    pub fn is_app_overridden(&self, app_id: &str) -> bool {
+        self.apps.contains_key(app_id)
+    }
+
+    pub fn set_default_profile(&mut self, profile: AppInputProfile) {
+        self.default = profile.sanitized_for_profile_default();
+        self.apps.retain(|_, prof| !prof.semantically_eq(&self.default));
+    }
+
+    pub fn set_app_profile(&mut self, app_id: &str, profile: AppInputProfile) {
+        if !gizlet_base::names::is_valid_id(app_id) {
+            return;
+        }
+        let mut clean = profile.sanitized();
+        // Preserve explicit `Some(false)` override when `default.dpad_as_left_stick` is `Some(true)`.
+        if clean.dpad_as_left_stick == Some(false) && !self.default.effective_dpad_stick() {
+            clean.dpad_as_left_stick = None;
+        }
+        if clean.semantically_eq(&self.default) {
+            self.apps.remove(app_id);
+        } else {
+            self.apps.insert(app_id.to_string(), clean);
+        }
+    }
+
+    pub fn reset_app_profile(&mut self, app_id: &str) {
+        self.apps.remove(app_id);
+    }
+}
+
+/// How much of Layer 2 (`AppInputConfig`) is suspended by an active system overlay
+/// or recording screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSuspendMode {
+    /// Normal operation: apply `apps[foreground_app] ?? default`.
+    #[default]
+    None,
+    /// Suspend only per-app override and fall back to Profile `default`
+    /// (used by FN quick menu, launch splash, and OSD install confirm bar).
+    AppOnly,
+    /// Suspend all Layer 2 remapping and emit pure Layer 1 normalized physical
+    /// buttons (used only while recording a key on `Page::AppButtonMap`).
+    All,
+}
+
+/// Pure-Rust connection-scoped lease tracker for foreground apps and suspend modes.
+#[derive(Clone, Debug, Default)]
+pub struct ForegroundOverrideTracker {
+    next_seq: u64,
+    foreground: HashMap<u64, (u64, String)>,
+    suspends: HashMap<u64, OverrideSuspendMode>,
+}
+
+impl ForegroundOverrideTracker {
+    pub fn set_foreground(&mut self, client_id: u64, app_id: Option<String>) -> bool {
+        let prev = self.active_foreground().map(str::to_string);
+        match app_id {
+            Some(id) if gizlet_base::names::is_valid_id(&id) => {
+                self.next_seq = self.next_seq.wrapping_add(1).max(1);
+                self.foreground.insert(client_id, (self.next_seq, id));
+            }
+            _ => {
+                self.foreground.remove(&client_id);
+            }
+        }
+        self.active_foreground().map(str::to_string) != prev
+    }
+
+    pub fn set_suspend(&mut self, client_id: u64, mode: OverrideSuspendMode) -> bool {
+        let prev = self.suspend_mode();
+        match mode {
+            OverrideSuspendMode::None => {
+                self.suspends.remove(&client_id);
+            }
+            other => {
+                self.suspends.insert(client_id, other);
+            }
+        }
+        self.suspend_mode() != prev
+    }
+
+    /// Cleans up all leases owned by `client_id` on socket EOF.
+    /// Returns `true` if effective foreground or suspend state changed.
+    pub fn on_client_disconnected(&mut self, client_id: u64) -> bool {
+        let prev_fg = self.active_foreground().map(str::to_string);
+        let prev_sus = self.suspend_mode();
+        self.foreground.remove(&client_id);
+        self.suspends.remove(&client_id);
+        self.active_foreground().map(str::to_string) != prev_fg || self.suspend_mode() != prev_sus
+    }
+
+    pub fn active_foreground(&self) -> Option<&str> {
+        self.foreground
+            .values()
+            .max_by_key(|(seq, _)| *seq)
+            .map(|(_, id)| id.as_str())
+    }
+
+    pub fn suspend_mode(&self) -> OverrideSuspendMode {
+        let mut mode = OverrideSuspendMode::None;
+        for &m in self.suspends.values() {
+            match m {
+                OverrideSuspendMode::All => return OverrideSuspendMode::All,
+                OverrideSuspendMode::AppOnly => mode = OverrideSuspendMode::AppOnly,
+                OverrideSuspendMode::None => {}
+            }
+        }
+        mode
+    }
+
+    /// Computes the active Layer 2 profile to stack onto Layer 1 canonical slots.
+    /// Returns `None` during `OverrideSuspendMode::All` (recording raw standard keys).
+    pub fn effective_profile(&self, cfg: &AppInputConfig) -> Option<AppInputProfile> {
+        match self.suspend_mode() {
+            OverrideSuspendMode::All => None,
+            OverrideSuspendMode::AppOnly => Some(cfg.default.clone()),
+            OverrideSuspendMode::None => Some(cfg.effective(self.active_foreground())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_swap_projections_share_single_buttons_map() {
+        let mut p = AppInputProfile::default();
+        assert!(!p.is_ab_swapped() && !p.is_xy_swapped() && p.is_identity());
+
+        p.toggle_swap_ab();
+        assert!(p.is_ab_swapped());
+        assert_eq!(p.binding_of(GameButton::A), ButtonBinding::Source(GameButton::B));
+        assert_eq!(p.binding_of(GameButton::B), ButtonBinding::Source(GameButton::A));
+        assert_eq!(p.custom_button_count(), 2);
+
+        p.toggle_swap_ab();
+        assert!(!p.is_ab_swapped());
+        assert!(p.is_identity(), "toggling back prunes identity entries");
+
+        p.toggle_swap_xy();
+        assert!(p.is_xy_swapped());
+        p.set_binding(GameButton::X, ButtonBinding::Unbound);
+        assert!(!p.is_xy_swapped());
+        p.reset_binding(GameButton::X);
+        p.reset_binding(GameButton::Y);
+        assert!(p.is_identity());
+    }
+
+    #[test]
+    fn profile_default_protects_nav_keys_from_unbound_while_allowing_remaps() {
+        let mut p = AppInputProfile::default();
+        p.set_binding(GameButton::A, ButtonBinding::Unbound);
+        p.set_binding(GameButton::Up, ButtonBinding::Unbound);
+        p.set_binding(GameButton::B, ButtonBinding::Source(GameButton::R1));
+        p.set_binding(GameButton::L3, ButtonBinding::Unbound);
+
+        let safe = p.sanitized_for_profile_default();
+        assert_eq!(safe.binding_of(GameButton::A), ButtonBinding::Source(GameButton::A));
+        assert_eq!(safe.binding_of(GameButton::Up), ButtonBinding::Source(GameButton::Up));
+        assert_eq!(safe.binding_of(GameButton::B), ButtonBinding::Source(GameButton::R1));
+        assert_eq!(safe.binding_of(GameButton::L3), ButtonBinding::Unbound);
+    }
+
+    #[test]
+    fn app_override_can_restore_standard_layout_under_swapped_profile_default() {
+        let mut cfg = AppInputConfig::default();
+        let mut def = AppInputProfile::default();
+        def.toggle_swap_ab();
+        cfg.set_default_profile(def);
+
+        // Unconfigured app inherits Profile default.
+        assert!(cfg.effective(Some("io.gizlet.other")).is_ab_swapped());
+        assert!(!cfg.is_app_overridden("io.gizlet.other"));
+
+        // Explicitly setting an app to identity overrides the swapped Profile default.
+        cfg.set_app_profile("io.gizlet.easyj2me", AppInputProfile::default());
+        assert!(cfg.is_app_overridden("io.gizlet.easyj2me"));
+        assert!(!cfg.effective(Some("io.gizlet.easyj2me")).is_ab_swapped());
+
+        // Setting it back to match Profile default prunes the redundant entry.
+        let mut matching = AppInputProfile::default();
+        matching.toggle_swap_ab();
+        cfg.set_app_profile("io.gizlet.easyj2me", matching);
+        assert!(!cfg.is_app_overridden("io.gizlet.easyj2me"));
+    }
+
+    #[test]
+    fn config_roundtrip_filters_bad_ids_and_migrates_legacy_settings() {
+        let dir = std::env::temp_dir().join(format!("gizlet-app-input-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("launcher")).unwrap();
+
+        // Legacy settings.ini migration when app-input.json does not exist yet.
+        let legacy = gizlet_base::settings::Settings {
+            swap_ab: true,
+            ..gizlet_base::settings::Settings::default()
+        };
+        legacy.save(&gizlet_base::settings::settings_path(&dir)).unwrap();
+        let migrated = AppInputConfig::load_or_migrate(&dir, true);
+        assert!(migrated.default.is_ab_swapped());
+        assert_eq!(migrated.default.dpad_as_left_stick, Some(true));
+
+        // Save, reload, and verify invalid IDs are rejected.
+        let mut cfg = migrated;
+        let mut app_prof = AppInputProfile::default();
+        app_prof.set_binding(GameButton::Select, ButtonBinding::Source(GameButton::L2));
+        app_prof.set_binding(GameButton::R3, ButtonBinding::Unbound);
+        app_prof.dpad_as_left_stick = Some(false);
+        cfg.set_app_profile("io.gizlet.easyj2me", app_prof);
+        cfg.set_app_profile("../evil", AppInputProfile::default());
+        cfg.save(&dir).unwrap();
+
+        let reloaded = AppInputConfig::load_or_migrate(&dir, false);
+        assert_eq!(reloaded, cfg);
+        assert!(!reloaded.apps.contains_key("../evil"));
+        assert!(!reloaded.effective(Some("io.gizlet.easyj2me")).effective_dpad_stick());
+        assert_eq!(
+            reloaded.effective(Some("io.gizlet.easyj2me")).binding_of(GameButton::Select),
+            ButtonBinding::Source(GameButton::L2)
+        );
+        assert_eq!(
+            reloaded.effective(Some("io.gizlet.easyj2me")).binding_of(GameButton::R3),
+            ButtonBinding::Unbound
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracker_handles_nested_foreground_leases_and_two_level_suspends() {
+        let mut cfg = AppInputConfig::default();
+        let mut def = AppInputProfile::default();
+        def.toggle_swap_ab();
+        cfg.set_default_profile(def);
+        let mut app_b = AppInputProfile::default();
+        app_b.toggle_swap_xy();
+        cfg.set_app_profile("io.gizlet.app-b", app_b);
+
+        let mut t = ForegroundOverrideTracker::default();
+        // Desktop -> Profile default
+        assert!(t.effective_profile(&cfg).unwrap().is_ab_swapped());
+
+        // App A (inherits default) -> App B (nested override)
+        assert!(t.set_foreground(1, Some("io.gizlet.app-a".into())));
+        assert!(t.set_foreground(2, Some("io.gizlet.app-b".into())));
+        assert_eq!(t.active_foreground(), Some("io.gizlet.app-b"));
+        assert!(t.effective_profile(&cfg).unwrap().is_xy_swapped());
+
+        // FN menu opens (AppOnly) -> falls back to Profile default (swap_ab)
+        assert!(t.set_suspend(3, OverrideSuspendMode::AppOnly));
+        let eff = t.effective_profile(&cfg).unwrap();
+        assert!(eff.is_ab_swapped() && !eff.is_xy_swapped());
+
+        // Recording mode (All) preempts AppOnly -> None (pure Layer 1)
+        assert!(t.set_suspend(4, OverrideSuspendMode::All));
+        assert!(t.effective_profile(&cfg).is_none());
+
+        // Recording client disconnects -> back to AppOnly (Profile default)
+        assert!(t.on_client_disconnected(4));
+        assert_eq!(t.suspend_mode(), OverrideSuspendMode::AppOnly);
+        assert!(t.effective_profile(&cfg).unwrap().is_ab_swapped());
+
+        // FN menu closes -> back to App B
+        assert!(t.on_client_disconnected(3));
+        assert!(t.effective_profile(&cfg).unwrap().is_xy_swapped());
+
+        // App B exits -> pops back to App A (Profile default)
+        assert!(t.on_client_disconnected(2));
+        assert_eq!(t.active_foreground(), Some("io.gizlet.app-a"));
+        assert!(t.effective_profile(&cfg).unwrap().is_ab_swapped());
+
+        // App A exits -> desktop (Profile default)
+        assert!(t.on_client_disconnected(1));
+        assert_eq!(t.active_foreground(), None);
+        assert!(t.effective_profile(&cfg).unwrap().is_ab_swapped());
+    }
+}

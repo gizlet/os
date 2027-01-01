@@ -396,6 +396,7 @@ struct Service {
     held: [bool; 7],
     repeat_at: Option<Instant>,
     ungrab: bool,
+    inputd_suspend: Option<gizlet_controllers::inputd::InputdSuspendLease>,
     osd: Option<OsdController>,
     renderer: Renderer,
     /// The last two frames given to the overlay; the older is free to draw on again.
@@ -484,6 +485,7 @@ impl Service {
             held: [false; 7],
             repeat_at: None,
             ungrab: false,
+            inputd_suspend: None,
             osd: OsdController::spawn(),
             renderer: Renderer::new(),
             canvases: VecDeque::new(),
@@ -2109,6 +2111,35 @@ impl Service {
         self.desktop_warning = warning;
     }
 
+    fn suspend_inputd_and_drain(&mut self) {
+        if self.inputd_suspend.is_none() {
+            self.inputd_suspend = Some(gizlet_controllers::inputd::InputdSuspendLease::acquire(
+                gizlet_controllers::inputd::OverrideSuspendMode::AppOnly,
+            ));
+        }
+        // Drain synthetic sync_state transitions emitted by gizlet-inputd while
+        // switching from per-app overrides back to Profile defaults so frame 0
+        // of the menu or launch splash never sees a phantom tap.
+        let mut dummy = Events::default();
+        for device in self.devices.iter_mut().filter(|d| d.grabbed) {
+            let _ = device.read(&mut dummy);
+        }
+    }
+
+    fn release_inputd_suspend(&mut self) {
+        self.inputd_suspend = None;
+    }
+
+    fn active_ordinary_app_id(&self) -> Option<String> {
+        if self.launcher_in_front() {
+            return None;
+        }
+        self.supervisors()
+            .last()
+            .map(|(_, id, _)| id.clone())
+            .filter(|id| gizlet_base::names::is_valid_id(id))
+    }
+
     fn open_menu(&mut self) {
         if self.screen_off || self.shutdown.is_some() {
             return;
@@ -2138,6 +2169,7 @@ impl Service {
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
         }
+        self.suspend_inputd_and_drain();
         // What is held as the menu opens is not a press in it, nor what was pressed before.
         self.held = self.held_now();
         self.forget_taps();
@@ -2163,6 +2195,7 @@ impl Service {
     /// Releases `EVIOCGRAB` immediately on all grabbed devices without waiting
     /// for keys to lift (used when handing exclusive grab off to `gizlet-power`).
     fn force_ungrab_all(&mut self) {
+        self.release_inputd_suspend();
         for device in self.devices.iter_mut().filter(|d| d.grabbed) {
             device.grab(false);
         }
@@ -2187,6 +2220,7 @@ impl Service {
         if self.devices.iter().any(|d| d.grabbed && d.any_key_down()) {
             return;
         }
+        self.release_inputd_suspend();
         for device in self.devices.iter_mut().filter(|d| d.grabbed) {
             device.grab(false);
         }
@@ -2317,13 +2351,64 @@ impl Service {
                 }
                 self.redraw_menu();
             }
+            act @ (Action::ToggleAppSwapAb | Action::ToggleAppSwapXy) => {
+                let is_ab = act == Action::ToggleAppSwapAb;
+                if let Some(app_id) = self.active_ordinary_app_id() {
+                    let snap = gizlet_controllers::inputd::query_snapshot();
+                    let mut prof = snap
+                        .as_ref()
+                        .map(|s| s.app_input.effective(Some(&app_id)))
+                        .unwrap_or_default();
+                    if is_ab {
+                        prof.toggle_swap_ab();
+                    } else {
+                        prof.toggle_swap_xy();
+                    }
+                    let ab = prof.is_ab_swapped();
+                    let xy = prof.is_xy_swapped();
+                    let _ = gizlet_controllers::inputd::send_command_oneshot(
+                        &gizlet_controllers::inputd::InputdCommand::SetAppInputProfile {
+                            app_id,
+                            profile: prof,
+                        },
+                    );
+                    if let Some(open) = self.menu.as_mut() {
+                        open.ctx.app_swap_ab = ab;
+                        open.ctx.app_swap_xy = xy;
+                    }
+                }
+                self.redraw_menu();
+            }
             Action::ToggleDpadStick => {
+                let fg_app = self.active_ordinary_app_id();
+                let snap = gizlet_controllers::inputd::query_snapshot();
                 if let Some(open) = self.menu.as_mut() {
                     let next = !open.ctx.dpad_as_left_stick;
                     open.ctx.dpad_as_left_stick = next;
-                    let _ = gizlet_controllers::inputd::send_command_oneshot(
-                        &gizlet_controllers::inputd::InputdCommand::SetDpadAsLeftStick { enabled: next },
-                    );
+                    if let Some(app_id) = fg_app {
+                        let mut prof = snap
+                            .as_ref()
+                            .map(|s| s.app_input.effective(Some(&app_id)))
+                            .unwrap_or_default();
+                        prof.dpad_as_left_stick = Some(next);
+                        let _ = gizlet_controllers::inputd::send_command_oneshot(
+                            &gizlet_controllers::inputd::InputdCommand::SetAppInputProfile {
+                                app_id,
+                                profile: prof,
+                            },
+                        );
+                    } else {
+                        let mut def = snap
+                            .as_ref()
+                            .map(|s| s.app_input.default.clone())
+                            .unwrap_or_default();
+                        def.dpad_as_left_stick = if next { Some(true) } else { None };
+                        let _ = gizlet_controllers::inputd::send_command_oneshot(
+                            &gizlet_controllers::inputd::InputdCommand::SetProfileDefaultInput {
+                                profile: def,
+                            },
+                        );
+                    }
                 }
                 self.redraw_menu();
             }
@@ -2485,10 +2570,23 @@ impl Service {
             .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8)
             .or_else(|| self.menu.as_ref().and_then(|open| open.ctx.brightness));
         let inputd_snap = gizlet_controllers::inputd::query_snapshot();
-        let dpad_as_left_stick = inputd_snap.as_ref().is_some_and(|s| s.config.dpad_as_left_stick);
-        let can_dpad_stick = inputd_snap
+        let fg_app_id = self.active_ordinary_app_id();
+        let eff_profile = inputd_snap
             .as_ref()
-            .is_some_and(|s| s.builtin_stickless || s.config.dpad_as_left_stick);
+            .map(|s| s.app_input.effective(fg_app_id.as_deref()))
+            .unwrap_or_default();
+        let can_app_swap = fg_app_id.is_some() && !self.kids && inputd_snap.is_some();
+        let app_swap_ab = eff_profile.is_ab_swapped();
+        let app_swap_xy = eff_profile.is_xy_swapped();
+        let dpad_as_left_stick = eff_profile.effective_dpad_stick();
+        let can_dpad_stick = inputd_snap.as_ref().is_some_and(|s| {
+            s.builtin_stickless
+                || dpad_as_left_stick
+                || s.app_input.default.effective_dpad_stick()
+        });
+        let profile_swap_ab = inputd_snap
+            .as_ref()
+            .map_or(settings.swap_ab, |s| s.app_input.default.is_ab_swapped());
         Context {
             foreground,
             launcher,
@@ -2507,7 +2605,10 @@ impl Service {
             battery: gizlet_base::machine::battery_level(Path::new("/sys/class/power_supply")),
             kids: self.kids,
             dark: settings.theme == settings::Theme::Dark,
-            swap_ab: gizlet_device::input_resolve::effective_swap_ab(&self.config, settings.swap_ab),
+            swap_ab: gizlet_device::input_resolve::effective_swap_ab(&self.config, profile_swap_ab),
+            can_app_swap,
+            app_swap_ab,
+            app_swap_xy,
             can_dpad_stick,
             dpad_as_left_stick,
             power: power_actions(self.kids),
@@ -2642,6 +2743,7 @@ impl Service {
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab_for_launch();
         }
+        self.suspend_inputd_and_drain();
         // Snapshot buttons already held at launch (e.g., the A press that opened the app)
         // so the proton does not trigger an accidental jump on frame 0.
         self.launch_held = self.held_now();
@@ -3388,9 +3490,11 @@ fn input_event(kind: u16, code: u16, value: i32) -> libc::input_event {
 }
 
 /// The player's mapping, with the Launcher's A/B choice.
+/// When `gizlet-inputd` is active, it already applies Profile defaults on the
+/// virtual gamepad while `InputdSuspendLease(AppOnly)` is held, so skip local swap.
 fn input_config() -> InputConfig {
     let mut config = InputConfig::load();
-    if std::env::var_os("GIZLET_SWAP_AB").is_none() {
+    if std::env::var_os("GIZLET_SWAP_AB").is_none() && !gizlet_controllers::inputd::is_active() {
         config.swap_ab(settings::current().swap_ab);
     }
     config

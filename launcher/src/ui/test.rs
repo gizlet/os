@@ -3,11 +3,13 @@
 
 use super::chrome::{self, BOTTOM_H, MARGIN, TOP_H};
 use crate::app::{
+    app_input::{MapFocus, MapNotice, MapScope},
     button_test::led_position_label, App, LedTestPattern, RumbleMode, TEST_EXIT_SECONDS,
     USB_GAMEPAD_EXIT_SECONDS,
 };
 use crate::i18n::T;
 use crate::input::{Button, LedZone, RawPad};
+use gizlet_controllers::inputd::{AppInputProfile, ButtonBinding, GameButton};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -672,4 +674,393 @@ fn usb_gamepad_screen(p: &mut Painter, app: &App, x: f32, y: f32, draw_backdrop:
     let sub_fit = p.fit(&sub_line, w - 36.0, 16.0, Weight::Regular);
     let sub_color = if app.active_usb_gamepad_sharing() { pal.success } else { rgb(0x9fb0c8) };
     p.text_center(&sub_fit, x + w / 2.0, sub_y, 16.0, Weight::Regular, sub_color);
+}
+
+/// Interactive full-16-key handheld remapping screen (`Page::AppButtonMap`),
+/// reusing the pre-baked FBO chassis and hold-B exit ring from `Page::ButtonTest`.
+pub fn draw_app_button_map(p: &mut Painter, app: &App, _pad: &RawPad) {
+    let pal = p.colors();
+    let st = &app.app_button_map;
+    let profile = app.current_button_map_profile();
+    let status_left = chrome::status(p, app);
+    let title = match &st.scope {
+        MapScope::ProfileDefault => app.t(T::ButtonMapTitleProfile).to_string(),
+        MapScope::App { title, .. } => T::ButtonMapTitleApp.fmt(app.lang(), &[title]),
+    };
+    chrome::page_title(p, &title, status_left);
+    let look = Look::new(p);
+
+    let bw = BODY_W.min(p.w - 80.0);
+    let bh = BODY_H;
+    let reset_bar_h = 56.0;
+    let room = p.h - BOTTOM_H - TOP_H - SHOULDERS_H - bh - reset_bar_h;
+    let bx = p.w / 2.0 - bw / 2.0;
+    let by = TOP_H + SHOULDERS_H + (room / 2.0).max(0.0);
+    let cx = p.w / 2.0;
+
+    let pulse = 0.5 + 0.5 * ((app.time * 7.5).sin() as f32);
+
+    // Shoulders (L2/R2 back, L1/R1 front).
+    let (sw, inset, r) = (200.0, 72.0, 16.0);
+    for (left, bumper, trigger) in [
+        (true, GameButton::L1, GameButton::L2),
+        (false, GameButton::R1, GameButton::R2),
+    ] {
+        let x = if left { bx + inset } else { bx + bw - inset - sw };
+        let (tx, tw, ty, th) = (x + 16.0, sw - 32.0, by - SHOULDERS_H, 60.0);
+        let (tfill, tink, tstroke) = map_button_style(&look, &pal, st, &profile, trigger, true, pulse);
+        p.rect(tx, ty, tw, th, r, tfill);
+        if let Some((sc, sw_px)) = tstroke {
+            p.outline(tx, ty, tw, th, r, sw_px, sc);
+        }
+        p.text_center(&map_button_tag(&profile, trigger), tx + tw / 2.0, ty + 15.0, 17.0, Weight::Bold, tink);
+
+        let (bfill, bink, bstroke) = map_button_style(&look, &pal, st, &profile, bumper, false, pulse);
+        p.rect(x, by - 32.0, sw, 64.0, r, bfill);
+        if let Some((sc, sw_px)) = bstroke {
+            p.outline(x, by - 32.0, sw, 64.0, r, sw_px, sc);
+        }
+        p.text_center(&map_button_tag(&profile, bumper), x + sw / 2.0, by - 16.0, 18.0, Weight::Bold, bink);
+    }
+
+    // Handheld chassis (reusing pre-baked FBO).
+    let sy = by + 24.0 + BEZEL;
+    let cached_chassis = p.take_prepared_target(CHASSIS_KEY);
+    if let Some(tex) = cached_chassis {
+        p.turned(tex, bx + bw / 2.0, by + bh / 2.0, bw + 2.0 * CHASSIS_PAD, bh + 2.0 * CHASSIS_PAD, 0.0, 1.0, 1000.0);
+    } else {
+        p.shadow(bx, by, bw, bh, BODY_R, 24.0, 1.0);
+        p.rect(bx, by, bw, bh, BODY_R, look.lip);
+        p.rect(bx, by, bw, bh - LIP, BODY_R, look.shell);
+        p.outline(bx, by, bw, bh - LIP, BODY_R, 1.5, look.edge);
+    }
+    map_screen(p, app, &profile, cx - SCREEN_W / 2.0, sy, cached_chassis.is_none(), pulse);
+
+    // D-pad, face buttons, sticks (L3/R3), and Select/FN(locked)/Start.
+    let side = (bw - SCREEN_W - BEZEL * 2.0) / 4.0 + 6.0;
+    let (lx, rx) = (bx + side, bx + bw - side);
+    let (upper, lower) = (by + 112.0, by + 266.0);
+    map_dpad(p, &look, &pal, st, &profile, lx, upper, cached_chassis.is_none(), pulse);
+    map_face_buttons(p, &look, &pal, st, &profile, rx, upper, cached_chassis.is_none(), pulse);
+    map_stick_btn(p, &look, &pal, st, &profile, lx, lower, GameButton::L3, cached_chassis.is_none(), pulse);
+    map_stick_btn(p, &look, &pal, st, &profile, rx, lower, GameButton::R3, cached_chassis.is_none(), pulse);
+    map_system_keys(p, &look, &pal, st, &profile, cx, sy + SCREEN_H + BEZEL + 32.0, pulse);
+
+    // Bottom Reset All pill button (selectable with Down).
+    let reset_focused = st.focus == MapFocus::ResetAll;
+    let reset_label = match &st.scope {
+        MapScope::ProfileDefault => app.t(T::ButtonMapResetAllProfile),
+        MapScope::App { .. } => app.t(T::ButtonMapResetAllApp),
+    };
+    let rw = (p.measure(reset_label, 20.0, Weight::Bold) + 56.0).max(240.0);
+    let rh = 42.0;
+    let rx0 = cx - rw * 0.5;
+    let ry0 = by + bh + 14.0;
+    let rfill = if reset_focused { pal.primary } else { alpha(pal.surface, 0.92) };
+    let rink = if reset_focused { pal.on_primary } else { pal.on_surface };
+    p.rect(rx0, ry0, rw, rh, 21.0, rfill);
+    if reset_focused {
+        p.outline(rx0 - 2.0, ry0 - 2.0, rw + 4.0, rh + 4.0, 23.0, 2.5, alpha(pal.primary, 0.55));
+    } else {
+        p.outline(rx0, ry0, rw, rh, 21.0, 1.5, alpha(pal.outline, 0.85));
+    }
+    p.text_center(reset_label, cx, ry0 + rh * 0.5, 20.0, Weight::Bold, rink);
+
+    // Bottom bar: browse hint on left, hold-B circular progress ring on right.
+    let top = p.h - BOTTOM_H;
+    chrome::divider(p, top);
+    let ey = top + BOTTOM_H / 2.0;
+    let a_glyph = chrome::glyph(app, "A");
+    let back = chrome::glyph(app, "B");
+    let progress = (st.b_hold / TEST_EXIT_SECONDS).clamp(0.0, 1.0);
+    let flash = (st.exit_hint_flash / crate::app::app_input::EXIT_HINT_FLASH_SECONDS).clamp(0.0, 1.0);
+    let label = T::TestExit.fmt(app.lang(), &[back]);
+    let lw = p.measure(&label, 23.0, Weight::Regular);
+    let ex = p.w - MARGIN - lw;
+    let exit_color = if flash > 0.0 { mix(pal.on_surface, pal.primary, flash) } else { pal.on_surface };
+    p.text_mid(&label, ex, ey, 23.0, if flash > 0.0 { Weight::Bold } else { Weight::Regular }, exit_color);
+    let gx = ex - 26.0;
+    let ring_base = if flash > 0.0 { alpha(pal.primary, 0.45 + 0.55 * flash) } else { alpha(pal.outline, 0.8) };
+    p.ring(gx, ey, 15.0, 18.0, 0.0, 360.0, ring_base);
+    if progress > 0.0 {
+        p.ring(gx, ey, 14.0, 19.0, -90.0, -90.0 + 360.0 * progress, pal.primary);
+    }
+    p.text_center(back, gx, ey + 1.0, 19.0, Weight::Bold, exit_color);
+    let hint_text = if st.recording {
+        app.t(T::ButtonMapRecordingSub).to_string()
+    } else {
+        T::ButtonMapBrowseHint.fmt(app.lang(), &[a_glyph, back])
+    };
+    let hint = p.fit(&hint_text, gx - 18.0 - 32.0 - MARGIN, 21.0, Weight::Regular);
+    p.text_mid(&hint, MARGIN, ey, 21.0, Weight::Regular, pal.on_surface_variant);
+}
+
+fn map_button_tag(profile: &AppInputProfile, target: GameButton) -> String {
+    match profile.binding_of(target) {
+        ButtonBinding::Unbound => "—".to_string(),
+        ButtonBinding::Source(src) if src == target => target.short_label().to_string(),
+        ButtonBinding::Source(src) => format!("{}:{}", target.short_label(), src.short_label()),
+    }
+}
+
+fn map_button_style(
+    look: &Look,
+    pal: &rayui::theme::ColorScheme,
+    st: &crate::app::app_input::AppButtonMapState,
+    profile: &AppInputProfile,
+    target: GameButton,
+    is_back: bool,
+    pulse: f32,
+) -> (Color, Color, Option<(Color, f32)>) {
+    let focused = st.focus == MapFocus::Button(target);
+    let binding = profile.binding_of(target);
+    let is_unbound = binding == ButtonBinding::Unbound;
+    let is_custom = binding != ButtonBinding::Source(target) && !is_unbound;
+    let amber = rgb(0xf59e0b);
+    if focused && st.recording {
+        let glow = mix(pal.primary, rgb(0xffffff), 0.25 * pulse);
+        (glow, pal.on_primary, Some((rgb(0xffffff), 3.0)))
+    } else if focused {
+        (look.on, look.ink, Some((rgb(0xffffff), 2.5)))
+    } else if is_unbound {
+        (mix(look.deep, amber, 0.14), amber, Some((amber, 2.0)))
+    } else if is_custom {
+        (mix(look.key, pal.primary, 0.45), rgb(0xffffff), Some((pal.primary, 2.0)))
+    } else {
+        (if is_back { look.key_back } else { look.key }, look.label, None)
+    }
+}
+
+fn map_screen(
+    p: &mut Painter,
+    app: &App,
+    profile: &AppInputProfile,
+    x: f32,
+    y: f32,
+    draw_backdrop: bool,
+    pulse: f32,
+) {
+    let pal = p.colors();
+    let st = &app.app_button_map;
+    let (w, h) = (SCREEN_W, SCREEN_H);
+    if draw_backdrop {
+        p.rect(x - BEZEL, y - BEZEL, w + BEZEL * 2.0, h + BEZEL * 2.0, 22.0, rgb(0x15181e));
+        p.rect(x, y, w, h, 10.0, mix(rgb(0x10151c), pal.primary, 0.07));
+        p.triangle((x + 4.0, y + 4.0), (x + w * 0.62, y + 4.0), (x + 4.0, y + h * 0.78), alpha(rgb(0xffffff), 0.035));
+    }
+
+    let badge = match &st.scope {
+        MapScope::ProfileDefault => app.t(T::ButtonMapTitleProfile).to_string(),
+        MapScope::App { app_id, .. } => {
+            if app.app_input.is_app_overridden(app_id) {
+                app.t(T::AppControlsSectionOverride).to_string()
+            } else {
+                app.t(T::AppControlsSectionDefault).to_string()
+            }
+        }
+    };
+    let badge_fit = p.fit(&badge, w - 32.0, 15.0, Weight::Bold);
+    p.text_center(&badge_fit, x + w * 0.5, y + 32.0, 15.0, Weight::Bold, rgb(0x93c5fd));
+
+    match st.focus {
+        MapFocus::Button(target) => {
+            let main_text = if st.recording {
+                format!("{}  ←  ?", target.short_label())
+            } else {
+                match profile.binding_of(target) {
+                    ButtonBinding::Unbound => format!("{}  ←  {}", target.short_label(), app.t(T::ButtonMapUnbound)),
+                    ButtonBinding::Source(src) => format!("{}  ←  {}", target.short_label(), src.short_label()),
+                }
+            };
+            let main_color = if st.recording {
+                mix(rgb(0x60a5fa), rgb(0xffffff), 0.5 * pulse)
+            } else if profile.binding_of(target) == ButtonBinding::Unbound {
+                rgb(0xfbbf24)
+            } else {
+                rgb(0xf8fafc)
+            };
+            p.text_center(&main_text, x + w * 0.5, y + 108.0, 32.0, Weight::Display, main_color);
+
+            let sub_text = if st.recording {
+                app.t(T::ButtonMapRecording).to_string()
+            } else if st.notice == Some(MapNotice::NavKeyCannotUnbind) {
+                app.t(T::ButtonMapNavLockedHint).to_string()
+            } else {
+                let count = profile.custom_button_count();
+                if count == 0 {
+                    app.t(T::ButtonMapStatusDefault).to_string()
+                } else {
+                    T::ButtonMapStatusCustom.fmt(app.lang(), &[&count.to_string()])
+                }
+            };
+            let sub_lines = p.wrap(&sub_text, w - 36.0, 16.0, Weight::Regular);
+            let sub_color = if st.notice.is_some() { rgb(0xfbbf24) } else { rgb(0xcbd5e1) };
+            for (i, line) in sub_lines.iter().take(2).enumerate() {
+                p.text_center(line, x + w * 0.5, y + 162.0 + i as f32 * 22.0, 16.0, Weight::Regular, sub_color);
+            }
+        }
+        MapFocus::ResetAll => {
+            let label = match &st.scope {
+                MapScope::ProfileDefault => app.t(T::ButtonMapResetAllProfile),
+                MapScope::App { .. } => app.t(T::ButtonMapResetAllApp),
+            };
+            let lines = p.wrap(label, w - 36.0, 22.0, Weight::Bold);
+            for (i, line) in lines.iter().take(2).enumerate() {
+                p.text_center(line, x + w * 0.5, y + 104.0 + i as f32 * 28.0, 22.0, Weight::Bold, rgb(0xf8fafc));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_dpad(
+    p: &mut Painter,
+    look: &Look,
+    pal: &rayui::theme::ColorScheme,
+    st: &crate::app::app_input::AppButtonMapState,
+    profile: &AppInputProfile,
+    cx: f32,
+    cy: f32,
+    draw_well: bool,
+    pulse: f32,
+) {
+    let (arm, thick, r) = (38.0, 42.0, 9.0);
+    let reach = arm + thick / 2.0;
+    if draw_well {
+        p.circle(cx, cy, 76.0, look.well);
+    }
+    for (dy, c) in [(3.0, look.drop), (0.0, look.key)] {
+        p.rect(cx - thick / 2.0, cy - reach + dy, thick, reach * 2.0, r, c);
+        p.rect(cx - reach, cy - thick / 2.0 + dy, reach * 2.0, thick, r, c);
+    }
+    for (btn, ox, oy) in [
+        (GameButton::Up, 0.0, -1.0),
+        (GameButton::Down, 0.0, 1.0),
+        (GameButton::Left, -1.0, 0.0),
+        (GameButton::Right, 1.0, 0.0),
+    ] {
+        let (ax, ay) = (cx + ox * arm, cy + oy * arm);
+        let (fill, ink, stroke) = map_button_style(look, pal, st, profile, btn, false, pulse);
+        let is_special = st.focus == MapFocus::Button(btn) || profile.binding_of(btn) != ButtonBinding::Source(btn);
+        if is_special {
+            p.rect(ax - thick / 2.0, ay - thick / 2.0, thick, thick, r, fill);
+            if let Some((sc, sw)) = stroke {
+                p.outline(ax - thick / 2.0, ay - thick / 2.0, thick, thick, r, sw, sc);
+            }
+        }
+        let binding = profile.binding_of(btn);
+        if binding != ButtonBinding::Source(btn) {
+            let txt = match binding {
+                ButtonBinding::Unbound => "—",
+                ButtonBinding::Source(src) => src.short_label(),
+            };
+            p.text_center(txt, ax, ay, 13.0, Weight::Bold, ink);
+        } else {
+            let tip = 9.0;
+            let (tx, ty) = (ax + ox * 4.0, ay + oy * 4.0);
+            p.triangle(
+                (tx + ox * tip, ty + oy * tip),
+                (tx - oy * tip * 0.9 - ox * tip * 0.4, ty + ox * tip * 0.9 - oy * tip * 0.4),
+                (tx + oy * tip * 0.9 - ox * tip * 0.4, ty - ox * tip * 0.9 - oy * tip * 0.4),
+                ink,
+            );
+        }
+    }
+    p.circle(cx, cy, 9.0, mix(look.key, look.well, 0.45));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_face_buttons(
+    p: &mut Painter,
+    look: &Look,
+    pal: &rayui::theme::ColorScheme,
+    st: &crate::app::app_input::AppButtonMapState,
+    profile: &AppInputProfile,
+    cx: f32,
+    cy: f32,
+    draw_well: bool,
+    pulse: f32,
+) {
+    let (d, r) = (45.0, 25.0);
+    if draw_well {
+        p.circle(cx, cy, d + r + 10.0, look.well);
+    }
+    for (btn, ox, oy) in [
+        (GameButton::X, 0.0, -1.0),
+        (GameButton::A, 1.0, 0.0),
+        (GameButton::B, 0.0, 1.0),
+        (GameButton::Y, -1.0, 0.0),
+    ] {
+        let (x, y) = (cx + ox * d, cy + oy * d);
+        let (fill, ink, stroke) = map_button_style(look, pal, st, profile, btn, false, pulse);
+        p.circle(x, y + 3.0, r, look.drop);
+        p.circle(x, y, r, fill);
+        if let Some((sc, sw)) = stroke {
+            p.ring(x, y, r - 0.5, r + sw, 0.0, 360.0, sc);
+        }
+        let tag = map_button_tag(profile, btn);
+        let fsize = if tag.len() > 2 { 13.0 } else { 19.0 };
+        p.text_center(&tag, x, y, fsize, Weight::Bold, ink);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_stick_btn(
+    p: &mut Painter,
+    look: &Look,
+    pal: &rayui::theme::ColorScheme,
+    st: &crate::app::app_input::AppButtonMapState,
+    profile: &AppInputProfile,
+    cx: f32,
+    cy: f32,
+    btn: GameButton,
+    draw_well: bool,
+    pulse: f32,
+) {
+    let (well, cap) = (56.0, 30.0);
+    if draw_well {
+        p.circle(cx, cy, well, look.deep);
+        p.ring(cx, cy, well - 3.0, well, 0.0, 360.0, look.drop);
+    }
+    let (fill, ink, stroke) = map_button_style(look, pal, st, profile, btn, false, pulse);
+    p.circle(cx, cy + 4.0, cap, look.drop);
+    p.circle(cx, cy, cap, fill);
+    if let Some((sc, sw)) = stroke {
+        p.ring(cx, cy, cap - 0.5, cap + sw, 0.0, 360.0, sc);
+    }
+    let tag = map_button_tag(profile, btn);
+    let fsize = if tag.len() > 3 { 12.5 } else { 15.0 };
+    p.text_center(&tag, cx, cy, fsize, Weight::Bold, ink);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_system_keys(
+    p: &mut Painter,
+    look: &Look,
+    pal: &rayui::theme::ColorScheme,
+    st: &crate::app::app_input::AppButtonMapState,
+    profile: &AppInputProfile,
+    cx: f32,
+    cy: f32,
+    pulse: f32,
+) {
+    let (w, h) = (96.0, 28.0);
+    for (btn, dx) in [(GameButton::Select, -88.0), (GameButton::Start, 88.0)] {
+        let (fill, ink, stroke) = map_button_style(look, pal, st, profile, btn, false, pulse);
+        let x = cx + dx - w / 2.0;
+        let y = cy - h / 2.0;
+        p.rect(x, y + 3.0, w, h, h / 2.0, look.drop);
+        p.rect(x, y, w, h, h / 2.0, fill);
+        if let Some((sc, sw)) = stroke {
+            p.outline(x, y, w, h, h / 2.0, sw, sc);
+        }
+        let tag = map_button_tag(profile, btn);
+        let fsize = if tag.len() > 4 { 12.0 } else { 14.0 };
+        p.text_center(&tag, cx + dx, y + h / 2.0, fsize, Weight::Bold, ink);
+    }
+
+    // Center FN key is permanently locked to the OS (shown dimmed).
+    let r = 17.0;
+    p.circle(cx, cy, r, alpha(look.key, 0.45));
+    p.text_center("FN", cx, cy, 11.5, Weight::Bold, alpha(look.label, 0.55));
 }

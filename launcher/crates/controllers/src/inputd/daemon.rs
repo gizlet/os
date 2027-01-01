@@ -8,12 +8,13 @@
 //!   slots `0..4`, forwarding bidirectional `EV_FF` rumble to physical motors.
 //! - Serves JSON-lines IPC on `/run/gizlet/inputd.sock` (`0600 root:root`).
 
+use super::app_input::{AppInputConfig, ForegroundOverrideTracker};
 use super::config::{ExtAction, InputdConfig};
 use super::normalize::{
-    classify_physical_group, detect_right_stick_layout, AbsAxis, ExtEvent, PhysicalDeviceInfo,
-    PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter, ABS_BRAKE, ABS_GAS,
-    ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_RIGHT,
-    BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
+    classify_physical_group, detect_right_stick_layout, AbsAxis, CanonicalState, ExtEvent,
+    PhysicalDeviceInfo, PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter,
+    ABS_BRAKE, ABS_GAS, ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z,
+    BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
     BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
@@ -278,6 +279,7 @@ struct IpcClient {
     id: u64,
     stream: UnixStream,
     buf: Vec<u8>,
+    subscribed_state: bool,
     subscribe_raw: bool,
 }
 
@@ -468,8 +470,11 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
 }
 
 struct Daemon {
+    prefix: PathBuf,
     device_dir: PathBuf,
     cfg: InputdConfig,
+    app_input: AppInputConfig,
+    overrides: ForegroundOverrideTracker,
     input_gid: Option<libc::gid_t>,
     nodes: HashMap<PathBuf, OpenPhysicalNode>,
     router: SlotRouter,
@@ -481,11 +486,17 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn new(device_dir: PathBuf) -> Self {
+    fn new(prefix: PathBuf, device_dir: PathBuf) -> Self {
         let cfg = InputdConfig::load(&InputdConfig::config_path(&device_dir));
+        let app_input = AppInputConfig::profile_dir_for_prefix(&prefix)
+            .map(|dir| AppInputConfig::load_or_migrate(&dir, cfg.dpad_as_left_stick))
+            .unwrap_or_default();
         Self {
+            prefix,
             device_dir,
             cfg,
+            app_input,
+            overrides: ForegroundOverrideTracker::default(),
             input_gid: input_group_gid(),
             nodes: HashMap::new(),
             router: SlotRouter::default(),
@@ -494,6 +505,27 @@ impl Daemon {
             clients: Vec::new(),
             next_client_id: 1,
             screen_off: false,
+        }
+    }
+
+    fn save_app_input(&self) {
+        if let Some(dir) = AppInputConfig::profile_dir_for_prefix(&self.prefix) {
+            let _ = self.app_input.save(&dir);
+        }
+    }
+
+    /// Mirrors `app_input.default.is_ab_swapped()` into the profile's `settings.ini`
+    /// so external readers (e.g. `host_broker`, desktop tools, or downgrades) stay aligned.
+    fn mirror_profile_swap_ab_to_settings(&self) {
+        let Some(dir) = AppInputConfig::profile_dir_for_prefix(&self.prefix) else {
+            return;
+        };
+        let path = gizlet_base::settings::settings_path(&dir);
+        let mut settings = gizlet_base::settings::Settings::load(&path);
+        let swapped = self.app_input.default.is_ab_swapped();
+        if settings.swap_ab != swapped {
+            settings.swap_ab = swapped;
+            let _ = settings.save(&path);
         }
     }
 
@@ -551,12 +583,32 @@ impl Daemon {
             has_extra_controls: self.router.has_extra_controls(),
             fn_switch_state: self.router.fn_switch_state(),
             active_slots: self.vpads.keys().copied().collect(),
+            app_input: self.app_input.clone(),
+            foreground_app: self.overrides.active_foreground().map(str::to_string),
+            suspend_mode: self.overrides.suspend_mode(),
         }
     }
 
     fn broadcast_state(&mut self) {
         let ev = InputdEvent::State(self.snapshot());
-        self.clients.retain_mut(|c| c.send_event(&ev));
+        let mut dropped = Vec::new();
+        self.clients.retain_mut(|c| {
+            if !c.subscribed_state {
+                return true;
+            }
+            let ok = c.send_event(&ev);
+            if !ok {
+                dropped.push(c.id);
+            }
+            ok
+        });
+        let mut leases_changed = false;
+        for id in dropped {
+            leases_changed |= self.overrides.on_client_disconnected(id);
+        }
+        if leases_changed {
+            self.reconcile_vpads();
+        }
     }
 
     fn broadcast_raw(&mut self, device_id: &str, code: &str, pressed: bool) {
@@ -707,8 +759,10 @@ impl Daemon {
 
     fn reconcile_vpads(&mut self) {
         let bypass = self.is_virtual_fn_bypassed();
-        let (desired, pre_sync) = self.router.compute_slots_filtered(
+        let active_profile = self.overrides.effective_profile(&self.app_input);
+        let (desired, pre_sync) = self.router.compute_slots_filtered_with_profile(
             &self.cfg,
+            active_profile.as_ref(),
             &mut self.virtual_fn,
             bypass,
             Instant::now(),
@@ -733,23 +787,41 @@ impl Daemon {
                 }
             }
             if let Some(vpad) = self.vpads.get_mut(&slot) {
-                if slot == 0 && !created_this {
+                if slot == 0 && !created_this && pre_sync != SelectPreSync::None {
+                    let select_pulse = {
+                        let raw = CanonicalState { select: true, ..CanonicalState::default() };
+                        match active_profile.as_ref() {
+                            Some(prof) => raw.apply_app_profile(prof),
+                            None => raw,
+                        }
+                    };
                     match pre_sync {
                         SelectPreSync::PressSelectFirst => {
                             let mut pre = vpad.last_state();
-                            pre.select = true;
+                            pre.merge(&select_pulse);
                             let _ = vpad.sync_state(&pre);
                         }
                         SelectPreSync::TapSelectFirst => {
-                            let mut pre = vpad.last_state();
-                            pre.select = true;
+                            let base = vpad.last_state();
+                            let mut pre = base;
+                            pre.merge(&select_pulse);
                             let _ = vpad.sync_state(&pre);
-                            pre.select = false;
-                            let _ = vpad.sync_state(&pre);
+                            let _ = vpad.sync_state(&base);
                         }
                         SelectPreSync::ReleaseSelectFirst => {
                             let mut pre = vpad.last_state();
-                            pre.select = false;
+                            if select_pulse.select { pre.select = false; }
+                            if select_pulse.south { pre.south = false; }
+                            if select_pulse.east { pre.east = false; }
+                            if select_pulse.north { pre.north = false; }
+                            if select_pulse.west { pre.west = false; }
+                            if select_pulse.l1 { pre.l1 = false; }
+                            if select_pulse.r1 { pre.r1 = false; }
+                            if select_pulse.start { pre.start = false; }
+                            if select_pulse.l3 { pre.l3 = false; }
+                            if select_pulse.r3 { pre.r3 = false; }
+                            if select_pulse.lt > 0 { pre.lt = 0; }
+                            if select_pulse.rt > 0 { pre.rt = 0; }
                             let _ = vpad.sync_state(&pre);
                         }
                         SelectPreSync::None => {}
@@ -948,8 +1020,16 @@ impl Daemon {
                 crate::bt_remote::daemon::send_volume_cmd(b'M');
             }
             ExtAction::DpadStickToggle => {
-                self.cfg.dpad_as_left_stick = !self.cfg.dpad_as_left_stick;
-                let _ = self.cfg.save(&InputdConfig::config_path(&self.device_dir));
+                if let Some(app_id) = self.overrides.active_foreground().map(str::to_string) {
+                    let mut prof = self.app_input.effective(Some(&app_id));
+                    prof.dpad_as_left_stick = Some(!prof.effective_dpad_stick());
+                    self.app_input.set_app_profile(&app_id, prof);
+                } else {
+                    let mut def = self.app_input.default.clone();
+                    def.dpad_as_left_stick = Some(!def.effective_dpad_stick());
+                    self.app_input.set_default_profile(def);
+                }
+                self.save_app_input();
                 self.reconcile_vpads();
                 self.broadcast_state();
             }
@@ -1003,11 +1083,15 @@ impl Daemon {
             InputdCommand::GetState => {
                 let ev = InputdEvent::State(self.snapshot());
                 if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+                    c.subscribed_state = true;
                     let _ = c.send_event(&ev);
                 }
             }
             InputdCommand::Reload => {
                 self.cfg = InputdConfig::load(&path);
+                if let Some(dir) = AppInputConfig::profile_dir_for_prefix(&self.prefix) {
+                    self.app_input = AppInputConfig::load_or_migrate(&dir, self.cfg.dpad_as_left_stick);
+                }
                 self.reconcile_vpads();
                 self.broadcast_state();
             }
@@ -1024,8 +1108,14 @@ impl Daemon {
                 self.broadcast_state();
             }
             InputdCommand::SetDpadAsLeftStick { enabled } => {
-                self.cfg.dpad_as_left_stick = enabled;
-                let _ = self.cfg.save(&path);
+                let mut def = self.app_input.default.clone();
+                def.dpad_as_left_stick = if enabled { Some(true) } else { None };
+                self.app_input.set_default_profile(def);
+                self.save_app_input();
+                if self.cfg.dpad_as_left_stick != enabled {
+                    self.cfg.dpad_as_left_stick = enabled;
+                    let _ = self.cfg.save(&path);
+                }
                 self.reconcile_vpads();
                 self.broadcast_state();
             }
@@ -1053,6 +1143,42 @@ impl Daemon {
             InputdCommand::InjectRemote { state } => {
                 self.router.set_remote_state(state.map(|s| s.into_canonical()));
                 self.reconcile_vpads();
+            }
+            InputdCommand::SetProfileDefaultInput { profile } => {
+                self.app_input.set_default_profile(profile);
+                self.save_app_input();
+                self.mirror_profile_swap_ab_to_settings();
+                self.reconcile_vpads();
+                self.broadcast_state();
+            }
+            InputdCommand::SetAppInputProfile { app_id, profile } => {
+                self.app_input.set_app_profile(&app_id, profile);
+                self.save_app_input();
+                self.reconcile_vpads();
+                self.broadcast_state();
+            }
+            InputdCommand::ResetAppInputProfile { app_id } => {
+                self.app_input.reset_app_profile(&app_id);
+                self.save_app_input();
+                self.reconcile_vpads();
+                self.broadcast_state();
+            }
+            InputdCommand::SetForegroundApp { app_id } => {
+                if self.overrides.set_foreground(client_id, app_id) {
+                    self.reconcile_vpads();
+                    self.broadcast_state();
+                }
+            }
+            InputdCommand::SetSuspendAppOverride { mode } => {
+                let changed = self.overrides.set_suspend(client_id, mode);
+                self.reconcile_vpads();
+                let ev = InputdEvent::State(self.snapshot());
+                if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+                    let _ = c.send_event(&ev);
+                }
+                if changed {
+                    self.broadcast_state();
+                }
             }
         }
     }
@@ -1145,7 +1271,7 @@ fn create_inotify_input_watch() -> Option<libc::c_int> {
 }
 
 /// Entry point for `gizlet inputd serve`.
-pub fn run(device_dir: PathBuf) -> io::Result<()> {
+pub fn run(prefix: PathBuf, device_dir: PathBuf) -> io::Result<()> {
     install_shutdown_signals();
     install_runtime_udev_rule();
 
@@ -1163,7 +1289,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
 
     let mut inotify_fd = create_inotify_input_watch();
     let mut screen_watch = gizlet_device::awake::ScreenWatch::connect_default();
-    let mut daemon = Daemon::new(device_dir);
+    let mut daemon = Daemon::new(prefix, device_dir);
     daemon.screen_off = screen_watch.screen_off;
     daemon.scan_input_dir();
 
@@ -1268,6 +1394,7 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                                     id,
                                     stream,
                                     buf: Vec::new(),
+                                    subscribed_state: false,
                                     subscribe_raw: false,
                                 });
                             }
@@ -1376,9 +1503,16 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
 
         if !dead_clients.is_empty() {
             let was_bypassed = daemon.is_virtual_fn_bypassed();
+            let mut leases_changed = false;
+            for &cid in &dead_clients {
+                leases_changed |= daemon.overrides.on_client_disconnected(cid);
+            }
             daemon.clients.retain(|c| !dead_clients.contains(&c.id));
-            if was_bypassed != daemon.is_virtual_fn_bypassed() {
+            if leases_changed || was_bypassed != daemon.is_virtual_fn_bypassed() {
                 daemon.reconcile_vpads();
+            }
+            if leases_changed {
+                daemon.broadcast_state();
             }
         }
         if need_rescan {

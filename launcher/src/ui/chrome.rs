@@ -1809,6 +1809,7 @@ mod tests {
             Page::BtRemoteConfig,
             Page::GamepadConfig,
             Page::ButtonTest,
+            Page::AppButtonMap,
             Page::UsbGamepad,
             Page::DisplayTest,
             Page::AudioTest,
