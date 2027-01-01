@@ -35,11 +35,13 @@ Concurrency, latch, and lifecycle invariants:
   inspection in vop2_isr() (matching upstream vp->event) so OSD commits
   wake on the exact latching vsync without synchronize_irq() frame drops.
 - Support nplanes == 0 (osd_zpos == 0), honor req.alpha in MIX alpha
-  blending, and grow backing buffers lazily up to 1280x1024 on reopen.
+  blending, lazily grow backing buffers up to 1280x1024 on reopen, and
+  return -EBUSY on visible commits while simultaneous dual-VP output or
+  a full mixer slice leaves no hardware OSD window available.
 
 ---
 diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
-index 843c7ef..535f7e4 100644
+index 843c7ef..30c0ae7 100644
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
 @@ -3,14 +3,20 @@
@@ -82,7 +84,7 @@ index 843c7ef..535f7e4 100644
  #include <drm/drm_gem_framebuffer_helper.h>
  #include <drm/drm_print.h>
  #include <drm/drm_probe_helper.h>
-@@ -155,6 +165,654 @@ static void vop2_win_disable(struct vop2_win *win)
+@@ -155,6 +165,681 @@ static void vop2_win_disable(struct vop2_win *win)
  		vop2_win_write(win, VOP2_WIN_CLUSTER_ENABLE, 0);
  }
  
@@ -587,6 +589,11 @@ index 843c7ef..535f7e4 100644
 +		}
 +
 +		mutex_lock(&vop2->vop2_lock);
++		if (vop2_osd_is_dual_vp(vop2->active_vp_mask)) {
++			mutex_unlock(&vop2->vop2_lock);
++			ret = -EBUSY;
++			goto out_commit;
++		}
 +		vp = vop2_osd_active_vp(vop2);
 +		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
 +		    !vop2_osd_rect_valid(req.x, req.y, req.w, req.h,
@@ -605,6 +612,28 @@ index 843c7ef..535f7e4 100644
 +			armed = (drm_crtc_vblank_get(&vp->crtc) == 0);
 +
 +		mutex_lock(&vop2->ovl_lock);
++		if (vp && READ_ONCE(vp->active)) {
++			u8 drm_zpos[VOP2_OSD_MAX_PLANES];
++			u8 osd_zpos, osd_layer;
++			unsigned int ofs = 0, i;
++
++			for (i = 0; i < vp->id; i++)
++				ofs += vop2->vps[i].nlayers;
++			for (i = 0; i < vp->drm_plane_count; i++)
++				drm_zpos[i] = vp->drm_planes[i].zpos;
++
++			if (vop2_osd_find_borrow_win_locked(vop2, vp) < 0 ||
++			    !vop2_osd_choose_layer(ofs, vp->nlayers, drm_zpos,
++						   vp->drm_plane_count,
++						   &osd_zpos, &osd_layer)) {
++				mutex_unlock(&vop2->ovl_lock);
++				mutex_unlock(&vop2->vop2_lock);
++				if (armed)
++					drm_crtc_vblank_put(&vp->crtc);
++				ret = -EBUSY;
++				goto out_commit;
++			}
++		}
 +		vop2->osd_visible = true;
 +		vop2->osd_alpha = req.alpha;
 +		vop2->osd_dma_addr = rk_obj->dma_addr +
@@ -737,7 +766,7 @@ index 843c7ef..535f7e4 100644
  static u32 vop2_get_bpp(const struct drm_format_info *format)
  {
  	switch (format->format) {
-@@ -664,6 +1322,11 @@ static int vop2_convert_csc_mode(int csc_mode)
+@@ -664,6 +1349,11 @@ static int vop2_convert_csc_mode(int csc_mode)
  	}
  }
  
@@ -749,7 +778,7 @@ index 843c7ef..535f7e4 100644
  /*
   * colorspace path:
   *      Input        Win csc                     Output
-@@ -785,7 +1448,7 @@ static void rk3588_vop2_power_domain_enable_all(struct vop2 *vop2)
+@@ -785,7 +1475,7 @@ static void rk3588_vop2_power_domain_enable_all(struct vop2 *vop2)
  	vop2_writel(vop2, RK3588_SYS_PD_CTRL, pd);
  }
  
@@ -758,7 +787,7 @@ index 843c7ef..535f7e4 100644
  {
  	int ret;
  	u32 version;
-@@ -793,25 +1456,26 @@ static void vop2_enable(struct vop2 *vop2)
+@@ -793,25 +1483,26 @@ static void vop2_enable(struct vop2 *vop2)
  	ret = pm_runtime_resume_and_get(vop2->dev);
  	if (ret < 0) {
  		drm_err(vop2->drm, "failed to get pm runtime: %d\n", ret);
@@ -789,7 +818,7 @@ index 843c7ef..535f7e4 100644
  	}
  
  	/*
-@@ -846,6 +1510,17 @@ static void vop2_enable(struct vop2 *vop2)
+@@ -846,6 +1537,17 @@ static void vop2_enable(struct vop2 *vop2)
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
  	vop2_writel(vop2, RK3568_SYS1_INT_EN,
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
@@ -807,7 +836,7 @@ index 843c7ef..535f7e4 100644
  }
  
  static void vop2_disable(struct vop2 *vop2)
-@@ -859,6 +1534,8 @@ static void vop2_disable(struct vop2 *vop2)
+@@ -859,6 +1561,8 @@ static void vop2_disable(struct vop2 *vop2)
  	clk_disable_unprepare(vop2->pclk);
  	clk_disable_unprepare(vop2->aclk);
  	clk_disable_unprepare(vop2->hclk);
@@ -816,7 +845,7 @@ index 843c7ef..535f7e4 100644
  }
  
  static bool vop2_vp_dsp_lut_is_enabled(struct vop2_video_port *vp)
-@@ -933,10 +1610,48 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -933,10 +1637,48 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  	vop2_lock(vop2);
  
  	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
@@ -865,7 +894,7 @@ index 843c7ef..535f7e4 100644
  	/*
  	 * Vop standby will take effect at end of current frame,
  	 * if dsp hold valid irq happen, it means standby complete.
-@@ -962,6 +1677,33 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -962,6 +1704,33 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  
  	clk_disable_unprepare(vp->dclk);
  
@@ -899,7 +928,7 @@ index 843c7ef..535f7e4 100644
  	vop2->enable_count--;
  
  	if (!vop2->enable_count)
-@@ -969,6 +1711,8 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -969,6 +1738,8 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  
  	vop2_unlock(vop2);
  
@@ -908,7 +937,7 @@ index 843c7ef..535f7e4 100644
  	if (crtc->state->event && !crtc->state->active) {
  		spin_lock_irq(&crtc->dev->event_lock);
  		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-@@ -1090,8 +1834,8 @@ static int vop2_plane_atomic_check(struct drm_plane *plane,
+@@ -1090,8 +1861,8 @@ static int vop2_plane_atomic_check(struct drm_plane *plane,
  	return 0;
  }
  
@@ -919,7 +948,7 @@ index 843c7ef..535f7e4 100644
  {
  	struct drm_plane_state *old_pstate = NULL;
  	struct vop2_win *win = to_vop2_win(plane);
-@@ -1104,10 +1848,25 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane,
+@@ -1104,10 +1875,25 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane,
  	if (old_pstate && !old_pstate->crtc)
  		return;
  
@@ -945,7 +974,7 @@ index 843c7ef..535f7e4 100644
  /*
   * The color key is 10 bit, so all format should
   * convert to 10 bit here.
-@@ -1164,8 +1923,8 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1164,8 +1950,8 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	struct drm_plane_state *pstate = plane->state;
  	struct drm_crtc *crtc = pstate->crtc;
  	struct vop2_win *win = to_vop2_win(plane);
@@ -956,7 +985,7 @@ index 843c7ef..535f7e4 100644
  	struct vop2 *vop2 = win->vop2;
  	struct drm_framebuffer *fb = pstate->fb;
  	u32 bpp = vop2_get_bpp(fb->format);
-@@ -1191,15 +1950,23 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1191,15 +1977,23 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	dma_addr_t yrgb_mst;
  	dma_addr_t uv_mst;
  
@@ -983,7 +1012,7 @@ index 843c7ef..535f7e4 100644
  	}
  
  	afbc_en = drm_is_afbc(fb->modifier);
-@@ -1245,11 +2012,11 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1245,11 +2039,11 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	    WARN_ON(dest->y1 + dsp_h > adjusted_mode->vdisplay) ||
  	    WARN_ON(dsp_w < 4) || WARN_ON(dsp_h < 4) ||
  	    WARN_ON(src_w < 4) || WARN_ON(src_h < 4))
@@ -997,7 +1026,7 @@ index 843c7ef..535f7e4 100644
  
  	act_info = (src_h - 1) << 16 | ((src_w - 1) & 0xffff);
  	dsp_info = (dsp_h - 1) << 16 | ((dsp_w - 1) & 0xffff);
-@@ -1399,6 +2166,9 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1399,6 +2193,9 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  		vop2_win_write(win, VOP2_WIN_CLUSTER_LB_MODE, lb_mode);
  		vop2_win_write(win, VOP2_WIN_CLUSTER_ENABLE, 1);
  	}
@@ -1007,7 +1036,7 @@ index 843c7ef..535f7e4 100644
  }
  
  static const struct drm_plane_helper_funcs vop2_plane_helper_funcs = {
-@@ -1663,8 +2433,15 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1663,8 +2460,15 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  		return;
  	}
  
@@ -1025,7 +1054,7 @@ index 843c7ef..535f7e4 100644
  
  	vop2->enable_count++;
  
-@@ -1692,6 +2469,12 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1692,6 +2496,12 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  	}
  
  	if (!clock) {
@@ -1038,7 +1067,7 @@ index 843c7ef..535f7e4 100644
  		vop2_unlock(vop2);
  		return;
  	}
-@@ -1809,6 +2592,56 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1809,6 +2619,56 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  
  	drm_crtc_vblank_on(crtc);
  
@@ -1095,7 +1124,7 @@ index 843c7ef..535f7e4 100644
  	vop2_unlock(vop2);
  }
  
-@@ -1876,6 +2709,8 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1876,6 +2736,8 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
  	struct vop2_video_port *vp = to_vop2_video_port(crtc);
  	struct vop2 *vop2 = vp->vop2;
@@ -1104,7 +1133,7 @@ index 843c7ef..535f7e4 100644
  
  	/* In case of modeset, gamma lut update already happened in atomic enable */
  	if (!drm_atomic_crtc_needs_modeset(crtc_state) && crtc_state->color_mgmt_changed)
-@@ -1883,10 +2718,22 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1883,10 +2745,22 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  
  	vop2_post_config(crtc);
  
@@ -1128,7 +1157,7 @@ index 843c7ef..535f7e4 100644
  	if (crtc->state->event) {
  		WARN_ON(drm_crtc_vblank_get(crtc));
  		vp->event = crtc->state->event;
-@@ -1894,6 +2741,10 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1894,6 +2768,10 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  	}
  
  	spin_unlock_irq(&crtc->dev->event_lock);
@@ -1139,7 +1168,7 @@ index 843c7ef..535f7e4 100644
  }
  
  static const struct drm_crtc_helper_funcs vop2_crtc_helper_funcs = {
-@@ -2259,19 +3110,32 @@ static irqreturn_t vop2_isr(int irq, void *data)
+@@ -2259,19 +3137,32 @@ static irqreturn_t vop2_isr(int irq, void *data)
  			}
  
  			if (irqs & VP_INT_FS_FIELD) {
@@ -1176,7 +1205,7 @@ index 843c7ef..535f7e4 100644
  				ret = IRQ_HANDLED;
  			}
  
-@@ -2455,6 +3319,17 @@ static int vop2_create_crtcs(struct vop2 *vop2)
+@@ -2455,6 +3346,17 @@ static int vop2_create_crtcs(struct vop2 *vop2)
  		if (vop2_is_mirror_win(win))
  			continue;
  
@@ -1194,7 +1223,7 @@ index 843c7ef..535f7e4 100644
  		win->type = DRM_PLANE_TYPE_OVERLAY;
  
  		possible_crtcs = 0;
-@@ -2661,6 +3536,11 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
+@@ -2661,6 +3563,11 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
  	vop2->ops = vop2_data->ops;
  	vop2->version = vop2_data->version;
  	vop2->drm = drm;
@@ -1206,7 +1235,7 @@ index 843c7ef..535f7e4 100644
  
  	dev_set_drvdata(dev, vop2);
  
-@@ -2802,6 +3682,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
+@@ -2802,6 +3709,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
  
  	rockchip_drm_dma_init_device(vop2->drm, vop2->dev);
  
@@ -1215,7 +1244,7 @@ index 843c7ef..535f7e4 100644
  	pm_runtime_enable(&pdev->dev);
  
  	return 0;
-@@ -2816,6 +3698,8 @@ static void vop2_unbind(struct device *dev, struct device *master, void *data)
+@@ -2816,6 +3725,8 @@ static void vop2_unbind(struct device *dev, struct device *master, void *data)
  {
  	struct vop2 *vop2 = dev_get_drvdata(dev);
  
@@ -1225,7 +1254,7 @@ index 843c7ef..535f7e4 100644
  
  	if (vop2->rgb)
 diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
-index 3772265..f2265d0 100644
+index 3772265..228867c 100644
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
 @@ -7,7 +7,12 @@
@@ -1328,7 +1357,7 @@ index 3772265..f2265d0 100644
  	/* must be put at the end of the struct */
  	struct vop2_win win[];
  };
-@@ -798,6 +869,299 @@ enum vop2_layer_phy_id {
+@@ -798,6 +869,305 @@ enum vop2_layer_phy_id {
  	ROCKCHIP_VOP2_PHY_ID_INVALID = -1,
  };
  
@@ -1438,6 +1467,12 @@ index 3772265..f2265d0 100644
 +	return (int)((port_sel >> shift) & 0x3U);
 +}
 +
++static inline bool vop2_osd_is_dual_vp(u32 active_vp_mask)
++{
++	return active_vp_mask != 0U &&
++	       (active_vp_mask & (active_vp_mask - 1U)) != 0U;
++}
++
 +static inline int vop2_osd_borrow_phys_id(u32 active_vp_mask,
 +					  unsigned int primary_phys_id,
 +					  u32 drm_win_mask,
@@ -1446,7 +1481,7 @@ index 3772265..f2265d0 100644
 +	unsigned int target;
 +
 +	/* Require exactly one active video port. */
-+	if (!active_vp_mask || (active_vp_mask & (active_vp_mask - 1U)))
++	if (!active_vp_mask || vop2_osd_is_dual_vp(active_vp_mask))
 +		return -1;
 +
 +	if (reserved_phys_id >= 0) {

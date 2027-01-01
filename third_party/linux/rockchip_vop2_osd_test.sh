@@ -141,6 +141,11 @@ int main(void)
 		    vop2_osd_rect_valid(4097, 0, 64, 64, 1280, 1024, 0, 0), false);
 
 	/* 3. Borrow window selection matrix (DSI, HDMI, dual-VP, 0-VP, 1-VP). */
+	expect_bool("dual-vp-none", vop2_osd_is_dual_vp(0U), false);
+	expect_bool("dual-vp-single-vp0", vop2_osd_is_dual_vp(1U << 0), false);
+	expect_bool("dual-vp-single-vp1", vop2_osd_is_dual_vp(1U << 1), false);
+	expect_bool("dual-vp-both", vop2_osd_is_dual_vp((1U << 0) | (1U << 1)), true);
+	expect_bool("dual-vp-three", vop2_osd_is_dual_vp(0x7U), true);
 	expect_int("borrow-dsi-gets-smart0",
 		   vop2_osd_borrow_phys_id(1U << 1, ROCKCHIP_VOP2_ESMART0,
 					   1U << ROCKCHIP_VOP2_ESMART0, -1),
@@ -341,6 +346,7 @@ grep -q '^\+.*vp->osd_armed_gen = gen;' "$osd_patch"
 grep -q '^\+.*WRITE_ONCE(vp->osd_latched_gen,' "$osd_patch"
 grep -q '^\+.*nvps == 1' "$osd_patch"
 grep -q '^\+.*vop2_osd_glb_alpha(vop2->osd_alpha);' "$osd_patch"
+grep -q '^\+.*if (vop2_osd_is_dual_vp(vop2->active_vp_mask))' "$osd_patch"
 
 # Guard against reintroducing synchronize_irq() frame-drop waits.
 if grep -q '^\+.*synchronize_irq(' "$osd_patch"; then
