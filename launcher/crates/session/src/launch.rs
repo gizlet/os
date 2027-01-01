@@ -251,8 +251,10 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     let mut native_mount: Option<gizlet_packages::layout::NativePayloadMount> = None;
     // Resolve the same profile once for the asset plan and the media worker.
     let host_ctx = if run_as.is_some() && !service {
-        Some(crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang)
-            .map_err(|e| format!("cannot start {id}: {e}"))?)
+        let mut ctx = crate::host_broker::Ctx::resolve(library.prefix(), &package.manifest, mode, lang)
+            .map_err(|e| format!("cannot start {id}: {e}"))?;
+        ctx.args = args.to_vec();
+        Some(ctx)
     } else {
         None
     };
@@ -432,7 +434,8 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
         .env_remove(gizlet_base::names::DESKTOP_CGROUP_ENV)
         .env_remove(gizlet_base::names::DESKTOP_PRESSURE_ENV)
         .env_remove(gizlet_base::names::DESKTOP_MEDIA_ENV)
-        .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV);
+        .env_remove(gizlet_base::names::DESKTOP_USERNS_FD_ENV)
+        .env_remove(crate::host_broker::ARGS_FILE_ENV);
     if run_as.is_some() && package.manifest.desktop_session == Some(apps::DesktopSession::Container) {
         cmd.env(gizlet_base::names::INTERNAL_DESKTOP_USERNS_ENV, "1");
     }
@@ -446,6 +449,7 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
                 lang: lang.into(),
                 swap_ab,
                 mode,
+                args: args.to_vec(),
                 desktop_session: package.manifest.desktop_session,
             };
             let broker = crate::broker::Broker::start(caller, library.prefix()).map_err(|e| format!("cannot start {id}: {e}"))?;
@@ -460,8 +464,7 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     let host_broker = match (&run_as, host_ctx) {
         (Some(user), Some(ctx)) => {
             let paths = crate::handoff::Paths::system();
-            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone())
-                .with_caller_args(args.to_vec());
+            let backend = crate::host_broker::device::Device::new(library.prefix().to_path_buf(), paths.clone());
             #[cfg(target_os = "linux")]
             let backend = {
                 let mut backend = backend;
@@ -538,13 +541,19 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     drop(active);
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     gizlet_device::drm_reset::clear_non_primary_planes();
+    let mut clear_next = false;
+    let mut return_home = false;
     let status = match outcome {
         crate::supervise::Outcome::Ended(status) => status,
-        // Quitting the profile's launcher from the FN menu leaves the person on the built-in home.
+        // Quitting from the FN menu pops one layer (and clears any racing next handoff);
+        // quitting the profile's launcher leaves the person on the built-in home.
         crate::supervise::Outcome::Quit(status) => {
-            if mode == gizlet_packages::permissions::Mode::Launcher {
-                crate::handoff::Paths::system().stay_home(true);
-            }
+            clear_next = true;
+            status
+        }
+        // Returning home unwinds every Target::App layer straight to home.
+        crate::supervise::Outcome::ReturnHome(status) => {
+            return_home = true;
             status
         }
         // It ended after coming back from the background: its status went to the run that started it.
@@ -562,6 +571,11 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
         // comes forward.
         crate::supervise::Outcome::Background => {
             drop(uinput_broker);
+            drop(host_broker);
+            drop(broker);
+            if let Err(error) = crate::handoff::Paths::system().request_return_home() {
+                eprintln!("gizlet: cannot record background return home: {error}");
+            }
             if let (Some(rootfs), Some(pid)) = (rootfs, app_pid) {
                 if let Err(error) = rootfs.keep_for(id, pid) {
                     eprintln!("gizlet: {error}; {id}'s root filesystem stays mounted until it runs again");
@@ -580,9 +594,25 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
             std::process::exit(0);
         }
     };
+    // Drop brokers before updating handoff state so a dying app cannot race another apps.launch.
     drop(uinput_broker);
     drop(host_broker);
     drop(broker);
+    if return_home {
+        if mode == gizlet_packages::permissions::Mode::Launcher {
+            crate::handoff::Paths::system().stay_home(true);
+        }
+        if let Err(error) = crate::handoff::Paths::system().request_return_home() {
+            eprintln!("gizlet: cannot record return home: {error}");
+        }
+    } else if clear_next {
+        if mode == gizlet_packages::permissions::Mode::Launcher {
+            crate::handoff::Paths::system().stay_home(true);
+        }
+        if let Err(error) = crate::handoff::Paths::system().clear_next() {
+            eprintln!("gizlet: cannot clear pending handoff: {error}");
+        }
+    }
     drop(native_mount);
     drop(runner_mounts);
     drop(rootfs);

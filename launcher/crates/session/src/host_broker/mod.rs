@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 pub const HOST_SOCK_ENV: &str = "GIZLET_HOST_SOCK";
 /// How the broker tells `gizlet host` the mode the app runs in.
 pub const MODE_ENV: &str = "GIZLET_HOST_MODE";
+/// Root-only 0600 JSON file carrying the caller's launch arguments to `gizlet host` without hitting `MAX_ARG_STRLEN`.
+pub const ARGS_FILE_ENV: &str = "GIZLET_HOST_ARGS_FILE";
 /// Where the sockets are: root's, 0711, so each app reaches only its own by name.
 const DIR: &str = "/run/gizlet/host";
 /// The protocol's version in `hello`.
@@ -132,6 +134,8 @@ impl Error {
 pub struct Ctx {
     pub app_id: String,
     pub mode: Mode,
+    /// CLI arguments the running app was started with, preserved when pushing `Target::App` onto the return stack.
+    pub args: Vec<String>,
     pub desktop_session: Option<gizlet_packages::apps::DesktopSession>,
     pub kids: bool,
     pub profile_id: String,
@@ -154,6 +158,7 @@ impl Ctx {
         Ok(Ctx {
             app_id: manifest.id.clone(),
             mode,
+            args: Vec::new(),
             desktop_session: manifest.desktop_session,
             kids: context.kids,
             profile_id: context.profile_id,
@@ -179,12 +184,12 @@ impl Ctx {
         self.effective.iter().map(|p| p.id()).collect()
     }
 
-    /// The program it is, as the session starts it again after the app it asks for.
-    fn as_target(&self) -> Option<Target> {
+    /// The program it is, as the session starts it again after the app or page it hands off to.
+    pub(crate) fn as_target(&self) -> Target {
         match self.mode {
-            Mode::Launcher => Some(Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Launcher }),
-            Mode::Preview => Some(Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Preview }),
-            Mode::App => None,
+            Mode::Launcher => Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Launcher },
+            Mode::Preview => Target::Launcher { id: self.app_id.clone(), mode: LauncherMode::Preview },
+            Mode::App => Target::App { id: self.app_id.clone(), args: self.args.clone() },
         }
     }
 }
@@ -286,11 +291,6 @@ pub trait Backend: Send + Sync {
         _items: &[crate::confirm::InstallItem],
     ) -> crate::confirm::HostAnswer {
         self.confirm(ctx, request)
-    }
-    /// Hands the screen to the built-in Launcher's confirmation dialog (`--open confirm`) and
-    /// preserves any outer `return_to` target on the session's `return_stack`.
-    fn handoff_confirm(&self, ctx: &Ctx) -> Result<(), Error> {
-        self.handoff(Target::System { target: SystemTarget::Confirm.as_string() }, ctx.as_target())
     }
     /// Storage use: the data partition and each app's and runtime's size.
     fn storage(&self) -> Value;
@@ -406,7 +406,14 @@ pub const METHODS: [(&str, Permission); 33] = [
 
 /// The `hello` the app gets first.
 pub fn hello(ctx: &Ctx, backend: &dyn Backend) -> Value {
-    let return_context = if ctx.mode.is_launcher() { backend.return_context() } else { None };
+    let return_context = if ctx.mode.is_launcher()
+        || ctx.has(Permission::AppsRead)
+        || ctx.has(Permission::AppsLaunch)
+    {
+        backend.return_context()
+    } else {
+        None
+    };
     json!({
         "type": "hello",
         "version": VERSION,
@@ -441,6 +448,20 @@ fn flag(map: &Map<String, Value>, key: &str) -> Result<bool, Error> {
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(Error::invalid(format!("{key} must be true or false"))),
     }
+}
+
+/// Optional `"return"` parameter for handoff methods (defaults to `true`: push the caller onto the
+/// return stack). Launchers cannot pass `false`; they use `system.open("home")` to leave home.
+fn return_flag(ctx: &Ctx, map: &Map<String, Value>) -> Result<bool, Error> {
+    let want = match map.get("return") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(Error::invalid("return must be true or false")),
+    };
+    if !want && ctx.mode.is_launcher() {
+        return Err(Error::invalid("return: false is only allowed in app mode"));
+    }
+    Ok(want)
 }
 
 fn percent(map: &Map<String, Value>, key: &str, min: u8, max: u8) -> Result<u8, Error> {
@@ -500,8 +521,9 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             Ok(json!({ "app": find_app(ctx, backend, app_id(&p, "id")?)? }))
         }
         "apps.launch" => {
-            let p = object(params, &["id", "args"])?;
+            let p = object(params, &["id", "args", "return"])?;
             let id = app_id(&p, "id")?;
+            let want_return = return_flag(ctx, &p)?;
             let args: Vec<String> = match p.get("args") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(list)) if list.len() <= 64 => list
@@ -520,17 +542,18 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
                 Some("offline") => return Err(Error::new(code::ASSETS_OFFLINE, "storage for required app data is offline")),
                 _ => {}
             }
-            backend.handoff(Target::App { id: id.into(), args }, ctx.as_target())?;
+            backend.handoff(Target::App { id: id.into(), args }, want_return.then(|| ctx.as_target()))?;
             Ok(json!({ "handoff": "exit_to_run" }))
         }
         "apps.resume" => {
-            let p = object(params, &["id"])?;
+            let p = object(params, &["id", "return"])?;
             let id = app_id(&p, "id")?;
+            let want_return = return_flag(ctx, &p)?;
             if backend.backgrounded().as_deref() != Some(id) {
                 return Err(Error::not_found(format!("{id} is not playing in the background")));
             }
             find_app(ctx, backend, id)?;
-            backend.handoff(Target::App { id: id.into(), args: Vec::new() }, ctx.as_target())?;
+            backend.handoff(Target::App { id: id.into(), args: Vec::new() }, want_return.then(|| ctx.as_target()))?;
             Ok(json!({ "handoff": "exit_to_resume" }))
         }
         "status.get" => {
@@ -544,15 +567,17 @@ pub fn call(ctx: &Ctx, backend: &dyn Backend, method: &str, params: &Value) -> R
             Ok(json!({ "jobs": backend.downloads() }))
         }
         "system.open" => {
-            let p = object(params, &["target"])?;
+            let p = object(params, &["target", "return"])?;
             let target = string(&p, "target")?;
+            let want_return = return_flag(ctx, &p)?;
             let page = SystemTarget::parse(target)
                 .filter(SystemTarget::app_openable)
                 .ok_or_else(|| Error::invalid(format!("unknown system page {target:?}")))?;
             if ctx.kids && !page.kids_allowed() {
                 return Err(Error::kids(format!("{target} is not open in kids mode")));
             }
-            backend.handoff(Target::System { target: page.as_string() }, ctx.as_target())?;
+            let push = (page != SystemTarget::Home && want_return).then(|| ctx.as_target());
+            backend.handoff(Target::System { target: page.as_string() }, push)?;
             Ok(json!({ "handoff": "exit_to_system" }))
         }
         "device.set_volume" => {
@@ -1002,7 +1027,7 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
                     eprintln!("gizlet: not handing the screen to {id}: it is not installed");
                 } else if !backend.allowed(ctx, &id) {
                     eprintln!("gizlet: not handing the screen to {id}: it is not allowed in this profile");
-                } else if backend.handoff(Target::App { id: id.clone(), args: Vec::new() }, ctx.as_target()).is_ok() {
+                } else if backend.handoff(Target::App { id: id.clone(), args: Vec::new() }, Some(ctx.as_target())).is_ok() {
                     println!("gizlet: {} hands the screen to {id}, as asked", ctx.app_id);
                 }
             }
@@ -1085,12 +1110,24 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
         ["apps"] => ("apps.list", json!({})),
         ["apps", "--services"] => ("apps.list", json!({ "include_services": true })),
         ["app", id] => ("apps.get", json!({ "id": id })),
-        ["launch", id] => ("apps.launch", json!({ "id": id })),
-        ["launch", id, "--", args @ ..] => ("apps.launch", json!({ "id": id, "args": args })),
-        ["resume", id] => ("apps.resume", json!({ "id": id })),
+        ["launch", id] if *id != "--no-return" => ("apps.launch", json!({ "id": id })),
+        ["launch", id, "--no-return"] | ["launch", "--no-return", id] if *id != "--no-return" => {
+            ("apps.launch", json!({ "id": id, "return": false }))
+        }
+        ["launch", id, "--", args @ ..] if *id != "--no-return" => ("apps.launch", json!({ "id": id, "args": args })),
+        ["launch", id, "--no-return", "--", args @ ..] | ["launch", "--no-return", id, "--", args @ ..] if *id != "--no-return" => {
+            ("apps.launch", json!({ "id": id, "args": args, "return": false }))
+        }
+        ["resume", id] if *id != "--no-return" => ("apps.resume", json!({ "id": id })),
+        ["resume", id, "--no-return"] | ["resume", "--no-return", id] if *id != "--no-return" => {
+            ("apps.resume", json!({ "id": id, "return": false }))
+        }
         ["status"] => ("status.get", json!({})),
         ["downloads"] => ("downloads.list", json!({})),
-        ["open", target] => ("system.open", json!({ "target": target })),
+        ["open", target] if *target != "--no-return" => ("system.open", json!({ "target": target })),
+        ["open", target, "--no-return"] | ["open", "--no-return", target] if *target != "--no-return" => {
+            ("system.open", json!({ "target": target, "return": false }))
+        }
         ["volume", "set", n] => ("device.set_volume", json!({ "percent": number(n)? })),
         ["volume", "mute", on @ ("on" | "off")] => ("device.set_muted", json!({ "muted": *on == "on" })),
         ["brightness", "set", n] => ("device.set_brightness", json!({ "percent": number(n)? })),
@@ -1211,8 +1248,8 @@ pub fn parse_command(args: &[String]) -> Result<(&'static str, Value), String> {
 
 pub const USAGE: &str = "\
 usage: gizlet host COMMAND [--json]   (for apps the profile granted permissions)
-  hello | apps [--services] | app ID | launch ID [-- ARGS] | resume ID
-  status | downloads | open TARGET
+  hello | apps [--services] | app ID | launch ID [--no-return] [-- ARGS] | resume ID [--no-return]
+  status | downloads | open TARGET [--no-return]
   volume set N | volume mute on|off | brightness set N | sleep
   media ID play|pause|next|previous|stop | media ID seek SECONDS | media ID skipto N
   media-vol ID N | download-cancel ID
@@ -1322,13 +1359,20 @@ pub fn command(args: &[String]) -> i32 {
     let mode = std::env::var(MODE_ENV).ok().and_then(|m| Mode::parse(&m)).unwrap_or(Mode::App);
     let lang = std::env::var("GIZLET_LANG").unwrap_or_else(|_| "en".into());
     let library = gizlet_packages::apps::Library::open();
-    let ctx = match library.get(&app).and_then(|package| Ctx::resolve(library.prefix(), &package.manifest, mode, &lang)) {
+    let mut ctx = match library.get(&app).and_then(|package| Ctx::resolve(library.prefix(), &package.manifest, mode, &lang)) {
         Ok(ctx) => ctx,
         Err(error) => {
             eprintln!("gizlet host: {error}");
             return 1;
         }
     };
+    if let Some(path) = std::env::var_os(ARGS_FILE_ENV) {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(parsed) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                ctx.args = parsed;
+            }
+        }
+    }
     let backend = device::Device::new(library.prefix().to_path_buf(), crate::handoff::Paths::system());
     print_answer(call(&ctx, &backend, method, &params), json_only)
 }

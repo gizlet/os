@@ -71,6 +71,12 @@ pub const ACTIVE: &str = "/run/gizlet-launcher-active";
 pub const RESTART_PAUSE: Duration = Duration::from_secs(1);
 /// How long a launcher asked to hand the screen over by someone else has to save and end.
 pub const HANDOFF_GRACE: Duration = Duration::from_millis(1500);
+/// Maximum `Target::App` frames kept on the return stack (a bottom `Target::Launcher` is never evicted).
+pub const MAX_APP_RETURN_DEPTH: usize = 8;
+/// A turn at or under this duration counts toward rapid bounce-loop detection.
+pub const RAPID_APP_TURN: Duration = Duration::from_secs(2);
+/// Consecutive rapid hops involving app handoffs/returns before auto-unwinding to home.
+pub const MAX_RAPID_HOPS: u32 = 6;
 
 /// How the profile's launcher runs: as the launcher, or tried out from the built-in Launcher.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +124,16 @@ pub enum Target {
     System { target: String },
 }
 
+impl Target {
+    /// The app ID this target runs, for cycle detection (`None` for built-in system pages).
+    pub fn app_id(&self) -> Option<&str> {
+        match self {
+            Target::App { id, .. } | Target::Launcher { id, .. } => Some(id.as_str()),
+            Target::System { .. } => None,
+        }
+    }
+}
+
 /// How the program the profile's launcher started last ended, for the launcher to pick up from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturnContext {
@@ -133,6 +149,10 @@ pub struct ReturnContext {
     pub backgrounded: bool,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// What [`STATE`] holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -140,12 +160,23 @@ pub struct State {
     pub next: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_to: Option<Target>,
-    /// Outer return targets preserved across nested temporary handoffs (for example
-    /// custom launcher -> installer app -> built-in confirmation dialog -> installer app -> custom launcher).
+    /// Outer return targets preserved across nested app handoffs (for example
+    /// custom launcher -> file manager -> game -> file manager -> custom launcher).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_stack: Vec<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_context: Option<ReturnContext>,
+    /// Clear all `Target::App` frames after the foreground app exits and return directly to home.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unwind_apps: bool,
+}
+
+impl State {
+    /// Whether an ordinary app (`Target::App`) sits anywhere on the active return stack.
+    pub fn has_app_return(&self) -> bool {
+        matches!(self.return_to, Some(Target::App { .. }))
+            || self.return_stack.iter().any(|t| matches!(t, Target::App { .. }))
+    }
 }
 
 /// Where the session keeps its files: `/run` on Gizlet OS, a folder of their own in tests.
@@ -237,32 +268,82 @@ impl Paths {
         state
     }
 
-    /// Asks for `next`, keeping what comes back after it unless `return_to` names something.
-    pub fn request(&self, next: Target, return_to: Option<Target>) -> std::io::Result<()> {
+    /// Unified locked stack-aware handoff transition.
+    ///
+    /// - Builds the full stack `[return_stack..., return_to]`.
+    /// - If `next.app_id()` is already on the stack (whether pushing or replacing), collapses the
+    ///   stack down to that frame (restoring `Target::Launcher` mode if the hit frame was the
+    ///   profile launcher) so cycles can never form.
+    /// - Otherwise, when `push` is `Some(caller)`, pushes `caller` idempotently (no duplicate top)
+    ///   and enforces [`MAX_APP_RETURN_DEPTH`] by evicting only the oldest `Target::App` frames,
+    ///   never a bottom `Target::Launcher`.
+    /// - Clears stale `return_context` and `unwind_apps`.
+    pub fn handoff_with(&self, mut next: Target, push: Option<Target>) -> std::io::Result<()> {
         let _lock = lock_state(&self.state)?;
         let mut state = self.read_state();
-        state.next = Some(next);
-        if return_to.is_some() {
-            state.return_to = return_to;
+        let mut stack = state.return_stack;
+        if let Some(top) = state.return_to.take() {
+            stack.push(top);
         }
+        let collapsed = if let Some(pos) = next
+            .app_id()
+            .and_then(|next_id| stack.iter().position(|t| t.app_id() == Some(next_id)))
+        {
+            if let Target::Launcher { id, mode } = &stack[pos] {
+                next = Target::Launcher { id: id.clone(), mode: *mode };
+            }
+            stack.truncate(pos);
+            true
+        } else {
+            false
+        };
+        if !collapsed {
+            if let Some(caller) = push {
+                if stack.last() != Some(&caller) {
+                    stack.push(caller);
+                }
+            }
+        }
+        while stack.iter().filter(|t| matches!(t, Target::App { .. })).count() > MAX_APP_RETURN_DEPTH {
+            if let Some(idx) = stack.iter().position(|t| matches!(t, Target::App { .. })) {
+                stack.remove(idx);
+            }
+        }
+        state.return_to = stack.pop();
+        state.return_stack = stack;
+        state.next = Some(next);
         state.return_context = None;
+        state.unwind_apps = false;
         self.write_state(&state)
     }
 
-    /// Asks for `next` and pushes any existing `return_to` onto `return_stack` before replacing
-    /// it with `return_to`, so temporary detours return to the caller and then unwind outward.
-    /// Repeated calls for the same caller before it exits are idempotent and never duplicate the
-    /// caller onto `return_stack`.
+    /// Asks for `next`, pushing `return_to` when given or keeping the existing stack otherwise.
+    pub fn request(&self, next: Target, return_to: Option<Target>) -> std::io::Result<()> {
+        self.handoff_with(next, return_to)
+    }
+
+    /// Asks for `next` and pushes `return_to` onto the return stack, preserving outer targets.
     pub fn push_handoff(&self, next: Target, return_to: Target) -> std::io::Result<()> {
+        self.handoff_with(next, Some(return_to))
+    }
+
+    /// Clears any pending `next` handoff request while preserving the active return stack.
+    pub fn clear_next(&self) -> std::io::Result<()> {
         let _lock = lock_state(&self.state)?;
         let mut state = self.read_state();
-        if state.return_to.as_ref() != Some(&return_to) {
-            if let Some(prev) = state.return_to.replace(return_to) {
-                state.return_stack.push(prev);
-            }
+        if state.next.is_some() {
+            state.next = None;
+            self.write_state(&state)?;
         }
-        state.next = Some(next);
-        state.return_context = None;
+        Ok(())
+    }
+
+    /// Asks the session to unwind every `Target::App` frame and return directly to home.
+    pub fn request_return_home(&self) -> std::io::Result<()> {
+        let _lock = lock_state(&self.state)?;
+        let mut state = self.read_state();
+        state.next = None;
+        state.unwind_apps = true;
         self.write_state(&state)
     }
 
@@ -491,7 +572,40 @@ impl BuiltinArgs {
 enum Turn {
     Builtin(BuiltinArgs, Option<Target>, Vec<Target>),
     Launcher(String, LauncherMode),
-    App { id: String, args: Vec<String>, return_to: Option<Target>, return_stack: Vec<Target> },
+    App {
+        id: String,
+        args: Vec<String>,
+        return_to: Option<Target>,
+        return_stack: Vec<Target>,
+        return_context: Option<ReturnContext>,
+    },
+}
+
+/// Detects rapid consecutive app handoff/return bounce loops (`<= RAPID_APP_TURN` for
+/// `MAX_RAPID_HOPS` consecutive transitions) and resets immediately on any normal-length turn
+/// or return to home.
+#[derive(Clone, Debug, Default)]
+struct AppLoopGuard {
+    rapid_hops: u32,
+}
+
+impl AppLoopGuard {
+    fn reset(&mut self) {
+        self.rapid_hops = 0;
+    }
+
+    fn observe(&mut self, elapsed: Duration) -> bool {
+        if elapsed <= RAPID_APP_TURN {
+            self.rapid_hops += 1;
+            if self.rapid_hops >= MAX_RAPID_HOPS {
+                self.rapid_hops = 0;
+                return true;
+            }
+        } else {
+            self.rapid_hops = 0;
+        }
+        false
+    }
 }
 
 /// What the session runs its programs with: the real ones on the device, stand-ins in tests.
@@ -506,6 +620,10 @@ pub trait Runner {
     fn desktop_session(&mut self, _id: &str) -> Option<DesktopSession> {
         None
     }
+    /// Whether SELECT is held long enough to unwind an app return stack directly to home.
+    fn select_held(&mut self) -> bool {
+        false
+    }
     fn now(&mut self) -> Instant {
         Instant::now()
     }
@@ -515,15 +633,61 @@ pub trait Runner {
     }
 }
 
+fn make_return_context(paths: &Paths, id: String, secs: u64, status: i32) -> ReturnContext {
+    let backgrounded = paths.backgrounded().as_deref() == Some(id.as_str());
+    ReturnContext {
+        reason: if backgrounded { "app_background" } else { "app_exit" }.into(),
+        app_id: Some(id),
+        duration_secs: secs,
+        exit_code: (!backgrounded).then_some(status),
+        backgrounded,
+    }
+}
+
+/// Drops all `Target::App` frames from `(return_to, return_stack)` and returns directly to the
+/// profile's home screen: a bottom `Target::Launcher` (with `context`) if one started the chain,
+/// else the built-in Launcher's home. Forgets `return_page` only when at least one `Target::App`
+/// frame was unwound, preserving depth-0 built-in Now Playing dock focus.
+fn unwind_to_home(
+    paths: &Paths,
+    runner: &mut dyn Runner,
+    return_to: Option<Target>,
+    mut return_stack: Vec<Target>,
+    context: Option<ReturnContext>,
+    had_app: bool,
+) -> Turn {
+    if let Some(top) = return_to {
+        return_stack.push(top);
+    }
+    let unwound_app = had_app || return_stack.iter().any(|t| matches!(t, Target::App { .. }));
+    let bottom_launcher = return_stack.into_iter().find_map(|t| match t {
+        Target::Launcher { id, mode } => Some((id, mode)),
+        _ => None,
+    });
+    match bottom_launcher {
+        Some((id, mode)) => launcher_turn(paths, runner, id, mode, context),
+        None => {
+            if unwound_app {
+                paths.forget_return_page();
+            }
+            Turn::Builtin(BuiltinArgs::default(), None, Vec::new())
+        }
+    }
+}
+
 /// Runs the session until the built-in Launcher ends without asking for anything; its status.
 pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
     // A request left by an earlier session is not this one's.
     let _ = remove(&paths.state);
     let _ = remove(&paths.active);
     let mut turn = Turn::Builtin(BuiltinArgs::default(), None, Vec::new());
+    let mut guard = AppLoopGuard::default();
     loop {
         turn = match turn {
             Turn::Builtin(args, return_to, mut return_stack) => {
+                if args.open.is_none() {
+                    guard.reset();
+                }
                 let _ = remove(&paths.request);
                 let state = if args.open.is_some() {
                     State { return_to: return_to.clone(), return_stack: return_stack.clone(), ..State::default() }
@@ -531,20 +695,22 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                     State::default()
                 };
                 let _ = paths.write_state(&state);
+                let started = runner.now();
                 let status = runner.builtin(&args.to_args());
+                let elapsed = runner.now().saturating_duration_since(started);
                 let state = paths.take_state();
                 match state.next {
                     Some(next) if args.open.is_some() && return_to.as_ref() == Some(&next) => {
                         let outer = return_stack.pop();
-                        after_request(paths, next, outer, return_stack)
+                        if matches!(next, Target::App { .. }) && (guard.observe(elapsed) || runner.select_held()) {
+                            println!("Gizlet launcher: unwinding app return stack to home");
+                            guard.reset();
+                            unwind_to_home(paths, runner, outer, return_stack, None, true)
+                        } else {
+                            after_request(paths, next, outer, return_stack)
+                        }
                     }
-                    Some(next) => {
-                        let (next_return, next_stack) = match state.return_to {
-                            Some(r) => (Some(r), state.return_stack),
-                            None => (return_to, if state.return_stack.is_empty() { return_stack } else { state.return_stack }),
-                        };
-                        after_request(paths, next, next_return, next_stack)
-                    }
+                    Some(next) => after_request(paths, next, state.return_to, state.return_stack),
                     None => match take_request(paths) {
                         // An app the built-in Launcher started; a page opened for a launcher goes back to it after.
                         Some(id) => Turn::App {
@@ -552,6 +718,7 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                             args: Vec::new(),
                             return_to: return_to.filter(|_| args.open.is_some()),
                             return_stack: if args.open.is_some() { return_stack } else { Vec::new() },
+                            return_context: None,
                         },
                         None => {
                             println!("Gizlet launcher: the Launcher ended with status {status}");
@@ -560,9 +727,17 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                     },
                 }
             }
-            Turn::Launcher(id, mode) => launcher_turn(paths, runner, id, mode, None),
-            Turn::App { id, args, return_to, mut return_stack } => {
-                let _ = paths.write_state(&State { return_to: return_to.clone(), return_stack: return_stack.clone(), ..State::default() });
+            Turn::Launcher(id, mode) => {
+                guard.reset();
+                launcher_turn(paths, runner, id, mode, None)
+            }
+            Turn::App { id, args, return_to, mut return_stack, return_context } => {
+                let _ = paths.write_state(&State {
+                    return_to: return_to.clone(),
+                    return_stack: return_stack.clone(),
+                    return_context,
+                    ..State::default()
+                });
                 println!("Gizlet launcher: starting {id}");
                 let started = runner.now();
                 let mut cli = vec!["run".to_string(), id.clone()];
@@ -577,40 +752,75 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                     // stale application lock) also need a visible way back.
                     paths.record_desktop_notice(DesktopNotice::Failed);
                 }
-                let secs = runner.now().saturating_duration_since(started).as_secs();
+                let elapsed = runner.now().saturating_duration_since(started);
+                let secs = elapsed.as_secs();
                 println!("Gizlet launcher: {id} finished with status {status}");
                 let state = paths.take_state();
                 if let Some(next) = state.next {
-                    let (next_return, next_stack) = match state.return_to {
-                        Some(r) => (Some(r), state.return_stack),
-                        None => (return_to, if state.return_stack.is_empty() { return_stack } else { state.return_stack }),
-                    };
-                    after_request(paths, next, next_return, next_stack)
+                    if desktop {
+                        let _ = paths.take_desktop_notice();
+                    }
+                    let going_home = matches!(&next, Target::Launcher { .. })
+                        || matches!(
+                            &next,
+                            Target::System { target } if matches!(SystemTarget::parse(target), None | Some(SystemTarget::Home))
+                        );
+                    if !going_home && guard.observe(elapsed) {
+                        println!("Gizlet launcher: rapid app handoff loop detected; unwinding to home");
+                        guard.reset();
+                        unwind_to_home(paths, runner, state.return_to, state.return_stack, None, true)
+                    } else {
+                        after_request(paths, next, state.return_to, state.return_stack)
+                    }
+                } else if desktop
+                    && return_to.is_some()
+                    && paths.pending_desktop_notice().is_some_and(|n| n != DesktopNotice::Closed)
+                {
+                    // Neither a custom launcher nor another app can show the host's recovery
+                    // message. On failure stay on the built-in home for this turn.
+                    guard.reset();
+                    paths.forget_return_page();
+                    Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new())
+                } else if state.unwind_apps {
+                    if desktop {
+                        let _ = paths.take_desktop_notice();
+                    }
+                    guard.reset();
+                    let context = make_return_context(paths, id, secs, status);
+                    unwind_to_home(paths, runner, return_to, return_stack, Some(context), false)
                 } else {
                     match return_to {
-                        // A custom launcher cannot show the host's recovery message.
-                        // On failure stay on the built-in home for this turn.
-                        Some(Target::Launcher { .. })
-                            if desktop && paths.pending_desktop_notice().is_some_and(|n| n != DesktopNotice::Closed) =>
-                        {
-                            Turn::Builtin(BuiltinArgs { stay_home: true, ..BuiltinArgs::default() }, None, Vec::new())
-                        }
                         Some(Target::Launcher { id: launcher, mode }) => {
                             if desktop {
                                 let _ = paths.take_desktop_notice();
                             }
-                            let backgrounded = paths.backgrounded().as_deref() == Some(id.as_str());
-                            let context = ReturnContext {
-                                reason: if backgrounded { "app_background" } else { "app_exit" }.into(),
-                                app_id: Some(id),
-                                duration_secs: secs,
-                                exit_code: (!backgrounded).then_some(status),
-                                backgrounded,
-                            };
+                            guard.reset();
+                            let context = make_return_context(paths, id, secs, status);
                             launcher_turn(paths, runner, launcher, mode, Some(context))
                         }
-                        Some(Target::App { id, args }) => Turn::App { id, args, return_to: return_stack.pop(), return_stack },
-                        _ => Turn::Builtin(BuiltinArgs::default(), None, Vec::new()),
+                        Some(Target::App { id: caller_id, args: caller_args }) => {
+                            if desktop {
+                                let _ = paths.take_desktop_notice();
+                            }
+                            let context = make_return_context(paths, id, secs, status);
+                            if guard.observe(elapsed) || runner.select_held() {
+                                println!("Gizlet launcher: unwinding app return stack to home");
+                                guard.reset();
+                                unwind_to_home(paths, runner, None, return_stack, Some(context), true)
+                            } else {
+                                Turn::App {
+                                    id: caller_id,
+                                    args: caller_args,
+                                    return_to: return_stack.pop(),
+                                    return_stack,
+                                    return_context: Some(context),
+                                }
+                            }
+                        }
+                        _ => {
+                            guard.reset();
+                            Turn::Builtin(BuiltinArgs::default(), None, Vec::new())
+                        }
                     }
                 }
             }
@@ -687,7 +897,7 @@ fn launcher_turn(paths: &Paths, runner: &mut dyn Runner, id: String, mode: Launc
 /// What to start for a request for `next`, with `return_to` coming back after it.
 fn after_request(paths: &Paths, next: Target, return_to: Option<Target>, return_stack: Vec<Target>) -> Turn {
     match next {
-        Target::App { id, args } => Turn::App { id, args, return_to, return_stack },
+        Target::App { id, args } => Turn::App { id, args, return_to, return_stack, return_context: None },
         Target::Launcher { id, mode } => {
             if mode == LauncherMode::Launcher {
                 paths.stay_home(false);
@@ -1000,6 +1210,10 @@ impl Runner for System {
             .filter(|app| app.manifest.kind() == gizlet_packages::apps::Kind::App && app.pending_gzl.is_none())
             .and_then(|app| app.manifest.desktop_session)
     }
+
+    fn select_held(&mut self) -> bool {
+        crate::hold_select::held()
+    }
 }
 
 /// An exit status as a shell reports it: 128 plus the signal that ended it.
@@ -1062,6 +1276,7 @@ mod tests {
         clock: Instant,
         not_launchable: Vec<String>,
         desktop_sessions: std::collections::BTreeMap<String, DesktopSession>,
+        select_held_queue: VecDeque<bool>,
         /// What the session waited for, in turn.
         pauses: Vec<Duration>,
     }
@@ -1075,6 +1290,7 @@ mod tests {
                 clock: Instant::now(),
                 not_launchable: Vec::new(),
                 desktop_sessions: std::collections::BTreeMap::new(),
+                select_held_queue: VecDeque::new(),
                 pauses: Vec::new(),
             }
         }
@@ -1120,6 +1336,10 @@ mod tests {
             self.desktop_sessions.get(id).copied()
         }
 
+        fn select_held(&mut self) -> bool {
+            self.select_held_queue.pop_front().unwrap_or(false)
+        }
+
         fn now(&mut self) -> Instant {
             self.clock
         }
@@ -1161,6 +1381,7 @@ mod tests {
                 exit_code: Some(0),
                 backgrounded: false,
             }),
+            unwind_apps: false,
         };
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json["next"], serde_json::json!({"kind": "app", "id": GAME, "args": []}));
@@ -1457,6 +1678,7 @@ mod tests {
                 args: Vec::new(),
                 return_to: Some(Target::Launcher { id: id.into(), mode: LauncherMode::Launcher }),
                 return_stack: Vec::new(),
+                return_context: None,
             }
         );
         assert_eq!(p.take_desktop_notice(), None);
@@ -1837,6 +2059,367 @@ mod tests {
             })
             .step(&format!("run --launcher-mode {HALL}"), 1, 0, |p| p.stay_home(true))
             .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn ordinary_app_push_and_pop_preserves_args_and_delivers_return_context() {
+        const TWIN: &str = "fboo.twin-pane";
+        let p = paths("app-push-pop");
+        let twin = Target::App { id: TWIN.into(), args: vec!["--left".into(), "/media/tf2".into()] };
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, {
+                let twin = twin.clone();
+                move |p| p.request(twin.clone(), None).unwrap()
+            })
+            .step(&format!("run {TWIN} --left /media/tf2"), 12, 0, {
+                let twin = twin.clone();
+                move |p| {
+                    assert!(!p.read_state().has_app_return());
+                    p.handoff_with(app(GAME), Some(twin.clone())).unwrap();
+                }
+            })
+            .step(&format!("run {GAME}"), 50, 0, {
+                let twin = twin.clone();
+                move |p| {
+                    let state = p.read_state();
+                    assert_eq!(state.return_to, Some(twin.clone()));
+                    assert!(state.has_app_return());
+                }
+            })
+            .step(&format!("run {TWIN} --left /media/tf2"), 8, 0, |p| {
+                let state = p.read_state();
+                assert!(!state.has_app_return());
+                let ctx = state.return_context.expect("calling app receives return_context");
+                assert_eq!(ctx.reason, "app_exit");
+                assert_eq!(ctx.app_id.as_deref(), Some(GAME));
+                assert_eq!(ctx.duration_secs, 50);
+                assert_eq!(ctx.exit_code, Some(0));
+                assert!(!ctx.backgrounded);
+            })
+            .step("", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn nested_custom_launcher_app_chain_unwinds_one_layer_at_a_time() {
+        const A: &str = "dev.example.a";
+        const B: &str = "dev.example.b";
+        const C: &str = "dev.example.c";
+        let p = paths("nested-chain");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.handoff_with(app(A), Some(launcher())).unwrap())
+            .step(&format!("run {A}"), 5, 0, |p| {
+                assert!(!p.read_state().has_app_return());
+                p.handoff_with(app(B), Some(app(A))).unwrap();
+            })
+            .step(&format!("run {B}"), 5, 0, |p| {
+                assert!(p.read_state().has_app_return());
+                p.handoff_with(app(C), Some(app(B))).unwrap();
+            })
+            .step(&format!("run {C}"), 10, 2, |p| {
+                let state = p.read_state();
+                assert_eq!(state.return_to, Some(app(B)));
+                assert_eq!(state.return_stack, vec![launcher(), app(A)]);
+                assert!(state.has_app_return());
+            })
+            .step(&format!("run {B}"), 7, 0, |p| {
+                let state = p.read_state();
+                assert_eq!(state.return_to, Some(app(A)));
+                assert_eq!(state.return_stack, vec![launcher()]);
+                assert_eq!(state.return_context.as_ref().and_then(|c| c.app_id.as_deref()), Some(C));
+                assert_eq!(state.return_context.as_ref().and_then(|c| c.exit_code), Some(2));
+            })
+            .step(&format!("run {A}"), 4, 0, |p| {
+                let state = p.read_state();
+                assert_eq!(state.return_to, Some(launcher()));
+                assert!(state.return_stack.is_empty());
+                assert!(!state.has_app_return());
+                assert_eq!(state.return_context.as_ref().and_then(|c| c.app_id.as_deref()), Some(B));
+            })
+            .step(&format!("run --launcher-mode {HALL}"), 3, 0, |p| {
+                assert_eq!(p.read_state().return_context.as_ref().and_then(|c| c.app_id.as_deref()), Some(A));
+                p.stay_home(true);
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn return_false_replaces_layer_and_cycle_collapse_works_for_both_push_and_replace() {
+        const A: &str = "dev.example.a";
+        const B: &str = "dev.example.b";
+        const C: &str = "dev.example.c";
+
+        // 1. Replace (push=None): Hall -> A -> B(return:false) skips A when B exits.
+        let p = paths("replace-layer");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.handoff_with(app(A), Some(launcher())).unwrap())
+            .step(&format!("run {A}"), 5, 0, |p| p.handoff_with(app(B), None).unwrap())
+            .step(&format!("run {B}"), 10, 0, |p| {
+                assert_eq!(p.read_state().return_to, Some(launcher()));
+                assert!(p.read_state().return_stack.is_empty());
+            })
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| {
+                assert_eq!(p.read_state().return_context.as_ref().and_then(|c| c.app_id.as_deref()), Some(B));
+                p.stay_home(true);
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 2. Cycle collapse on push=Some AND push=None (never leaves A pointing to A).
+        let p = paths("cycle-collapse");
+        p.write_state(&State {
+            return_to: Some(app(B)),
+            return_stack: vec![launcher(), app(A)],
+            ..State::default()
+        })
+        .unwrap();
+        // C -> A with push=Some(C): collapses [Hall, A, B] to [Hall], does NOT push C.
+        p.handoff_with(app(A), Some(app(C))).unwrap();
+        let st = p.read_state();
+        assert_eq!(st.next, Some(app(A)));
+        assert_eq!(st.return_to, Some(launcher()));
+        assert!(st.return_stack.is_empty());
+
+        // A -> B (push=A), then B -> A (push=None): collapses A out so no self-loop!
+        p.write_state(&State { return_to: Some(app(A)), ..State::default() }).unwrap();
+        p.handoff_with(app(A), None).unwrap();
+        let st = p.read_state();
+        assert_eq!(st.next, Some(app(A)));
+        assert_eq!(st.return_to, None);
+        assert!(st.return_stack.is_empty());
+
+        // Hall(Launcher) -> A -> B -> Hall(App): collapses all and restores Target::Launcher mode!
+        p.write_state(&State {
+            return_to: Some(app(A)),
+            return_stack: vec![launcher()],
+            ..State::default()
+        })
+        .unwrap();
+        p.handoff_with(app(HALL), Some(app(B))).unwrap();
+        let st = p.read_state();
+        assert_eq!(st.next, Some(launcher()));
+        assert_eq!(st.return_to, None);
+        assert!(st.return_stack.is_empty());
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 3. Full session test for A -> B -> A collapse (proves Turn::App trusts collapsed None).
+        let p = paths("cycle-session");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step(&format!("run {A}"), 5, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 5, 0, |p| p.handoff_with(app(A), None).unwrap())
+            .step(&format!("run {A}"), 5, 0, |p| {
+                assert_eq!(p.read_state().return_to, None, "collapsed frame must not be resurrected");
+                assert!(p.read_state().return_stack.is_empty());
+            })
+            .step("", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn return_stack_depth_is_capped_without_evicting_bottom_launcher() {
+        let p = paths("depth-cap");
+        p.write_state(&State { return_to: Some(launcher()), ..State::default() }).unwrap();
+        for i in 0..12 {
+            let caller = app(&format!("dev.example.app{i}"));
+            let next = app(&format!("dev.example.app{}", i + 1));
+            p.handoff_with(next, Some(caller)).unwrap();
+        }
+        let st = p.read_state();
+        let mut full = st.return_stack.clone();
+        if let Some(top) = st.return_to.clone() {
+            full.push(top);
+        }
+        assert_eq!(full[0], launcher(), "bottom Target::Launcher must never be evicted");
+        let app_frames: Vec<&str> = full
+            .iter()
+            .filter_map(|t| match t {
+                Target::App { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(app_frames.len(), MAX_APP_RETURN_DEPTH);
+        assert_eq!(
+            app_frames,
+            ["dev.example.app4", "dev.example.app5", "dev.example.app6", "dev.example.app7",
+             "dev.example.app8", "dev.example.app9", "dev.example.app10", "dev.example.app11"]
+        );
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn unwind_apps_returns_home_and_preserves_depth_zero_return_page() {
+        const TWIN: &str = "fboo.twin-pane";
+        const LIVE: &str = "io.gizlet.live";
+
+        // 1. Depth 0 (Built-in -> Live -> Background): preserves return_page for Now Playing focus.
+        let p = paths("unwind-depth0");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| {
+                save_page(p, "home-launched-live");
+                fs::write(&p.request, format!("{LIVE}\n")).unwrap();
+            })
+            .step(&format!("run {LIVE}"), 20, 0, |p| {
+                fs::write(&p.background, format!("{LIVE} 99\n")).unwrap();
+                p.request_return_home().unwrap();
+            })
+            .step("", 0, 0, |p| {
+                assert_eq!(restored_page(p).as_deref(), Some("home-launched-live"));
+            });
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 2. Depth 1 (Built-in -> Twin -> Live -> Background): unwinds Twin AND forgets return_page.
+        let p = paths("unwind-depth1");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| {
+                save_page(p, "library-twin");
+                fs::write(&p.request, format!("{TWIN}\n")).unwrap();
+            })
+            .step(&format!("run {TWIN}"), 10, 0, |p| p.handoff_with(app(LIVE), Some(app(TWIN))).unwrap())
+            .step(&format!("run {LIVE}"), 20, 0, |p| {
+                fs::write(&p.background, format!("{LIVE} 99\n")).unwrap();
+                p.request_return_home().unwrap();
+            })
+            .step("", 0, 0, |p| {
+                assert_eq!(restored_page(p), None, "unwound app stack lands cleanly on built-in home");
+            });
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 3. Depth 2 under custom launcher (Hall -> Twin -> Game -> FN ReturnHome): lands on Hall.
+        let p = paths("unwind-custom");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.handoff_with(app(TWIN), Some(launcher())).unwrap())
+            .step(&format!("run {TWIN}"), 5, 0, |p| p.handoff_with(app(GAME), Some(app(TWIN))).unwrap())
+            .step(&format!("run {GAME}"), 15, 0, |p| p.request_return_home().unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| {
+                let ctx = p.read_state().return_context.expect("Hall receives return_context");
+                assert_eq!(ctx.app_id.as_deref(), Some(GAME));
+                assert_eq!(ctx.reason, "app_exit");
+                p.stay_home(true);
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn rapid_app_bounce_loop_unwinds_automatically_and_normal_turns_reset_guard() {
+        const A: &str = "dev.example.a";
+        const B: &str = "dev.example.b";
+
+        // 1. Rapid A -> B (0s) -> B crashes back to A (0s) x3 -> trips at 6 rapid hops -> unwinds to Hall.
+        let p = paths("loop-guard-crash");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.handoff_with(app(A), Some(launcher())).unwrap())
+            // Hop 1 (A->B), Hop 2 (B->A), Hop 3 (A->B), Hop 4 (B->A), Hop 5 (A->B), Hop 6 (B->trip!)
+            .step(&format!("run {A}"), 0, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 1, |_| {})
+            .step(&format!("run {A}"), 0, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 1, |_| {})
+            .step(&format!("run {A}"), 0, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 1, |_| {})
+            // Guard tripped on hop 6: skipped A and returned straight to Hall.
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.stay_home(true))
+            .step("--stay-home", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 2. Rapid --open bounce loop (A -> --open now_playing -> A in 0s) also trips and unwinds home.
+        let p = paths("loop-guard-open");
+        let open_np = Target::System { target: "now_playing".into() };
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step(&format!("run {A}"), 0, 0, { let t = open_np.clone(); move |p| p.handoff_with(t.clone(), Some(app(A))).unwrap() })
+            .step("--open now_playing", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step(&format!("run {A}"), 0, 0, { let t = open_np.clone(); move |p| p.handoff_with(t.clone(), Some(app(A))).unwrap() })
+            .step("--open now_playing", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step(&format!("run {A}"), 0, 0, { let t = open_np.clone(); move |p| p.handoff_with(t.clone(), Some(app(A))).unwrap() })
+            .step("--open now_playing", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step("", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+
+        // 3. Normal (>2s) turn resets guard, so manual quick launches do not false-trip.
+        let p = paths("loop-guard-reset");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(app(A), None).unwrap())
+            .step(&format!("run {A}"), 0, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 0, |_| {})
+            .step(&format!("run {A}"), 5, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 0, |_| {})
+            .step(&format!("run {A}"), 0, 0, |p| p.handoff_with(app(B), Some(app(A))).unwrap())
+            .step(&format!("run {B}"), 0, 0, |_| {})
+            .step(&format!("run {A}"), 3, 0, |_| {})
+            .step("", 0, 0, |_| {});
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn holding_select_unwinds_app_return_stack_to_home() {
+        const TWIN: &str = "fboo.twin-pane";
+        let p = paths("select-escape");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.handoff_with(app(TWIN), Some(launcher())).unwrap())
+            .step(&format!("run {TWIN}"), 5, 0, |p| p.handoff_with(app(GAME), Some(app(TWIN))).unwrap())
+            .step(&format!("run {GAME}"), 10, 0, |_| {})
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| p.stay_home(true))
+            .step("--stay-home", 0, 0, |_| {});
+        s.select_held_queue.push_back(true);
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn desktop_failure_inside_ordinary_app_falls_back_to_builtin_home_with_notice() {
+        const TWIN: &str = "fboo.twin-pane";
+        const DESKTOP: &str = "dev.example.desktop";
+        let p = paths("desktop-in-app");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(app(TWIN), None).unwrap())
+            .step(&format!("run {TWIN}"), 5, 0, |p| p.handoff_with(app(DESKTOP), Some(app(TWIN))).unwrap())
+            .step(&format!("run {DESKTOP}"), 5, 1, |p| p.record_desktop_notice(DesktopNotice::LowMemory))
+            .step("--stay-home", 0, 0, |p| {
+                assert_eq!(p.take_desktop_notice(), Some(DesktopNotice::LowMemory));
+            });
+        s.desktop_sessions.insert(DESKTOP.into(), DesktopSession::Container);
+        assert_eq!(run(&p, &mut s), 0);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn clear_next_cancels_in_flight_handoff_without_corrupting_return_stack() {
+        const TWIN: &str = "fboo.twin-pane";
+        const C: &str = "dev.example.c";
+        let p = paths("clear-next-race");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(app(TWIN), None).unwrap())
+            .step(&format!("run {TWIN}"), 5, 0, |p| p.handoff_with(app(GAME), Some(app(TWIN))).unwrap())
+            // GAME requested C right as FN Quit fired; launch.rs calls clear_next().
+            .step(&format!("run {GAME}"), 10, 143, |p| {
+                p.handoff_with(app(C), Some(app(GAME))).unwrap();
+                p.clear_next().unwrap();
+            })
+            // Session pops back to TWIN cleanly — never launching C or looping back to GAME.
+            .step(&format!("run {TWIN}"), 5, 0, |p| {
+                assert_eq!(p.read_state().return_to, None);
+                assert_eq!(p.read_state().return_context.as_ref().and_then(|c| c.app_id.as_deref()), Some(GAME));
+            })
+            .step("", 0, 0, |_| {});
         assert_eq!(run(&p, &mut s), 0);
         let _ = fs::remove_dir_all(p.state.parent().unwrap());
     }

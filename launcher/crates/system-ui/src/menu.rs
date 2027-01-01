@@ -49,6 +49,9 @@ pub struct Context {
     /// 「回主页，继续播放」 is offered: the outermost foreground app declares
     /// background audio, its session plays, and the profile is not a child's.
     pub can_home: bool,
+    /// 「返回主页」 is offered: an ordinary app sits on the active return stack (or nested
+    /// supervisors exist), so quitting once returns to the caller rather than home.
+    pub can_return_home: bool,
     pub now_playing: Option<NowPlaying>,
     /// The music volume of the now-playing app, 0–100.
     pub music_volume: u8,
@@ -110,6 +113,8 @@ pub enum Row {
     Home,
     /// 退出〈app〉: end the innermost foreground app. With a foreground app.
     Exit,
+    /// 返回主页: unwind every app return layer and go straight back to home. When [`Context::can_return_home`].
+    ReturnHome,
     /// 十字键模拟左摇杆: toggle D-pad -> Left Stick emulation on stickless handhelds.
     DpadStick,
     /// 正在播放: the session's cover, title and [`Button`]s. With a session.
@@ -151,6 +156,7 @@ impl Context {
             (Row::Continue, app),
             (Row::Home, self.can_home),
             (Row::Exit, app),
+            (Row::ReturnHome, app && self.can_return_home),
             (Row::DpadStick, self.can_dpad_stick),
             (Row::NowPlaying, session),
             (Row::Download, self.download.is_some()),
@@ -219,6 +225,8 @@ pub enum Action {
     Home,
     /// End the innermost foreground app.
     Exit,
+    /// Unwind every foreground app return layer and return directly to home.
+    ReturnHome,
     /// A media command for the now-playing session.
     Command(Command),
     /// Bring the now-playing app forward (on the Launcher, for an app in the background).
@@ -459,7 +467,7 @@ impl Menu {
                 Action::Redraw
             }
             Row::DpadStick => Action::ToggleDpadStick,
-            Row::Continue | Row::Home | Row::Exit | Row::Download => Action::None,
+            Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::Download => Action::None,
         }
     }
 
@@ -468,6 +476,7 @@ impl Menu {
             Row::Continue => Action::Close,
             Row::Home => Action::Home,
             Row::Exit => Action::Exit,
+            Row::ReturnHome => Action::ReturnHome,
             Row::DpadStick => Action::ToggleDpadStick,
             Row::NowPlaying => {
                 let playing = ctx.now_playing.as_ref().is_some_and(|np| np.playing);
@@ -999,5 +1008,31 @@ pub(crate) mod tests {
         assert_eq!(menu.input(&ctx, Input::A), Action::ToggleDpadStick);
         assert_eq!(menu.input(&ctx, Input::Left), Action::ToggleDpadStick);
         assert_eq!(menu.input(&ctx, Input::Right), Action::ToggleDpadStick);
+    }
+
+    #[test]
+    fn return_home_row_shows_only_with_app_return_stack_and_activates_return_home() {
+        let mut ctx = game_with_music();
+        assert!(!ctx.rows().contains(&Row::ReturnHome));
+
+        // Requires both a foreground app and can_return_home.
+        let no_fg = Context { can_return_home: true, ..launcher_empty() };
+        assert!(!no_fg.rows().contains(&Row::ReturnHome));
+
+        ctx.can_return_home = true;
+        let rows = ctx.rows();
+        let exit_pos = rows.iter().position(|&r| r == Row::Exit).unwrap();
+        assert_eq!(rows[exit_pos + 1], Row::ReturnHome);
+
+        let mut menu = at(&ctx, Row::ReturnHome);
+        assert_eq!(menu.input(&ctx, Input::Left), Action::None);
+        assert_eq!(menu.input(&ctx, Input::Right), Action::None);
+        assert_eq!(menu.input(&ctx, Input::A), Action::ReturnHome);
+        assert_eq!(menu.input(&ctx, Input::B), Action::Close);
+
+        // If can_return_home drops while focused, focus lands cleanly on the next row.
+        ctx.can_return_home = false;
+        menu.refresh(&ctx);
+        assert_eq!(menu.row(), Row::NowPlaying);
     }
 }

@@ -44,6 +44,8 @@ pub struct Caller {
     pub swap_ab: bool,
     /// How it runs, for `gizlet host`: the profile's launcher, one tried out, or an app.
     pub mode: gizlet_packages::permissions::Mode,
+    /// CLI arguments the caller was launched with, forwarded to `gizlet host` for return-stack handoffs.
+    pub args: Vec<String>,
     /// Declared desktop session mode, if any.
     pub desktop_session: Option<apps::DesktopSession>,
 }
@@ -192,11 +194,22 @@ fn socket_ino(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path).ok().map(|m| m.ino())
 }
 
+/// Root-owned 0600 file holding the caller's launch arguments for `gizlet host`, removed on drop.
+struct ArgsFile(PathBuf);
+
+impl Drop for ArgsFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 struct Shared {
     caller: Caller,
     prefix: PathBuf,
     /// This CLI, which runs each command.
     exe: PathBuf,
+    /// Private JSON file of `caller.args` (present only when non-empty), avoiding Linux `MAX_ARG_STRLEN`.
+    args_file: Option<ArgsFile>,
     /// The app's process group, once it runs.
     pgrp: AtomicI32,
     /// The supervising run's foreground lock, which a nested run takes.
@@ -231,7 +244,26 @@ impl Broker {
             std::os::unix::fs::lchown(&path, Some(caller.uid), Some(caller.uid))?;
         }
         gizlet_base::users::set_mode(&path, 0o600)?;
-        let shared = Arc::new(Shared { caller, prefix: prefix.to_owned(), exe, pgrp: AtomicI32::new(0), foreground: Mutex::new(None) });
+        let args_file = if caller.args.is_empty() {
+            None
+        } else {
+            let args_path = dir.join(format!(
+                "{name}.{}-{}.args",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let bytes = serde_json::to_vec(&caller.args).map_err(io::Error::other)?;
+            gizlet_packages::permissions::write_private(&args_path, &bytes)?;
+            Some(ArgsFile(args_path))
+        };
+        let shared = Arc::new(Shared {
+            caller,
+            prefix: prefix.to_owned(),
+            exe,
+            args_file,
+            pgrp: AtomicI32::new(0),
+            foreground: Mutex::new(None),
+        });
         let accepting = listener.try_clone()?;
         let serving = shared.clone();
         std::thread::spawn(move || {
@@ -266,6 +298,9 @@ impl Drop for Broker {
     fn drop(&mut self) {
         if self.ino.is_some() && socket_ino(&self.path) == self.ino {
             let _ = fs::remove_file(&self.path);
+        }
+        if let Some(args_file) = &self.shared.args_file {
+            let _ = fs::remove_file(&args_file.0);
         }
         // SAFETY: the listener's own descriptor; accept then fails and its thread ends.
         unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
@@ -320,6 +355,7 @@ fn serve(shared: &Shared, stream: UnixStream) {
         .current_dir("/")
         .env_remove(BROKER_ENV)
         .env_remove(gizlet_base::names::UINPUT_SOCK_ENV)
+        .env_remove(crate::host_broker::ARGS_FILE_ENV)
         .env(FOR_ENV, &caller.id)
         .env(crate::host_broker::MODE_ENV, caller.mode.as_str())
         .env("GIZLET_APP_ID", &caller.id)
@@ -328,6 +364,11 @@ fn serve(shared: &Shared, stream: UnixStream) {
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
+    if request.args.first().map(String::as_str) == Some("host") {
+        if let Some(args_file) = &shared.args_file {
+            cmd.env(crate::host_broker::ARGS_FILE_ENV, &args_file.0);
+        }
+    }
     if let Some(foreground) = shared.foreground.lock().unwrap().as_ref() {
         cmd.env("GIZLET_SUPERVISOR_LOCK", foreground);
     }
@@ -597,6 +638,7 @@ mod tests {
             lang: "en".into(),
             swap_ab: false,
             mode: gizlet_packages::permissions::Mode::App,
+            args: Vec::new(),
             desktop_session: None,
         }
     }
@@ -828,6 +870,57 @@ mod tests {
         assert!(UnixStream::connect(&path).is_ok());
         drop(again);
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_launch_args_use_a_private_file_for_host_only_without_e2big() {
+        let dir = std::env::temp_dir().join(format!("gizlet-broker-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 64 × 4096 bytes = 256 KiB, exceeding Linux's 128 KiB MAX_ARG_STRLEN per env var.
+        let big_args: Vec<String> = (0..64).map(|i| format!("{i:02}{}", "x".repeat(4094))).collect();
+        let exe = dir.join("cli");
+        fs::write(&exe, "#!/bin/sh\necho \"file=$GIZLET_HOST_ARGS_FILE\"\n").unwrap();
+        gizlet_base::users::set_mode(&exe, 0o755).unwrap();
+        let caller = Caller { args: big_args.clone(), ..caller(false) };
+        let broker = Broker::start_in(&dir, caller, &dir, exe).unwrap();
+        let args_path = broker.shared.args_file.as_ref().expect("args file created").0.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&args_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let decoded: Vec<String> = serde_json::from_slice(&fs::read(&args_path).unwrap()).unwrap();
+        assert_eq!(decoded, big_args);
+
+        let out = dir.join("out");
+        // Non-host commands succeed (no E2BIG) and do not receive the args file env var.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "broker::tests::client", "--nocapture", "--test-threads=1"])
+            .env("GIZLET_TEST_BROKER", broker.path())
+            .env("GIZLET_TEST_ARGS", "list")
+            .stdout(fs::File::create(&out).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("file=\n") && text.contains("status 0"), "{text}");
+
+        // `gizlet host` commands receive the path to the private args file.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "broker::tests::client", "--nocapture", "--test-threads=1"])
+            .env("GIZLET_TEST_BROKER", broker.path())
+            .env("GIZLET_TEST_ARGS", "host apps")
+            .stdout(fs::File::create(&out).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains(&format!("file={}", args_path.display())) && text.contains("status 0"), "{text}");
+
+        drop(broker);
+        assert!(!args_path.exists(), "args file is removed when the broker drops");
         let _ = fs::remove_dir_all(&dir);
     }
 }

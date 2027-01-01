@@ -2227,6 +2227,13 @@ impl Service {
                     self.send_control(conn, "exit");
                 }
             }
+            Action::ReturnHome => {
+                self.close_menu();
+                for (conn, id, _) in self.app_stack().into_iter().rev() {
+                    println!("system ui: returning home from {id}");
+                    self.send_control(conn, "return-home");
+                }
+            }
             Action::Command(command) => {
                 if let Some(id) = self.menu.as_ref().and_then(|m| m.ctx.now_playing.as_ref()).map(|n| n.id.clone()) {
                     self.command(&id, command);
@@ -2333,7 +2340,8 @@ impl Service {
         self.redraw_menu();
         for (conn, id, _) in self.supervisors().into_iter().rev() {
             println!("system ui: ending {id} before {verb}");
-            self.send_control(conn, "exit");
+            let cmd = if self.is_launcher(conn) { "exit" } else { "return-home" };
+            self.send_control(conn, cmd);
         }
         self.shutdown = Some(Shutdown { power, deadline: Instant::now() + SHUTDOWN_GRACE, done: None, accepted: false });
         self.advance_shutdown();
@@ -2394,7 +2402,7 @@ impl Service {
         match switch.step(&self.app_stack(), launcher) {
             Step::Wait => self.download_switch = Some(switch),
             Step::Exit(conn) => {
-                self.send_control(conn, "exit");
+                self.send_control(conn, "return-home");
                 self.download_switch = Some(switch);
             }
             Step::Launch => {
@@ -2417,6 +2425,9 @@ impl Service {
         let launcher = self.launcher_in_front();
         let desktop = self.desktop_in_front();
         let supervisors = self.app_stack();
+        let can_return_home = !supervisors.is_empty()
+            && (supervisors.len() > 1
+                || gizlet_session::handoff::Paths::system().read_state().has_app_return());
         let now_playing = if self.kids {
             None
         } else {
@@ -2470,6 +2481,7 @@ impl Service {
             supervisors,
             download: self.menu.as_ref().and_then(|open| open.ctx.download.clone()),
             can_home: self.can_go_home(),
+            can_return_home,
             now_playing,
             music_volume,
             volume,
@@ -2537,6 +2549,7 @@ impl Service {
         let mut ctx = self.context();
         ctx.foreground.get_or_insert_with(|| "Gizlet".into());
         ctx.can_home = true;
+        ctx.can_return_home = true;
         ctx.now_playing.get_or_insert_with(|| menu::NowPlaying {
             title: "Gizlet".into(),
             playing: true,
