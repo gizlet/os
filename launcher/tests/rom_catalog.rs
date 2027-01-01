@@ -1770,3 +1770,195 @@ fn generic_single_rom_zip_prefers_outer_title_decodes_gbk_sjis_and_preserves_b64
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn rescanning_installed_gbk_and_sjis_zip_preserves_synthetic_id_and_saves() {
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("generic-zip-save-identity");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("Roms/GBC")).unwrap();
+    fs::create_dir_all(card.join("Roms/FC")).unwrap();
+
+    let gbk_gbc_raw: &[u8] = b"1942[\xce\xde\xb5\xd0\xb0\xe6].gbc";
+    let gbk_gbc_payload = b"GBC_1942_SAVED_PROGRESS_ROM";
+    fs::write(
+        card.join("Roms/GBC/1942[无敌版].zip"),
+        make_raw_single_entry_zip(gbk_gbc_raw, gbk_gbc_payload, 0),
+    )
+    .unwrap();
+
+    let sjis_nes_raw: &[u8] = b"\x83\x58\x81\x5b\x83\x70\x81\x5b\x83\x7d\x83\x8a\x83\x49 \x83\x5c.nes";
+    let sjis_nes_payload = b"NES\x1aSJIS_SAVED_PROGRESS_ROM";
+    fs::write(
+        card.join("Roms/FC/超级马里奥(日版).zip"),
+        make_raw_single_entry_zip(sjis_nes_raw, sjis_nes_payload, 0),
+    )
+    .unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:SAVE-ID-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    let legacy_synthetic_id = |plat: &str, rel: &str, raw_entry: &[u8]| -> String {
+        let lossy = String::from_utf8_lossy(raw_entry);
+        let key = format!(
+            "{plat}\0{}\0{}\0{}",
+            vol.key.to_ascii_lowercase(),
+            rel.replace('\\', "/").to_ascii_lowercase(),
+            lossy.replace('\\', "/").to_ascii_lowercase()
+        );
+        let digest = Sha256::digest(key.as_bytes());
+        let mut hex = String::with_capacity(12);
+        for b in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("io.gizlet.rom.{plat}.{hex}")
+    };
+
+    let pre_ota_gbc_id = legacy_synthetic_id("gb", "Roms/GBC/1942[无敌版].zip", gbk_gbc_raw);
+    let pre_ota_nes_id = legacy_synthetic_id("nes", "Roms/FC/超级马里奥(日版).zip", sjis_nes_raw);
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let empty_rules = RomRulesCache::default();
+
+    // Simulate a pre-OTA installed direct-launch shell + user save file under `lib.saves(id)`.
+    let pre_ota_cache = rom_catalog::VolumeMatchCache {
+        schema: rom_catalog::ROM_MATCH_CACHE_SCHEMA,
+        volume_key: vol.key.clone(),
+        label: "TF2".into(),
+        indexed_at: "2026-12-31T00:00:00Z".into(),
+        scan_mode: ScanMode::Fast,
+        rules_epoch: 0,
+        rules_rev: 0,
+        rules_hash: 0,
+        offline_preview: false,
+        results: Vec::new(),
+        generic_matches: vec![
+            rom_catalog::GenericRomMatch {
+                synthetic_id: pre_ota_gbc_id.clone(),
+                platform: "gb".into(),
+                title: "1942[\u{FFFD}\u{FFFD}\u{FFFD}]".into(),
+                descriptor_repo: "gizlet.io/idy/rom-gb".into(),
+                descriptor_id: "io.gizlet.platform.gb".into(),
+                asset: "rom".into(),
+                display_path: "Roms/GBC/1942[无敌版].zip".into(),
+                zip_entry: Some(String::from_utf8_lossy(gbk_gbc_raw).into_owned()),
+                zip_entry_b64: None,
+            },
+            rom_catalog::GenericRomMatch {
+                synthetic_id: pre_ota_nes_id.clone(),
+                platform: "nes".into(),
+                title: "pre-ota-sjis".into(),
+                descriptor_repo: "gizlet.io/idy/rom-nes".into(),
+                descriptor_id: "io.gizlet.platform.nes".into(),
+                asset: "rom".into(),
+                display_path: "Roms/FC/超级马里奥(日版).zip".into(),
+                zip_entry: Some(String::from_utf8_lossy(sjis_nes_raw).into_owned()),
+                zip_entry_b64: None,
+            },
+        ],
+    };
+    rom_catalog::save_volume_match_cache(&base, &pre_ota_cache).unwrap();
+    let (pre_cards, pre_caches) = list_rom_cards(&base, &mounted);
+    let pre_rows = build_rom_games(
+        &empty_rules,
+        &pre_cards,
+        &pre_caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    for row in &pre_rows {
+        let id = provision_direct_launch_shell(&base, &lib, &store, row, None, &mounted)
+            .expect("provision pre-OTA shell");
+        let save_dir = lib.saves(&id);
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::write(save_dir.join("game.srm"), format!("SAVE:{id}")).unwrap();
+    }
+
+    // Perform a full post-OTA rescan: decoded `zip_entry` changes to clean UTF-8,
+    // yet synthetic IDs MUST remain identical so installed shells and saves stay linked.
+    let mc = match_mounted_volume_and_save(&base, &empty_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("post-OTA rescan match cache");
+    assert_eq!(mc.generic_matches.len(), 2);
+
+    let gbc_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("1942[无敌版].zip"))
+        .unwrap();
+    assert_eq!(gbc_gm.synthetic_id, pre_ota_gbc_id, "GBK zip synthetic_id must survive rescan");
+    assert_eq!(gbc_gm.zip_entry.as_deref(), Some("1942[无敌版].gbc"));
+    assert!(gbc_gm.zip_entry_b64.is_some());
+
+    let nes_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("超级马里奥(日版).zip"))
+        .unwrap();
+    assert_eq!(nes_gm.synthetic_id, pre_ota_nes_id, "Shift-JIS zip synthetic_id must survive rescan");
+    assert_eq!(nes_gm.zip_entry.as_deref(), Some("スーパーマリオ ソ.nes"));
+    assert!(nes_gm.zip_entry_b64.is_some());
+
+    let installed_apps = lib.scan();
+    let (post_cards, post_caches) = list_rom_cards(&base, &mounted);
+    let post_rows = build_rom_games(
+        &empty_rules,
+        &post_cards,
+        &post_caches,
+        None,
+        &installed_apps,
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    assert_eq!(post_rows.len(), 2);
+    for (expected_id, expected_title, expected_payload) in [
+        (&pre_ota_gbc_id, "1942[无敌版]", gbk_gbc_payload.as_slice()),
+        (&pre_ota_nes_id, "超级马里奥(日版)", sjis_nes_payload.as_slice()),
+    ] {
+        let row = post_rows
+            .iter()
+            .find(|r| &r.id == expected_id)
+            .unwrap_or_else(|| panic!("missing rescanned row for {expected_id}"));
+        assert_eq!(row.name, expected_title);
+        assert!(row.installed, "rescanned row must stay linked to existing installed shell");
+        assert_eq!(row.state, RomGameState::ReadyInstalled);
+        assert_eq!(
+            fs::read_to_string(lib.saves(&row.id).join("game.srm")).unwrap(),
+            format!("SAVE:{expected_id}"),
+            "existing save file must remain attached to rescanned row ID"
+        );
+        let pkg = lib.get(&row.id).unwrap();
+        let prepared = local_assets::prepare_launch(&lib, &pkg, &mounted, false)
+            .expect("existing installed shell must still launch cleanly after rescan");
+        assert_eq!(
+            fs::read(&prepared.mount_plan.unwrap().binds[0].source).unwrap(),
+            expected_payload
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

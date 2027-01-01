@@ -10,6 +10,7 @@ use crate::local_assets::{
     ScanPhase, ScanProgress, ScanRunError, StatelessMatch, StatelessRuleResult, VolumeInfo,
 };
 use crate::store::{Channel, Origin, Store};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1446,6 +1447,7 @@ fn generic_rom_synthetic_id(
     volume_key: &str,
     display_path: &str,
     zip_entry: Option<&str>,
+    zip_entry_b64: Option<&str>,
 ) -> String {
     let mut plat_seg: String = platform
         .bytes()
@@ -1464,7 +1466,14 @@ fn generic_rom_synthetic_id(
     }
     let vol_norm = volume_key.trim().to_ascii_lowercase();
     let rel_norm = display_path.replace('\\', "/").to_ascii_lowercase();
-    let key = match zip_entry {
+    // Anchor ZIP member identity to the raw central-directory bytes (`from_utf8_lossy`)
+    // rather than the decoded display name so GBK/Shift-JIS/0x7075 entries keep their
+    // pre-OTA synthetic IDs (and per-profile saves) across rescans and decoder updates.
+    let raw_entry_lossy = zip_entry_b64
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned());
+    let entry_id_key = raw_entry_lossy.as_deref().or(zip_entry);
+    let key = match entry_id_key {
         Some(ze) => format!(
             "{plat_seg}\0{vol_norm}\0{rel_norm}\0{}",
             ze.replace('\\', "/").to_ascii_lowercase()
@@ -1575,6 +1584,7 @@ fn match_generic_volume_entries(
                     &file_idx.volume_key,
                     &f.p,
                     zip_entry.as_deref(),
+                    zip_entry_b64.as_deref(),
                 );
                 matches.push(GenericRomMatch {
                     synthetic_id,
