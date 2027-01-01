@@ -553,6 +553,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "flate2",
+ "gizlet-rom",
  "libc",
  "reqwest",
  "ring",
@@ -689,6 +690,7 @@ dependencies = [
  "gizlet-account",
  "gizlet-base",
  "gizlet-device",
+ "gizlet-rom",
  "libc",
  "reqwest",
  "serde",
@@ -733,6 +735,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "gizlet-rom"
+version = "0.1.0"
+source = "git+https://github.com/gizlet/gizlet?tag=rom-v0.1.0#d9c6d476125974c12d2c24dc9beb139509858777"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

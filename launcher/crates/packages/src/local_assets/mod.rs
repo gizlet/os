@@ -213,6 +213,9 @@ pub struct IndexMatch {
     /// Index of the matching rule within the slot's `detect[]` array.
     #[serde(default)]
     pub rule_index: usize,
+    /// True when the matching rule required a cryptographic hash (`sha256` / `head_sha256`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hash_verified: bool,
 }
 
 impl IndexMatch {
@@ -2281,6 +2284,10 @@ pub struct StatelessMatch {
     pub display_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zip_entry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hash_verified: bool,
 }
 
 /// Per-entry matches returned by [`match_rules_against_file_index`].
@@ -2675,8 +2682,19 @@ impl CompiledStatelessMatcher {
                         label: label.clone(),
                         display_path,
                         zip_entry: hit.zip_entry.clone(),
+                        zip_entry_b64: hit.zip_entry_b64.clone(),
+                        hash_verified: hit.hash_verified,
                     };
-                    if !out.contains(&item) {
+                    if let Some(existing) = out.iter_mut().find(|e| {
+                        e.volume == item.volume
+                            && e.display_path == item.display_path
+                            && e.zip_entry == item.zip_entry
+                    }) {
+                        existing.hash_verified |= item.hash_verified;
+                        if existing.zip_entry_b64.is_none() && item.zip_entry_b64.is_some() {
+                            existing.zip_entry_b64 = item.zip_entry_b64;
+                        }
+                    } else {
                         out.push(item);
                     }
                 }
@@ -2936,14 +2954,14 @@ pub fn bind_single_app_from_file_index(
     let cancel = AtomicBool::new(false);
     let empty_known: HashSet<String> = HashSet::new();
 
-    // Ranked best binding per slot name: (rule_index, hack_penalty, path, SlotBinding).
-    let mut best_by_slot: BTreeMap<String, (usize, u8, String, SlotBinding)> = BTreeMap::new();
+    // Ranked best binding per slot name: (!hash_verified, rule_index, hack_penalty, path, SlotBinding).
+    let mut best_by_slot: BTreeMap<String, (bool, usize, u8, String, SlotBinding)> = BTreeMap::new();
     let slot_kind: HashMap<&str, AssetKind> = candidate_slots
         .iter()
         .map(|a| (a.name.as_str(), a.kind))
         .collect();
 
-    let record_hits = |best_by_slot: &mut BTreeMap<String, (usize, u8, String, SlotBinding)>,
+    let record_hits = |best_by_slot: &mut BTreeMap<String, (bool, usize, u8, String, SlotBinding)>,
                        vol: &VolumeInfo,
                        resolve_root: &Path,
                        hits: BTreeMap<String, Vec<IndexMatch>>| {
@@ -2974,15 +2992,15 @@ pub fn bind_single_app_from_file_index(
                 };
                 let take = match best_by_slot.get(&slot_name) {
                     None => true,
-                    Some((best_rule, best_penalty, best_path, _)) => {
-                        (m.rule_index, penalty, m.path.as_str())
-                            < (*best_rule, *best_penalty, best_path.as_str())
+                    Some((best_unverified, best_rule, best_penalty, best_path, _)) => {
+                        (!m.hash_verified, m.rule_index, penalty, m.path.as_str())
+                            < (*best_unverified, *best_rule, *best_penalty, best_path.as_str())
                     }
                 };
                 if take {
                     best_by_slot.insert(
                         slot_name.clone(),
-                        (m.rule_index, penalty, m.path.clone(), binding),
+                        (!m.hash_verified, m.rule_index, penalty, m.path.clone(), binding),
                     );
                 }
             }
@@ -3060,6 +3078,27 @@ pub fn bind_single_app_from_file_index(
         }
     }
 
+    // Pure positive Additional Binding fallback: if a primary file slot had no automatic match,
+    // honor an explicit user `additional_bindings` entry targeting `manifest.id`.
+    let overrides = crate::rom_overrides::load(prefix);
+    if let Some((_, add_binding)) = overrides.additional_binding_for_game(id) {
+        if let Some(slot_binding) = resolve_additional_slot_binding(prefix, add_binding, mounted) {
+            for asset in &candidate_slots {
+                if asset.kind == AssetKind::File
+                    && !asset.name.eq_ignore_ascii_case("bios")
+                    && !asset.mount.to_ascii_lowercase().starts_with("bios/")
+                    && !best_by_slot.contains_key(&asset.name)
+                {
+                    best_by_slot.insert(
+                        asset.name.clone(),
+                        (false, 0, 0, slot_binding.path.clone(), slot_binding.clone()),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     let stale_slots: Vec<&str> = candidate_slots
         .iter()
         .filter(|a| !best_by_slot.contains_key(&a.name))
@@ -3083,10 +3122,27 @@ pub fn bind_single_app_from_file_index(
     update_bindings(prefix, |bindings| {
         let mut changed = false;
         let mut bound = 0usize;
-        for (slot_name, (_, _, _, binding)) in best_by_slot {
+        for (slot_name, (_, _, _, _, binding)) in best_by_slot {
             let existing = bindings.apps.get(id).and_then(|s| s.get(&slot_name));
             if existing.is_some_and(|b| b.mode.is_protected()) {
                 continue;
+            }
+            // Sticky Auto affinity: if an existing Auto binding still resolves to a valid file on
+            // disk, keep it so adding a new ROM hack with the same header never silently switches
+            // an already-played game's ROM out from under its existing save.
+            if let Some(prev) = existing {
+                if prev.mode == BindingMode::Auto
+                    && mounted
+                        .resolve_bound_path(
+                            prev.volume.as_deref(),
+                            prev.volume_root.as_deref(),
+                            &prev.path,
+                        )
+                        .is_some_and(|p| matches_path_kind(&p, prev.kind))
+                {
+                    bound += 1;
+                    continue;
+                }
             }
             if existing != Some(&binding) {
                 bindings
@@ -3120,7 +3176,7 @@ pub fn bind_single_app_from_file_index(
 ///   mountpoint shifts across replugs relocate seamlessly.
 /// - For subtree scans (e.g. `--root /home/user/roms` on a filesystem mounted at `/`),
 ///   keeps the validated `file_idx.root` instead of escalating to `/`.
-pub(crate) fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> PathBuf {
+pub fn resolve_file_index_root(vol: &VolumeInfo, file_idx: &VolumeFileIndex) -> PathBuf {
     let idx_root = Path::new(&file_idx.root);
     let idx_is_subtree_of_mount = !is_forbidden_path(idx_root, true)
         && (is_forbidden_path(&vol.mount_root, true)
@@ -3263,52 +3319,12 @@ fn collect_known_file_rel_paths(
 /// variants (such as stock-card `11-修改版/` or `[HACK版]` copies) deterministically regardless
 /// of filesystem `read_dir` order.
 fn match_hack_penalty(m: &IndexMatch) -> u8 {
-    const HACK_MARKERS: &[&str] = &[
-        "修改版",
-        "修改",
-        "改版",
-        "无敌",
-        "无限",
-        "加强版",
-        "人物加强",
-        "爆魂",
-        "金手指",
-        "作弊",
-        "不减血",
-        "不减",
-        "一击必杀",
-        "满钱",
-        "全屏攻击",
-        "变态版",
-        "玛利亚之章",
-        "mariarenard",
-        "hack",
-        "cheat",
-        "trainer",
-        "[h",
-        "[t",
-        "[b",
-        "(beta",
-        "(proto",
-    ];
-    let path_lower = m.path.to_ascii_lowercase();
-    let entry_lower = m
-        .zip_entry
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if HACK_MARKERS
-        .iter()
-        .any(|pat| path_lower.contains(pat) || entry_lower.contains(pat))
-    {
-        1
-    } else {
-        0
-    }
+    gizlet_rom::matcher::hack_penalty(&m.path, m.zip_entry.as_deref())
 }
 
-fn match_rank_key(m: &IndexMatch) -> (usize, u8, &str, &str, &str) {
+fn match_rank_key(m: &IndexMatch) -> (bool, usize, u8, &str, &str, &str) {
     (
+        !m.hash_verified,
         m.rule_index,
         match_hack_penalty(m),
         m.path.as_str(),
@@ -3329,7 +3345,7 @@ fn pick_best_index_binding(
     mounted: &MountedVolumes,
     preferred_volumes: Option<&BTreeSet<String>>,
 ) -> Option<SlotBinding> {
-    let mut best: Option<(u8, usize, u8, String, SlotBinding)> = None;
+    let mut best: Option<(u8, bool, usize, u8, String, SlotBinding)> = None;
     for (vol_key, vol_idx) in &index.volumes {
         let Some(matches) = vol_idx.matches.get(app_id).and_then(|s| s.get(slot_name)) else {
             continue;
@@ -3365,17 +3381,112 @@ fn pick_best_index_binding(
             };
             let take = match &best {
                 None => true,
-                Some((best_tier, best_rule, best_penalty, best_path, _)) => {
-                    (tier, m.rule_index, penalty, m.path.as_str())
-                        < (*best_tier, *best_rule, *best_penalty, best_path.as_str())
+                Some((best_tier, best_unverified, best_rule, best_penalty, best_path, _)) => {
+                    (tier, !m.hash_verified, m.rule_index, penalty, m.path.as_str())
+                        < (*best_tier, *best_unverified, *best_rule, *best_penalty, best_path.as_str())
                 }
             };
             if take {
-                best = Some((tier, m.rule_index, penalty, m.path.clone(), candidate));
+                best = Some((tier, !m.hash_verified, m.rule_index, penalty, m.path.clone(), candidate));
             }
         }
     }
-    best.map(|(_, _, _, _, b)| b)
+    best.map(|(_, _, _, _, _, b)| b)
+}
+
+/// Resolves an [`crate::rom_overrides::AdditionalBinding`] into a concrete [`SlotBinding`]
+/// when its source volume and relative path are known.
+pub fn resolve_additional_slot_binding(
+    prefix: &Path,
+    add: &crate::rom_overrides::AdditionalBinding,
+    mounted: &MountedVolumes,
+) -> Option<SlotBinding> {
+    let vol_key = add.volume_key.as_deref()?;
+    let rel_path = add.display_path.as_deref()?;
+    if !file_index::is_safe_relative_path(rel_path) {
+        return None;
+    }
+    if let Some(vol) = mounted.find_volume(vol_key) {
+        let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
+            .map(|fi| resolve_file_index_root(vol, &fi))
+            .unwrap_or_else(|| vol.mount_root.clone());
+        let vol_root = if !is_forbidden_path(&vol.mount_root, true) {
+            vol.mount_root.to_string_lossy().into_owned()
+        } else {
+            resolve_root.to_string_lossy().into_owned()
+        };
+        let full = resolve_root.join(rel_path);
+        return Some(SlotBinding {
+            mode: BindingMode::Manual,
+            kind: AssetKind::File,
+            volume: Some(vol.key.clone()),
+            volume_root: Some(vol_root),
+            path: full.to_string_lossy().into_owned(),
+            zip_entry: add.zip_entry.clone(),
+            zip_entry_b64: add.zip_entry_b64.clone(),
+        });
+    }
+    // Volume currently offline: keep metadata so Store readiness reports CardOffline instead of Missing.
+    Some(SlotBinding {
+        mode: BindingMode::Manual,
+        kind: AssetKind::File,
+        volume: Some(vol_key.to_string()),
+        volume_root: None,
+        path: rel_path.to_string(),
+        zip_entry: add.zip_entry.clone(),
+        zip_entry_b64: add.zip_entry_b64.clone(),
+    })
+}
+
+/// Persists a manual file binding for one ROM slot (`asset-bindings.json`),
+/// used by `AdditionalBinding` and the orthogonal Manual Add tab.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_rom_source_manual(
+    prefix: &Path,
+    app_id: &str,
+    slot_name: &str,
+    volume_key: &str,
+    display_path: &str,
+    zip_entry: Option<&str>,
+    zip_entry_b64: Option<&str>,
+    mounted: &MountedVolumes,
+) -> Result<SlotBinding, String> {
+    if !file_index::is_safe_relative_path(display_path) {
+        return Err(format!("unsafe ROM relative path: {display_path:?}"));
+    }
+    let Some(vol) = mounted.find_volume(volume_key) else {
+        return Err("storage card containing this ROM is not mounted".into());
+    };
+    let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
+        .map(|fi| resolve_file_index_root(vol, &fi))
+        .unwrap_or_else(|| vol.mount_root.clone());
+    let vol_root = if !is_forbidden_path(&vol.mount_root, true) {
+        vol.mount_root.to_string_lossy().into_owned()
+    } else {
+        resolve_root.to_string_lossy().into_owned()
+    };
+    let full = resolve_root.join(display_path);
+    if !full.is_file() {
+        return Err(format!("ROM file not found: {display_path}"));
+    }
+    let binding = SlotBinding {
+        mode: BindingMode::Manual,
+        kind: AssetKind::File,
+        volume: Some(vol.key.clone()),
+        volume_root: Some(vol_root),
+        path: full.to_string_lossy().into_owned(),
+        zip_entry: zip_entry.map(str::to_string),
+        zip_entry_b64: zip_entry_b64.map(str::to_string),
+    };
+    update_bindings(prefix, |bindings| {
+        bindings
+            .apps
+            .entry(app_id.to_string())
+            .or_default()
+            .insert(slot_name.to_string(), binding.clone());
+        Ok((true, ()))
+    })?;
+    Ok(binding)
 }
 
 /// Checks (with ZERO disk traversal) whether a `download = true && required = true`
@@ -3535,7 +3646,21 @@ fn resolve_manual_zip_entry(
                         .platform
                         .as_deref()
                         .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p)))));
-    if keeps_zip_intact {
+    inspect_single_rom_zip(canonical, &allowed_exts, keeps_zip_intact)
+}
+
+/// Inspects a local `.zip` archive (using `open_nofollow`) and resolves the single ROM
+/// entry inside it when `keeps_zip_intact == false` (console/handheld ROMs); returns
+/// `(None, None)` for non-ZIP files or arcade ROMset archives (`keeps_zip_intact == true`).
+pub fn inspect_single_rom_zip(
+    canonical: &Path,
+    allowed_exts: &BTreeSet<String>,
+    keeps_zip_intact: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let is_zip = canonical
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip || keeps_zip_intact {
         return Ok((None, None));
     }
     let mut file = crate::apps::open_nofollow(canonical)
@@ -3949,15 +4074,23 @@ pub fn probe_store_package_readiness(
             .cloned()
             .unwrap_or_else(|| key.to_owned())
     };
+    let overrides = crate::rom_overrides::load(prefix);
+    let additional_binding = overrides
+        .additional_binding_for_game(app_id)
+        .and_then(|(_, b)| resolve_additional_slot_binding(prefix, b, mounted));
     let mut first_offline = None;
     let mut first_mounted_label = String::new();
     for slot in required_local {
         let slot_title = slot.title_for(lang).to_owned();
         let previous = saved.and_then(|m| m.get(&slot.name));
         let protected = previous.filter(|b| b.mode.is_protected());
+        let is_primary_file = slot.kind == AssetKind::File
+            && !slot.name.eq_ignore_ascii_case("bios")
+            && !slot.mount.to_ascii_lowercase().starts_with("bios/");
         let selected = protected
             .cloned()
-            .or_else(|| pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None));
+            .or_else(|| pick_best_index_binding(&index, app_id, &slot.name, slot.kind, mounted, None))
+            .or_else(|| is_primary_file.then(|| additional_binding.clone()).flatten());
         if let Some(binding) = selected {
             if let Some(key) = binding.volume.as_deref() {
                 if !mounted.is_volume_mounted(key) {
@@ -5852,6 +5985,7 @@ mod rules_v2_tests {
                         zip_entry: None,
                         zip_entry_b64: None,
                         rule_index: 0,
+                        hash_verified: false,
                     }],
                 );
         }
@@ -7020,6 +7154,7 @@ mod rules_v2_tests {
                 color: None,
                 device_icon_url: None,
                 runner: None,
+                runner_id: None,
                 runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,

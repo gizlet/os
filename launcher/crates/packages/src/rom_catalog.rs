@@ -3,24 +3,30 @@
 //! multi-card online/offline enumeration, and offline direct-launch shell
 //! provisioning for zero-code shared-runtime retro games.
 
-use crate::apps::{self, App, AssetKind, DetectRule, Library, Manifest};
+use crate::apps::{self, App, AssetKind, Library, Manifest};
 use crate::local_assets::file_index::{self, VolumeFileIndex, VolumeFileIndexSummary};
 use crate::local_assets::{
-    self, AssetRuleEntry, AssetRuleSource, CompiledStatelessMatcher, MountedVolumes, ScanMode,
-    ScanPhase, ScanProgress, ScanRunError, StatelessMatch, StatelessRuleResult, VolumeInfo,
+    self, AssetBindings, AssetRuleEntry, AssetRuleSource, CompiledStatelessMatcher, MountedVolumes,
+    ScanMode, ScanPhase, ScanProgress, ScanRunError, StatelessMatch, StatelessRuleResult,
+    VolumeInfo,
+};
+use crate::rom_overrides::{
+    generic_rom_synthetic_id, generic_rom_title, rom_file_key, ManualRomEntry, RomOverridesFile,
 };
 use crate::store::{Channel, Origin, Store};
-use base64::Engine as _;
+pub use gizlet_rom::rules::{
+    AssetRuleDiffPage, AssetRulePlatformSummary, AssetRulesSummary, RomRuleDelete, RomRuleEntry,
+    RomRuleShardMeta, RomRulesIndex, ROM_RULES_SCHEMA,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const ROM_RULES_SCHEMA: u32 = 1;
 pub const ROM_MATCH_CACHE_SCHEMA: u32 = 1;
 /// Synthetic version tag written to offline direct-launch shells so Store updates
 /// seamlessly upgrade them to the full Store package while preserving user saves.
@@ -31,14 +37,6 @@ const ROM_RULES_DIR: &str = "rom-rules";
 const ROM_RULES_INDEX_FILE: &str = "index.json";
 const ROM_MATCHES_DIR: &str = "rom-matches";
 const MAX_RULE_DIFF_PAGES: usize = 256;
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
-fn default_true() -> bool {
-    true
-}
 
 fn default_one_u32() -> u32 {
     1
@@ -69,206 +67,20 @@ fn now_iso8601() -> String {
     format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// One asset-slot rule synchronized from `GET /api/v1/asset-rules`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RomRuleEntry {
-    pub repo: String,
-    pub id: String,
-    #[serde(default)]
-    pub platform: Option<String>,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub names: BTreeMap<String, String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub device_icon_url: Option<String>,
-    #[serde(default)]
-    pub runner: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub runtimes: Vec<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub entry: Option<String>,
-    #[serde(default)]
-    pub can_direct_launch: bool,
-    pub asset: String,
-    #[serde(default)]
-    pub kind: AssetKind,
-    #[serde(default)]
-    pub mount: String,
-    #[serde(default = "default_true")]
-    pub required: bool,
-    #[serde(default)]
-    pub download: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub generic: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub downloads: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub fame: u64,
-    #[serde(default)]
-    pub detect: Vec<DetectRule>,
-}
-
-impl RomRuleEntry {
-    pub fn name_for(&self, lang: &str) -> &str {
-        if let Some(exact) = self.names.get(lang).filter(|s| !s.trim().is_empty()) {
-            return exact;
-        }
-        let lower = lang.to_ascii_lowercase();
-        for (k, v) in &self.names {
-            if !v.trim().is_empty() && k.to_ascii_lowercase() == lower {
-                return v;
-            }
-        }
-        if let Some(prefix) = lower.split(['-', '_']).next() {
-            for (k, v) in &self.names {
-                if !v.trim().is_empty() && k.to_ascii_lowercase().starts_with(prefix) {
-                    return v;
-                }
-            }
-        }
-        if !self.name.trim().is_empty() {
-            &self.name
-        } else {
-            &self.id
-        }
-    }
-
-    pub fn to_asset_rule_entry(&self) -> AssetRuleEntry {
-        AssetRuleEntry {
-            source: AssetRuleSource::External,
-            repo: self.repo.clone(),
-            id: self.id.clone(),
-            name: self.name.clone(),
-            names: self.names.clone(),
-            asset: self.asset.clone(),
-            kind: self.kind,
-            mount: self.mount.clone(),
-            required: self.required,
-            download: self.download,
-            detect: self.detect.clone(),
-        }
-    }
-}
-
-/// Tombstone entry from `GET /api/v1/asset-rules`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RomRuleDelete {
-    pub repo: String,
-    pub asset: String,
-}
-
-/// One page returned by `GET /api/v1/asset-rules?since=<rev>&limit=<n>`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetRuleDiffPage {
-    #[serde(default = "default_one_u32")]
-    pub schema: u32,
-    #[serde(default = "default_one_u64")]
-    pub epoch: u64,
-    #[serde(default)]
-    pub since: u64,
-    #[serde(default)]
-    pub rev: u64,
-    #[serde(default)]
-    pub latest_rev: Option<u64>,
-    #[serde(default)]
-    pub reset: bool,
-    #[serde(default)]
-    pub has_more: bool,
-    #[serde(default)]
-    pub next_since: Option<u64>,
-    #[serde(default, alias = "upserts")]
-    pub entries: Vec<RomRuleEntry>,
-    #[serde(default, alias = "deletes")]
-    pub deleted: Vec<RomRuleDelete>,
-}
-
-/// Per-platform rule counts and latest revision returned by `GET /api/v1/asset-rules/summary`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetRulePlatformSummary {
-    pub platform: String,
-    #[serde(default)]
-    pub rule_count: usize,
-    #[serde(default)]
-    pub generic_count: usize,
-    #[serde(default)]
-    pub latest_rev: u64,
-}
-
-/// Top-level payload returned by `GET /api/v1/asset-rules/summary`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssetRulesSummary {
-    #[serde(default = "default_one_u32")]
-    pub schema: u32,
-    #[serde(default = "default_one_u64")]
-    pub epoch: u64,
-    #[serde(default)]
-    pub latest_rev: u64,
-    #[serde(default)]
-    pub platforms: Vec<AssetRulePlatformSummary>,
-}
-
-impl Default for AssetRulesSummary {
-    fn default() -> Self {
-        Self {
-            schema: ROM_RULES_SCHEMA,
-            epoch: 1,
-            latest_rev: 0,
-            platforms: Vec::new(),
-        }
-    }
-}
-
-/// Metadata for one local platform shard inside `<prefix>/device/store/rom-rules/index.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RomRuleShardMeta {
-    #[serde(default)]
-    pub rev: u64,
-    #[serde(default)]
-    pub updated_at: String,
-    #[serde(default)]
-    pub entry_count: usize,
-    /// True once this shard has been synced with `generic=1` (false when migrated from
-    /// legacy monolithic `rom-rules.json`).
-    #[serde(default)]
-    pub includes_generic: bool,
-}
-
-/// Index file for sharded per-platform rule caches (`<prefix>/device/store/rom-rules/index.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RomRulesIndex {
-    #[serde(default = "default_one_u32")]
-    pub schema: u32,
-    #[serde(default = "default_one_u64")]
-    pub epoch: u64,
-    #[serde(default)]
-    pub rev: u64,
-    /// Highest revision known to cover ALL platforms globally (not just a partial subset of
-    /// synced shards). Used as `since` if we ever fall back to an older mirror without `/summary`.
-    #[serde(default)]
-    pub global_complete_rev: u64,
-    #[serde(default)]
-    pub updated_at: String,
-    #[serde(default)]
-    pub shards: BTreeMap<String, RomRuleShardMeta>,
-}
-
-impl Default for RomRulesIndex {
-    fn default() -> Self {
-        Self {
-            schema: ROM_RULES_SCHEMA,
-            epoch: 1,
-            rev: 0,
-            global_complete_rev: 0,
-            updated_at: String::new(),
-            shards: BTreeMap::new(),
-        }
+/// Converts a [`RomRuleEntry`] into an [`AssetRuleEntry`] for `local_assets::CompiledStatelessMatcher`.
+pub fn rom_rule_to_asset_rule_entry(entry: &RomRuleEntry) -> AssetRuleEntry {
+    AssetRuleEntry {
+        source: AssetRuleSource::External,
+        repo: entry.repo.clone(),
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        names: entry.names.clone(),
+        asset: entry.asset.clone(),
+        kind: entry.kind,
+        mount: entry.mount.clone(),
+        required: entry.required,
+        download: entry.download,
+        detect: entry.detect.clone(),
     }
 }
 
@@ -1170,6 +982,10 @@ pub struct VolumeMatchCache {
     /// True when generated offline via filename-only preview without touching the card.
     #[serde(default)]
     pub offline_preview: bool,
+    /// True when `generic_matches` retains all generic candidates (including paths also
+    /// hit by exact rules) so T#329 1-to-1 collision spillover needs zero extra ZIP I/O.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic_complete: bool,
     #[serde(default)]
     pub results: Vec<StatelessRuleResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1178,14 +994,21 @@ pub struct VolumeMatchCache {
 
 impl VolumeMatchCache {
     pub fn matched_game_ids(&self) -> HashSet<&str> {
-        let mut ids: HashSet<&str> = self
-            .results
-            .iter()
-            .filter(|r| !r.matches.is_empty())
-            .map(|r| r.id.as_str())
-            .collect();
+        let mut ids: HashSet<&str> = HashSet::new();
+        let mut exact_paths: HashSet<String> = HashSet::new();
+        for r in &self.results {
+            if !r.matches.is_empty() {
+                ids.insert(r.id.as_str());
+                for m in &r.matches {
+                    exact_paths.insert(m.display_path.replace('\\', "/").to_ascii_lowercase());
+                }
+            }
+        }
         for gm in &self.generic_matches {
-            ids.insert(gm.synthetic_id.as_str());
+            let p = gm.display_path.replace('\\', "/").to_ascii_lowercase();
+            if !exact_paths.contains(&p) {
+                ids.insert(gm.synthetic_id.as_str());
+            }
         }
         ids
     }
@@ -1311,17 +1134,11 @@ fn descriptor_runtimes_installed(
         .all(|rt| installed_runtimes.contains(&rt.to_ascii_lowercase()))
 }
 
-static BUILTIN_GENERIC_DESCRIPTORS: LazyLock<Vec<RomRuleEntry>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("builtin_generic_rules.json"))
-        .expect("compiled-in builtin_generic_rules.json must parse as Vec<RomRuleEntry>")
-});
-
 /// Compiled-in generic platform ROM auto-discovery descriptors covering all 32 shared-runtime
-/// retro platforms so brand-new offline cards can discover and direct-launch local ROMs before
-/// their first network sync. Any cloud-synced or installed `generic = true` descriptor for a
-/// platform strictly takes precedence over its built-in fallback.
+/// retro platforms from `gizlet-rom` (`spec/generic_rules.json`) so brand-new offline cards can
+/// discover and direct-launch local ROMs before their first network sync.
 pub fn builtin_generic_descriptors() -> &'static [RomRuleEntry] {
-    &BUILTIN_GENERIC_DESCRIPTORS
+    gizlet_rom::generic::builtin_generic_rules()
 }
 
 /// Picks at most one winning generic platform descriptor per platform using deterministic
@@ -1420,80 +1237,11 @@ fn generic_rule_dirs_match(rel_path_lower: &str, dirs: &[String]) -> bool {
         .any(|seg| dirs.iter().any(|d| d.eq_ignore_ascii_case(seg)))
 }
 
-fn generic_rom_title(display_path: &str) -> String {
-    let fname = display_path.rsplit(['/', '\\']).next().unwrap_or(display_path);
-    let lower = fname.to_ascii_lowercase();
-    let stem = if lower.ends_with(".p8.png") && fname.len() > 7 {
-        &fname[..fname.len() - 7]
-    } else if let Some(dot) = fname.rfind('.') {
-        if dot > 0 { &fname[..dot] } else { fname }
-    } else {
-        fname
-    };
-    let cleaned: String = stem
-        .replace('_', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.is_empty() {
-        fname.to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn generic_rom_synthetic_id(
-    platform: &str,
-    volume_key: &str,
-    display_path: &str,
-    zip_entry: Option<&str>,
-    zip_entry_b64: Option<&str>,
-) -> String {
-    let mut plat_seg: String = platform
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_') {
-                b as char
-            } else if b.is_ascii_uppercase() {
-                b.to_ascii_lowercase() as char
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if plat_seg.is_empty() {
-        plat_seg = "rom".into();
-    }
-    let vol_norm = volume_key.trim().to_ascii_lowercase();
-    let rel_norm = display_path.replace('\\', "/").to_ascii_lowercase();
-    // Anchor ZIP member identity to the raw central-directory bytes (`from_utf8_lossy`)
-    // rather than the decoded display name so GBK/Shift-JIS/0x7075 entries keep their
-    // pre-OTA synthetic IDs (and per-profile saves) across rescans and decoder updates.
-    let raw_entry_lossy = zip_entry_b64
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .map(|raw| String::from_utf8_lossy(&raw).into_owned());
-    let entry_id_key = raw_entry_lossy.as_deref().or(zip_entry);
-    let key = match entry_id_key {
-        Some(ze) => format!(
-            "{plat_seg}\0{vol_norm}\0{rel_norm}\0{}",
-            ze.replace('\\', "/").to_ascii_lowercase()
-        ),
-        None => format!("{plat_seg}\0{vol_norm}\0{rel_norm}"),
-    };
-    let digest = Sha256::digest(key.as_bytes());
-    let mut hash_hex = String::with_capacity(12);
-    for b in &digest[..6] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hash_hex, "{b:02x}");
-    }
-    format!("io.gizlet.rom.{plat_seg}.{hash_hex}")
-}
-
 fn match_generic_volume_entries(
     rules: &RomRulesCache,
     file_idx: &VolumeFileIndex,
     resolve_root: Option<&Path>,
-    exact_results: &[StatelessRuleResult],
+    _exact_results: &[StatelessRuleResult],
     installed_ids: &HashSet<String>,
     installed_runtimes: &HashSet<String>,
     cancel: &AtomicBool,
@@ -1503,13 +1251,10 @@ fn match_generic_volume_entries(
         return Ok(Vec::new());
     }
 
-    let mut claimed_paths: HashSet<String> = HashSet::new();
-    for res in exact_results {
-        for m in &res.matches {
-            claimed_paths.insert(m.display_path.replace('\\', "/").to_ascii_lowercase());
-        }
-    }
-
+    // Deduplicate only across generic descriptors (NOT against `exact_results`) so that
+    // any ROM spilled from a 1-to-1 exact-rule collision (T#329) already has its generic
+    // descriptor entry cached with zero redundant ZIP I/O.
+    let mut generic_seen_paths: HashSet<String> = HashSet::new();
     let mut matches: Vec<GenericRomMatch> = Vec::new();
 
     for (platform, desc) in winners {
@@ -1521,7 +1266,7 @@ fn match_generic_volume_entries(
                 continue;
             }
             let rel_lower = f.p.replace('\\', "/").to_ascii_lowercase();
-            if claimed_paths.contains(&rel_lower) {
+            if generic_seen_paths.contains(&rel_lower) {
                 continue;
             }
             let fname_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
@@ -1577,7 +1322,7 @@ fn match_generic_volume_entries(
                         raw_name_b64,
                     } => (Some(display_name), raw_name_b64),
                 };
-                claimed_paths.insert(rel_lower);
+                generic_seen_paths.insert(rel_lower);
                 let title = generic_rom_title(&f.p);
                 let synthetic_id = generic_rom_synthetic_id(
                     &platform,
@@ -1674,6 +1419,7 @@ where
         rules_rev: rules.rev,
         rules_hash: rules.fingerprint(),
         offline_preview: false,
+        generic_complete: true,
         results,
         generic_matches,
     };
@@ -1715,7 +1461,7 @@ where
         .entries
         .iter()
         .filter(|e| !e.generic)
-        .map(RomRuleEntry::to_asset_rule_entry)
+        .map(rom_rule_to_asset_rule_entry)
         .collect();
     let matcher = CompiledStatelessMatcher::compile(&asset_entries);
     let (installed_ids, installed_runtimes) = load_installed_generic_context(prefix);
@@ -1795,7 +1541,7 @@ where
         .entries
         .iter()
         .filter(|e| !e.generic)
-        .map(RomRuleEntry::to_asset_rule_entry)
+        .map(rom_rule_to_asset_rule_entry)
         .collect();
     let matcher = CompiledStatelessMatcher::compile(&asset_entries);
     let (installed_ids, installed_runtimes) = load_installed_generic_context(prefix);
@@ -2161,6 +1907,8 @@ fn build_offline_preview_match_cache_with_context(
                                             label: label.clone(),
                                             display_path,
                                             zip_entry: None,
+                                            zip_entry_b64: None,
+                                            hash_verified: false,
                                         };
                                         if !hits.contains(&m) {
                                             hits.push(m);
@@ -2188,6 +1936,8 @@ fn build_offline_preview_match_cache_with_context(
                                         label: label.clone(),
                                         display_path: p.to_string(),
                                         zip_entry: None,
+                                        zip_entry_b64: None,
+                                        hash_verified: false,
                                     };
                                     if !hits.contains(&m) {
                                         hits.push(m);
@@ -2225,6 +1975,8 @@ fn build_offline_preview_match_cache_with_context(
                                             label: label.clone(),
                                             display_path: (*p).to_string(),
                                             zip_entry: None,
+                                            zip_entry_b64: None,
+                                            hash_verified: false,
                                         };
                                         if !hits.contains(&m) {
                                             hits.push(m);
@@ -2270,6 +2022,7 @@ fn build_offline_preview_match_cache_with_context(
         rules_rev: rules.rev,
         rules_hash: rules.fingerprint(),
         offline_preview: true,
+        generic_complete: true,
         results,
         generic_matches,
     }
@@ -2543,6 +2296,20 @@ pub enum RomGameState {
     MissingSlots,
 }
 
+/// Provenance for an exact-rule or positive `AdditionalBinding` winning ROM file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExactRomSource {
+    pub slot_name: String,
+    pub volume_key: String,
+    pub display_path: String,
+    pub root: String,
+    pub zip_entry: Option<String>,
+    pub zip_entry_b64: Option<String>,
+    pub file_key: String,
+    /// True when bound by a user `additional_bindings` entry rather than automatic rules.
+    pub is_additional_binding: bool,
+}
+
 /// Provenance for a local ROM discovered via a generic platform descriptor GZL (`generic = true`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenericRomSource {
@@ -2567,6 +2334,9 @@ pub struct RomGameRow {
     pub color: Option<String>,
     pub device_icon_url: Option<String>,
     pub runner: Option<String>,
+    /// Canonical `Kind::Runtime` package ID (e.g. `io.gizlet.runtime-rag`) for direct
+    /// runtime installation without installing hidden `io.gizlet.platform.*` dummy apps.
+    pub runner_id: Option<String>,
     pub runtimes: Vec<String>,
     pub args: Vec<String>,
     pub entry: Option<String>,
@@ -2586,8 +2356,14 @@ pub struct RomGameRow {
     pub primary_card_name: String,
     pub primary_path: String,
     pub online: bool,
-    /// Present when this row was auto-discovered by a generic platform descriptor (`generic = true`).
+    /// Present when this row was auto-discovered by a generic platform descriptor (`generic = true`)
+    /// or spilled over from a 1-to-1 exact-rule collision.
     pub generic_source: Option<GenericRomSource>,
+    /// Present when this row's primary ROM file won global 1-to-1 projection or came from
+    /// pure positive `additional_bindings`.
+    pub exact_source: Option<ExactRomSource>,
+    /// Present when this row belongs to the orthogonal dedicated "Manual Add" tab.
+    pub manual_source: Option<ManualRomEntry>,
 }
 
 impl RomGameRow {
@@ -2619,6 +2395,42 @@ impl RomGameRow {
         crate::store::parse_rgb(self.color.as_deref()?.trim())
     }
 
+    /// Canonical `RomFileKey` for this row's local ROM file (used by custom titles and
+    /// pure positive `additional_bindings`).
+    pub fn file_key(&self) -> Option<String> {
+        if let Some(m) = &self.manual_source {
+            return Some(m.file_key());
+        }
+        if let Some(ex) = &self.exact_source {
+            return Some(ex.file_key.clone());
+        }
+        if let Some(g) = &self.generic_source {
+            return Some(rom_file_key(
+                &g.volume_key,
+                &g.display_path,
+                g.zip_entry.as_deref(),
+                g.zip_entry_b64.as_deref(),
+            ));
+        }
+        None
+    }
+
+    /// Returns `(runner_repo, runner_id)` for direct `Kind::Runtime` installation when
+    /// this generic/manual ROM needs its shared emulator runtime downloaded.
+    pub fn runtime_install_target(&self) -> Option<(String, String)> {
+        let runner = self.runner.as_deref()?.trim();
+        if runner.is_empty() {
+            return None;
+        }
+        let runner_id = self
+            .runner_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| gizlet_rom::generic::runtime_id_for_runner(runner))?;
+        Some((runner.to_string(), runner_id))
+    }
+
     /// True when every required ROM/asset slot is matched on a currently mounted
     /// (online) storage card and the game can be launched or prepared directly.
     pub fn is_playable(&self) -> bool {
@@ -2631,6 +2443,69 @@ impl RomGameRow {
                     | RomGameState::NeedPrepare
             )
     }
+}
+
+/// Returns `(volume_key, display_path, zip_entry)` for the primary local ROM file of `game`.
+pub fn primary_rom_source_for_game(game: &RomGameRow) -> Option<(&str, &str, Option<&str>)> {
+    if let Some(m) = &game.manual_source {
+        return Some((
+            m.volume_key.as_str(),
+            m.display_path.as_str(),
+            m.zip_entry.as_deref(),
+        ));
+    }
+    if let Some(g) = &game.generic_source {
+        return Some((
+            g.volume_key.as_str(),
+            g.display_path.as_str(),
+            g.zip_entry.as_deref(),
+        ));
+    }
+    if let Some(ex) = &game.exact_source {
+        return Some((
+            ex.volume_key.as_str(),
+            ex.display_path.as_str(),
+            ex.zip_entry.as_deref(),
+        ));
+    }
+    None
+}
+
+/// Resolves the exact target battery-save filename stem (`<entry_stem>` under
+/// `<profile>/apps/<id>/saves/<entry_stem>.srm`) matching runtime launch mount resolution.
+pub fn resolve_rom_entry_stem(
+    game: &RomGameRow,
+    rel_path: &str,
+    zip_entry: Option<&str>,
+) -> Option<String> {
+    let declared_entry = game
+        .entry
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            game.slots
+                .iter()
+                .find(|s| s.kind == AssetKind::File && !s.is_bios_slot() && !s.mount.is_empty())
+                .map(|s| s.mount.as_str())
+        })
+        .unwrap_or("rom/game.rom");
+    let preserve_stem = game
+        .platform
+        .as_deref()
+        .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
+    let source_name = zip_entry.unwrap_or(rel_path);
+    let resolved =
+        local_assets::resolve_file_mount_for_source(declared_entry, source_name, preserve_stem);
+    gizlet_rom::saves::rom_filename_stem(&resolved)
+}
+
+/// Full result of [`build_rom_games_full`], including the set of Store shell IDs
+/// occupied by automatic rules or active additional bindings (used by `Page::RomMatchPicker`).
+#[derive(Clone, Debug, Default)]
+pub struct BuiltRomCatalog {
+    pub games: Vec<RomGameRow>,
+    pub auto_occupied_game_ids: HashSet<String>,
+    pub occupied_game_ids: HashSet<String>,
 }
 
 /// Groups rule entries by `(id, repo)` and intersects them with persisted per-card match caches
@@ -2652,7 +2527,9 @@ pub fn build_rom_games(
             installed_runtime_specs.insert(repo.to_ascii_lowercase());
         }
     }
-    build_rom_games_with_runtimes(
+    let bindings = local_assets::load_bindings(library.prefix());
+    let overrides = crate::rom_overrides::load(library.prefix());
+    build_rom_games_full(
         rules,
         cards,
         match_caches,
@@ -2660,8 +2537,11 @@ pub fn build_rom_games(
         installed_apps,
         &installed_runtime_specs,
         installing_ids,
+        &bindings,
+        &overrides,
         lang,
     )
+    .games
 }
 
 fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
@@ -2670,9 +2550,48 @@ fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
-/// Pure in-memory variant of [`build_rom_games`] that avoids scanning `packages/runtimes`
-/// or `origins.json` on disk (used by the UI thread with pre-cached `App.runtimes` and
-/// `App.store.origins`).
+fn slot_binding_matches_candidate(
+    binding: &local_assets::SlotBinding,
+    volume_key: &str,
+    display_path: &str,
+    zip_entry: Option<&str>,
+    zip_entry_b64: Option<&str>,
+) -> bool {
+    if !binding
+        .volume
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case(volume_key))
+    {
+        return false;
+    }
+    let bound_rel = if let Some(root) = binding.volume_root.as_deref().filter(|r| !r.is_empty()) {
+        let root_norm = root.replace('\\', "/");
+        let root_trim = root_norm.trim_end_matches('/');
+        let path_norm = binding.path.replace('\\', "/");
+        path_norm
+            .strip_prefix(root_trim)
+            .map(|rest| rest.trim_start_matches('/').to_string())
+            .unwrap_or(path_norm)
+    } else {
+        binding.path.replace('\\', "/").trim_start_matches('/').to_string()
+    };
+    let cand_rel = display_path.replace('\\', "/").trim_start_matches('/').to_string();
+    let path_ok = bound_rel.eq_ignore_ascii_case(&cand_rel)
+        || bound_rel
+            .to_ascii_lowercase()
+            .ends_with(&format!("/{}", cand_rel.to_ascii_lowercase()));
+    if !path_ok {
+        return false;
+    }
+    let bound_anchor = crate::rom_overrides::canonical_zip_entry_anchor(
+        binding.zip_entry.as_deref(),
+        binding.zip_entry_b64.as_deref(),
+    );
+    let cand_anchor = crate::rom_overrides::canonical_zip_entry_anchor(zip_entry, zip_entry_b64);
+    bound_anchor == cand_anchor
+}
+
+/// Pure in-memory variant of [`build_rom_games`] without disk access (uses empty bindings/overrides).
 #[allow(clippy::too_many_arguments)]
 pub fn build_rom_games_with_runtimes(
     rules: &RomRulesCache,
@@ -2684,50 +2603,53 @@ pub fn build_rom_games_with_runtimes(
     installing_ids: &HashSet<String>,
     lang: &str,
 ) -> Vec<RomGameRow> {
+    build_rom_games_full(
+        rules,
+        cards,
+        match_caches,
+        selected_volume_key,
+        installed_apps,
+        installed_runtime_specs,
+        installing_ids,
+        &AssetBindings::default(),
+        &RomOverridesFile::default(),
+        lang,
+    )
+    .games
+}
+
+/// Full pure in-memory catalog projection integrating `gizlet_rom::matcher::project_exact_matches`
+/// (global 1-to-1 primary-slot assignment, Defenses A/B/C, pure positive `additional_bindings`,
+/// custom titles, and pre-OTA spillover fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn build_rom_games_full(
+    rules: &RomRulesCache,
+    cards: &[RomCard],
+    match_caches: &HashMap<String, VolumeMatchCache>,
+    selected_volume_key: Option<&str>,
+    installed_apps: &[App],
+    installed_runtime_specs: &HashSet<String>,
+    installing_ids: &HashSet<String>,
+    bindings: &AssetBindings,
+    overrides: &RomOverridesFile,
+    lang: &str,
+) -> BuiltRomCatalog {
     if cards.is_empty() || (rules.entries.is_empty() && builtin_generic_descriptors().is_empty()) {
-        return Vec::new();
+        return BuiltRomCatalog::default();
     }
     let card_map: HashMap<&str, &RomCard> = cards
         .iter()
         .map(|c| (c.volume_key.as_str(), c))
         .collect();
+    let card_order_map: HashMap<&str, usize> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.volume_key.as_str(), i))
+        .collect();
     let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
 
-    // Build `(id, asset) -> Vec<(repo, &RomCard, &StatelessMatch)>` across ALL cards with
-    // zero per-entry String allocations so required assets (e.g. BIOS on TF1 + ROM on TF2)
-    // resolve even when viewing a single card, while keeping repositories strictly separate.
-    let mut hits_by_slot: HashMap<(&str, &str), Vec<(&str, &RomCard, &StatelessMatch)>> =
-        HashMap::new();
-    let mut matched_ids: HashSet<&str> = HashSet::new();
-    let mut has_generic_matches = false;
-    for card in cards {
-        let Some(mc) = match_caches.get(&card.volume_key) else {
-            continue;
-        };
-        if !mc.generic_matches.is_empty() {
-            has_generic_matches = true;
-        }
-        for res in &mc.results {
-            if res.matches.is_empty() {
-                continue;
-            }
-            matched_ids.insert(res.id.as_str());
-            let list = hits_by_slot
-                .entry((res.id.as_str(), res.asset.as_str()))
-                .or_default();
-            for m in &res.matches {
-                list.push((res.repo.as_str(), card, m));
-            }
-        }
-    }
-    if hits_by_slot.is_empty() && !has_generic_matches {
-        return Vec::new();
-    }
-
-    // Group ONLY exact rules whose app ID has at least one hit, skipping unmatched catalog rules
-    // with zero allocations while keeping repositories strictly separate per app ID.
-    let mut grouped: HashMap<&str, Vec<(&str, Vec<&RomRuleEntry>)>> =
-        HashMap::with_capacity(matched_ids.len());
+    // Collect exact rule slots and generic descriptors.
+    let mut all_exact_by_id: HashMap<&str, Vec<(&str, Vec<&RomRuleEntry>)>> = HashMap::new();
     let mut generic_descriptors: HashMap<(String, &str), &RomRuleEntry> = HashMap::new();
     let mut cloud_generic_platforms: HashSet<String> = HashSet::new();
     for entry in &rules.entries {
@@ -2742,10 +2664,7 @@ pub fn build_rom_games_with_runtimes(
             );
             continue;
         }
-        if !matched_ids.contains(entry.id.as_str()) {
-            continue;
-        }
-        let repos = grouped.entry(entry.id.as_str()).or_default();
+        let repos = all_exact_by_id.entry(entry.id.as_str()).or_default();
         if let Some((_, list)) = repos
             .iter_mut()
             .find(|(repo, _)| repo.eq_ignore_ascii_case(&entry.repo))
@@ -2769,25 +2688,300 @@ pub fn build_rom_games_with_runtimes(
                 .or_insert(entry);
         }
     }
-    let cloud_generic_winners: HashMap<String, &RomRuleEntry> = if cloud_generic_platforms.is_empty()
-    {
-        HashMap::new()
-    } else {
-        let installed_ids: HashSet<String> =
-            installed_apps.iter().map(|a| a.id().to_string()).collect();
-        select_winning_generic_descriptors(rules, &installed_ids, installed_runtime_specs)
+    let installed_ids_set: HashSet<String> =
+        installed_apps.iter().map(|a| a.id().to_string()).collect();
+    let winning_generic_by_plat: HashMap<String, &RomRuleEntry> =
+        select_winning_generic_descriptors(rules, &installed_ids_set, installed_runtime_specs)
             .into_iter()
-            .filter(|(plat, _)| cloud_generic_platforms.contains(plat))
-            .collect()
-    };
+            .collect();
+    let cloud_generic_winners: HashMap<String, &RomRuleEntry> = winning_generic_by_plat
+        .iter()
+        .filter(|(plat, _)| cloud_generic_platforms.contains(*plat))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
 
-    let mut rows: Vec<RomGameRow> = Vec::with_capacity(grouped.len());
-    for (id, repos) in grouped {
+    // Gather all raw exact hits across ALL cards (`hits_by_slot`) and index generic files
+    // by `rom_file_key` for additional_bindings resolution.
+    let mut hits_by_slot: HashMap<(&str, &str), Vec<(&str, &RomCard, &StatelessMatch)>> =
+        HashMap::new();
+    let mut matched_ids: HashSet<&str> = HashSet::new();
+    let mut has_generic_matches = false;
+    let mut generic_by_file_key: HashMap<String, (&RomCard, &GenericRomMatch)> = HashMap::new();
+    for card in cards {
+        let Some(mc) = match_caches.get(&card.volume_key) else {
+            continue;
+        };
+        if !mc.generic_matches.is_empty() {
+            has_generic_matches = true;
+            for gm in &mc.generic_matches {
+                let fk = rom_file_key(
+                    &card.volume_key,
+                    &gm.display_path,
+                    gm.zip_entry.as_deref(),
+                    gm.zip_entry_b64.as_deref(),
+                );
+                generic_by_file_key.entry(fk).or_insert((card, gm));
+            }
+        }
+        for res in &mc.results {
+            if res.matches.is_empty() {
+                continue;
+            }
+            matched_ids.insert(res.id.as_str());
+            let list = hits_by_slot
+                .entry((res.id.as_str(), res.asset.as_str()))
+                .or_default();
+            for m in &res.matches {
+                list.push((res.repo.as_str(), card, m));
+            }
+        }
+    }
+
+    // Build global 1-to-1 primary-slot ExactCandidate list across ALL cards.
+    let mut exact_candidates: Vec<gizlet_rom::matcher::ExactCandidate> = Vec::new();
+    // Remember (file_key -> (platform, card, match)) so pre-OTA caches without generic_complete
+    // can still synthesize spillover generic rows on the fly!
+    let mut exact_meta_by_fk: HashMap<String, (Option<String>, &RomCard, &StatelessMatch)> =
+        HashMap::new();
+    // Track which `(id, repo)` pairs have a primary content file slot (subject to 1-to-1 projection).
+    let mut primary_slot_by_game_repo: HashMap<(&str, &str), String> = HashMap::new();
+
+    for &id in &matched_ids {
+        let Some(repos) = all_exact_by_id.get(id) else {
+            continue;
+        };
+        // When multiple repositories share the same `id`, check which ones have all their
+        // required non-primary slots (e.g. BIOS) satisfied so a broken/incomplete fork cannot
+        // steal the primary ROM slot from a complete repository.
+        let repo_non_primary_complete = |repo: &str, slots: &[&RomRuleEntry], primary_asset: &str| {
+            slots.iter().all(|s| {
+                if !s.required || s.asset == primary_asset {
+                    return true;
+                }
+                let Some(hits) = hits_by_slot.get(&(id, s.asset.as_str())) else {
+                    return false;
+                };
+                let use_exact = hits.iter().any(|(r, _, _)| r.eq_ignore_ascii_case(repo));
+                hits.iter().any(|(r, _, _)| {
+                    if use_exact {
+                        r.eq_ignore_ascii_case(repo)
+                    } else {
+                        r.is_empty()
+                    }
+                })
+            })
+        };
+        let mut repo_primaries: Vec<(&str, &RomRuleEntry, bool)> = Vec::new();
+        for (repo, slots) in repos {
+            let owned_slots: Vec<RomRuleEntry> = slots.iter().map(|s| (*s).clone()).collect();
+            let primary_slots: Vec<&RomRuleEntry> = slots
+                .iter()
+                .copied()
+                .filter(|s| gizlet_rom::matcher::is_primary_content_slot(s, &owned_slots))
+                .collect();
+            if primary_slots.len() != 1 {
+                continue;
+            }
+            let primary = primary_slots[0];
+            let complete = repo_non_primary_complete(repo, slots, &primary.asset);
+            repo_primaries.push((*repo, primary, complete));
+        }
+        let any_complete = repo_primaries.iter().any(|(_, _, c)| *c);
+
+        for (repo, primary, complete) in repo_primaries {
+            primary_slot_by_game_repo.insert((id, repo), primary.asset.clone());
+            if any_complete && !complete {
+                continue;
+            }
+
+            let Some(all_hits) = hits_by_slot.get(&(id, primary.asset.as_str())) else {
+                continue;
+            };
+            let use_exact = all_hits
+                .iter()
+                .any(|(r, _, _)| r.eq_ignore_ascii_case(repo));
+            let existing_binding = installed_by_id
+                .get(id)
+                .and_then(|_| bindings.apps.get(id))
+                .and_then(|s| s.get(&primary.asset));
+
+            let mut per_repo_idx = 0usize;
+            for &(hit_repo, card, m) in all_hits.iter() {
+                let matched_repo = if use_exact {
+                    hit_repo.eq_ignore_ascii_case(repo)
+                } else {
+                    hit_repo.is_empty()
+                };
+                if !matched_repo {
+                    continue;
+                }
+                let hit_idx = per_repo_idx;
+                per_repo_idx += 1;
+                let fk = rom_file_key(
+                    &card.volume_key,
+                    &m.display_path,
+                    m.zip_entry.as_deref(),
+                    m.zip_entry_b64.as_deref(),
+                );
+                exact_meta_by_fk
+                    .entry(fk.clone())
+                    .or_insert_with(|| (primary.platform.clone(), card, m));
+                let already_bound = existing_binding.is_some_and(|b| {
+                    slot_binding_matches_candidate(
+                        b,
+                        &card.volume_key,
+                        &m.display_path,
+                        m.zip_entry.as_deref(),
+                        m.zip_entry_b64.as_deref(),
+                    )
+                });
+                let title_affinity = local_assets::rule_tree::filename_matches_game_title(
+                    &m.display_path,
+                    m.zip_entry.as_deref(),
+                    &primary.id,
+                    &primary.name,
+                    &primary.names,
+                );
+                exact_candidates.push(gizlet_rom::matcher::ExactCandidate {
+                    game_id: primary.id.clone(),
+                    game_repo: primary.repo.clone(),
+                    slot_name: primary.asset.clone(),
+                    volume_key: card.volume_key.clone(),
+                    display_path: m.display_path.clone(),
+                    root: String::new(),
+                    zip_entry: m.zip_entry.clone(),
+                    zip_entry_b64: m.zip_entry_b64.clone(),
+                    file_key: fk,
+                    already_bound,
+                    hash_verified: m.hash_verified,
+                    hack_penalty: gizlet_rom::matcher::hack_penalty(
+                        &m.display_path,
+                        m.zip_entry.as_deref(),
+                    ),
+                    title_affinity,
+                    online: card.online,
+                    card_order: card_order_map.get(card.volume_key.as_str()).copied().unwrap_or(usize::MAX),
+                    rule_index: hit_idx,
+                });
+            }
+        }
+    }
+
+    // Build AdditionalCandidate list from pure positive `overrides.additional_bindings`.
+    let mut additional_candidates: Vec<gizlet_rom::matcher::AdditionalCandidate> = Vec::new();
+    for (fk, binding) in &overrides.additional_bindings {
+        // Resolve the target shell's primary slot name from rules.
+        let Some(repos) = all_exact_by_id.get(binding.id.as_str()) else {
+            continue;
+        };
+        let target_slots = repos
+            .iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(&binding.repo))
+            .or_else(|| repos.first())
+            .map(|(_, s)| s);
+        let Some(target_slots) = target_slots else {
+            continue;
+        };
+        let owned_target: Vec<RomRuleEntry> = target_slots.iter().map(|s| (*s).clone()).collect();
+        let Some(primary_slot) = target_slots
+            .iter()
+            .copied()
+            .find(|s| gizlet_rom::matcher::is_primary_content_slot(s, &owned_target))
+        else {
+            continue;
+        };
+
+        // Resolve source card + relative path from generic_matches, exact_meta_by_fk, or binding metadata.
+        let resolved: Option<(&RomCard, String, Option<String>, Option<String>)> =
+            if let Some(&(card, gm)) = generic_by_file_key.get(fk) {
+                Some((
+                    card,
+                    gm.display_path.clone(),
+                    gm.zip_entry.clone(),
+                    gm.zip_entry_b64.clone(),
+                ))
+            } else if let Some(&(_, card, m)) = exact_meta_by_fk.get(fk) {
+                Some((
+                    card,
+                    m.display_path.clone(),
+                    m.zip_entry.clone(),
+                    m.zip_entry_b64.clone(),
+                ))
+            } else if let (Some(vk), Some(dp)) =
+                (binding.volume_key.as_deref(), binding.display_path.as_deref())
+            {
+                card_map.get(vk).map(|&card| {
+                    (
+                        card,
+                        dp.to_string(),
+                        binding.zip_entry.clone(),
+                        binding.zip_entry_b64.clone(),
+                    )
+                })
+            } else {
+                None
+            };
+
+        if let Some((card, display_path, zip_entry, zip_entry_b64)) = resolved {
+            additional_candidates.push(gizlet_rom::matcher::AdditionalCandidate {
+                file_key: fk.clone(),
+                binding: binding.clone(),
+                slot_name: primary_slot.asset.clone(),
+                volume_key: card.volume_key.clone(),
+                display_path,
+                zip_entry,
+                zip_entry_b64,
+                online: card.online,
+                card_order: card_order_map.get(card.volume_key.as_str()).copied().unwrap_or(usize::MAX),
+            });
+        }
+    }
+
+    let projection =
+        gizlet_rom::matcher::project_exact_matches(&exact_candidates, &additional_candidates);
+
+    let mut rows: Vec<RomGameRow> = Vec::new();
+    let mut active_game_ids: BTreeSet<&str> = matched_ids.iter().copied().collect();
+    for gid in projection.additional_winners.keys() {
+        active_game_ids.insert(gid.as_str());
+    }
+
+    for id in active_game_ids {
+        let Some(repos) = all_exact_by_id.get(id) else {
+            continue;
+        };
+        let exact_winner = projection.exact_winners.get(id);
+        let add_winner = projection.additional_winners.get(id);
+
         let mut best_row: Option<RomGameRow> = None;
         for (repo, slots) in repos {
             let Some(first) = slots.first().copied() else {
                 continue;
             };
+            let primary_slot_name = primary_slot_by_game_repo
+                .get(&(id, *repo))
+                .map(String::as_str)
+                .or_else(|| {
+                    add_winner
+                        .filter(|a| a.binding.repo.eq_ignore_ascii_case(repo) || repos.len() == 1)
+                        .map(|a| a.slot_name.as_str())
+                });
+
+            // If this repo is a single-ROM file game and neither won exact 1-to-1 nor additional binding, skip it!
+            let is_primary_file_game = primary_slot_name.is_some();
+            if is_primary_file_game {
+                let exact_matches_repo = exact_winner.is_some_and(|w| {
+                    std::iter::once(&w.primary)
+                        .chain(w.extra_verified_copies.iter())
+                        .any(|c| c.game_repo.eq_ignore_ascii_case(repo))
+                });
+                let add_matches_repo = add_winner
+                    .is_some_and(|a| a.binding.repo.eq_ignore_ascii_case(repo) || repos.len() == 1);
+                if !exact_matches_repo && !add_matches_repo {
+                    continue;
+                }
+            }
+
             let mut any_match = false;
             let mut any_online_match = false;
             let mut required_slots = 0usize;
@@ -2799,46 +2993,115 @@ pub fn build_rom_games_with_runtimes(
             let mut primary_path = "";
             let mut primary_is_online = false;
             let mut primary_is_selected = false;
+            let mut resolved_exact_source: Option<ExactRomSource> = None;
 
-            for slot in &slots {
+            for slot in slots {
                 if slot.required {
                     required_slots += 1;
                 }
-                let all_hits = hits_by_slot.get(&(id, slot.asset.as_str()));
-                let use_exact = all_hits.is_some_and(|h| {
-                    h.iter().any(|(r, _, _)| r.eq_ignore_ascii_case(repo))
-                });
                 let mut has_any = false;
                 let mut has_online = false;
-                if let Some(hits) = all_hits {
-                    for &(hit_repo, card, m) in hits {
-                        let matched_repo = if use_exact {
-                            hit_repo.eq_ignore_ascii_case(repo)
-                        } else {
-                            hit_repo.is_empty()
-                        };
-                        if !matched_repo {
-                            continue;
+
+                if primary_slot_name == Some(slot.asset.as_str()) {
+                    if let Some(winner) = exact_winner.filter(|w| {
+                        std::iter::once(&w.primary)
+                            .chain(w.extra_verified_copies.iter())
+                            .any(|c| c.game_repo.eq_ignore_ascii_case(repo))
+                    }) {
+                        let all_copies = std::iter::once(&winner.primary)
+                            .chain(winner.extra_verified_copies.iter())
+                            .filter(|c| c.game_repo.eq_ignore_ascii_case(repo));
+                        for copy in all_copies {
+                            if let Some(&card) = card_map.get(copy.volume_key.as_str()) {
+                                has_any = true;
+                                if card.online {
+                                    has_online = true;
+                                }
+                                matched_volumes.insert(card.volume_key.as_str());
+                                let is_sel = selected_volume_key == Some(card.volume_key.as_str());
+                                let take = primary_path.is_empty()
+                                    || (is_sel && !primary_is_selected)
+                                    || (is_sel == primary_is_selected
+                                        && card.online
+                                        && !primary_is_online);
+                                if take {
+                                    primary_card_name = card.display_name.as_str();
+                                    primary_path = copy.display_path.as_str();
+                                    primary_is_online = card.online;
+                                    primary_is_selected = is_sel;
+                                    resolved_exact_source = Some(ExactRomSource {
+                                        slot_name: slot.asset.clone(),
+                                        volume_key: copy.volume_key.clone(),
+                                        display_path: copy.display_path.clone(),
+                                        root: copy.root.clone(),
+                                        zip_entry: copy.zip_entry.clone(),
+                                        zip_entry_b64: copy.zip_entry_b64.clone(),
+                                        file_key: copy.file_key.clone(),
+                                        is_additional_binding: false,
+                                    });
+                                }
+                            }
                         }
-                        has_any = true;
-                        if card.online {
-                            has_online = true;
-                        }
-                        matched_volumes.insert(card.volume_key.as_str());
-                        let is_sel = selected_volume_key == Some(card.volume_key.as_str());
-                        let take = primary_path.is_empty()
-                            || (is_sel && !primary_is_selected)
-                            || (is_sel == primary_is_selected
-                                && card.online
-                                && !primary_is_online);
-                        if take {
+                    } else if let Some(add) = add_winner {
+                        if let Some(&card) = card_map.get(add.volume_key.as_str()) {
+                            has_any = true;
+                            if card.online {
+                                has_online = true;
+                            }
+                            matched_volumes.insert(card.volume_key.as_str());
                             primary_card_name = card.display_name.as_str();
-                            primary_path = m.display_path.as_str();
+                            primary_path = add.display_path.as_str();
                             primary_is_online = card.online;
-                            primary_is_selected = is_sel;
+                            primary_is_selected =
+                                selected_volume_key == Some(card.volume_key.as_str());
+                            resolved_exact_source = Some(ExactRomSource {
+                                slot_name: slot.asset.clone(),
+                                volume_key: add.volume_key.clone(),
+                                display_path: add.display_path.clone(),
+                                root: String::new(),
+                                zip_entry: add.zip_entry.clone(),
+                                zip_entry_b64: add.zip_entry_b64.clone(),
+                                file_key: add.file_key.clone(),
+                                is_additional_binding: true,
+                            });
+                        }
+                    }
+                } else {
+                    let all_hits = hits_by_slot.get(&(id, slot.asset.as_str()));
+                    let use_exact = all_hits.is_some_and(|h| {
+                        h.iter().any(|(r, _, _)| r.eq_ignore_ascii_case(repo))
+                    });
+                    if let Some(hits) = all_hits {
+                        for &(hit_repo, card, m) in hits {
+                            let matched_repo = if use_exact {
+                                hit_repo.eq_ignore_ascii_case(repo)
+                            } else {
+                                hit_repo.is_empty()
+                            };
+                            if !matched_repo {
+                                continue;
+                            }
+                            has_any = true;
+                            if card.online {
+                                has_online = true;
+                            }
+                            matched_volumes.insert(card.volume_key.as_str());
+                            let is_sel = selected_volume_key == Some(card.volume_key.as_str());
+                            let take = primary_path.is_empty()
+                                || (is_sel && !primary_is_selected)
+                                || (is_sel == primary_is_selected
+                                    && card.online
+                                    && !primary_is_online);
+                            if take {
+                                primary_card_name = card.display_name.as_str();
+                                primary_path = m.display_path.as_str();
+                                primary_is_online = card.online;
+                                primary_is_selected = is_sel;
+                            }
                         }
                     }
                 }
+
                 if has_any {
                     any_match = true;
                 }
@@ -2880,10 +3143,19 @@ pub fn build_rom_games_with_runtimes(
                     tags.push(trimmed.to_string());
                 }
             }
+            let runner_id = first.runner_id.clone().or_else(|| {
+                first
+                    .runner
+                    .as_deref()
+                    .and_then(gizlet_rom::generic::runtime_id_for_runner)
+            });
             let runtime_installed = first
                 .runner
                 .as_deref()
-                .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()));
+                .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()))
+                || runner_id
+                    .as_deref()
+                    .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
             let all_required_online =
                 required_slots == 0 || matched_required_online >= required_slots;
             let all_required_any = required_slots == 0 || matched_required_any >= required_slots;
@@ -2902,7 +3174,6 @@ pub fn build_rom_games_with_runtimes(
                 RomGameState::NeedPrepare
             };
 
-            // Ensure card name reflects latest card label if primary_card_name somehow empty.
             if primary_card_name.is_empty() {
                 if let Some(&vk) = matched_volumes.iter().next() {
                     if let Some(card) = card_map.get(vk) {
@@ -2911,21 +3182,31 @@ pub fn build_rom_games_with_runtimes(
                 }
             }
 
+            let mut row_name = first.name.clone();
+            let mut row_names = first.names.clone();
+            if let Some(ex) = &resolved_exact_source {
+                if let Some(custom) = overrides.title_for(&ex.file_key) {
+                    row_name = custom.to_string();
+                    row_names.clear();
+                }
+            }
+
             let cand = RomGameRow {
                 repo: first.repo.clone(),
                 id: first.id.clone(),
                 platform: first.platform.clone(),
-                name: first.name.clone(),
-                names: first.names.clone(),
+                name: row_name,
+                names: row_names,
                 tags,
                 color: first.color.clone(),
                 device_icon_url: first.device_icon_url.clone(),
                 runner: first.runner.clone(),
+                runner_id,
                 runtimes: first.runtimes.clone(),
                 args: first.args.clone(),
                 entry: first.entry.clone(),
                 can_direct_launch,
-                slots: Arc::from(slots.into_iter().cloned().collect::<Vec<_>>()),
+                slots: Arc::from(slots.iter().copied().cloned().collect::<Vec<_>>()),
                 state,
                 installed,
                 runtime_installed,
@@ -2937,14 +3218,22 @@ pub fn build_rom_games_with_runtimes(
                 primary_path: primary_path.to_owned(),
                 online: all_required_online && any_online_match,
                 generic_source: None,
+                exact_source: resolved_exact_source,
+                manual_source: None,
             };
 
+            let cand_is_primary = exact_winner
+                .is_some_and(|w| w.primary.game_repo.eq_ignore_ascii_case(&cand.repo));
             let replace = match &best_row {
                 None => true,
                 Some(best) => {
+                    let best_is_primary = exact_winner
+                        .is_some_and(|w| w.primary.game_repo.eq_ignore_ascii_case(&best.repo));
                     cand.state < best.state
                         || (cand.state == best.state
-                            && cmp_ignore_ascii_case(&cand.repo, &best.repo).is_lt())
+                            && ((cand_is_primary && !best_is_primary)
+                                || (cand_is_primary == best_is_primary
+                                    && cmp_ignore_ascii_case(&cand.repo, &best.repo).is_lt())))
                 }
             };
             if replace {
@@ -2956,27 +3245,16 @@ pub fn build_rom_games_with_runtimes(
         }
     }
 
-    // Merge generic platform auto-discovered ROMs (skipping any path/ID already covered by exact rules).
+    // Merge generic platform auto-discovered ROMs + 1-to-1 collision spillover ROMs.
+    let mut emitted_idx: HashMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.id.clone(), i))
+        .collect();
+    let mut emitted_generic_fks: HashSet<String> = HashSet::new();
+    let reg = gizlet_base::platforms::current();
+
     if has_generic_matches && !generic_descriptors.is_empty() {
-        let mut exact_paths: HashSet<(&str, String)> = HashSet::new();
-        for card in cards {
-            if let Some(mc) = match_caches.get(&card.volume_key) {
-                for res in &mc.results {
-                    for m in &res.matches {
-                        exact_paths.insert((
-                            card.volume_key.as_str(),
-                            m.display_path.replace('\\', "/").to_ascii_lowercase(),
-                        ));
-                    }
-                }
-            }
-        }
-        let mut emitted_idx: HashMap<String, usize> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.id.clone(), i))
-            .collect();
-        let reg = gizlet_base::platforms::current();
         for card in cards {
             if let Some(sel_vk) = selected_volume_key {
                 if card.volume_key != sel_vk {
@@ -2987,8 +3265,13 @@ pub fn build_rom_games_with_runtimes(
                 continue;
             };
             for gm in &mc.generic_matches {
-                let path_lower = gm.display_path.replace('\\', "/").to_ascii_lowercase();
-                if exact_paths.contains(&(card.volume_key.as_str(), path_lower)) {
+                let fk = rom_file_key(
+                    &card.volume_key,
+                    &gm.display_path,
+                    gm.zip_entry.as_deref(),
+                    gm.zip_entry_b64.as_deref(),
+                );
+                if projection.claimed_file_keys.contains(&fk) {
                     continue;
                 }
                 let repo_lower = gm.descriptor_repo.to_ascii_lowercase();
@@ -3003,6 +3286,7 @@ pub fn build_rom_games_with_runtimes(
                     }
                     None => continue,
                 };
+                emitted_generic_fks.insert(fk.clone());
                 let effective_repo = desc.repo.clone();
                 let effective_id = desc.id.clone();
                 let effective_asset = desc.asset.clone();
@@ -3038,7 +3322,15 @@ pub fn build_rom_games_with_runtimes(
                 }
                 let installed_app = installed_by_id.get(gm.synthetic_id.as_str()).copied();
                 let installed = installed_app.is_some();
-                let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs);
+                let runner_id = desc.runner_id.clone().or_else(|| {
+                    desc.runner
+                        .as_deref()
+                        .and_then(gizlet_rom::generic::runtime_id_for_runner)
+                });
+                let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs)
+                    || runner_id
+                        .as_deref()
+                        .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
                 let can_direct_launch = desc.can_direct_launch
                     && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
                     && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
@@ -3046,7 +3338,10 @@ pub fn build_rom_games_with_runtimes(
                     continue;
                 }
                 let is_installing = installing_ids.contains(&gm.synthetic_id)
-                    || installing_ids.contains(&desc.id);
+                    || installing_ids.contains(&desc.id)
+                    || runner_id
+                        .as_deref()
+                        .is_some_and(|rid| installing_ids.contains(rid));
                 let state = if is_installing {
                     RomGameState::Installing
                 } else if !card.online {
@@ -3063,16 +3358,21 @@ pub fn build_rom_games_with_runtimes(
                         .filter(|p| !p.color.trim().is_empty())
                         .map(|p| p.color.clone())
                 });
+                let display_title = overrides
+                    .title_for(&fk)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| generic_rom_title(&gm.display_path));
                 rows.push(RomGameRow {
                     repo: String::new(),
                     id: gm.synthetic_id.clone(),
                     platform: Some(gm.platform.clone()),
-                    name: generic_rom_title(&gm.display_path),
+                    name: display_title,
                     names: BTreeMap::new(),
                     tags: desc.tags.clone(),
                     color,
                     device_icon_url: None,
                     runner: desc.runner.clone(),
+                    runner_id,
                     runtimes: desc.runtimes.clone(),
                     args: desc.args.clone(),
                     entry: desc.entry.clone(),
@@ -3097,10 +3397,244 @@ pub fn build_rom_games_with_runtimes(
                         zip_entry: gm.zip_entry.clone(),
                         zip_entry_b64: gm.zip_entry_b64.clone(),
                     }),
+                    exact_source: None,
+                    manual_source: None,
                 });
                 emitted_idx.insert(gm.synthetic_id.clone(), rows.len() - 1);
             }
         }
+    }
+
+    // Pre-OTA cache fallback: if a file spilled over from a 1-to-1 exact collision on an older
+    // `VolumeMatchCache` (`generic_complete == false`) that lacked a `GenericRomMatch`, synthesize
+    // its isolated generic row immediately so no hack vanishes even before the next rescan!
+    for fk in &projection.spilled_file_keys {
+        if emitted_generic_fks.contains(fk) {
+            continue;
+        }
+        let Some((plat_opt, card, m)) = exact_meta_by_fk.get(fk) else {
+            continue;
+        };
+        if let Some(sel_vk) = selected_volume_key {
+            if card.volume_key != sel_vk {
+                continue;
+            }
+        }
+        let plat = normalized_rule_platform(plat_opt.as_deref());
+        let Some(&desc) = winning_generic_by_plat.get(&plat) else {
+            continue;
+        };
+        let synthetic_id = generic_rom_synthetic_id(
+            &plat,
+            &card.volume_key,
+            &m.display_path,
+            m.zip_entry.as_deref(),
+            m.zip_entry_b64.as_deref(),
+        );
+        if emitted_idx.contains_key(&synthetic_id) {
+            continue;
+        }
+        let installed = installed_by_id.contains_key(synthetic_id.as_str());
+        let runner_id = desc.runner_id.clone().or_else(|| {
+            desc.runner
+                .as_deref()
+                .and_then(gizlet_rom::generic::runtime_id_for_runner)
+        });
+        let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs)
+            || runner_id
+                .as_deref()
+                .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+        let can_direct_launch = desc.can_direct_launch
+            && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
+            && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
+        if !can_direct_launch && !installed {
+            continue;
+        }
+        let is_installing = installing_ids.contains(&synthetic_id)
+            || installing_ids.contains(&desc.id)
+            || runner_id
+                .as_deref()
+                .is_some_and(|rid| installing_ids.contains(rid));
+        let state = if is_installing {
+            RomGameState::Installing
+        } else if !card.online {
+            RomGameState::CardOffline
+        } else if installed {
+            RomGameState::ReadyInstalled
+        } else if can_direct_launch && runtime_installed {
+            RomGameState::ReadyDirectLaunch
+        } else {
+            RomGameState::NeedPrepare
+        };
+        let color = desc.color.clone().or_else(|| {
+            reg.resolve(&plat)
+                .filter(|p| !p.color.trim().is_empty())
+                .map(|p| p.color.clone())
+        });
+        let display_title = overrides
+            .title_for(fk)
+            .map(str::to_string)
+            .unwrap_or_else(|| generic_rom_title(&m.display_path));
+        rows.push(RomGameRow {
+            repo: String::new(),
+            id: synthetic_id.clone(),
+            platform: Some(plat.clone()),
+            name: display_title,
+            names: BTreeMap::new(),
+            tags: desc.tags.clone(),
+            color,
+            device_icon_url: None,
+            runner: desc.runner.clone(),
+            runner_id,
+            runtimes: desc.runtimes.clone(),
+            args: desc.args.clone(),
+            entry: desc.entry.clone(),
+            can_direct_launch,
+            slots: Arc::from([desc.clone()]),
+            state,
+            installed,
+            runtime_installed,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec![card.volume_key.clone()],
+            primary_card_name: card.display_name.clone(),
+            primary_path: m.display_path.clone(),
+            online: card.online,
+            generic_source: Some(GenericRomSource {
+                descriptor_repo: desc.repo.clone(),
+                descriptor_id: desc.id.clone(),
+                asset: desc.asset.clone(),
+                volume_key: card.volume_key.clone(),
+                display_path: m.display_path.clone(),
+                zip_entry: m.zip_entry.clone(),
+                zip_entry_b64: m.zip_entry_b64.clone(),
+            }),
+            exact_source: None,
+            manual_source: None,
+        });
+        emitted_idx.insert(synthetic_id, rows.len() - 1);
+    }
+
+    rows.sort_by(|a, b| {
+        a.state
+            .cmp(&b.state)
+            .then_with(|| cmp_ignore_ascii_case(a.name_for(lang), b.name_for(lang)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    BuiltRomCatalog {
+        games: rows,
+        auto_occupied_game_ids: projection.auto_occupied_game_ids,
+        occupied_game_ids: projection.occupied_game_ids,
+    }
+}
+
+/// Builds the completely orthogonal game list for the dedicated "Manual Add" tab
+/// (`RomsScope::Manual`) directly from `overrides.manual_games`, never interfering
+/// with automatic scanning.
+#[allow(clippy::too_many_arguments)]
+pub fn build_manual_rom_games(
+    overrides: &RomOverridesFile,
+    cards: &[RomCard],
+    installed_apps: &[App],
+    installed_runtime_specs: &HashSet<String>,
+    installing_ids: &HashSet<String>,
+    lang: &str,
+) -> Vec<RomGameRow> {
+    if overrides.manual_games.is_empty() {
+        return Vec::new();
+    }
+    let card_map: HashMap<&str, &RomCard> = cards
+        .iter()
+        .map(|c| (c.volume_key.as_str(), c))
+        .collect();
+    let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
+    let reg = gizlet_base::platforms::current();
+    let mut rows = Vec::with_capacity(overrides.manual_games.len());
+
+    for entry in &overrides.manual_games {
+        let desc = gizlet_rom::generic::generic_rule_for_platform(&entry.platform);
+        let card = card_map.get(entry.volume_key.as_str()).copied();
+        let online = card.is_some_and(|c| c.online);
+        let primary_card_name = card
+            .map(|c| c.display_name.clone())
+            .unwrap_or_else(|| short_volume_tag(&entry.volume_key));
+        let installed = installed_by_id.contains_key(entry.id.as_str());
+        let runner_id = entry
+            .runner_id
+            .clone()
+            .or_else(|| desc.and_then(|d| d.runner_id.clone()))
+            .or_else(|| gizlet_rom::generic::runtime_id_for_runner(&entry.runner));
+        let runtime_installed =
+            installed_runtime_specs.contains(&entry.runner.to_ascii_lowercase())
+                || runner_id
+                    .as_deref()
+                    .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+        let entry_path = entry
+            .entry
+            .clone()
+            .or_else(|| desc.and_then(|d| d.entry.clone()))
+            .unwrap_or_else(|| "rom/game.rom".into());
+        let is_installing = installing_ids.contains(&entry.id)
+            || runner_id
+                .as_deref()
+                .is_some_and(|rid| installing_ids.contains(rid));
+        let state = if is_installing {
+            RomGameState::Installing
+        } else if !online {
+            RomGameState::CardOffline
+        } else if installed {
+            RomGameState::ReadyInstalled
+        } else if runtime_installed {
+            RomGameState::ReadyDirectLaunch
+        } else {
+            RomGameState::NeedPrepare
+        };
+        let color = reg
+            .resolve(&entry.platform)
+            .filter(|p| !p.color.trim().is_empty())
+            .map(|p| p.color.clone())
+            .or_else(|| desc.and_then(|d| d.color.clone()));
+        let fk = entry.file_key();
+        let title = overrides
+            .title_for(&fk)
+            .map(str::to_string)
+            .unwrap_or_else(|| entry.display_title());
+        let slots: Arc<[RomRuleEntry]> = desc
+            .map(|d| Arc::from([d.clone()]))
+            .unwrap_or_else(|| Arc::from([]));
+
+        rows.push(RomGameRow {
+            repo: String::new(),
+            id: entry.id.clone(),
+            platform: Some(entry.platform.clone()),
+            name: title,
+            names: BTreeMap::new(),
+            tags: desc.map(|d| d.tags.clone()).unwrap_or_default(),
+            color,
+            device_icon_url: None,
+            runner: Some(entry.runner.clone()),
+            runner_id,
+            runtimes: desc.map(|d| d.runtimes.clone()).unwrap_or_default(),
+            args: entry.args.clone(),
+            entry: Some(entry_path),
+            can_direct_launch: true,
+            slots,
+            state,
+            installed,
+            runtime_installed,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec![entry.volume_key.clone()],
+            primary_card_name,
+            primary_path: entry.display_path.clone(),
+            online,
+            generic_source: None,
+            exact_source: None,
+            manual_source: Some(entry.clone()),
+        });
     }
 
     rows.sort_by(|a, b| {
@@ -3138,7 +3672,52 @@ pub fn provision_direct_launch_shell(
         return Err(format!("invalid app id {:?}", game.id));
     }
 
-    let generic_binding = if let Some(src) = &game.generic_source {
+    let resolve_single_file_binding = |slot_name: &str,
+                                       mode: local_assets::BindingMode,
+                                       volume_key: &str,
+                                       display_path: &str,
+                                       zip_entry: &Option<String>,
+                                       zip_entry_b64: &Option<String>|
+     -> Result<(String, local_assets::SlotBinding), String> {
+        let Some(vol) = mounted.volumes.iter().find(|v| v.key == volume_key) else {
+            return Err("storage card containing this ROM is not mounted".into());
+        };
+        let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
+            .map(|fi| local_assets::resolve_file_index_root(vol, &fi))
+            .unwrap_or_else(|| vol.mount_root.clone());
+        let vol_root = if !local_assets::is_forbidden_path(&vol.mount_root, true) {
+            vol.mount_root.to_string_lossy().into_owned()
+        } else {
+            resolve_root.to_string_lossy().into_owned()
+        };
+        let full_path = resolve_root.join(display_path);
+        if !full_path.is_file() {
+            return Err(format!("ROM file not found: {display_path}"));
+        }
+        Ok((
+            slot_name.to_string(),
+            local_assets::SlotBinding {
+                mode,
+                kind: AssetKind::File,
+                volume: Some(vol.key.clone()),
+                volume_root: Some(vol_root),
+                path: full_path.to_string_lossy().into_owned(),
+                zip_entry: zip_entry.clone(),
+                zip_entry_b64: zip_entry_b64.clone(),
+            },
+        ))
+    };
+
+    let explicit_binding = if let Some(m) = &game.manual_source {
+        Some(resolve_single_file_binding(
+            "rom",
+            local_assets::BindingMode::Manual,
+            &m.volume_key,
+            &m.display_path,
+            &m.zip_entry,
+            &m.zip_entry_b64,
+        )?)
+    } else if let Some(src) = &game.generic_source {
         if let Some(desc_app) = library.scan().into_iter().find(|a| a.id() == src.descriptor_id) {
             if desc_app
                 .manifest
@@ -3152,49 +3731,57 @@ pub fn provision_direct_launch_shell(
                 );
             }
         }
-        let Some(vol) = mounted.volumes.iter().find(|v| v.key == src.volume_key) else {
-            return Err("storage card containing this ROM is not mounted".into());
-        };
-        let resolve_root = file_index::load_volume_file_index(prefix, &vol.key)
-            .map(|fi| local_assets::resolve_file_index_root(vol, &fi))
-            .unwrap_or_else(|| vol.mount_root.clone());
-        let vol_root = if !local_assets::is_forbidden_path(&vol.mount_root, true) {
-            vol.mount_root.to_string_lossy().into_owned()
+        Some(resolve_single_file_binding(
+            &src.asset,
+            local_assets::BindingMode::Manual,
+            &src.volume_key,
+            &src.display_path,
+            &src.zip_entry,
+            &src.zip_entry_b64,
+        )?)
+    } else if let Some(ex) = &game.exact_source {
+        let mode = if ex.is_additional_binding {
+            local_assets::BindingMode::Manual
         } else {
-            resolve_root.to_string_lossy().into_owned()
+            local_assets::BindingMode::Auto
         };
-        let full_path = resolve_root.join(&src.display_path);
-        if !full_path.is_file() {
-            return Err(format!("ROM file not found: {}", src.display_path));
-        }
-        Some((
-            src.asset.clone(),
-            local_assets::SlotBinding {
-                mode: local_assets::BindingMode::Manual,
-                kind: AssetKind::File,
-                volume: Some(vol.key.clone()),
-                volume_root: Some(vol_root),
-                path: full_path.to_string_lossy().into_owned(),
-                zip_entry: src.zip_entry.clone(),
-                zip_entry_b64: src.zip_entry_b64.clone(),
-            },
-        ))
+        Some(resolve_single_file_binding(
+            &ex.slot_name,
+            mode,
+            &ex.volume_key,
+            &ex.display_path,
+            &ex.zip_entry,
+            &ex.zip_entry_b64,
+        )?)
     } else {
         None
     };
 
+    let is_standalone_shell = game.generic_source.is_some() || game.manual_source.is_some();
     let preserve_stem = game
         .platform
         .as_deref()
         .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
-    let resolved_entry = if let Some(src) = &game.generic_source {
+    let resolved_entry = if let Some(m) = &game.manual_source {
+        let source_name = m.zip_entry.as_deref().unwrap_or(m.display_path.as_str());
+        local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
+    } else if let Some(src) = &game.generic_source {
         let source_name = src.zip_entry.as_deref().unwrap_or(src.display_path.as_str());
         local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
     } else {
         entry.to_string()
     };
 
-    let assets_json: Vec<serde_json::Value> = if let Some(src) = &game.generic_source {
+    let assets_json: Vec<serde_json::Value> = if let Some(m) = &game.manual_source {
+        let _ = m;
+        vec![serde_json::json!({
+            "name": "rom",
+            "kind": AssetKind::File,
+            "mount": &resolved_entry,
+            "download": false,
+            "required": true,
+        })]
+    } else if let Some(src) = &game.generic_source {
         vec![serde_json::json!({
             "name": src.asset,
             "kind": AssetKind::File,
@@ -3261,7 +3848,7 @@ pub fn provision_direct_launch_shell(
     // and any origin-write error is propagated. Generic per-ROM shells keep `repo = ""` so
     // Store updates never clobber an individual ROM shell with its platform descriptor.
     let origin = Origin {
-        repo: if game.generic_source.is_some() {
+        repo: if is_standalone_shell {
             String::new()
         } else {
             game.repo.clone()
@@ -3312,8 +3899,14 @@ pub fn provision_direct_launch_shell(
         library.get(&game.id)
     })?;
 
-    if let Some((slot_name, binding)) = generic_binding {
+    if let Some((slot_name, binding)) = explicit_binding {
         let app_id = installed.id().to_string();
+        let needs_extra_slots = !is_standalone_shell
+            && installed
+                .manifest
+                .assets
+                .iter()
+                .any(|a| a.name != slot_name && a.is_local_capable() && !a.detect.is_empty());
         local_assets::update_bindings(prefix, |bindings| {
             bindings
                 .apps
@@ -3322,6 +3915,9 @@ pub fn provision_direct_launch_shell(
                 .insert(slot_name, binding);
             Ok((true, ()))
         })?;
+        if needs_extra_slots {
+            let _ = local_assets::bind_single_app_from_file_index(prefix, &installed.manifest, mounted);
+        }
     } else {
         let bound = local_assets::bind_single_app_from_file_index(prefix, &installed.manifest, mounted)?;
         if bound == 0 && installed.manifest.assets.iter().any(|a| a.required) {
@@ -3348,6 +3944,7 @@ mod tests {
             color: Some("#d9484d".into()),
             device_icon_url: Some("https://gizlet.io/assets/icons/contra.png".into()),
             runner: Some("github.com/gizlet/runtime-rag".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: vec!["--core".into(), "fceumm".into()],
             entry: Some("rom/game.nes".into()),
@@ -3643,6 +4240,8 @@ mod tests {
                         label: "TF2".into(),
                         display_path: "atomiswave/pb.bin".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -3676,6 +4275,7 @@ mod tests {
             color: Some("#€abc".into()), // 6 UTF-8 bytes after '#', non-ASCII boundary
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -3692,6 +4292,8 @@ mod tests {
             primary_path: String::new(),
             online: true,
             generic_source: None,
+            exact_source: None,
+            manual_source: None,
         };
         assert_eq!(row.rgb(), None);
         row.color = Some(" #34b6ff ".into());
@@ -3712,6 +4314,7 @@ mod tests {
                     color: None,
                     device_icon_url: None,
                     runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    runner_id: None,
                     runtimes: Vec::new(),
                     args: Vec::new(),
                     entry: Some("bin/run".into()),
@@ -3736,6 +4339,7 @@ mod tests {
                     color: None,
                     device_icon_url: None,
                     runner: Some("github.com/gizlet/runtime-flycast".into()),
+                    runner_id: None,
                     runtimes: Vec::new(),
                     args: Vec::new(),
                     entry: Some("bin/run".into()),
@@ -3795,6 +4399,8 @@ mod tests {
                         label: "TF1".into(),
                         display_path: "bios/dc_boot.bin".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -3813,6 +4419,8 @@ mod tests {
                         label: "TF2".into(),
                         display_path: "roms/dc/game.chd".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -3871,6 +4479,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("bin/run".into()),
@@ -3887,6 +4496,8 @@ mod tests {
             primary_path: String::new(),
             online: true,
             generic_source: None,
+            exact_source: None,
+            manual_source: None,
         };
         let err = provision_direct_launch_shell(
             &base,
@@ -4215,6 +4826,8 @@ mod tests {
                         label: "TF2".into(),
                         display_path: "roms/nes/contra.nes".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -4375,6 +4988,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("io.gizlet.runtime.rag".into()),
+                runner_id: None,
                 runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: Some("n64".into()),

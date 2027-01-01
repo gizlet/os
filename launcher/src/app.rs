@@ -116,6 +116,8 @@ pub enum Page {
     Library,
     /// Multi-card ROM & Port manager (`我的 ROM`).
     Roms,
+    /// Same-platform unclaimed Store shell picker for Additional Binding (`匹配商店游戏`).
+    RomMatchPicker,
     Services,
     ServiceDetails,
     /// An installed app's details: what it is, where it came from, opening and uninstalling it.
@@ -153,6 +155,7 @@ impl Page {
             Page::Home => "Home",
             Page::Library => "Library",
             Page::Roms => "Roms",
+            Page::RomMatchPicker => "RomMatchPicker",
             Page::Services => "Services",
             Page::ServiceDetails => "ServiceDetails",
             Page::AppDetails => "AppDetails",
@@ -848,6 +851,25 @@ pub enum ItemId {
     RomDetailActivate,
     /// Cancels an active Store runtime/descriptor download from a generic ROM's `Page::AppDetails`.
     RomDetailCancel(String),
+    /// Opens the on-screen keyboard to customize a local ROM's display title (`rom-overrides.json`).
+    RomRename { file_key: String, app_id: String, is_manual: bool },
+    /// Opens `Page::RomMatchPicker` to attach an unmatched ROM (or change an additional binding).
+    RomMatchPicker {
+        file_key: String,
+        platform: String,
+        old_app_id: String,
+        volume_key: String,
+        display_path: String,
+        zip_entry: Option<String>,
+        zip_entry_b64: Option<String>,
+        current_title: String,
+    },
+    /// Clears a user-added positive `additional_bindings` entry (zero negative rules).
+    RomClearAdditionalBinding { file_key: String, app_id: String },
+    /// Prompts to import a discovered legacy battery save for one ROM (`app_id`).
+    RomImportSaveSingle(String),
+    /// Prompts to remove a manual-tab ROM entry (never deletes ROM or save files on card).
+    RomRemoveManual(String),
     /// Opens the Store's page of the repository an installed gizlet came from.
     PackageStorePage(String),
     /// Asks before uninstalling the app or service with this ID.
@@ -1116,6 +1138,34 @@ pub enum DialogAction {
     RemoveOfflineRomCard { volume_key: String, name: String },
     /// Remove cached index files for all unplugged UUID storage cards in My ROMs.
     ClearOfflineRomCards,
+    /// Step 1 of Manual Add: chose emulator Runtime descriptor.
+    RomManualPickRuntime { descriptor_id: String },
+    /// Step 1.5 of Manual Add: chose storage card.
+    RomManualPickCard { descriptor_id: String, volume_key: String },
+    /// Step 2 of Manual Add: navigate directory or toggle extension filter.
+    RomManualBrowse {
+        descriptor_id: String,
+        volume_key: String,
+        dir: PathBuf,
+        show_all: bool,
+    },
+    /// Step 2 of Manual Add: finalize chosen ROM file.
+    RomManualSelectFile {
+        descriptor_id: String,
+        volume_key: String,
+        path: PathBuf,
+    },
+    /// Confirmed removing a manual-tab game entry (card files untouched).
+    RomManualRemoveConfirm { app_id: String, title: String },
+    /// Confirmed single-game legacy save import.
+    RomImportSaveSingleConfirm {
+        app_id: String,
+        mode: gizlet_packages::rom_saves::SaveImportMode,
+    },
+    /// Confirmed batch legacy save import.
+    RomImportSavesBatch {
+        mode: gizlet_packages::rom_saves::SaveImportMode,
+    },
     PrinterTestPage(String),
     PrinterDefault(String),
     /// Asks to remove the printer, then to [`DialogAction::PrinterRemove`].
@@ -5574,6 +5624,10 @@ impl App {
                     }
                     return !self.leave;
                 }
+                Page::RomMatchPicker => {
+                    self.rom_match_picker_input(&actions);
+                    return !self.leave;
+                }
                 Page::Store => {
                     self.redesigned_store_input(&actions);
                     return !self.leave;
@@ -5696,6 +5750,7 @@ impl App {
             Page::Welcome => self.welcome_input(input),
             Page::Home => self.home_input(input),
             Page::Roms => self.roms_page_input(&input.pressed),
+            Page::RomMatchPicker => self.rom_match_picker_input(&input.pressed),
             Page::Library | Page::Services => self.grid_input(input),
             Page::Settings | Page::RuntimeDetails => self.settings_input(input),
             Page::Power => self.power_page_input(&input.pressed),
@@ -7819,6 +7874,17 @@ impl App {
                     }
                 }
             }
+        } else if installed.is_none() && !self.kids {
+            // For an uninstalled Store shell that the user explicitly attached via
+            // `additional_bindings` (never for automatic matches!), offer `Manage` so
+            // they can change or clear the additional binding directly from the Store page.
+            if let Some(gid) = id {
+                if self.roms.overrides.additional_binding_for_game(gid).is_some()
+                    && !offers.contains(&Offer::Manage)
+                {
+                    offers.push(Offer::Manage);
+                }
+            }
         }
         offers
     }
@@ -8495,7 +8561,13 @@ impl App {
                 }
             }
             Offer::Open => self.launch(&id),
-            Offer::Manage => self.open_details(id, kind),
+            Offer::Manage => {
+                if self.installed_kind(&id).is_some() {
+                    self.open_details(id, kind);
+                } else if let Some(row) = self.roms.find_row_by_id(&id).cloned() {
+                    self.open_pending_rom_details(row);
+                }
+            }
             Offer::Uninstall => self.ask_uninstall(repo, id, name, service),
             Offer::CancelDownload(_) => unreachable!(),
         }
@@ -8609,9 +8681,22 @@ impl App {
         }
         self.ask_channels(&id);
         self.roms.detail_game = None;
-        self.app_id = Some(id);
+        self.app_id = Some(id.clone());
+        if self.roms.loaded {
+            self.refresh_detail_save_for(&id);
+        } else {
+            self.start_roms_disk_load(false);
+        }
         self.push(Page::AppDetails);
         self.focus.item = self.app_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
+    }
+
+    /// Display name for an installed app, honoring user-customized ROM titles
+    /// (`rom-overrides.json`) and manual-tab game titles.
+    pub fn app_display_name(&self, app: &apps::App) -> String {
+        self.roms
+            .display_name_for_app(app.id())
+            .unwrap_or_else(|| app.manifest.name_for(self.lang_code()).to_owned())
     }
 
     pub fn selected_service(&self) -> Option<&Service> {
@@ -10218,6 +10303,58 @@ impl App {
                 let result = self.store.cancel(id);
                 self.store_job_result(result);
             }
+            ItemId::RomRename { file_key, app_id, is_manual } => {
+                let current = self
+                    .roms
+                    .overrides
+                    .title_for(file_key)
+                    .map(str::to_owned)
+                    .or_else(|| self.roms.display_name_for_app(app_id))
+                    .or_else(|| {
+                        self.roms
+                            .find_row_by_id(app_id)
+                            .map(|g| g.name_for(self.lang_code()).to_owned())
+                    })
+                    .unwrap_or_default();
+                let title = self.t(T::RomsRenamePrompt).to_string();
+                self.keyboard = Some(Keyboard::rom_title(
+                    title,
+                    &current,
+                    file_key.clone(),
+                    app_id.clone(),
+                    *is_manual,
+                ));
+            }
+            ItemId::RomMatchPicker {
+                file_key,
+                platform,
+                old_app_id,
+                volume_key,
+                display_path,
+                zip_entry,
+                zip_entry_b64,
+                current_title,
+            } => {
+                self.open_rom_match_picker(
+                    file_key.clone(),
+                    platform.clone(),
+                    old_app_id.clone(),
+                    volume_key.clone(),
+                    display_path.clone(),
+                    zip_entry.clone(),
+                    zip_entry_b64.clone(),
+                    current_title.clone(),
+                );
+            }
+            ItemId::RomClearAdditionalBinding { file_key, app_id } => {
+                self.clear_additional_binding(file_key, app_id);
+            }
+            ItemId::RomImportSaveSingle(app_id) => {
+                self.open_single_save_import_dialog(app_id);
+            }
+            ItemId::RomRemoveManual(app_id) => {
+                self.prompt_remove_manual_rom(app_id);
+            }
             ItemId::PackageStorePage(repo) => {
                 self.store.enter(self.boot_time());
                 self.store.open(repo, None);
@@ -10682,7 +10819,7 @@ impl App {
         }
         let Some(d) = self.dialog.as_mut() else { return };
         let n = d.buttons.len().max(1);
-        let region_picker = matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
+        let fast_jump = n > 10 || matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None))));
         for &a in &input.pressed {
             match a {
                 Action::Up | Action::Left => {
@@ -10693,8 +10830,8 @@ impl App {
                     d.focus = (d.focus + 1) % n;
                     self.dialog_hold.elapsed = 0.0;
                 }
-                Action::L if region_picker => d.focus = d.focus.saturating_sub(10),
-                Action::R if region_picker => d.focus = (d.focus + 10).min(n - 1),
+                Action::L if fast_jump => d.focus = d.focus.saturating_sub(10),
+                Action::R if fast_jump => d.focus = (d.focus + 10).min(n - 1),
                 Action::B => {
                     // B on an app's install request is its Cancel.
                     let decline = d.buttons.iter().find(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))).map(|(_, action)| action.clone());
@@ -10913,6 +11050,43 @@ impl App {
                         }
                         DialogAction::ClearOfflineRomCards => {
                             self.clear_all_offline_rom_cards();
+                        }
+                        DialogAction::RomManualPickRuntime { descriptor_id } => {
+                            self.open_manual_card_or_file_browser(descriptor_id);
+                        }
+                        DialogAction::RomManualPickCard { descriptor_id, volume_key } => {
+                            let start = self
+                                .mounted_volumes
+                                .volumes
+                                .iter()
+                                .find(|v| v.key == volume_key)
+                                .map(|v| self.manual_browser_start_dir(&descriptor_id, &v.mount_root))
+                                .unwrap_or_default();
+                            self.open_manual_file_browser(descriptor_id, volume_key, start, false);
+                        }
+                        DialogAction::RomManualBrowse {
+                            descriptor_id,
+                            volume_key,
+                            dir,
+                            show_all,
+                        } => {
+                            self.open_manual_file_browser(descriptor_id, volume_key, dir, show_all);
+                        }
+                        DialogAction::RomManualSelectFile {
+                            descriptor_id,
+                            volume_key,
+                            path,
+                        } => {
+                            self.create_manual_rom_game(&descriptor_id, &volume_key, &path);
+                        }
+                        DialogAction::RomManualRemoveConfirm { app_id, title } => {
+                            self.remove_manual_rom(&app_id, &title);
+                        }
+                        DialogAction::RomImportSaveSingleConfirm { app_id, mode } => {
+                            self.confirm_single_save_import(&app_id, mode);
+                        }
+                        DialogAction::RomImportSavesBatch { mode } => {
+                            self.start_batch_save_import(mode);
                         }
                         DialogAction::ProfileSwitch(id) => self.switch_profile(id, None),
                         DialogAction::ProfileDelete(id) => {
@@ -11140,6 +11314,9 @@ impl App {
                     if !trimmed.is_empty() {
                         self.start_asset_archive_import(id, slot, PathBuf::from(trimmed));
                     }
+                }
+                keyboard::Purpose::RomRename { file_key, app_id, is_manual } => {
+                    self.apply_rom_rename(&file_key, &app_id, is_manual, &text);
                 }
             }
         }
@@ -12820,6 +12997,7 @@ impl App {
         }
         self.app_playability = playability;
         self.app_asset_volumes = asset_volumes;
+        self.roms.asset_bindings = bindings;
         self.asset_state_gen = self.asset_state_gen.wrapping_add(1);
         if notify_roms {
             self.on_roms_mounts_or_apps_changed();
@@ -13402,7 +13580,7 @@ impl App {
     /// An installed gizlet's name and version, then its description if it has one.
     fn package_heading(&self, items: &mut Vec<Item>, package: &apps::App) {
         let manifest = &package.manifest;
-        items.push(Item::section(format!("{} · {}", manifest.name_for(self.lang_code()), manifest.version)));
+        items.push(Item::section(format!("{} · {}", self.app_display_name(package), manifest.version)));
         if let Some(description) = manifest.description_for(self.lang_code()) {
             items.push(Item::notice(short_description(description), ""));
         }
@@ -13432,6 +13610,9 @@ impl App {
                 && !package.manifest.is_generic_rom_descriptor()
             {
                 self.package_asset_items(items, package);
+            }
+            if let Some(rom_row) = self.roms.find_row_by_id(id) {
+                self.append_rom_local_section(items, rom_row);
             }
             if let Some(origin) = store_origin.filter(|_| !self.kids) {
                 self.channel_items(items, package, origin);
@@ -21460,6 +21641,7 @@ mod tests {
                 zip_entry: None,
                 zip_entry_b64: None,
                 rule_index: 0,
+                hash_verified: false,
             }],
         );
         online_matches.entry("io.gizlet.s.uninstalled".into()).or_default().insert(
@@ -21470,6 +21652,7 @@ mod tests {
                 zip_entry: None,
                 zip_entry_b64: None,
                 rule_index: 0,
+                hash_verified: false,
             }],
         );
         index.volumes.insert(

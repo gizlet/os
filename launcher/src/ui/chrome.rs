@@ -1007,7 +1007,10 @@ pub(super) fn draw_top_bar(
     };
     let (has_x, has_y) = match page {
         Page::Home | Page::Library => (app.home_can_filter(), false),
-        Page::Roms => (app.roms_can_filter(), app.roms_can_remove_offline_card()),
+        Page::Roms => (
+            app.roms_can_filter(),
+            app.roms_can_add_manual() || app.roms_can_remove_offline_card(),
+        ),
         Page::Store => (store_can_filter, !app.redesign.quick_list),
         Page::StoreSearch => (true, true),
         Page::Services => (false, app.redesign.services_sel < app.installed_services().len()),
@@ -1801,6 +1804,7 @@ mod tests {
             Page::Welcome,
             Page::Services,
             Page::AppDetails,
+            Page::RomMatchPicker,
             Page::ServiceDetails,
             Page::StoreDetail,
             Page::StoreComments,
