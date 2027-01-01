@@ -767,7 +767,7 @@ fn gallery(ui: &mut Ui, p: &mut Painter, app: &App, (top, bottom): (f32, f32), p
         let cy = top + h + dots / 2.0 + 6.0;
         for i in 0..count {
             let dw = if i == col { wide } else { dot };
-            let c = if i == col { p.focus_color() } else { alpha(pal.on_surface_variant, 0.4) };
+            let c = if i == col { pal.primary } else { alpha(pal.on_surface_variant, 0.4) };
             p.rect(x, cy - dot / 2.0, dw, dot, dot / 2.0, c);
             x += dw + gap;
         }
@@ -1067,31 +1067,12 @@ fn platform_tabs(ui: &mut Ui, p: &mut Painter, app: &App, filter: PlatformFilter
     // Allow headroom inside the clip so the compact chip focus ring never slices off
     // while keeping clear of the primary tabs above and L2/R2 glyphs on the sides.
     p.push_clip(rayui::geom::Rect::new(left - 7.0, y - 7.0, (right - left) + 14.0, SUB_TAB_H + 14.0));
-    let sheen = (pop * (1.0 - pop) * 4.0).clamp(0.0, 1.0);
-    let ring_c = mix(p.focus_color(), WHITE, sheen * 0.35);
-    let ring_pad = 3.0 + pop * 1.5;
+    let ring_gap = 1.5 + pop.max(0.0) * 1.5;
     for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
         let on = index == selected;
         let fg = if on && focused {
             p.rect(x, pill_y, width, pill_h, pill_r, pal.primary);
-            p.outline(
-                x - ring_pad - 2.0,
-                pill_y - ring_pad - 2.0,
-                width + 2.0 * (ring_pad + 2.0),
-                pill_h + 2.0 * (ring_pad + 2.0),
-                pill_r + ring_pad + 2.0,
-                2.5,
-                alpha(ring_c, 0.24),
-            );
-            p.outline(
-                x - ring_pad,
-                pill_y - ring_pad,
-                width + 2.0 * ring_pad,
-                pill_h + 2.0 * ring_pad,
-                pill_r + ring_pad,
-                2.5,
-                ring_c,
-            );
+            p.focus_stroke(x, pill_y, width, pill_h, pill_r, ring_gap, 2.5);
             pal.on_primary
         } else if on {
             let tint_a = if pal.dark { 0.20 } else { 0.14 };
@@ -1689,7 +1670,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         let target = MARGIN - (focus as f32 * step + sw / 2.0 - view_w / 2.0).clamp(0.0, (row_w - view_w).max(0.0));
         ui.shots_x = if ui.shots_x.is_nan() { target } else { approach(ui.shots_x, target, 14.0, dt) };
         if y + 30.0 + sh + 20.0 >= 0.0 && y - 20.0 <= p.h {
-            p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { p.focus_color() } else { fg });
+            p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { alpha(pal.focus_text, a) } else { fg });
             let pop = ui.button_pop.update((41, focus), dt);
             for (i, url) in shots.iter().enumerate() {
                 let x = ui.shots_x + i as f32 * step;
@@ -1738,7 +1719,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     }
 
     // About + controls (using cached wrapped lines and per-line vertical culling).
-    let about_c = if view.focus == DetailFocus::About { p.focus_color() } else { fg };
+    let about_c = if view.focus == DetailFocus::About { alpha(pal.focus_text, a) } else { fg };
     let full = p.w - MARGIN * 2.0;
     if y + 26.0 >= 0.0 && y - 20.0 <= p.h {
         p.text_mid(app.t(T::StoreAbout), MARGIN, y, 26.0, Weight::Display, about_c);
@@ -1935,7 +1916,7 @@ fn developer_section(ui: &mut Ui, p: &mut Painter, app: &App, d: &Detail, links:
     };
     let visible = y <= p.h + 20.0;
     if visible {
-        p.text_mid(app.t(T::StoreDeveloper), MARGIN, y, 26.0, Weight::Display, if chosen.is_some() { p.focus_color() } else { fg });
+        p.text_mid(app.t(T::StoreDeveloper), MARGIN, y, 26.0, Weight::Display, if chosen.is_some() { alpha(pal.focus_text, a) } else { fg });
     }
     let qr_side = 212.0;
     let right = p.w - MARGIN - qr_side - 48.0;

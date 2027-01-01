@@ -29,6 +29,7 @@
 use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, Update};
 use gizlet_device::osd::{sd_round_rect, Canvas};
 use rayui::ffi;
+use rayui::theme::ColorScheme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -114,6 +115,14 @@ const SHADOW_BLUR: f32 = 24.0;
 /// A colour with straight alpha, `0xAARRGGBB`.
 type Paint = u32;
 
+const fn opaque(c: ffi::Color) -> Paint {
+    0xff00_0000 | ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+}
+
+const fn with_alpha(c: ffi::Color, a: u32) -> Paint {
+    (a << 24) | ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+}
+
 /// The menu's colours, after the Launcher's.
 #[derive(Debug, PartialEq, Eq)]
 struct Palette {
@@ -136,6 +145,9 @@ struct Palette {
     on_primary: Paint,
     /// Text in the primary hue: 回主页，继续播放 and the launcher badge.
     accent: Paint,
+    focus: Paint,
+    /// Outer keyline around focused rows on light palettes (`0` on dark).
+    focus_keyline: Paint,
     focus_fill: Paint,
     track: Paint,
     muted: Paint,
@@ -151,6 +163,9 @@ struct Palette {
     tile_icon: Paint,
 }
 
+const DARK_SCHEME: ColorScheme = ColorScheme::dark();
+const LIGHT_SCHEME: ColorScheme = ColorScheme::light();
+
 /// rayui's `ColorScheme::dark()`.
 const DARK: Palette = Palette {
     scrim_far: 0x5c06_080c,
@@ -161,22 +176,24 @@ const DARK: Palette = Palette {
     divider: 0x17ff_ffff,
     well: 0x10ff_ffff,
     well_strong: 0x1cff_ffff,
-    text: 0xfff3_f5f8,
-    dim: 0xffa4_abb8,
-    faint: 0xff6c_7380,
-    primary: 0xff34_b6ff,
-    primary_soft: 0x2934_b6ff,
-    on_primary: 0xff06_121c,
+    text: opaque(DARK_SCHEME.on_surface),
+    dim: opaque(DARK_SCHEME.on_surface_variant),
+    faint: opaque(DARK_SCHEME.faint),
+    primary: opaque(DARK_SCHEME.primary),
+    primary_soft: with_alpha(DARK_SCHEME.primary, 0x29),
+    on_primary: opaque(DARK_SCHEME.on_primary),
     accent: 0xff8f_d6ff,
-    focus_fill: 0x2134_b6ff,
+    focus: opaque(DARK_SCHEME.focus),
+    focus_keyline: 0,
+    focus_fill: with_alpha(DARK_SCHEME.focus, 0x21),
     track: 0x29ff_ffff,
-    muted: 0xff6c_7380,
+    muted: opaque(DARK_SCHEME.faint),
     knob: 0xffff_ffff,
     sleep: 0xff8c_8ff5,
     restart: 0xfff0_a840,
-    power_off: 0xffff_5d63,
-    success: 0xff3d_dc97,
-    warning: 0xffff_9a3d,
+    power_off: opaque(DARK_SCHEME.error),
+    success: opaque(DARK_SCHEME.success),
+    warning: opaque(DARK_SCHEME.warning),
     key: 0x1fff_ffff,
     key_text: 0xffe8_ecf2,
     tile: 0xff2e_3e56,
@@ -193,22 +210,24 @@ const LIGHT: Palette = Palette {
     divider: 0x171a_1d23,
     well: 0x0e1a_1d23,
     well_strong: 0x1a1a_1d23,
-    text: 0xff1a_1d23,
-    dim: 0xff5a_6170,
-    faint: 0xff99_a0ab,
-    primary: 0xff0f_86ea,
-    primary_soft: 0x1f0f_86ea,
-    on_primary: 0xffff_ffff,
-    accent: 0xff0b_6bc0,
-    focus_fill: 0x1c0f_86ea,
+    text: opaque(LIGHT_SCHEME.on_surface),
+    dim: opaque(LIGHT_SCHEME.on_surface_variant),
+    faint: opaque(LIGHT_SCHEME.faint),
+    primary: opaque(LIGHT_SCHEME.primary),
+    primary_soft: with_alpha(LIGHT_SCHEME.primary, 0x1f),
+    on_primary: opaque(LIGHT_SCHEME.on_primary),
+    accent: opaque(LIGHT_SCHEME.primary),
+    focus: opaque(LIGHT_SCHEME.focus),
+    focus_keyline: opaque(LIGHT_SCHEME.focus_keyline),
+    focus_fill: with_alpha(LIGHT_SCHEME.focus, 0x28),
     track: 0x261a_1d23,
-    muted: 0xff99_a0ab,
+    muted: opaque(LIGHT_SCHEME.faint),
     knob: 0xffff_ffff,
     sleep: 0xff56_5bc8,
     restart: 0xffc4_7612,
-    power_off: 0xffd6_3c42,
-    success: 0xff18_a874,
-    warning: 0xffc4_6a0c,
+    power_off: opaque(LIGHT_SCHEME.error),
+    success: opaque(LIGHT_SCHEME.success),
+    warning: opaque(LIGHT_SCHEME.warning),
     key: 0x191a_1d23,
     key_text: 0xff26_2b35,
     tile: 0xffdb_e6f4,
@@ -228,7 +247,6 @@ const KIDS_DARK: Palette = Palette {
     primary_soft: 0x3368_dfc3,
     on_primary: 0xff0b_2426,
     accent: 0xffac_eddc,
-    focus_fill: 0x2968_dfc3,
     warning: 0xffff_bb70,
     tile: 0xff30_5b5d,
     tile_icon: 0xffac_eddc,
@@ -248,7 +266,6 @@ const KIDS_LIGHT: Palette = Palette {
     primary_soft: 0x2108_7b6c,
     on_primary: 0xffff_ffff,
     accent: 0xff06_6357,
-    focus_fill: 0x1c08_7b6c,
     warning: 0xffb9_5d16,
     tile: 0xffe3_f6ed,
     tile_icon: 0xff08_7b6c,
@@ -576,7 +593,7 @@ impl Renderer {
             }
             if focused && row != Row::Power {
                 fill_rrect(canvas, rect, radius, pal.focus_fill);
-                ring(canvas, rect, radius, RING_W * s, pal.primary);
+                focus_ring(canvas, rect, radius, s, pal);
             }
             match row {
                 Row::Continue => {
@@ -1013,8 +1030,8 @@ impl Renderer {
             fill_rrect(canvas, doit, 10.0 * s, hue);
         } else {
             fill_rrect(canvas, cancel, 10.0 * s, pal.focus_fill);
-            ring(canvas, cancel, 10.0 * s, RING_W * s, pal.primary);
-            self.text(canvas, font, cancel_label, At::center(cancel.cx(), cancel.cy(), cancel.w()), pal.accent);
+            focus_ring(canvas, cancel, 10.0 * s, s, pal);
+            self.text(canvas, font, cancel_label, At::center(cancel.cx(), cancel.cy(), cancel.w()), pal.text);
             fill_rrect(canvas, doit, 10.0 * s, tint(hue, 0x29));
         }
         let label = match (power, zh) {
@@ -1862,6 +1879,20 @@ fn ring(canvas: &mut Canvas, rect: Rect, r: f32, width: f32, color: Paint) {
     );
 }
 
+/// Draws the focus ring inside RECT: `pal.focus` with a crisp outer `pal.focus_keyline`
+/// on light palettes (`pal.focus_keyline != 0`) so yellow stays legible against white sheets.
+fn focus_ring(canvas: &mut Canvas, rect: Rect, r: f32, s: f32, pal: &Palette) {
+    let w = RING_W * s;
+    if pal.focus_keyline != 0 {
+        let key = (1.0 * s).round().max(1.0);
+        ring(canvas, rect, r, key, pal.focus_keyline);
+        let inset = Rect { x0: rect.x0 + key, y0: rect.y0 + key, x1: rect.x1 - key, y1: rect.y1 - key };
+        ring(canvas, inset, (r - key).max(0.0), w, pal.focus);
+    } else {
+        ring(canvas, rect, r, w, pal.focus);
+    }
+}
+
 /// The sheet's drop shadow, outside PANEL, at most ALPHA (0–1) dark: a Gaussian falloff of its distance to the shifted panel.
 fn shadow(canvas: &mut Canvas, panel: Rect, r: f32, s: f32, alpha: f32) {
     let sigma = SHADOW_BLUR * 0.5 * s;
@@ -1971,6 +2002,33 @@ mod tests {
     }
 
     #[test]
+    fn palette_matches_rayui_color_scheme() {
+        for (pal, scheme) in [(&DARK, ColorScheme::dark()), (&LIGHT, ColorScheme::light())] {
+            assert_eq!(pal.text, opaque(scheme.on_surface));
+            assert_eq!(pal.dim, opaque(scheme.on_surface_variant));
+            assert_eq!(pal.faint, opaque(scheme.faint));
+            assert_eq!(pal.muted, opaque(scheme.faint));
+            assert_eq!(pal.primary, opaque(scheme.primary));
+            assert_eq!(pal.on_primary, opaque(scheme.on_primary));
+            assert_eq!(pal.focus, opaque(scheme.focus));
+            assert_eq!(pal.power_off, opaque(scheme.error));
+            assert_eq!(pal.success, opaque(scheme.success));
+            assert_eq!(pal.warning, opaque(scheme.warning));
+            if scheme.dark {
+                assert_eq!(pal.focus_keyline, 0);
+            } else {
+                assert_eq!(pal.focus_keyline, opaque(scheme.focus_keyline));
+            }
+        }
+        assert_eq!(KIDS_LIGHT.dim, LIGHT.dim);
+        assert_eq!(KIDS_LIGHT.faint, LIGHT.faint);
+        assert_eq!(KIDS_LIGHT.focus, LIGHT.focus);
+        assert_eq!(KIDS_LIGHT.focus_keyline, LIGHT.focus_keyline);
+        assert_eq!(KIDS_DARK.focus, DARK.focus);
+        assert_eq!(KIDS_DARK.focus_keyline, 0);
+    }
+
+    #[test]
     fn draws_the_scrim_the_sheet_and_the_focus_without_fonts() {
         for is_dark in [true, false] {
             for mut ctx in [game_with_music(), live_in_front(), launcher_empty()] {
@@ -2015,11 +2073,15 @@ mod tests {
                         if row == Row::Power {
                             continue;
                         }
-                        let edge = pixel(&canvas, rect.x0 + 0.5, rect.cy());
+                        let key_off = if pal.focus_keyline != 0 { (1.0 * s).round().max(1.0) } else { 0.0 };
+                        let edge = pixel(&canvas, rect.x0 + key_off + 0.5, rect.cy());
                         if row == menu.row() {
-                            assert_eq!(edge, pal.primary, "{what} {row:?}");
+                            if pal.focus_keyline != 0 {
+                                assert_eq!(pixel(&canvas, rect.x0 + 0.5, rect.cy()), pal.focus_keyline, "{what} {row:?} keyline");
+                            }
+                            assert_eq!(edge, pal.focus, "{what} {row:?}");
                         } else {
-                            assert_ne!(edge, pal.primary, "{what} {row:?}");
+                            assert_ne!(edge, pal.focus, "{what} {row:?}");
                         }
                     }
                     if let Some(line) = layout.power_line {
@@ -2039,8 +2101,8 @@ mod tests {
         let layout = Layout::new(&ctx.rows(), 1024, 768);
         let canvas = render(&mut renderer, &menu, &ctx, (1024, 768));
         let np = row_rect(&layout, Row::NowPlaying);
-        assert_eq!(pixel(&canvas, np.x0 + 0.5, np.cy()), pal.primary);
-        assert_ne!(pixel(&canvas, layout.rows[0].1.x0 + 0.5, layout.rows[0].1.cy()), pal.primary);
+        assert_eq!(pixel(&canvas, np.x0 + 0.5, np.cy()), pal.focus);
+        assert_ne!(pixel(&canvas, layout.rows[0].1.x0 + 0.5, layout.rows[0].1.cy()), pal.focus);
 
         // The selected button is the primary: ⏯ is the second.
         let s = layout.scale;
@@ -2113,7 +2175,7 @@ mod tests {
             let body = layout.body;
             let cy = (body.y1 - ASK_BUTTON_H * s).round() + (ASK_BUTTON_H * s).round() * 0.5;
             let canvas = render(&mut renderer, &menu, &ctx, size);
-            assert_eq!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}: Cancel has the focus");
+            assert_eq!(pixel(&canvas, body.x0 + 0.5, cy), pal.focus, "{size:?}: Cancel has the focus");
             assert_ne!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}");
             // The power row is gone, its divider too: the question has the body.
             let line = layout.power_line.unwrap();
@@ -2123,13 +2185,13 @@ mod tests {
 
             menu.input(&ctx, Input::Right);
             let canvas = render(&mut renderer, &menu, &ctx, size);
-            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}");
+            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.focus, "{size:?}");
             assert_eq!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}: Restart filled");
 
             // Once started, the sheet says so and has no buttons.
             menu.set_busy(Power::Restart);
             let canvas = render(&mut renderer, &menu, &ctx, size);
-            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.primary, "{size:?}");
+            assert_ne!(pixel(&canvas, body.x0 + 0.5, cy), pal.focus, "{size:?}");
             assert_ne!(pixel(&canvas, body.x1 - 4.0 * s, cy), pal.restart, "{size:?}");
         }
     }

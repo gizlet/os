@@ -223,7 +223,7 @@ pub fn facts_strip(
         let lbl_c = if liked && enabled {
             alpha(tone(p, HEART_COLOR), a)
         } else if focused_col == Some(0) {
-            p.focus_color()
+            alpha(pal.focus_text, a)
         } else {
             interactive_dim
         };
@@ -266,7 +266,7 @@ pub fn facts_strip(
         let lbl_c = if has_mine && enabled {
             alpha(tone(p, STAR_COLOR), a)
         } else if focused_col == Some(1) {
-            p.focus_color()
+            alpha(pal.focus_text, a)
         } else {
             interactive_dim
         };
@@ -295,7 +295,7 @@ pub fn facts_strip(
     // Cell 2: Comments
     {
         let cx = MARGIN + col_w * 2.5;
-        let lbl_c = if focused_col == Some(2) { p.focus_color() } else { interactive_dim };
+        let lbl_c = if focused_col == Some(2) { alpha(pal.focus_text, a) } else { interactive_dim };
         let lbl_fit = p.fit(app.t(T::StoreComments), (col_w - 14.0).max(28.0), lbl_sz, Weight::Regular);
         p.text_center(&lbl_fit, cx, label_y, lbl_sz, Weight::Regular, lbl_c);
 
@@ -384,7 +384,7 @@ pub fn comments_teaser(
     } else {
         app.t(T::StoreComments).to_string()
     };
-    let head_c = if focused { p.focus_color() } else { fg };
+    let head_c = if focused { alpha(pal.focus_text, a) } else { fg };
     p.text_mid(&head_title, MARGIN, heading_y, 26.0, Weight::Display, head_c);
     p.text_right(
         app.t(T::StoreSeeAllComments),
@@ -392,7 +392,7 @@ pub fn comments_teaser(
         heading_y,
         19.0,
         Weight::Bold,
-        if focused { p.focus_color() } else { alpha(pal.primary, a) },
+        if focused { alpha(pal.focus_text, a) } else { alpha(pal.primary, a) },
     );
 
     p.rect(MARGIN, card_y, full, card_h, 16.0, alpha(pal.surface, 0.78 * a));
@@ -796,7 +796,7 @@ pub fn comments(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                             ry + expand_h * 0.5,
                             17.0,
                             Weight::Bold,
-                            if exp_focused { p.focus_color() } else { pal.primary },
+                            if exp_focused { pal.focus_text } else { pal.primary },
                         );
                     }
                 }

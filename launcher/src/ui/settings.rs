@@ -960,6 +960,9 @@ fn draw_split_row(
                 p.rect(x, ty - 3.0, fw.max(6.0), 6.0, 3.0, pal.primary);
             }
             let kx = (x + fw).clamp(x + 8.5, right - 8.5);
+            if focused && pal.focus_keyline != pal.background_bottom {
+                p.circle(kx, ty, 11.0, pal.focus_keyline);
+            }
             p.circle(kx, ty, 9.5, if focused { p.focus_color() } else { pal.primary });
             p.circle(kx, ty, 7.5, WHITE);
         }
@@ -1328,7 +1331,11 @@ fn draw_split_row(
                 if interactive {
                     let outer_r = if focused { 9.0 } else { 7.5 };
                     let inner_r = if focused { 6.5 } else { 5.2 };
-                    let ring_col = if focused && !*warn && !*bypassed { p.focus_color() } else { accent };
+                    let is_focus_ring = focused && !*warn && !*bypassed;
+                    if is_focus_ring && pal.focus_keyline != pal.background_bottom {
+                        p.circle(knob_x, by, outer_r + 1.5, pal.focus_keyline);
+                    }
+                    let ring_col = if is_focus_ring { p.focus_color() } else { accent };
                     p.circle(knob_x, by, outer_r, ring_col);
                     p.circle(knob_x, by, inner_r, WHITE);
                 } else {
