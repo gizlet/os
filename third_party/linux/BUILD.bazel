@@ -31,6 +31,7 @@ _COMMON_PATCHES = [
     "patches/common/rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
     "patches/common/rtl8xxxu-isolate-usb-reg-buf.patch",
     "patches/common/rtw88-h2c-sleepable-poll.patch",
+    "patches/common/drm-gizlet-rotation.patch",
 ]
 
 patched_archive(
@@ -95,7 +96,9 @@ _RK3326_PATCHES = [
     "patches/rk3326/rockchip-i2s-pm-sleep.patch",
     "patches/rk3326/rockchip-px30-frac-max-prate.patch",
     "patches/rk3326/rockchip-usb2phy-role-switch.patch",
+    "patches/rk3326/rockchip-rga-kernel-rotate.patch",
     "patches/rk3326/rockchip-vop-gizlet-osd.patch",
+    "patches/rk3326/rockchip-vop-panel-rotation.patch",
 ]
 
 patched_archive(
@@ -193,6 +196,7 @@ _H700_PATCHES = [
     "patches/h700/h700-hardware-bringup.patch",
     "patches/h700/h700-sun50i-h616-uart.patch",
     "patches/h700/h700-sun4i-gizlet-osd.patch",
+    "patches/h700/h700-sun4i-panel-rotation.patch",
 ]
 
 patched_archive(
@@ -278,6 +282,13 @@ sh_test(
     srcs = ["rk915_sdio_test.sh"],
     args = ["$(rootpath patches/rk3326/rk915-sdio.patch)"],
     data = ["patches/rk3326/rk915-sdio.patch"],
+)
+
+sh_test(
+    name = "drm_gizlet_rot_test",
+    srcs = ["drm_gizlet_rot_test.sh"],
+    args = ["$(rootpath patches/common/drm-gizlet-rotation.patch)"],
+    data = ["patches/common/drm-gizlet-rotation.patch"],
 )
 
 sh_test(

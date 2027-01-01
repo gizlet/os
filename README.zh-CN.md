@@ -173,7 +173,7 @@
 
 | SoC 家族 | 系统卡镜像 | 支持机型 | 刷机与选板指南 |
 | --- | --- | --- | --- |
-| **Rockchip RK3326** | `gizlet-os-rk3326.img.gz` | *自动探测：* **R36S**（V12 Panel 0 与 V30）、**R36MAX2**、**R36S V12 Clone**、**G80C / G80CA**、**R36S V20**<br>*手动选板（`dtbs/selection.txt`）：* **R36S V22**、**Kinhank K36**、**Anbernic RG351V / RG351MP**、**Powkiddy RGB20S / RGB10X**，*实验性* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md) | [RK3326](soc/rockchip/rk3326/README.md) |
+| **Rockchip RK3326** | `gizlet-os-rk3326.img.gz` | *自动探测：* **R36S**（V12 Panel 0 与 V30）、**R36MAX2**、**R36S V12 Clone**、**G80C / G80CA**、**R36S V20**<br>*手动选板（`dtbs/selection.txt`）：* **R36S V22**、**Kinhank K36**、**Anbernic RG351V / RG351MP**、**Powkiddy RGB20S / RGB10X / RGB10 Max 1 / RGB10Max2**，*实验性* [XiFan DC35V](soc/rockchip/rk3326/boards/xifan/dc35v/README.md) | [RK3326](soc/rockchip/rk3326/README.md) |
 | **Rockchip RK3566** | `gizlet-os-rk3566.img.gz` | *手动选板（仅从 TF1 启动，不改内置 eMMC）：* **Anbernic RG353V / RG353VS / RG353M / RG353P / RG353PS** | [RK3566](soc/rockchip/rk3566/README.md) |
 | **Allwinner H700** | `gizlet-os-h700.img.gz` · `gizlet-os-h700-lpddr3.img.gz` | *手动选板（LPDDR4 与 2025/2026 LPDDR3）：* **Anbernic RG35XX Plus / 2024 / H / SP / Pro**、**RG40XX H / V**、**RG34XX / SP**、**RG28XX**、**RG CubeXX** | [H700](soc/allwinner/h700/README.md) |
 | **Allwinner A133 / A133P** | `gizlet-os-a133.img.gz` | **TRIMUI Brick Pro**（`TG4040`，6 款屏幕自动探测、板载 Wi-Fi/蓝牙、霍尔摇杆；仅从 TF 启动，不改 eMMC） | [A133](soc/allwinner/a133/README.md) |

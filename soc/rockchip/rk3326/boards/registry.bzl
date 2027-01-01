@@ -3,6 +3,8 @@
 load(":boards/anbernic/rg351mp/board.bzl", RG351MP = "BOARD")
 load(":boards/anbernic/rg351v/board.bzl", RG351V = "BOARD")
 load(":boards/kinhank/k36/board.bzl", K36 = "BOARD")
+load(":boards/powkiddy/rgb10max1/board.bzl", RGB10MAX1 = "BOARD")
+load(":boards/powkiddy/rgb10max2/board.bzl", RGB10MAX2 = "BOARD")
 load(":boards/powkiddy/rgb10x/board.bzl", RGB10X = "BOARD")
 load(":boards/powkiddy/rgb20s/board.bzl", RGB20S = "BOARD")
 load(":boards/r36/r36-g80ca/board.bzl", G80CA = "BOARD")
@@ -48,7 +50,7 @@ def _registered(profiles):
             fail("RK3326 board profiles need distinct " + field + " paths")
     return profiles
 
-BOARDS = _registered([V30, MAX2, V12, G80CA, V20, V22, K36, RG351V, RG351MP, RGB20S, RGB10X, DC35V])
+BOARDS = _registered([V30, MAX2, V12, G80CA, V20, V22, K36, RG351V, RG351MP, RGB20S, RGB10X, RGB10MAX1, RGB10MAX2, DC35V])
 
 def board_file(profile, filename):
     return "boards/%s/%s" % (profile.path, filename)

@@ -52,6 +52,8 @@ def check(dtb, fdt, check_device_tree):
             "5200000.usb",
             "5200400.usb",
         ]
+    if "anbernic,rg28xx" in compatible:
+        assert fdt(dtb, "/spi/panel@0", "rotation", "u") == "270"
     if any(m in compatible for m in ("anbernic,rg40xx-h", "anbernic,rg40xx-V", "anbernic,rgcubexx")):
         assert fdt(dtb, "/soc/serial@5001400", "status") == "okay"
         assert fdt(dtb, "/leds/led-rgb", "function") == "kbd_backlight"
