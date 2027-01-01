@@ -1074,7 +1074,7 @@ def main():
     assert (root / "usr/lib/gizlet/gizlet-power").stat().st_mode & 0o111, "gizlet-power is executable"
     units = root / "usr/lib/systemd/system"
     session_unit = (units / "gizlet-session.service").read_text()
-    for setting in ("ExecStart=/usr/lib/gizlet/boot-session", "OOMScoreAdjust=-500", "Restart=always"):
+    for setting in ("ExecStart=/usr/lib/gizlet/boot-session", "OOMScoreAdjust=-500", "OOMPolicy=continue", "Restart=always"):
         assert setting in session_unit, f"gizlet-session.service lacks {setting}"
     power_unit = (units / "gizlet-power.service").read_text()
     for setting in ("ExecStart=/usr/lib/gizlet/gizlet-power", "OOMScoreAdjust=-500"):

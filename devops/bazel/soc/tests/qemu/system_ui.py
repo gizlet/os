@@ -63,15 +63,17 @@ def check_system_ui(console):
     mount_test_tools(console)
     expect_lines(console, "systemctl is-active gizlet-system-ui; test -S /run/gizlet/app.sock && test -S /run/gizlet/system-ui.sock && echo sockets",
                  b"active", b"sockets")
-    # Core interactive services stay protected from OOM (-500), while supervised apps reset to 0.
+    # Core interactive services stay protected from OOM (-500), gizlet-session keeps its
+    # supervisors alive on child OOM (OOMPolicy=continue), while supervised apps reset to 0.
     expect_lines(
         console,
         "for i in $(seq 30); do systemctl -q is-active gizlet-inputd && break; sleep 1; done; "
+        "systemctl show -P OOMPolicy gizlet-session.service; "
         "cat /proc/$$/oom_score_adj; "
         "cat /proc/$(systemctl show -P MainPID gizlet-system-ui)/oom_score_adj; "
         "cat /proc/$(systemctl show -P MainPID gizlet-inputd)/oom_score_adj; "
         "if systemctl -q is-active gizlet-power; then cat /proc/$(systemctl show -P MainPID gizlet-power)/oom_score_adj; else echo -500; fi",
-        b"-500", b"-500", b"-500", b"-500",
+        b"continue", b"-500", b"-500", b"-500", b"-500",
     )
     # It names the Launcher release it runs, which the Launcher's start compares
     # with its own to restart it after a system update.
