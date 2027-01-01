@@ -13,6 +13,10 @@ case ${0##*/} in
         exit ;;
     blkid)
         for arg do device=${arg##*/}; done
+        if [ -f "$FIXTURE/blkid_rc/$device" ]; then
+            read -r rc < "$FIXTURE/blkid_rc/$device"
+            exit "$rc"
+        fi
         [ -f "$FIXTURE/types/$device" ] && cat "$FIXTURE/types/$device"
         exit ;;
     mountpoint) exit 1 ;;
@@ -20,15 +24,32 @@ case ${0##*/} in
         [ "$3" = "--property=GIZLET_DISK_ROLE" ] || exit 2
         cat "$FIXTURE/roles/${5##*/}"
         exit ;;
-    systemd-mount) printf '%s\n' "$@"; exit ;;
+    systemd-escape)
+        for arg do path=$arg; done
+        printf '%s.mount\n' "$(printf '%s' "${path#/}" | tr '/' '-')"
+        exit ;;
+    systemctl)
+        printf '%s\n' "$*" >> "$FIXTURE/systemctl.log"
+        exit 0 ;;
+    systemd-mount)
+        if [ -f "$FIXTURE/fail_rw_once" ]; then
+            case "$*" in
+                *,ro,*|*=ro,*|*,ro) ;;
+                *)
+                    rm -f "$FIXTURE/fail_rw_once"
+                    exit 32 ;;
+            esac
+        fi
+        printf '%s\n' "$@"
+        exit ;;
 esac
 
 script=$1
 FIXTURE=$(mktemp -d "${TEST_TMPDIR:-${TMPDIR:-/tmp}}/gizlet-mount.XXXXXX")
 export FIXTURE
 trap 'rm -rf "$FIXTURE"' EXIT
-mkdir -p "$FIXTURE/bin" "$FIXTURE/types" "$FIXTURE/roles"
-for tool in readlink findmnt blkid mountpoint udevadm systemd-mount; do
+mkdir -p "$FIXTURE/bin" "$FIXTURE/types" "$FIXTURE/roles" "$FIXTURE/blkid_rc"
+for tool in readlink findmnt blkid mountpoint udevadm systemd-escape systemctl systemd-mount; do
     ln -s "$(cd "$(dirname "$0")" && pwd)/${0##*/}" "$FIXTURE/bin/$tool"
 done
 PATH=$FIXTURE/bin:$PATH
@@ -81,9 +102,52 @@ echo 'emmc=/media/internal' >> "$FIXTURE/disks.conf"
 mount_disk mmcblk2p2 | grep -qx /media/games
 mount_disk mmcblk0p2 | grep -qx /media/internal/p2
 
+# NTFS on TF2 mounts via ntfs3 read-write with exchange group (never errors=remount-ro or force).
+echo exfat > "$FIXTURE/types/mmcblk2p1"
+echo ntfs > "$FIXTURE/types/mmcblk2p2"
+[ -z "$(mount_disk mmcblk2p1)" ]
+mount_disk mmcblk2p2 > "$FIXTURE/args"
+grep -qx /media/games "$FIXTURE/args"
+grep -qx -- '--type=ntfs3' "$FIXTURE/args"
+grep -qx -- '--options=nosuid,nodev,noexec,noatime,nosymfollow,gid=19999,fmask=0113,dmask=0002,iocharset=utf8' "$FIXTURE/args"
+if grep -qE 'errors=|force' "$FIXTURE/args"; then exit 1; fi
+
+# Dirty NTFS on TF2 falls back cleanly to read-only ntfs3 without force or gid=19999.
+: > "$FIXTURE/fail_rw_once"
+: > "$FIXTURE/systemctl.log"
+mount_disk mmcblk2p2 > "$FIXTURE/args" 2> "$FIXTURE/err"
+grep -qx -- '--type=ntfs3' "$FIXTURE/args"
+grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,nosymfollow,iocharset=utf8,fmask=0333,dmask=0222' "$FIXTURE/args"
+grep -q 'reset-failed media-games.mount' "$FIXTURE/systemctl.log"
+grep -q 'retrying read-only' "$FIXTURE/err"
+
+# NTFS on internal eMMC stays strictly read-only without the exchange group.
+echo ntfs > "$FIXTURE/types/mmcblk0p2"
+mount_disk mmcblk0p2 > "$FIXTURE/args"
+grep -qx -- '--type=ntfs3' "$FIXTURE/args"
+grep -qx -- '--options=nosuid,nodev,noexec,noatime,ro,nosymfollow,iocharset=utf8,fmask=0333,dmask=0222' "$FIXTURE/args"
+if grep -q 'gid=19999' "$FIXTURE/args"; then exit 1; fi
+
+# A stale whole-disk signature must never shadow child partitions on a partitioned TF2 card.
+echo vfat > "$FIXTURE/types/mmcblk2"
+echo exfat > "$FIXTURE/types/mmcblk2p1"
+rm -f "$FIXTURE/types/mmcblk2p2"
+[ -z "$(mount_disk mmcblk2)" ]
+mount_disk mmcblk2p1 > "$FIXTURE/args"
+grep -qx /media/games "$FIXTURE/args"
+grep -qx /dev/mmcblk2p1 "$FIXTURE/args"
+grep -qx -- '--type=exfat' "$FIXTURE/args"
+
+# Ambivalent filesystem signatures (blkid exit 8) refuse to mount and log a diagnostic.
+echo 8 > "$FIXTURE/blkid_rc/mmcblk2p1"
+[ -z "$(mount_disk mmcblk2p1 2> "$FIXTURE/err")" ]
+grep -q 'ambivalent filesystem signatures (blkid exit 8)' "$FIXTURE/err"
+rm -f "$FIXTURE/blkid_rc/mmcblk2p1"
+
 ROOT_PART=mmcblk0p2
 [ -z "$(mount_disk mmcblk0p1)" ]
-rm "$FIXTURE/types/mmcblk2p1" "$FIXTURE/types/mmcblk2p2"
+rm -rf "$FIXTURE/controllers/mmcblk2/mmcblk2p1" "$FIXTURE/controllers/mmcblk2/mmcblk2p2"
+rm -f "$FIXTURE/types/mmcblk2p1" "$FIXTURE/types/mmcblk2p2"
 echo exfat > "$FIXTURE/types/mmcblk2"
 mount_disk mmcblk2 > "$FIXTURE/args"
 grep -qx /media/games "$FIXTURE/args"

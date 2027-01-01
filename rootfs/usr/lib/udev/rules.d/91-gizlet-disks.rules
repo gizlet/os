@@ -1,0 +1,7 @@
+# Dispatch TF2 expansion cards and read-only internal eMMC tagged by board rules
+# (90-*-disks.rules) to gizlet-disk@.service. Keep filesystem policy out of board rules.
+ACTION!="add|change", GOTO="gizlet_disks_end"
+SUBSYSTEM!="block", GOTO="gizlet_disks_end"
+ENV{GIZLET_DISK_ROLE}=="tf2", ENV{DEVTYPE}=="disk|partition", ATTR{size}!="0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gizlet-disk@%k.service"
+ENV{GIZLET_DISK_ROLE}=="emmc", ENV{DEVTYPE}=="partition", ENV{ID_FS_USAGE}=="filesystem", ENV{ID_FS_TYPE}=="vfat|exfat|ext2|ext3|ext4|ntfs", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gizlet-disk@%k.service"
+LABEL="gizlet_disks_end"
