@@ -224,6 +224,21 @@ struct OsdShared {
     stop: bool,
 }
 
+fn valid_full_screen(info: OsdInfo) -> Option<(u32, u32)> {
+    let (w, h) = (info.crtc_w & !1, info.crtc_h & !1);
+    (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
+}
+
+fn update_cached_info(cached: &mut Option<OsdInfo>, fresh: OsdInfo) {
+    // Keep a known-good full-screen geometry across transient DRM modeset 0×0
+    // readouts while `osd_worker` holds `/dev/gizlet-osd` open; otherwise
+    // `full_screen()` would fall through to `open_if_present()`, hit EBUSY,
+    // and reply `fn 0` during app/desktop registration.
+    if valid_full_screen(fresh).is_some() || cached.and_then(valid_full_screen).is_none() {
+        *cached = Some(fresh);
+    }
+}
+
 /// Dedicated animation thread driving `/dev/gizlet-osd` at 60 Hz during fades
 /// and sleeping with zero wakeups while idle. The overlay has one owner at a
 /// time, so the thread opens it when a key wakes the capsule or the FN menu
@@ -323,12 +338,13 @@ impl OsdController {
     /// this release on); `None` on older kernels, whose overlay only fits the
     /// capsule, or before the display is up.
     pub fn full_screen(&self) -> Option<(u32, u32)> {
-        let valid = |info: OsdInfo| -> Option<(u32, u32)> {
-            let (w, h) = (info.crtc_w & !1, info.crtc_h & !1);
-            (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
-        };
         let (lock, _) = &*self.shared;
-        if let Some(size) = lock.lock().unwrap_or_else(|e| e.into_inner()).info.and_then(valid) {
+        if let Some(size) = lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .info
+            .and_then(valid_full_screen)
+        {
             return Some(size);
         }
         // Re-query once if the display was not active yet when the service started.
@@ -336,8 +352,9 @@ impl OsdController {
             .ok()
             .flatten()
             .and_then(|mut hw| hw.refresh_info().ok())?;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(fresh);
-        valid(fresh)
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        update_cached_info(&mut guard.info, fresh);
+        guard.info.and_then(valid_full_screen)
     }
 }
 
@@ -474,7 +491,7 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(info) = fresh_info {
-                guard.info = Some(info);
+                update_cached_info(&mut guard.info, info);
             }
             guard.menu_committed = menu_seen;
             guard.menu_failed = failed;
@@ -502,7 +519,7 @@ fn osd_worker(shared: Arc<(Mutex<OsdShared>, Condvar)>) {
                 if let Ok(info) = dev.refresh_info() {
                     {
                         let (lock, _) = &*shared;
-                        lock.lock().unwrap_or_else(|e| e.into_inner()).info = Some(info);
+                        update_cached_info(&mut lock.lock().unwrap_or_else(|e| e.into_inner()).info, info);
                     }
                     let next_layout = Layout::for_screen(info.crtc_w, info.crtc_h, info.max_w, info.max_h);
                     if next_layout.map(|l| (l.win_w, l.win_h, l.win_x, l.win_y))
@@ -981,5 +998,30 @@ mod tests {
         assert_eq!(unmuted, Applied { mixer_step: 9, display_step: 9, muted: false });
         assert!((mixer.0 - 0.45).abs() < 1e-4);
         assert_eq!(state.muted_step_for(&usb), None);
+    }
+
+    #[test]
+    fn cached_osd_info_preserves_valid_geometry_across_transient_zero_modeset() {
+        let screen_640 = OsdInfo { crtc_w: 640, crtc_h: 480, max_w: 640, max_h: 480, ..OsdInfo::default() };
+        let screen_720p = OsdInfo { crtc_w: 1280, crtc_h: 720, max_w: 1280, max_h: 720, ..OsdInfo::default() };
+        let blank_modeset = OsdInfo { crtc_w: 0, crtc_h: 0, max_w: 640, max_h: 480, ..OsdInfo::default() };
+        let capsule_only = OsdInfo { crtc_w: 640, crtc_h: 480, max_w: 320, max_h: 96, ..OsdInfo::default() };
+
+        // Before the display is active, 0x0 or capsule-only info is stored as-is.
+        let mut cached = None;
+        update_cached_info(&mut cached, blank_modeset);
+        assert_eq!(cached.and_then(valid_full_screen), None);
+        update_cached_info(&mut cached, capsule_only);
+        assert_eq!(cached.and_then(valid_full_screen), None);
+
+        // Once a full-screen display is observed, a transient 0x0 modeset must not clobber it.
+        update_cached_info(&mut cached, screen_640);
+        assert_eq!(cached.and_then(valid_full_screen), Some((640, 480)));
+        update_cached_info(&mut cached, blank_modeset);
+        assert_eq!(cached.and_then(valid_full_screen), Some((640, 480)));
+
+        // A genuine full-screen mode change (e.g. HDMI plug-in) updates the cached geometry.
+        update_cached_info(&mut cached, screen_720p);
+        assert_eq!(cached.and_then(valid_full_screen), Some((1280, 720)));
     }
 }

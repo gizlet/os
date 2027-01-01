@@ -298,21 +298,21 @@ fn supervise(
     let _ending = Ending::catch();
     let mut pad = pad::Pad::open();
     let mut exit = Exit { armed: !pad.wait(Duration::ZERO, None).down };
-    let mut control = id.and_then(system_ui::Control::connect);
     // A desktop session is always foreground. Never reach resume, the optional
     // scope, or the process-group-only cleanup below, even on an older system.
     if let Some((app_id, session_mode)) = guarded_app(id, desktop_session, cmd) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        return desktop::run(app_id, session_mode, cmd, launcher, started, &foreground, &mut pad, &mut exit, control);
+        return desktop::run(app_id, session_mode, cmd, launcher, started, &foreground, &mut pad, &mut exit);
         #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
         {
-            let _ = (app_id, session_mode, launcher, started, &mut pad, &mut exit, control);
+            let _ = (app_id, session_mode, launcher, started, &mut pad, &mut exit);
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "desktop session needs Gizlet OS memory protection",
             ));
         }
     }
+    let mut control = id.and_then(system_ui::Control::connect);
     let resumed = match (&mut control, id) {
         (Some(control), Some(id)) => control.resume(id),
         _ => None,
@@ -344,7 +344,11 @@ fn supervise(
     let exit_fd: Option<i32> = None;
     let mut owns_fn = false;
     if let (Some(c), Some(id)) = (&mut control, id) {
-        owns_fn = c.register(id, running.id(), launcher);
+        match c.register(id, running.id(), launcher) {
+            system_ui::RegisterReply::OwnsFn(owns) => owns_fn = owns,
+            system_ui::RegisterReply::Disconnected => control = None,
+            system_ui::RegisterReply::TimedOut => {}
+        }
     }
     #[cfg(target_os = "linux")]
     started(running.id(), Some(&foreground.path));
@@ -376,10 +380,19 @@ fn supervise(
             continue;
         }
         let mut asked = false;
-        if let Some(c) = &mut control {
+        while let Some(c) = &mut control {
             match c.poll() {
-                system_ui::Said::Nothing => {}
-                system_ui::Said::Exit => asked = true,
+                system_ui::Said::Nothing => break,
+                system_ui::Said::Fn(owns) => {
+                    if owns_fn && !owns {
+                        exit.defer(home);
+                    }
+                    owns_fn = owns;
+                }
+                system_ui::Said::Exit => {
+                    asked = true;
+                    break;
+                }
                 system_ui::Said::Home => {
                     eprintln!("gizlet: {} goes on in the background", id.unwrap_or_default());
                     return Ok(Outcome::Background);
@@ -389,6 +402,7 @@ fn supervise(
                     control = None;
                     owns_fn = false;
                     exit.defer(home);
+                    break;
                 }
             }
         }
@@ -555,6 +569,7 @@ fn give_terminal(pid: u32) {
 mod system_ui {
     use crate::system_ui::client;
     use crate::system_ui::proto::{ControlLine, Lines};
+    use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -562,22 +577,46 @@ mod system_ui {
     use std::time::{Duration, Instant};
 
     /// What the service said since the last look.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Said {
         Nothing,
+        Fn(bool),
         Exit,
         Home,
         Gone,
     }
 
+    /// Result of registering a supervised foreground program with `system-ui`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RegisterReply {
+        OwnsFn(bool),
+        Disconnected,
+        TimedOut,
+    }
+
     pub struct Control {
         stream: UnixStream,
         lines: Lines,
+        pending: VecDeque<String>,
     }
 
     impl Control {
-        pub fn connect(_id: &str) -> Option<Control> {
-            let stream = UnixStream::connect(crate::system_ui::control_socket()).ok()?;
-            Some(Control { stream, lines: Lines::default() })
+        pub fn connect(id: &str) -> Option<Control> {
+            let path = crate::system_ui::control_socket();
+            match Self::connect_at(&path) {
+                Ok(control) => Some(control),
+                Err(error) => {
+                    eprintln!(
+                        "gizlet: system-ui control socket unavailable for {id} ({error}); FN will exit directly"
+                    );
+                    None
+                }
+            }
+        }
+
+        pub(super) fn connect_at(path: &Path) -> std::io::Result<Control> {
+            let stream = UnixStream::connect(path)?;
+            Ok(Control { stream, lines: Lines::default(), pending: VecDeque::new() })
         }
 
         /// Asks for ID to come forward from the background; its PID when it did.
@@ -586,59 +625,103 @@ mod system_ui {
             answer.strip_prefix("resumed ")?.trim().parse().ok()
         }
 
-        /// Says the app runs, or the profile's launcher; true when the service takes FN for its menu.
-        pub fn register(&mut self, id: &str, pid: u32, launcher: bool) -> bool {
+        /// Says the app runs, or the profile's launcher; answers whether the service takes FN for its menu.
+        pub fn register(&mut self, id: &str, pid: u32, launcher: bool) -> RegisterReply {
             let line = if launcher {
                 ControlLine::Launcher { id: id.to_string(), pid }
             } else {
                 ControlLine::Run { id: id.to_string(), pid }
             };
-            self.send_register(line)
+            self.send_register(id, line)
         }
 
         /// Says a guarded desktop session runs (optionally as the profile's launcher).
-        pub fn register_desktop(&mut self, id: &str, pid: u32, launcher: bool) -> bool {
-            self.send_register(ControlLine::Desktop { id: id.to_string(), pid, launcher })
+        pub fn register_desktop(&mut self, id: &str, pid: u32, launcher: bool) -> RegisterReply {
+            self.send_register(id, ControlLine::Desktop { id: id.to_string(), pid, launcher })
         }
 
-        fn send_register(&mut self, line: ControlLine) -> bool {
-            let line = format!("{}\n", line.to_line());
-            if self.stream.write_all(line.as_bytes()).is_err() {
-                return false;
+        fn send_register(&mut self, id: &str, line: ControlLine) -> RegisterReply {
+            let wire = format!("{}\n", line.to_line());
+            if let Err(error) = self.stream.write_all(wire.as_bytes()) {
+                eprintln!("gizlet: system-ui registration write failed for {id}: {error}");
+                return RegisterReply::Disconnected;
             }
             let _ = self.stream.set_read_timeout(Some(Duration::from_millis(100)));
             let deadline = Instant::now() + Duration::from_millis(500);
-            let mut owns = false;
+            let mut reply = RegisterReply::TimedOut;
             let mut buf = [0u8; 256];
             'wait: while Instant::now() < deadline {
                 match self.stream.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        reply = RegisterReply::Disconnected;
+                        break;
+                    }
                     Ok(n) => {
-                        for line in self.lines.push(&buf[..n]) {
-                            if let Some(answer) = line.strip_prefix("fn ") {
-                                owns = answer == "1";
+                        let mut lines = self.lines.push(&buf[..n]).into_iter();
+                        while let Some(received) = lines.next() {
+                            if let Some(answer) = received.strip_prefix("fn ") {
+                                self.pending.extend(lines);
+                                reply = RegisterReply::OwnsFn(answer == "1");
                                 break 'wait;
                             }
+                            self.pending.push_back(received);
                         }
                     }
-                    Err(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => {
+                        reply = RegisterReply::Disconnected;
+                        break;
+                    }
                 }
             }
             let _ = self.stream.set_nonblocking(true);
-            owns
+            match reply {
+                RegisterReply::OwnsFn(true) => {}
+                RegisterReply::OwnsFn(false) => {
+                    eprintln!("gizlet: system-ui reported fn 0 for {id}; FN will exit directly");
+                }
+                RegisterReply::Disconnected => {
+                    eprintln!("gizlet: system-ui disconnected during registration for {id}; FN will exit directly");
+                }
+                RegisterReply::TimedOut => {
+                    eprintln!(
+                        "gizlet: system-ui registration timed out after 500 ms for {id}; waiting for late fn reply"
+                    );
+                }
+            }
+            reply
+        }
+
+        fn parse_said(line: &str) -> Option<Said> {
+            match line {
+                "exit" => Some(Said::Exit),
+                "home" => Some(Said::Home),
+                _ => line.strip_prefix("fn ").map(|answer| Said::Fn(answer == "1")),
+            }
         }
 
         pub fn poll(&mut self) -> Said {
+            while let Some(line) = self.pending.pop_front() {
+                if let Some(said) = Self::parse_said(&line) {
+                    return said;
+                }
+            }
             let mut buf = [0u8; 256];
             loop {
                 match self.stream.read(&mut buf) {
                     Ok(0) => return Said::Gone,
                     Ok(n) => {
-                        for line in self.lines.push(&buf[..n]) {
-                            match line.as_str() {
-                                "exit" => return Said::Exit,
-                                "home" => return Said::Home,
-                                _ => {}
+                        let mut lines = self.lines.push(&buf[..n]).into_iter();
+                        while let Some(line) = lines.next() {
+                            if let Some(said) = Self::parse_said(&line) {
+                                self.pending.extend(lines);
+                                return said;
                             }
                         }
                     }
@@ -689,11 +772,21 @@ mod system_ui {
     use std::process::Command;
 
     #[allow(dead_code)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Said {
         Nothing,
+        Fn(bool),
         Exit,
         Home,
         Gone,
+    }
+
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RegisterReply {
+        OwnsFn(bool),
+        Disconnected,
+        TimedOut,
     }
 
     pub struct Control;
@@ -705,12 +798,12 @@ mod system_ui {
         pub fn resume(&mut self, _id: &str) -> Option<u32> {
             None
         }
-        pub fn register(&mut self, _id: &str, _pid: u32, _launcher: bool) -> bool {
-            false
+        pub fn register(&mut self, _id: &str, _pid: u32, _launcher: bool) -> RegisterReply {
+            RegisterReply::OwnsFn(false)
         }
         #[allow(dead_code)]
-        pub fn register_desktop(&mut self, _id: &str, _pid: u32, _launcher: bool) -> bool {
-            false
+        pub fn register_desktop(&mut self, _id: &str, _pid: u32, _launcher: bool) -> RegisterReply {
+            RegisterReply::OwnsFn(false)
         }
         pub fn poll(&mut self) -> Said {
             Said::Nothing
@@ -1309,5 +1402,84 @@ mod tests {
             (0, false),
             "force_killed must never be classified as clean"
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    #[test]
+    fn control_register_handles_replies_disconnect_late_fn_and_coalesced_commands() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("gizlet-supervise-ctrl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("system-ui.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // 1. Coalesced "fn 1\nexit\n" preserves the follow-up exit command in pending queue.
+        let mut ctrl = system_ui::Control::connect_at(&sock).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "desktop io.gizlet.xfce 4242\n");
+            server.write_all(b"fn 1\nexit\n").unwrap();
+            server
+        });
+        assert_eq!(
+            ctrl.register_desktop("io.gizlet.xfce", 4242, false),
+            system_ui::RegisterReply::OwnsFn(true)
+        );
+        let _keep = srv.join().unwrap();
+        assert_eq!(ctrl.poll(), system_ui::Said::Exit);
+        assert_eq!(ctrl.poll(), system_ui::Said::Nothing);
+
+        // 2. Explicit "fn 0" returns OwnsFn(false).
+        let mut ctrl = system_ui::Control::connect_at(&sock).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            server.write_all(b"fn 0\n").unwrap();
+            server
+        });
+        assert_eq!(
+            ctrl.register("io.gizlet.app", 100, false),
+            system_ui::RegisterReply::OwnsFn(false)
+        );
+        let _keep = srv.join().unwrap();
+
+        // 3. Immediate peer hang-up reports Disconnected.
+        let mut ctrl = system_ui::Control::connect_at(&sock).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        drop(server);
+        assert_eq!(
+            ctrl.register_desktop("io.gizlet.xfce", 4243, false),
+            system_ui::RegisterReply::Disconnected
+        );
+
+        // 4. Timeout after 500 ms stays open and adopts a late "fn 1" via poll().
+        let mut ctrl = system_ui::Control::connect_at(&sock).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(
+            ctrl.register_desktop("io.gizlet.xfce", 4244, false),
+            system_ui::RegisterReply::TimedOut
+        );
+        server.write_all(b"fn 1\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut got = system_ui::Said::Nothing;
+        while Instant::now() < deadline {
+            got = ctrl.poll();
+            if got != system_ui::Said::Nothing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, system_ui::Said::Fn(true));
+
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
