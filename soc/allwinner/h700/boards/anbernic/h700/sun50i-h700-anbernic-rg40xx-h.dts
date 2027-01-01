@@ -23,13 +23,24 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart5_ph_pins>;
 	status = "okay";
-};
 
-&leds {
-	led-rgb {
-		function = LED_FUNCTION_KBD_BACKLIGHT;
-		color = <LED_COLOR_ID_RGB>;
-		gpios = <&pio 8 7 GPIO_ACTIVE_HIGH>; /* PI7 */
+	rgb-leds {
+		compatible = "anbernic,h700-rgb-leds";
+		enable-gpios = <&pio 8 7 GPIO_ACTIVE_HIGH>; /* PI7 */
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		multi-led@0 {
+			reg = <0 8>;
+			color = <LED_COLOR_ID_RGB>;
+			function = "gamepad-right";
+		};
+
+		multi-led@8 {
+			reg = <8 8>;
+			color = <LED_COLOR_ID_RGB>;
+			function = "gamepad-left";
+		};
 	};
 };
 

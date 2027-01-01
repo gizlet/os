@@ -9344,6 +9344,14 @@ impl App {
         self.revision += 1;
     }
 
+    /// Re-applies the persisted joystick RGB effect after direct sysfs LED
+    /// overrides such as `Page::ButtonTest` or `Page::Diagnostics`.
+    pub fn restore_rgb_leds(&mut self) {
+        if self.rgb_leds_available {
+            self.notify_rgb_leds(self.rgb_leds);
+        }
+    }
+
     fn cycle_rgb_led_mode(&mut self, step: i32) {
         self.rgb_leds.mode = self.rgb_leds.mode.cycle(step);
         self.save_and_apply_rgb_leds();

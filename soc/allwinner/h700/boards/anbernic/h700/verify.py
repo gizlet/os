@@ -1,3 +1,14 @@
+import subprocess
+
+
+def _has_prop(dtb, fdt, node, prop):
+    try:
+        fdt(dtb, node, prop)
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
 def check(dtb, fdt, check_device_tree):
     compatible = fdt(dtb, "/", "compatible", "s").split()
     assert "allwinner,sun50i-h700" in compatible, f"unexpected compatible: {compatible}"
@@ -28,12 +39,38 @@ def check(dtb, fdt, check_device_tree):
     dcdc3 = "/soc/i2c@7081400/pmic@34/regulators/dcdc3"
     assert fdt(dtb, dcdc3, "regulator-min-microvolt", "u") == "1100000"
     assert fdt(dtb, dcdc3, "regulator-max-microvolt", "u") == "1200000"
-    # Face buttons X (north, PA2) and Y (west, PA3) match positional evdev codes.
+    # Face buttons A (east, PA0), B (south, PA1), X (north, PA2), and Y (west, PA3)
+    # match positional evdev codes across all H700 boards.
     pio_phandle = fdt(dtb, "/soc/pinctrl@300b000", "phandle", "u")
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw5", "gpios", "u").split() == [pio_phandle, "0", "0", "1"]
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw5", "linux,code", "u") == "305"
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw6", "gpios", "u").split() == [pio_phandle, "0", "1", "1"]
+    assert fdt(dtb, "/rocknix-singleadc-joypad/sw6", "linux,code", "u") == "304"
     assert fdt(dtb, "/rocknix-singleadc-joypad/sw7", "gpios", "u").split() == [pio_phandle, "0", "2", "1"]
     assert fdt(dtb, "/rocknix-singleadc-joypad/sw7", "linux,code", "u") == "307"
     assert fdt(dtb, "/rocknix-singleadc-joypad/sw8", "gpios", "u").split() == [pio_phandle, "0", "3", "1"]
     assert fdt(dtb, "/rocknix-singleadc-joypad/sw8", "linux,code", "u") == "308"
+    # Analog stick mux channel mapping and per-board polarity regression checks.
+    assert fdt(dtb, "/rocknix-singleadc-joypad", "amux-channel-mapping", "u").split() == ["0", "2", "1", "3"]
+    assert _has_prop(dtb, fdt, "/rocknix-singleadc-joypad", "invert-absx"), "missing invert-absx"
+    assert _has_prop(dtb, fdt, "/rocknix-singleadc-joypad", "invert-absy"), "missing invert-absy"
+    stick_boards = (
+        "anbernic,rg35xx-h",
+        "anbernic,rg35xx-pro",
+        "anbernic,rg40xx-h",
+        "anbernic,rg40xx-V",
+        "anbernic,rgcubexx",
+        "anbernic,rg34xx-sp",
+    )
+    want_amux = "4" if any(m in compatible for m in stick_boards) else "0"
+    assert fdt(dtb, "/rocknix-singleadc-joypad", "amux-count", "u") == want_amux, (
+        f"unexpected amux-count for {compatible}"
+    )
+    invert_right_boards = ("anbernic,rg40xx-h", "anbernic,rgcubexx", "anbernic,rg34xx-sp")
+    want_invert_right = any(m in compatible for m in invert_right_boards)
+    for prop in ("invert-absrx", "invert-absry"):
+        got = _has_prop(dtb, fdt, "/rocknix-singleadc-joypad", prop)
+        assert got == want_invert_right, f"{prop} expected {want_invert_right} for {compatible}, got {got}"
     assert fdt(dtb, "/gizlet-usb-ports/port-otg", "modes", "s").split() == [
         "disabled",
         "host",
@@ -54,10 +91,34 @@ def check(dtb, fdt, check_device_tree):
         ]
     if "anbernic,rg28xx" in compatible:
         assert fdt(dtb, "/spi/panel@0", "rotation", "u") == "270"
-    if any(m in compatible for m in ("anbernic,rg40xx-h", "anbernic,rg40xx-V", "anbernic,rgcubexx")):
+    # Legacy /leds/led-rgb gpio-leds kbd_backlight node must never exist; RGB boards
+    # bind the CH32V003 MCU as a UART5 serdev multicolor LED device instead.
+    assert not _has_prop(dtb, fdt, "/leds/led-rgb", "gpios"), "legacy /leds/led-rgb must be removed"
+    rgb_dual_boards = ("anbernic,rg40xx-h", "anbernic,rgcubexx")
+    rgb_single_boards = ("anbernic,rg40xx-V",)
+    if any(m in compatible for m in rgb_dual_boards + rgb_single_boards):
         assert fdt(dtb, "/soc/serial@5001400", "status") == "okay"
-        assert fdt(dtb, "/leds/led-rgb", "function") == "kbd_backlight"
-        assert fdt(dtb, "/leds/led-rgb", "gpios", "u").split() == [pio_phandle, "8", "7", "0"]
+        rgb_node = "/soc/serial@5001400/rgb-leds"
+        assert fdt(dtb, rgb_node, "compatible", "s") == "anbernic,h700-rgb-leds"
+        assert fdt(dtb, rgb_node, "enable-gpios", "u").split() == [pio_phandle, "8", "7", "0"]
+        if any(m in compatible for m in rgb_dual_boards):
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "reg", "u").split() == ["0", "8"]
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "color", "u") == "9"
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "function") == "gamepad-right"
+            assert fdt(dtb, f"{rgb_node}/multi-led@8", "reg", "u").split() == ["8", "8"]
+            assert fdt(dtb, f"{rgb_node}/multi-led@8", "color", "u") == "9"
+            assert fdt(dtb, f"{rgb_node}/multi-led@8", "function") == "gamepad-left"
+        else:
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "reg", "u").split() == ["0", "16"]
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "color", "u") == "9"
+            assert fdt(dtb, f"{rgb_node}/multi-led@0", "function") == "gamepad"
+            assert not _has_prop(dtb, fdt, f"{rgb_node}/multi-led@8", "reg"), (
+                "RG40XX V must expose only a single multi-led@0 zone"
+            )
+    else:
+        assert not _has_prop(dtb, fdt, "/soc/serial@5001400/rgb-leds", "compatible"), (
+            f"non-RGB board {compatible} must not declare /soc/serial@5001400/rgb-leds"
+        )
     # Backported upstream H616 UART compatible (256 B FIFO, UART_CAP_AFE,
     # PIO-only, SKIP_SET_RATE, avoiding H616 0xb4/0xc0 probe overlap) plus
     # internal pull-ups on UART1 (RTL8821CS Bluetooth) pins.

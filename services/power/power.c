@@ -266,14 +266,31 @@ static void grab(int on) {
     grabbed = on;
 }
 
-/* Cuts power to Anbernic H700 joystick RGB MCU synchronously before suspend
- * or screen-off; gizlet-system-ui restores the configured effect on wake. */
+static int is_gamepad_led_name(const char *name) {
+    const char *colon = strchr(name, ':');
+    if (!colon) return 0;
+    const char *func = colon + 1;
+    return strcmp(func, "gamepad") == 0 || strncmp(func, "gamepad-", 8) == 0;
+}
+
+/* Turns off gamepad / joystick RGB LEDs (names matching *:gamepad or *:gamepad-*)
+ * before suspend or screen-off; gizlet-system-ui restores the configured effect on wake. */
 static void rgb_leds_off(void) {
-    int fd = open("/sys/class/leds/rgb:kbd_backlight/brightness", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    ssize_t n = write(fd, "0\n", 2);
-    (void)n;
-    close(fd);
+    DIR *dir = opendir("/sys/class/leds");
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!is_gamepad_led_name(ent->d_name)) continue;
+        char path[PATH_MAX];
+        int len = snprintf(path, sizeof path, "/sys/class/leds/%s/brightness", ent->d_name);
+        if (len < 0 || (size_t)len >= sizeof path) continue;
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = write(fd, "0\n", 2);
+        (void)n;
+        close(fd);
+    }
+    closedir(dir);
 }
 
 static void notify_screen(const char *line) {

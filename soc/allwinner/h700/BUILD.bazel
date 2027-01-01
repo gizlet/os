@@ -1,3 +1,4 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//devops/bazel/soc:defs.bzl", "arm_trusted_firmware", "soc_linux_kernel", "sunxi_mainline_uboot")
 load("//soc/allwinner/common:image_templates.bzl", "sunxi_image_templates")
 load(
@@ -81,6 +82,7 @@ soc_linux_kernel(
     archive = "//third_party/linux:h700_source",
     build_user = "gizlet",
     builtin_sources = {
+        "kernel/leds-anbernic-h700.c": "drivers/leds/rgb/leds-anbernic-h700.c",
         "@rocknix_joypad//:rocknix-singleadc-joypad.c": "drivers/input/joystick/rocknix-singleadc-joypad.c",
         "@rocknix_joypad//:rocknix-joypad.h": "drivers/input/joystick/rocknix-joypad.h",
     } | {
@@ -150,4 +152,11 @@ sunxi_mainline_uboot(
     source_date_epoch = _EPOCH,
     target_compatible_with = [":h700"],
     uboot = "u-boot-sunxi-with-spl-lpddr3.bin",
+)
+
+sh_test(
+    name = "leds_anbernic_h700_test",
+    srcs = ["kernel/leds_anbernic_h700_test.sh"],
+    args = ["$(rootpath kernel/leds-anbernic-h700.c)"],
+    data = ["kernel/leds-anbernic-h700.c"],
 )
