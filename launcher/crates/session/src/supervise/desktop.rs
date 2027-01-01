@@ -55,7 +55,6 @@ pub(super) fn run(
     foreground: &Foreground,
     pad: &mut pad::Pad,
     exit: &mut Exit,
-    mut control: Option<system_ui::Control>,
 ) -> io::Result<Outcome> {
     let mut reason = Notice::Unavailable;
     let result = (|| {
@@ -69,9 +68,15 @@ pub(super) fn run(
             ));
         }
         let (mut scope, mut app) = Scope::start(id, cmd, &mut reason)?;
-        let mut owns_fn = control
-            .as_mut()
-            .is_some_and(|c| c.register_desktop(id, app.id(), launcher));
+        let mut control = system_ui::Control::connect(id);
+        let mut owns_fn = false;
+        if let Some(c) = &mut control {
+            match c.register_desktop(id, app.id(), launcher) {
+                system_ui::RegisterReply::OwnsFn(owns) => owns_fn = owns,
+                system_ui::RegisterReply::Disconnected => control = None,
+                system_ui::RegisterReply::TimedOut => {}
+            }
+        }
         started(app.id(), Some(&foreground.path));
         let entry = PidFd::open(app.id());
         let mut user_quit = false;
@@ -92,15 +97,25 @@ pub(super) fn run(
             if ENDING.swap(false, Ordering::SeqCst) {
                 break false;
             }
-            if let Some(c) = &mut control {
+            while let Some(c) = &mut control {
                 match c.poll() {
-                    system_ui::Said::Nothing => {}
+                    system_ui::Said::Nothing => break,
+                    system_ui::Said::Fn(owns) => {
+                        if owns_fn && !owns {
+                            exit.defer(home);
+                        }
+                        owns_fn = owns;
+                    }
                     // Never detach a desktop session, even from an older system UI.
-                    system_ui::Said::Exit | system_ui::Said::Home => user_quit = true,
+                    system_ui::Said::Exit | system_ui::Said::Home => {
+                        user_quit = true;
+                        break;
+                    }
                     system_ui::Said::Gone => {
                         control = None;
                         owns_fn = false;
                         exit.defer(home);
+                        break;
                     }
                 }
             }

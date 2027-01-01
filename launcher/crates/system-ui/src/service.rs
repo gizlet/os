@@ -1038,8 +1038,12 @@ impl Service {
         // says one command and the end of what it sends, and takes the hang-up to mean it was done.
         let (lines, open) = read_lines(&mut control.stream, &mut control.lines);
         let gone = !(open && control.out.flush(&mut control.stream));
-        for line in lines {
-            let Some(line) = ControlLine::parse(&line) else { continue };
+        for raw in lines {
+            let Some(line) = ControlLine::parse(&raw) else {
+                let verb = unknown_control_verb(&raw);
+                eprintln!("system ui: ignoring unknown control line (verb={verb:?})");
+                continue;
+            };
             // Bringing an app forward is for the supervisor that waits, connected, to give it the
             // screen: with that one gone, the app stays in the background.
             if gone && matches!(line, ControlLine::Resume(_)) {
@@ -1095,6 +1099,7 @@ impl Service {
             let old = self.background.take().unwrap();
             self.stop_app(&old.id, old.pid);
         }
+        self.ensure_osd();
         let owns = self.menu_capable();
         self.send_control(conn, if owns { "fn 1" } else { "fn 0" });
         self.identify_late(&id, pid);
@@ -2746,6 +2751,13 @@ fn pollfd(fd: i32) -> libc::pollfd {
     libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
 }
 
+/// Extracts and sanitizes only the leading command verb of an unrecognized
+/// `system-ui.sock` line for diagnostics without logging trailing arguments.
+fn unknown_control_verb(line: &str) -> String {
+    let first = line.split_whitespace().next().unwrap_or("");
+    gizlet_session::system_ui::proto::clip(first, 32)
+}
+
 fn hydrate_saved_mute(state: &mut VolumeState, target: AudioTarget, saved: SavedVolume) {
     if let Some(step) = saved.remembered_step() {
         state.restore_muted(target, step);
@@ -4275,5 +4287,15 @@ mod tests {
         dev.held_at_grab = vec![BTN_EAST];
         dev.grab_for_launch();
         assert!(dev.held_at_grab.is_empty());
+    }
+
+    #[test]
+    fn unknown_control_verb_extracts_and_sanitizes_first_token() {
+        assert_eq!(unknown_control_verb("desktop io.gizlet.xfce 1234"), "desktop");
+        assert_eq!(unknown_control_verb("  future-cmd\tsecret-arg"), "future-cmd");
+        assert_eq!(unknown_control_verb("   "), "");
+        let long = format!("{} arg", "a".repeat(64));
+        assert_eq!(unknown_control_verb(&long).len(), 32);
+        assert_eq!(unknown_control_verb("bad\x07verb rest"), "bad verb");
     }
 }
