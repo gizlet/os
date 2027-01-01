@@ -237,6 +237,52 @@ int main(void)
 	    !drm_gizlet_rot_swaps_axes_pure(270))
 		fail("swaps_axes");
 
+	/* Probe maxX/maxY adjustment for fbdev hotplug reprobe on rotated portrait panels */
+	{
+		u32 mx, my;
+
+		/* RGB10Max2 / RGB10 Max 1: logical 854x480 fbdev bounds vs physical 480x854 mode */
+		mx = 854; my = 480;
+		drm_gizlet_rot_adjust_max_size_pure(270, &mx, &my);
+		if (mx != 480 || my != 854)
+			fail("adjust_max_size 270 rgb10max2");
+
+		/* RG28XX: logical 640x480 fbdev bounds vs physical 480x640 mode */
+		mx = 640; my = 480;
+		drm_gizlet_rot_adjust_max_size_pure(270, &mx, &my);
+		if (mx != 480 || my != 640)
+			fail("adjust_max_size 270 rg28xx");
+
+		/* 90 deg also swaps axes */
+		mx = 854; my = 480;
+		drm_gizlet_rot_adjust_max_size_pure(90, &mx, &my);
+		if (mx != 480 || my != 854)
+			fail("adjust_max_size 90");
+
+		/* 0 and 180 deg keep bounds unchanged */
+		mx = 854; my = 480;
+		drm_gizlet_rot_adjust_max_size_pure(0, &mx, &my);
+		if (mx != 854 || my != 480)
+			fail("adjust_max_size 0");
+		drm_gizlet_rot_adjust_max_size_pure(180, &mx, &my);
+		if (mx != 854 || my != 480)
+			fail("adjust_max_size 180");
+
+		/* Single-axis 0 (unbounded) swaps onto the corresponding physical axis */
+		mx = 854; my = 0;
+		drm_gizlet_rot_adjust_max_size_pure(270, &mx, &my);
+		if (mx != 0 || my != 854)
+			fail("adjust_max_size 270 single-axis x");
+		mx = 0; my = 480;
+		drm_gizlet_rot_adjust_max_size_pure(90, &mx, &my);
+		if (mx != 480 || my != 0)
+			fail("adjust_max_size 90 single-axis y");
+		mx = 0; my = 0;
+		drm_gizlet_rot_adjust_max_size_pure(270, &mx, &my);
+		if (mx != 0 || my != 0)
+			fail("adjust_max_size 270 zero");
+	}
+
 	/* Mode timing swap + exact round-trip + refresh rate preservation (RGB10Max2 480x854) */
 	{
 		struct drm_gizlet_rot_timings orig = {
