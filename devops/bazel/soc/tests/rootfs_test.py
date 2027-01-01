@@ -1073,9 +1073,15 @@ def main():
     assert "apply-brightness)" in switch_script, "gizlet-switch supports apply-brightness"
     assert (root / "usr/lib/gizlet/gizlet-power").stat().st_mode & 0o111, "gizlet-power is executable"
     units = root / "usr/lib/systemd/system"
+    session_unit = (units / "gizlet-session.service").read_text()
+    for setting in ("ExecStart=/usr/lib/gizlet/boot-session", "OOMScoreAdjust=-500", "Restart=always"):
+        assert setting in session_unit, f"gizlet-session.service lacks {setting}"
+    power_unit = (units / "gizlet-power.service").read_text()
+    for setting in ("ExecStart=/usr/lib/gizlet/gizlet-power", "OOMScoreAdjust=-500"):
+        assert setting in power_unit, f"gizlet-power.service lacks {setting}"
     system_ui = (units / "gizlet-system-ui.service").read_text()
-    for setting in ("ExecStart=/usr/lib/gizlet/launcher-release start --system-ui", "Restart=always",
-                    "Before=gizlet-session.service", "alsa-restore.service"):
+    for setting in ("ExecStart=/usr/lib/gizlet/launcher-release start --system-ui", "OOMScoreAdjust=-500",
+                    "Restart=always", "Before=gizlet-session.service", "alsa-restore.service"):
         assert setting in system_ui, f"gizlet-system-ui.service lacks {setting}"
     assert (systemd / "multi-user.target.wants/gizlet-system-ui.service").is_symlink(), "the system UI starts at boot"
     assert not (units / "gizlet-volume-keys@.service").exists(), "the system UI handles the volume keys"
@@ -1122,6 +1128,7 @@ def main():
     assert (systemd / "multi-user.target.wants/gizlet-inputd.service").is_symlink(), "gizlet-inputd.service is enabled"
     inputd_unit = (units / "gizlet-inputd.service").read_text()
     assert "ExecStart=/usr/lib/gizlet/launcher-release start --inputd" in inputd_unit, inputd_unit
+    assert "OOMScoreAdjust=-500" in inputd_unit, inputd_unit
     # Static /etc/asound.conf routes all ALSA apps to PipeWire; no dynamic /run/gizlet-asound.conf symlink.
     asound_conf = root / "etc/asound.conf"
     assert asound_conf.is_file() and not asound_conf.is_symlink(), "/etc/asound.conf must be a static file"
@@ -1382,6 +1389,7 @@ def main():
     check_release_rules(root)
     check_ota_boot_commit_failure(root)
     check_launcher_release_download(root)
+    check_boot_session_recovery(root)
     # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
     # runtime warmers it leaves in the background must not keep it.
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
@@ -2298,6 +2306,216 @@ esac
             assert r_gen.returncode == 0, f"{generic_url}: {r_gen.stdout}{r_gen.stderr}"
             assert log_gen == [f"{generic_url}\topt_in=0\tfollow=1\tgloboff=1"], f"{generic_url}: {log_gen}"
     print("launcher-release download follows the gizlet.cc -> dl.gizway.com 307 redirect contract")
+
+
+def check_boot_session_recovery(root):
+    """Verifies boot-session's bounded outer restart recovery, log preservation,
+    and immediate recovery# bypasses (headless QEMU, boot.ini, OTA trial, clean exit,
+    and handoff-exhausted session-recovery marker)."""
+    src = (root / "usr/lib/gizlet/boot-session").read_text()
+    with tempfile.TemporaryDirectory(prefix="gizlet-boot-session-test-") as td:
+        work = Path(td)
+        run_dir = work / "run"
+        gizlet_run = run_dir / "gizlet"
+        dev_dir = work / "dev"
+        dri_dir = dev_dir / "dri"
+        device_dir = work / "device"
+        bin_dir = work / "bin"
+        for d in (gizlet_run, dri_dir, device_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        uptime_file = work / "uptime"
+        attempts_file = work / "attempts"
+        sleeps_file = work / "sleeps"
+        plan_file = work / "plan"
+        splash_log = work / "splash.log"
+
+        def write_exec(path, content):
+            path.write_text(content)
+            path.chmod(0o755)
+
+        if shutil.which("stdbuf") is None:
+            write_exec(bin_dir / "stdbuf", "#!/bin/sh\nshift\nexec \"$@\"\n")
+
+        write_exec(bin_dir / "stty", "#!/bin/sh\nexit 0\n")
+        write_exec(
+            bin_dir / "sleep",
+            f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{sleeps_file}\"\n",
+        )
+        write_exec(
+            work / "gizlet-splash",
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{splash_log}\"\n",
+        )
+        # Mock util-linux `script -q -f -e -c <cmd> <fifo>`: pops the next line
+        # `status|advance_secs|log_text|touch_recovery` from plan_file, writes log_text
+        # to fifo, advances uptime_file, optionally writes session-recovery, and exits status.
+        write_exec(
+            bin_dir / "script",
+            f"""#!/bin/sh
+fifo=""
+for arg do
+    fifo="$arg"
+done
+n=$(wc -l < "{attempts_file}" 2>/dev/null || echo 0)
+n=$((n + 1))
+printf '%s\\n' "$n" >> "{attempts_file}"
+line=$(sed -n "${{n}}p" "{plan_file}")
+status=${{line%%|*}}
+rest=${{line#*|}}
+delta=${{rest%%|*}}
+rest=${{rest#*|}}
+msg=${{rest%%|*}}
+flag=${{rest#*|}}
+printf '%s\\n' "$msg" > "$fifo"
+cur=$(cut -d. -f1 "{uptime_file}" 2>/dev/null || echo 0)
+printf '%s.00 0.00\\n' "$((cur + delta))" > "{uptime_file}"
+if [ "$flag" = "recovery" ]; then
+    printf 'builtin_crash_limit status=%s\\n' "$status" > "{gizlet_run}/session-recovery"
+fi
+exit "$status"
+""",
+        )
+
+        script = work / "boot-session"
+        patched = (
+            src.replace("mkdir -p /run/gizlet 2>/dev/null || :", f'mkdir -p "{gizlet_run}" 2>/dev/null || :')
+            .replace("chmod 0755 /run/gizlet 2>/dev/null || :", f'chmod 0755 "{gizlet_run}" 2>/dev/null || :')
+            .replace(
+                "[ -L /run/gizlet/root ] && rm -f /run/gizlet/root 2>/dev/null || :",
+                f'[ -L "{gizlet_run}/root" ] && rm -f "{gizlet_run}/root" 2>/dev/null || :',
+            )
+            .replace("mkdir -p /run/gizlet/root 2>/dev/null || :", f'mkdir -p "{gizlet_run}/root" 2>/dev/null || :')
+            .replace("chmod 0700 /run/gizlet/root 2>/dev/null || :", f'chmod 0700 "{gizlet_run}/root" 2>/dev/null || :')
+            .replace(
+                "export HOME=/run/gizlet/root PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                f'export HOME="{gizlet_run}/root" PATH="{bin_dir}:/usr/sbin:/usr/bin:/sbin:/bin"',
+            )
+            .replace("MIGRATE_STAGE5=/run/gizlet-migrate-v2.stage5", f"MIGRATE_STAGE5={run_dir}/gizlet-migrate-v2.stage5")
+            .replace("DATA_READY=/run/gizlet-data.ready", f"DATA_READY={run_dir}/gizlet-data.ready")
+            .replace("BOOT_INI=/var/lib/gizlet/device/boot.ini", f"BOOT_INI={device_dir}/boot.ini")
+            .replace("OTA_TRIAL=/run/gizlet-ota-trial", f"OTA_TRIAL={run_dir}/gizlet-ota-trial")
+            .replace("OS_TRIAL=/run/gizlet-os-trial", f"OS_TRIAL={run_dir}/gizlet-os-trial")
+            .replace("SESSION_RECOVERY=/run/gizlet/session-recovery", f"SESSION_RECOVERY={gizlet_run}/session-recovery")
+            .replace("DRI_DIR=/dev/dri", f"DRI_DIR={dri_dir}")
+            .replace("UPTIME_FILE=/proc/uptime", f"UPTIME_FILE={uptime_file}")
+            .replace("LOG=/run/gizlet-session.log", f"LOG={run_dir}/gizlet-session.log")
+            .replace("PREV_LOG=/run/gizlet-session.prev.log", f"PREV_LOG={run_dir}/gizlet-session.prev.log")
+            .replace("FIFO=/run/gizlet-session.fifo", f"FIFO={run_dir}/gizlet-session.fifo")
+            .replace("BOOTER=/usr/lib/gizlet/gizlet-booter", f"BOOTER={work}/gizlet-booter")
+            .replace("SPLASH=/usr/lib/gizlet/gizlet-splash", f"SPLASH={work}/gizlet-splash")
+            .replace("exec /bin/bash --noprofile --norc -i", "echo recovery-shell-opened")
+        )
+        assert "exec /bin/bash" not in patched, "boot-session recovery exec line changed"
+        write_exec(script, patched)
+
+        def reset_case(*, has_display=True, data_ready=True):
+            for p in (
+                attempts_file,
+                sleeps_file,
+                splash_log,
+                run_dir / "gizlet-session.log",
+                run_dir / "gizlet-session.prev.log",
+                run_dir / "gizlet-migrate-v2.stage5",
+                run_dir / "gizlet-data.ready",
+                run_dir / "gizlet-ota-trial",
+                run_dir / "gizlet-os-trial",
+                gizlet_run / "session-recovery",
+                device_dir / "boot.ini",
+                dri_dir / "card0",
+            ):
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            uptime_file.write_text("100.00 0.00\n")
+            if data_ready:
+                (run_dir / "gizlet-data.ready").write_text("")
+            if has_display:
+                # Symlink to /dev/null satisfies `[ -c "$card" ]` without root.
+                (dri_dir / "card0").symlink_to("/dev/null")
+
+        def run_case(plan_lines):
+            plan_file.write_text("\n".join(plan_lines) + "\n")
+            res = subprocess.run(["sh", str(script)], capture_output=True, text=True)
+            assert res.returncode == 0, f"{res.stdout}{res.stderr}"
+            assert "recovery-shell-opened" in res.stdout, res.stdout
+            attempts = len(attempts_file.read_text().splitlines()) if attempts_file.exists() else 0
+            sleeps = sleeps_file.read_text().splitlines() if sleeps_file.exists() else []
+            return res, attempts, sleeps
+
+        # 1) Headless QEMU (no /dev/dri/card*): 1 attempt, 0 sleeps, immediate recovery#.
+        reset_case(has_display=False)
+        res, attempts, sleeps = run_case(["1|0|Gizlet launcher: no display|"])
+        assert (attempts, sleeps) == (1, []), (attempts, sleeps, res.stdout)
+        assert "boot entry finished with status 1" in res.stdout
+
+        # 2) Clean exit (status 0) with display: 1 attempt, 0 sleeps, immediate recovery#.
+        reset_case(has_display=True)
+        _, attempts, sleeps = run_case(["0|5|ota-confirmed|"])
+        assert (attempts, sleeps) == (1, []), (attempts, sleeps)
+
+        # 3) Custom boot.ini (regular file, dangling symlink, FIFO): never auto-restarts.
+        for kind in ("file", "dangling", "fifo"):
+            reset_case(has_display=True)
+            ini = device_dir / "boot.ini"
+            if kind == "file":
+                ini.write_text("[boot]\nentry=bin/hello\n")
+            elif kind == "dangling":
+                ini.symlink_to("/nonexistent/boot.ini")
+            else:
+                os.mkfifo(ini)
+            _, attempts, sleeps = run_case(["137|0|custom-fail|"])
+            assert (attempts, sleeps) == (1, []), (kind, attempts, sleeps)
+
+        # 4) Active Launcher OTA or A/B OS OTA trial: never auto-restarts.
+        reset_case(has_display=True)
+        (run_dir / "gizlet-ota-trial").symlink_to("v2.0.1.abc123")
+        _, attempts, sleeps = run_case(["1|0|ota-trial-fail|"])
+        assert (attempts, sleeps) == (1, []), (attempts, sleeps)
+
+        reset_case(has_display=True)
+        (run_dir / "gizlet-os-trial").write_text("1\n")
+        _, attempts, sleeps = run_case(["1|0|os-trial-fail|"])
+        assert (attempts, sleeps) == (1, []), (attempts, sleeps)
+
+        # 5) Built-in Launcher already exhausted handoff.rs budget (session-recovery marker):
+        #    boot-session opens recovery# directly without multiplicative retries.
+        reset_case(has_display=True)
+        _, attempts, sleeps = run_case(["139|1|handoff-exhausted|recovery"])
+        assert (attempts, sleeps) == (1, []), (attempts, sleeps)
+
+        # 6) Rapid outer crash loop (3 consecutive rapid crashes): 2 retries [1s, 2s],
+        #    preserves previous session log in gizlet-session.prev.log, then opens recovery#.
+        reset_case(has_display=True)
+        res, attempts, sleeps = run_case([
+            "137|1|outer-crash-1|",
+            "139|1|outer-crash-2|",
+            "101|1|outer-crash-3|",
+        ])
+        assert (attempts, sleeps) == (3, ["1", "2"]), (attempts, sleeps, res.stdout)
+        assert "restarting (1/2)" in res.stdout and "restarting (2/2)" in res.stdout
+        assert "3 times consecutively" in res.stdout
+        prev_log = (run_dir / "gizlet-session.prev.log").read_text()
+        cur_log = (run_dir / "gizlet-session.log").read_text()
+        assert "outer-crash-2" in prev_log and "restarting (2/2)" in prev_log, prev_log
+        assert "outer-crash-3" in cur_log, cur_log
+
+        # 7) Healthy uptime (>= 15s) resets the consecutive crash counter.
+        reset_case(has_display=True)
+        _, attempts, sleeps = run_case([
+            "137|1|crash-before-healthy|",
+            "137|20|crash-after-healthy|",
+            "0|5|clean-after-reset|",
+        ])
+        assert (attempts, sleeps) == (3, ["1", "1"]), (attempts, sleeps)
+
+        # 8) Incomplete migration or missing data mounts skip booter altogether.
+        reset_case(has_display=True, data_ready=False)
+        res, attempts, sleeps = run_case([])
+        assert (attempts, sleeps) == (0, []) and "data mounts unavailable" in res.stdout
+
+        reset_case(has_display=True, data_ready=True)
+        (run_dir / "gizlet-migrate-v2.stage5").write_text("")
+        res, attempts, sleeps = run_case([])
+        assert (attempts, sleeps) == (0, []) and "storage migration incomplete" in res.stdout
+    print("boot-session rate-limits outer recovery, preserves previous log, and bypasses recovery cases cleanly")
 
 
 if __name__ == "__main__":
