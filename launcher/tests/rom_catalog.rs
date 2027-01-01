@@ -1962,3 +1962,139 @@ fn rescanning_installed_gbk_and_sjis_zip_preserves_synthetic_id_and_saves() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn generic_platform_descriptor_cannot_be_launched_or_auto_bound() {
+    use gizlet_packages::apps::{device_target, Library};
+    use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, VolumeInfo};
+    use gizlet_packages::store::Package;
+
+    let base = temp_dir("generic-descriptor-guards");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/nes")).unwrap();
+    fs::write(card.join("roms/nes/contra.nes"), b"NES\x1a123456789012").unwrap();
+    fs::write(card.join("roms/nes/mario.nes"), b"NES\x1a987654321098").unwrap();
+    let card_canon = fs::canonicalize(&card).unwrap();
+
+    let lib = Library::new(base.clone());
+    // Install shared runtime + generic platform descriptor `io.gizlet.platform.nes`.
+    let rt_dir = lib.runtimes_dir().join("io.gizlet.runtime-rag");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(
+        rt_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 3,
+            "id": "io.gizlet.runtime-rag",
+            "name": "RetroArch Gizlet",
+            "version": "1.0.0",
+            "kind": "runtime",
+            "target": device_target(),
+            "tier": "lite",
+            "entry": "bin/run",
+            "rootfs": "rootfs.sqfs",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let desc_dir = lib.apps_rw_dir().join("io.gizlet.platform.nes");
+    fs::create_dir_all(&desc_dir).unwrap();
+    fs::write(
+        desc_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 5,
+            "id": "io.gizlet.platform.nes",
+            "name": "NES",
+            "version": "1.0.0",
+            "kind": "app",
+            "category": "game",
+            "platform": "nes",
+            "target": device_target(),
+            "tier": "lite",
+            "runner": "io.gizlet.runtime-rag",
+            "args": ["--core", "nestopia"],
+            "entry": "rom/game.nes",
+            "assets": [{
+                "name": "rom",
+                "kind": "file",
+                "mount": "rom/game.nes",
+                "download": false,
+                "required": true,
+                "generic": true,
+                "detect": [{ "extensions": [".nes"] }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. `Library::open_for_run` must refuse launching a shared platform ROM descriptor directly.
+    let err = lib
+        .open_for_run("io.gizlet.platform.nes")
+        .expect_err("generic platform descriptor must never open_for_run");
+    assert!(
+        err.contains("shared platform ROM descriptor"),
+        "unexpected open_for_run error: {err}"
+    );
+
+    // 2. Local asset rule sync and auto-binding entrypoints must all skip generic descriptors.
+    let desc_app = lib.get("io.gizlet.platform.nes").unwrap();
+    assert!(desc_app.manifest.is_generic_rom_descriptor());
+
+    let rules = local_assets::sync_local_rules(&lib).unwrap();
+    assert!(
+        !rules.entries.iter().any(|e| e.id == "io.gizlet.platform.nes"),
+        "sync_local_rules must not emit installed rules for generic platform descriptors"
+    );
+
+    let vol = VolumeInfo {
+        key: "uuid:GUARD-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        local_assets::bind_installed_app_from_cache(&base, &desc_app.manifest, &mounted).unwrap(),
+        0
+    );
+    assert_eq!(
+        local_assets::bind_single_app_from_file_index(&base, &desc_app.manifest, &mounted).unwrap(),
+        0
+    );
+    let bindings = local_assets::load_bindings(&base);
+    assert!(
+        !bindings.apps.contains_key("io.gizlet.platform.nes"),
+        "generic platform descriptor must never acquire an auto-binding"
+    );
+
+    // 3. Store `Package` deserializes `generic = true` on asset specs.
+    let store_pkg: Package = serde_json::from_value(serde_json::json!({
+        "file": "rom-nes.gzl",
+        "target": device_target(),
+        "tier": "lite",
+        "assets": [{
+            "name": "rom",
+            "mount": "rom/game.nes",
+            "kind": "file",
+            "download": false,
+            "required": true,
+            "generic": true,
+            "detect": [{ "extensions": [".nes"] }]
+        }]
+    }))
+    .unwrap();
+    assert!(store_pkg.is_generic_rom_descriptor());
+
+    let _ = fs::remove_dir_all(&base);
+}

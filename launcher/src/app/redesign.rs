@@ -2432,6 +2432,10 @@ impl App {
             Page::AppDetails => self
                 .selected_app()
                 .map(|a| a.manifest.name_for(self.lang_code()).to_string())
+                .or_else(|| {
+                    self.selected_pending_rom()
+                        .map(|g| g.name_for(self.lang_code()).to_string())
+                })
                 .unwrap_or_else(|| T::Library.get(l).into()),
             Page::ServiceDetails => self
                 .selected_service()
@@ -3111,7 +3115,9 @@ impl App {
     // ------------------------------------------------------------ pages
 
     pub fn can_start_app(&self, id: &str) -> bool {
-        self.apps.iter().any(|app| app.id() == id && !app.is_pending_gzl())
+        self.apps
+            .iter()
+            .any(|app| app.id() == id && !app.is_pending_gzl() && !app.manifest.is_generic_rom_descriptor())
             && self.store.job_for_id(id).is_none()
             && self.inbox_unpack_status(id).is_none()
     }
@@ -3138,6 +3144,14 @@ impl App {
             (Some(status), _) if status.is_unpacking() => T::HomeUnpackingWaitToast,
             (Some(JobStatus::Removing), _) => T::StoreRemoving,
             (Some(_), _) => T::LaunchDownloadingWait,
+            (None, Some(Kind::App))
+                if self
+                    .apps
+                    .iter()
+                    .any(|app| app.id() == id && app.manifest.is_generic_rom_descriptor()) =>
+            {
+                T::LaunchNotRunnable
+            }
             (None, Some(Kind::App)) => {
                 if self.redesign.drawer == Drawer::Search {
                     self.close_drawer();

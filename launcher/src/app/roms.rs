@@ -2,7 +2,7 @@
 //! multi-card selection, platform filtering (`L2`/`R2`), on-demand Store install
 //! with auto-launch, and offline direct-launch fallback.
 
-use super::{App, Dialog, DialogAction, DialogDetail, Page};
+use super::{App, Dialog, DialogAction, DialogDetail, Item, ItemId, ItemValue, Page};
 use crate::i18n::T;
 use crate::input::Action;
 use gizlet_packages::apps::{Kind, Library};
@@ -319,6 +319,10 @@ pub struct RomsState {
     /// Game queued for Store install or offline direct-launch provisioning that should
     /// auto-launch once the post-install app rescan completes.
     pub pending_launch: Option<PendingRomLaunch>,
+    /// Unprovisioned generic local ROM currently open inside `Page::AppDetails`
+    /// (cleared on `close_details`, and superseded automatically once the per-ROM shell
+    /// is provisioned into `App.apps`).
+    pub detail_game: Option<RomGameRow>,
     /// Last movement timestamp for focus pop animations.
     pub moved: f64,
     /// Timestamp when `Page::Roms` was entered (drives 0.45 s welcome cover entrance).
@@ -369,6 +373,7 @@ impl Default for RomsState {
             disk_reload_queued: false,
             direct_launch_rx: None,
             pending_launch: None,
+            detail_game: None,
             moved: -10.0,
             welcome_entered_at: -10.0,
             welcome_init_active: false,
@@ -733,6 +738,7 @@ impl App {
             .iter()
             .filter(|a| {
                 a.manifest.schema() >= 5
+                    && !a.manifest.is_generic_rom_descriptor()
                     && a.manifest
                         .assets
                         .iter()
@@ -1875,6 +1881,9 @@ impl App {
             .is_some_and(|p| p.id == id && p.phase == PendingRomLaunchPhase::Installing)
         {
             self.roms.pending_launch = None;
+            if self.roms.loaded {
+                self.rebuild_roms_games(None);
+            }
         }
     }
 
@@ -1892,6 +1901,8 @@ impl App {
             self.ensure_rom_app_bound_and_launch(&pending.id);
         } else if pending.game.can_direct_launch && pending.game.runtime_installed {
             self.direct_launch_rom_game(&pending.game);
+        } else if self.roms.loaded {
+            self.rebuild_roms_games(None);
         }
     }
 
@@ -1978,15 +1989,23 @@ impl App {
     }
 
     pub(super) fn open_rom_game_detail(&mut self, game: &RomGameRow) {
-        let (detail_id, detail_repo) = match &game.generic_source {
-            Some(src) if !self.apps.iter().any(|a| a.id() == game.id) => {
-                (src.descriptor_id.as_str(), src.descriptor_repo.as_str())
-            }
-            _ => (game.id.as_str(), game.repo.as_str()),
-        };
+        if self
+            .apps
+            .iter()
+            .any(|a| a.id() == game.id && !a.manifest.is_generic_rom_descriptor())
+        {
+            self.open_details(game.id.clone(), Kind::App);
+            self.ui_sound(Sfx::Confirm);
+            return;
+        }
+        if game.generic_source.is_some() {
+            self.open_pending_rom_details(game.clone());
+            self.ui_sound(Sfx::Confirm);
+            return;
+        }
         self.open_rom_detail_by_meta(
-            detail_id,
-            detail_repo,
+            game.id.as_str(),
+            game.repo.as_str(),
             &game.name,
             &game.names,
             &game.tags,
@@ -1994,6 +2013,197 @@ impl App {
             game.color.as_deref(),
             game.device_icon_url.as_deref(),
         );
+    }
+
+    fn open_pending_rom_details(&mut self, game: RomGameRow) {
+        self.app_id = Some(game.id.clone());
+        self.roms.detail_game = Some(game);
+        self.push(Page::AppDetails);
+        self.focus.item = self
+            .app_items()
+            .iter()
+            .position(|item| item.id != ItemId::None)
+            .unwrap_or(1);
+    }
+
+    /// The unprovisioned generic ROM currently shown on `Page::AppDetails`, if any.
+    /// Yields automatically once its per-ROM shell has been provisioned into `self.apps`,
+    /// and prefers the freshest row from `all_cards_scope_games` so live download / card
+    /// state transitions update immediately.
+    pub(crate) fn selected_pending_rom(&self) -> Option<&RomGameRow> {
+        if self.selected_app().is_some() {
+            return None;
+        }
+        let id = self.app_id.as_deref()?;
+        let fallback = self.roms.detail_game.as_ref().filter(|g| g.id == id)?;
+        self.roms
+            .all_cards_scope_games
+            .iter()
+            .find(|g| g.id == id)
+            .or_else(|| self.roms.scope_games.iter().find(|g| g.id == id))
+            .or_else(|| {
+                self.roms
+                    .card_scope_games
+                    .values()
+                    .find_map(|games| games.iter().find(|g| g.id == id))
+            })
+            .or(Some(fallback))
+    }
+
+    pub(crate) fn pending_rom_can_start(&self) -> bool {
+        let Some(game) = self.selected_pending_rom() else {
+            return false;
+        };
+        let descriptor_busy = game
+            .generic_source
+            .as_ref()
+            .is_some_and(|src| self.store.job_for_id(&src.descriptor_id).is_some());
+        let provisioning = self
+            .roms
+            .pending_launch
+            .as_ref()
+            .is_some_and(|p| p.game.id == game.id);
+        !descriptor_busy
+            && !provisioning
+            && matches!(
+                game.state,
+                RomGameState::ReadyDirectLaunch
+                    | RomGameState::NeedPrepare
+                    | RomGameState::ReadyInstalled
+            )
+    }
+
+    fn rom_platform_label(&self, plat: Option<&str>) -> Option<String> {
+        let key = plat?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let lc = self.lang_code();
+        let reg = gizlet_base::platforms::current();
+        if let Some(entry) = reg.resolve(key) {
+            return Some(entry.display_name(lc).to_owned());
+        }
+        crate::assets::platform(key)
+            .map(|pl| pl.display_name(self.lang()).to_owned())
+            .or_else(|| Some(key.to_ascii_uppercase()))
+    }
+
+    fn rom_runtime_label(game: &RomGameRow) -> Option<String> {
+        let runner = game.runner.as_deref()?.trim();
+        if runner.is_empty() {
+            return None;
+        }
+        let name = runner.rsplit('/').next().unwrap_or(runner);
+        let core = game
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--core")
+            .map(|w| w[1].trim())
+            .filter(|s| !s.is_empty());
+        Some(match core {
+            Some(c) => format!("{name} ({c})"),
+            None => name.to_owned(),
+        })
+    }
+
+    pub(super) fn pending_rom_items(&self, game: &RomGameRow) -> Vec<Item> {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+        let title = game.name_for(self.lang_code());
+        let platform_label = self.rom_platform_label(game.platform.as_deref());
+        let heading = match platform_label.as_deref() {
+            Some(plat) => format!("{title} · {plat}"),
+            None => title.to_owned(),
+        };
+        let mut items = vec![Item::section(heading)];
+
+        let descriptor_job = game
+            .generic_source
+            .as_ref()
+            .and_then(|src| self.store.job_for_id(&src.descriptor_id));
+        let provisioning = self
+            .roms
+            .pending_launch
+            .as_ref()
+            .is_some_and(|p| p.game.id == game.id);
+
+        if let Some((job, status)) = descriptor_job {
+            items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
+            if job.can_cancel && !job.cancelling {
+                items.push(Item::new(
+                    ItemId::RomDetailCancel(job.id.clone()),
+                    t(T::StoreCancelDownload),
+                    ItemValue::Button,
+                ));
+            }
+        } else if provisioning {
+            items.push(Item::new(ItemId::None, t(T::StorePreparing), ItemValue::Busy));
+        } else {
+            match game.state {
+                RomGameState::ReadyDirectLaunch | RomGameState::ReadyInstalled => {
+                    items.push(Item::new(
+                        ItemId::RomDetailActivate,
+                        t(T::Open),
+                        ItemValue::Button,
+                    ));
+                }
+                RomGameState::NeedPrepare => {
+                    items.push(Item::new(
+                        ItemId::RomDetailActivate,
+                        t(T::RomsActionPrepare),
+                        ItemValue::Button,
+                    ));
+                    items.push(Item::notice(
+                        t(T::RomsStatePrepare),
+                        t(T::RomsDetailPrepareNote),
+                    ));
+                }
+                RomGameState::CardOffline => {
+                    items.push(Item::notice(
+                        t(T::RomsStateOffline),
+                        T::RomsInsertCardToast.fmt(l, &[&game.primary_card_name]),
+                    ));
+                }
+                RomGameState::MissingSlots => {
+                    let slots = game.missing_slot_names.join(", ");
+                    items.push(Item::notice(
+                        t(T::RomsStateMissing),
+                        T::RomsMissingSlotsToast.fmt(l, &[&slots]),
+                    ));
+                }
+                RomGameState::Installing => {
+                    items.push(Item::new(ItemId::None, t(T::StorePreparing), ItemValue::Busy));
+                }
+            }
+        }
+
+        items.push(Item::section(t(T::PackageAbout)));
+        let rel_path = match game
+            .generic_source
+            .as_ref()
+            .and_then(|s| s.zip_entry.as_deref())
+            .filter(|e| !e.trim().is_empty())
+        {
+            Some(entry) if !game.primary_path.is_empty() => format!("{}#{entry}", game.primary_path),
+            _ => game.primary_path.clone(),
+        };
+        if !rel_path.is_empty() {
+            let file_loc = if game.primary_card_name.trim().is_empty() {
+                rel_path
+            } else {
+                format!("{} · {rel_path}", game.primary_card_name)
+            };
+            items.push(Item::info(t(T::RomsDetailFile), file_loc));
+        }
+        if let Some(plat) = platform_label {
+            items.push(Item::info(t(T::FilterPlatform), plat));
+        }
+        if let Some(rt) = Self::rom_runtime_label(game) {
+            items.push(Item::info(t(T::StoreRuntime), rt));
+        }
+        items.push(Item::info(t(T::PackageSource), t(T::RomsDetailLocalSource)));
+        items.push(Item::info(t(T::PackageId), &game.id));
+        items
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2008,7 +2218,11 @@ impl App {
         color: Option<&str>,
         device_icon_url: Option<&str>,
     ) {
-        if self.apps.iter().any(|a| a.id() == id) {
+        if self
+            .apps
+            .iter()
+            .any(|a| a.id() == id && !a.manifest.is_generic_rom_descriptor())
+        {
             self.open_details(id.to_owned(), Kind::App);
             self.ui_sound(Sfx::Confirm);
             return;
@@ -4108,6 +4322,483 @@ mod tests {
         assert_eq!(app.roms.games.len(), 1);
         assert_eq!(app.roms.games[0].repo, "gizlet/rpg-rev-b");
         assert_eq!(app.roms.games[0].primary_path, "roms/gba/rev-b.gba");
+
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn generic_rom_detail_never_redirects_to_shared_platform_descriptor() {
+        use gizlet_packages::apps::{AssetKind, DetectRule};
+        use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, VolumeInfo};
+        use gizlet_packages::rom_catalog::{GenericRomMatch, RomRuleEntry};
+
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-roms-generic-detail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        std::fs::create_dir_all(card.join("roms/nes")).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(card.join("roms/nes/contra.nes"), b"NES\x1a111111111111").unwrap();
+        std::fs::write(card.join("roms/nes/mario.nes"), b"NES\x1a222222222222").unwrap();
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+
+        let library = Library::new(prefix.clone());
+        // Install shared runtime `io.gizlet.runtime-rag`.
+        let rt_dir = library.runtimes_dir().join("io.gizlet.runtime-rag");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::write(
+            rt_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "id": "io.gizlet.runtime-rag",
+                "name": "RetroArch Gizlet",
+                "version": "1.0.0",
+                "kind": "runtime",
+                "target": gizlet_packages::apps::device_target(),
+                "tier": "lite",
+                "entry": "bin/run",
+                "rootfs": "rootfs.sqfs",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Pre-install the shared generic platform descriptor `io.gizlet.platform.nes`
+        // (simulating an affected device or a previous `NeedPrepare` runtime install).
+        let desc_dir = library.apps_rw_dir().join("io.gizlet.platform.nes");
+        std::fs::create_dir_all(&desc_dir).unwrap();
+        std::fs::write(
+            desc_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 5,
+                "id": "io.gizlet.platform.nes",
+                "name": "NES",
+                "version": "1.0.0",
+                "kind": "app",
+                "category": "game",
+                "platform": "nes",
+                "target": gizlet_packages::apps::device_target(),
+                "tier": "lite",
+                "runner": "io.gizlet.runtime-rag",
+                "args": ["--core", "nestopia"],
+                "entry": "rom/game.nes",
+                "assets": [{
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.nes",
+                    "download": false,
+                    "required": true,
+                    "generic": true,
+                    "detect": [{ "extensions": [".nes"] }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:GEN-TF2".into(),
+            label: "TF2".into(),
+            mount_root: card_canon.clone(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps = app.library.scan();
+        app.runtimes = app
+            .library
+            .runtimes()
+            .into_iter()
+            .map(|package| RuntimeUsage {
+                package,
+                repo: Some("github.com/gizlet/runtime-rag".into()),
+                size: 0,
+                mounted: false,
+                dependents: Vec::new(),
+            })
+            .collect();
+        app.mounted_volumes = mounted.clone();
+        app.roms.loaded = true;
+        app.roms.rules.entries = vec![RomRuleEntry {
+            repo: "gizlet.io/idy/rom-nes".into(),
+            id: "io.gizlet.platform.nes".into(),
+            platform: Some("nes".into()),
+            name: "NES".into(),
+            names: BTreeMap::new(),
+            tags: vec!["arcade".into()],
+            color: Some("#d9484d".into()),
+            device_icon_url: None,
+            runner: Some("io.gizlet.runtime-rag".into()),
+            runtimes: Vec::new(),
+            args: vec!["--core".into(), "nestopia".into()],
+            entry: Some("rom/game.nes".into()),
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/game.nes".into(),
+            download: false,
+            required: true,
+            generic: true,
+            downloads: 0,
+            fame: 0,
+            detect: vec![DetectRule {
+                extensions: vec![".nes".into()],
+                ..Default::default()
+            }],
+        }];
+        app.roms.cards = vec![RomCard {
+            volume_key: vol.key.clone(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: None,
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 2,
+            zips_count: 0,
+            mount_root: Some(card_canon),
+            matched_games: 2,
+        }];
+        let contra_id = "io.gizlet.rom.nes.111111111111".to_string();
+        let mario_id = "io.gizlet.rom.nes.222222222222".to_string();
+        app.roms.match_caches.insert(
+            vol.key.clone(),
+            VolumeMatchCache {
+                volume_key: vol.key.clone(),
+                generic_matches: vec![
+                    GenericRomMatch {
+                        synthetic_id: contra_id.clone(),
+                        platform: "nes".into(),
+                        title: "contra".into(),
+                        descriptor_repo: "gizlet.io/idy/rom-nes".into(),
+                        descriptor_id: "io.gizlet.platform.nes".into(),
+                        asset: "rom".into(),
+                        display_path: "roms/nes/contra.nes".into(),
+                        zip_entry: None,
+                        zip_entry_b64: None,
+                    },
+                    GenericRomMatch {
+                        synthetic_id: mario_id.clone(),
+                        platform: "nes".into(),
+                        title: "mario".into(),
+                        descriptor_repo: "gizlet.io/idy/rom-nes".into(),
+                        descriptor_id: "io.gizlet.platform.nes".into(),
+                        asset: "rom".into(),
+                        display_path: "roms/nes/mario.nes".into(),
+                        zip_entry: None,
+                        zip_entry_b64: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        app.rebuild_roms_games(None);
+        assert_eq!(app.roms.games.len(), 2);
+        assert!(app.local_asset_apps().is_empty(), "generic descriptor must be excluded from local_asset_apps");
+
+        // 1. Enter Page::Roms and press A on `contra` -> opens Page::AppDetails for `contra_id`, NEVER `io.gizlet.platform.nes`.
+        app.pages = vec![Page::Home, Page::Roms];
+        app.roms.in_content = true;
+        let contra_idx = app.roms.games.iter().position(|g| g.id == contra_id).unwrap();
+        app.roms.game_sel = contra_idx;
+        app.handle_input(&crate::input::Input { pressed: vec![Action::A], ..Default::default() }, 0.016);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some(contra_id.as_str()));
+        assert!(app.store.detail.is_none(), "generic ROM must not open StoreDetail");
+        assert_eq!(app.selected_pending_rom().map(|g| g.id.as_str()), Some(contra_id.as_str()));
+        assert!(app.pending_rom_can_start());
+        assert_eq!(app.top_bar_title(), "contra");
+
+        let items = app.app_items();
+        assert_eq!(items[app.focus.item].id, ItemId::RomDetailActivate);
+        assert!(
+            items.iter().any(|i| matches!(&i.value, ItemValue::Info(v) if v.contains("roms/nes/contra.nes"))),
+            "pending generic ROM detail must display its own ROM file path"
+        );
+
+        // Press A on the primary button -> provisions `contra_id` (isolated per-ROM shell) and launches it.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::A], ..Default::default() }, 0.016);
+        assert_eq!(
+            app.roms.pending_launch.as_ref().map(|p| p.id.as_str()),
+            Some(contra_id.as_str())
+        );
+        // Wait for background provisioning thread to finish.
+        for _ in 0..200 {
+            app.poll_roms();
+            if app.roms.direct_launch_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.roms.direct_launch_rx.is_none());
+        app.apps = app.library.scan();
+        app.store.origins = app.store.store().all_origins(&app.library);
+        app.apps_work = false;
+        app.apps_refresh_queued = false;
+        app.poll_roms();
+        assert!(app.apps.iter().any(|a| a.id() == contra_id));
+        assert!(app.roms.played_times.contains_key(&contra_id), "contra shell must launch");
+        assert!(!app.roms.played_times.contains_key("io.gizlet.platform.nes"));
+        app.launching = None;
+
+        // Now that `contra_id` is installed, AppDetails promotes seamlessly to installed AppDetails
+        // with NO broken empty StorePage button or invalid channel items.
+        assert!(app.selected_pending_rom().is_none());
+        assert_eq!(app.selected_app().map(|a| a.id()), Some(contra_id.as_str()));
+        let installed_items = app.app_items();
+        assert!(installed_items.iter().any(|i| i.id == ItemId::PackageOpen(contra_id.clone())));
+        assert!(!installed_items.iter().any(|i| matches!(i.id, ItemId::PackageStorePage(_))));
+        assert!(!installed_items.iter().any(|i| matches!(i.id, ItemId::PackageChannel(..))));
+
+        // 2. Press B back to Page::Roms, open Select quick-search list and press A on `mario`
+        // -> opens `mario_id` in Page::AppDetails (NEVER `contra_id` or `io.gizlet.platform.nes`),
+        // and B restores Drawer::Search cleanly.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::B], ..Default::default() }, 0.016);
+        assert_eq!(app.page(), Page::Roms);
+        assert!(app.roms.detail_game.is_none());
+        app.rebuild_roms_games(None);
+
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Select], ..Default::default() }, 0.016);
+        assert!(app.in_roms_list(), "Select must open My ROMs quick-search dense list");
+        let list_mario_idx = app
+            .roms_list_rows()
+            .iter()
+            .position(|r| r.game.id == mario_id)
+            .expect("mario must appear in My ROMs quick-search list");
+        app.redesign.search.roms_list_sel = list_mario_idx;
+        app.redesign.search.focus_list = true;
+        app.handle_input(&crate::input::Input { pressed: vec![Action::A], ..Default::default() }, 0.016);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.app_id.as_deref(), Some(mario_id.as_str()));
+        assert_eq!(app.selected_pending_rom().map(|g| g.id.as_str()), Some(mario_id.as_str()));
+        assert_eq!(app.top_bar_title(), "mario");
+        assert!(
+            app.app_items()
+                .iter()
+                .any(|i| matches!(&i.value, ItemValue::Info(v) if v.contains("roms/nes/mario.nes")))
+        );
+
+        // Press START inside pending AppDetails -> provisions & launches `mario_id`.
+        app.handle_input(&crate::input::Input { pressed: vec![Action::Start], ..Default::default() }, 0.016);
+        assert_eq!(
+            app.roms.pending_launch.as_ref().map(|p| p.id.as_str()),
+            Some(mario_id.as_str())
+        );
+        for _ in 0..200 {
+            app.poll_roms();
+            if app.roms.direct_launch_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.apps = app.library.scan();
+        app.apps_work = false;
+        app.apps_refresh_queued = false;
+        app.poll_roms();
+        assert!(app.apps.iter().any(|a| a.id() == mario_id));
+        assert!(app.roms.played_times.contains_key(&mario_id), "mario shell must launch independently");
+
+        // Verify both shells bound their own distinct ROM files.
+        let bindings = local_assets::load_bindings(&prefix);
+        assert!(bindings.apps[&contra_id]["rom"].path.ends_with("contra.nes"));
+        assert!(bindings.apps[&mario_id]["rom"].path.ends_with("mario.nes"));
+        assert!(!bindings.apps.contains_key("io.gizlet.platform.nes"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn generic_rom_detail_states_and_descriptor_launch_guards() {
+        use crate::storefront::{DetailFocus, DetailView, Load, Offer};
+        use gizlet_packages::rom_catalog::GenericRomSource;
+        use gizlet_packages::store::{Detail, Rating, Summary};
+
+        let prefix = std::env::temp_dir().join(format!(
+            "gizlet-roms-generic-states-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefix);
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let library = Library::new(prefix.clone());
+        let desc_dir = library.apps_rw_dir().join("io.gizlet.platform.nes");
+        std::fs::create_dir_all(&desc_dir).unwrap();
+        std::fs::write(
+            desc_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": 5,
+                "id": "io.gizlet.platform.nes",
+                "name": "NES",
+                "version": "1.0.0",
+                "kind": "app",
+                "category": "game",
+                "platform": "nes",
+                "target": gizlet_packages::apps::device_target(),
+                "tier": "lite",
+                "runner": "io.gizlet.runtime-rag",
+                "args": ["--core", "nestopia"],
+                "entry": "rom/game.nes",
+                "assets": [{
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.nes",
+                    "download": false,
+                    "required": true,
+                    "generic": true,
+                    "detect": [{ "extensions": [".nes"] }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.apps = app.library.scan();
+
+        // 1. Installed generic platform descriptor cannot be started, launched, or offered Open in StoreDetail.
+        assert!(!app.can_start_app("io.gizlet.platform.nes"));
+        app.launch("io.gizlet.platform.nes");
+        assert!(!app.is_launching(), "launch() must refuse generic platform descriptors");
+
+        let desc_summary = Summary {
+            repo: "gizlet.io/idy/rom-nes".into(),
+            id: "io.gizlet.platform.nes".into(),
+            name: "NES".into(),
+            names: BTreeMap::new(),
+            description: None,
+            descriptions: BTreeMap::new(),
+            kind: "app".into(),
+            category: Some("game".into()),
+            tags: Vec::new(),
+            color: None,
+            license: None,
+            device_icon_url: None,
+            device_cover_url: None,
+            version: Some("1.0.0".into()),
+            created_at: None,
+            updated_at: None,
+            downloads: 0,
+            marks: Vec::new(),
+            awesome: false,
+            curated: false,
+            hero: false,
+            rating: Rating::default(),
+            likes: 0,
+            comments: 0,
+            fame: 0,
+            share_url: None,
+            visibility: "listed".into(),
+            channels: None,
+            capabilities: None,
+            platform: Some("nes".into()),
+            requires_local_assets: true,
+            permissions: Vec::new(),
+        };
+        app.store.detail = Some(DetailView {
+            repo: "gizlet.io/idy/rom-nes".into(),
+            preview: Some(desc_summary.clone()),
+            data: Load::Ready(Detail {
+                summary: desc_summary,
+                owner: "idy".into(),
+                device_screenshots: Vec::new(),
+                video_url: None,
+                videos: Vec::new(),
+                controls: Vec::new(),
+                packages: Vec::new(),
+                developer: None,
+                links: BTreeMap::new(),
+                github_url: None,
+                private: false,
+            }),
+            focus: DetailFocus::Actions(0),
+            viewer: None,
+            qr: None,
+            about_step: 0,
+            about_steps: std::cell::Cell::new(0),
+            channel: None,
+            my_rating: None,
+            my_rating_fetched: false,
+            rating_pending: false,
+            like_pending: false,
+            comments_preview: Load::Loading,
+            comments_preview_fetched: false,
+            community_col: 0,
+        });
+        let offers = app.store_offers();
+        assert!(!offers.contains(&Offer::Open), "StoreDetail must not offer Open for generic descriptor");
+        assert!(!offers.contains(&Offer::Manage), "StoreDetail must not offer Manage for generic descriptor");
+
+        // AppDetails on generic descriptor must not offer PackageOpen or asset rebind slots.
+        app.app_id = Some("io.gizlet.platform.nes".into());
+        let desc_items = app.app_items();
+        assert!(!desc_items.iter().any(|i| matches!(i.id, ItemId::PackageOpen(_))));
+        assert!(!desc_items.iter().any(|i| matches!(i.id, ItemId::AppAsset(..))));
+        app.app_id = None;
+
+        // 2. NeedPrepare & CardOffline states on pending generic ROM AppDetails.
+        let mk_generic = |state: RomGameState| RomGameRow {
+            repo: String::new(),
+            id: "io.gizlet.rom.nes.aaaaaaaaaaaa".into(),
+            platform: Some("nes".into()),
+            name: "Snow Bros".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: Some("#d9484d".into()),
+            device_icon_url: None,
+            runner: Some("github.com/gizlet/runtime-rag".into()),
+            runtimes: Vec::new(),
+            args: vec!["--core".into(), "nestopia".into()],
+            entry: Some("rom/game.nes".into()),
+            can_direct_launch: true,
+            slots: Arc::from([]),
+            state,
+            installed: false,
+            runtime_installed: false,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec!["uuid:TF2".into()],
+            primary_card_name: "TF2".into(),
+            primary_path: "roms/nes/snow.nes".into(),
+            online: state != RomGameState::CardOffline,
+            generic_source: Some(GenericRomSource {
+                descriptor_repo: "gizlet.io/idy/rom-nes".into(),
+                descriptor_id: "io.gizlet.platform.nes".into(),
+                asset: "rom".into(),
+                volume_key: "uuid:TF2".into(),
+                display_path: "roms/nes/snow.nes".into(),
+                zip_entry: None,
+                zip_entry_b64: None,
+            }),
+        };
+
+        app.open_rom_game_detail(&mk_generic(RomGameState::NeedPrepare));
+        assert_eq!(app.page(), Page::AppDetails);
+        assert!(app.pending_rom_can_start());
+        let prep_items = app.app_items();
+        assert!(prep_items.iter().any(|i| i.id == ItemId::RomDetailActivate && i.label == app.t(T::RomsActionPrepare)));
+        assert!(prep_items.iter().any(|i| matches!(&i.value, ItemValue::Info(v) if v == "runtime-rag (nestopia)")));
+        app.close_details();
+
+        app.open_rom_game_detail(&mk_generic(RomGameState::CardOffline));
+        assert_eq!(app.page(), Page::AppDetails);
+        assert!(!app.pending_rom_can_start());
+        let off_items = app.app_items();
+        assert!(!off_items.iter().any(|i| i.id == ItemId::RomDetailActivate));
+        assert!(off_items.iter().any(|i| matches!(i.value, ItemValue::Notice { .. })));
 
         let _ = std::fs::remove_dir_all(&prefix);
     }

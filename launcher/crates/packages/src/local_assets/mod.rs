@@ -726,7 +726,10 @@ fn sort_rule_entries(entries: &mut [AssetRuleEntry]) {
 }
 
 fn installed_entries_for_manifest(manifest: &Manifest, repo: &str) -> Vec<AssetRuleEntry> {
-    if manifest.schema() < 5 || manifest.kind() == crate::apps::Kind::Runtime {
+    if manifest.schema() < 5
+        || manifest.kind() == crate::apps::Kind::Runtime
+        || manifest.is_generic_rom_descriptor()
+    {
         return Vec::new();
     }
     manifest
@@ -885,7 +888,9 @@ fn sync_local_rules_impl(
     let override_id = override_pkg.map(|(m, _)| m.id.as_str());
 
     for pkg in apps.iter().cloned().chain(library.service_packages()) {
-        if pkg.manifest.kind() == crate::apps::Kind::Runtime {
+        if pkg.manifest.kind() == crate::apps::Kind::Runtime
+            || pkg.manifest.is_generic_rom_descriptor()
+        {
             continue;
         }
         installed_ids.insert(pkg.id().to_string());
@@ -896,7 +901,7 @@ fn sync_local_rules_impl(
         installed_entries.extend(installed_entries_for_manifest(&pkg.manifest, repo));
     }
     if let Some((manifest, repo)) = override_pkg {
-        if manifest.kind() != crate::apps::Kind::Runtime {
+        if manifest.kind() != crate::apps::Kind::Runtime && !manifest.is_generic_rom_descriptor() {
             installed_ids.insert(manifest.id.clone());
             installed_entries.extend(installed_entries_for_manifest(manifest, repo));
         }
@@ -1805,7 +1810,7 @@ where
         }
 
         for pkg in &installed_packages {
-            if pkg.manifest.schema() < 5 {
+            if pkg.manifest.schema() < 5 || pkg.manifest.is_generic_rom_descriptor() {
                 continue;
             }
             let app_id = pkg.id();
@@ -2149,7 +2154,7 @@ pub fn bind_installed_app_from_cache(
     manifest: &Manifest,
     mounted: &MountedVolumes,
 ) -> Result<usize, String> {
-    if manifest.schema() < 5 {
+    if manifest.schema() < 5 || manifest.is_generic_rom_descriptor() {
         return Ok(0);
     }
     let id = &manifest.id;
@@ -2852,7 +2857,7 @@ pub fn bind_single_app_from_file_index(
     manifest: &Manifest,
     mounted: &MountedVolumes,
 ) -> Result<usize, String> {
-    if manifest.schema() < 5 {
+    if manifest.schema() < 5 || manifest.is_generic_rom_descriptor() {
         return Ok(0);
     }
     let id = &manifest.id;

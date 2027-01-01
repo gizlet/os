@@ -818,8 +818,18 @@ impl Ui {
         let page = app.page();
         let active_spinner = matches!(
             page,
-            Page::Home | Page::Library | Page::Roms | Page::Services | Page::Store | Page::StoreDetail | Page::StoreComments
-        ) && (app.store.job_spinning() || app.has_spinning_unpack() || (page == Page::Roms && app.roms.busy()));
+            Page::Home
+                | Page::Library
+                | Page::Roms
+                | Page::AppDetails
+                | Page::Services
+                | Page::Store
+                | Page::StoreDetail
+                | Page::StoreComments
+        ) && (app.store.job_spinning()
+            || app.has_spinning_unpack()
+            || (page == Page::Roms && app.roms.busy())
+            || (page == Page::AppDetails && app.roms.provisioning()));
         // When no drawer covers the page, let active underlying animations repaint every frame.
         // While a drawer covers the page, still let short underlying filter/scroll transitions,
         // newly uploaded artwork, or live indeterminate spinners settle before freezing the blur.

@@ -1391,7 +1391,10 @@ fn audio_gain_bar_style(
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
-    if app.page() == crate::app::Page::AppDetails && app.selected_app().is_some_and(|pkg| app.can_start_app(pkg.id())) {
+    if app.page() == crate::app::Page::AppDetails
+        && (app.selected_app().is_some_and(|pkg| app.can_start_app(pkg.id()))
+            || app.pending_rom_can_start())
+    {
         hints.push(("Start", app.t(T::HintLaunch)));
     }
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
