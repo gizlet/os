@@ -139,6 +139,7 @@ test_suite(
         "//third_party/linux:rk817_codec_test",
         "//third_party/linux:rk817_soc_test",
         "//third_party/linux:rk915_sdio_test",
+        "//third_party/linux:rockchip_vop2_osd_test",
         "//third_party/linux:rtl8xxxu_cam_test",
         "//third_party/mesa:glthread_test",
         "//third_party/u-boot-mainline:boot_reason_test",
