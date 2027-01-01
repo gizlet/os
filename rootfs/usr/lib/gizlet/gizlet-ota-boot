@@ -5,6 +5,9 @@ umask 077
 . /usr/lib/gizlet/release-rules
 store=/var/lib/gizlet/device/ota
 os_store=/var/lib/gizlet/device/os
+settings_dir=/var/lib/gizlet/device/settings
+factory_version_file=$settings_dir/factory-version
+channel_file=$settings_dir/system-channel
 launcher=/run/gizlet-ota-launcher
 runtime=/run/gizlet-ota-runtime
 trial=/run/gizlet-ota-trial
@@ -215,6 +218,9 @@ reconcile_os_boot() {
 
     if [ -z "$try_slot" ] && [ -z "$has_att" ]; then
         if [ "$cur_slot" = factory ] && [ -z "$has_cur" ]; then
+            if [ -d "$os_store/slot_a" ] || [ -d "$os_store/slot_b" ]; then
+                pc_reset_os=yes
+            fi
             rm -rf "$os_store/slot_a" "$os_store/slot_b" "$os_store/committing" "$os_store/pending-tag"
         elif [ -r "$os_store/committing" ]; then
             complete_interrupted_os_commit "$cur_slot"
@@ -316,13 +322,75 @@ legacy_overrides_generation() {
     return 0
 }
 
+# Syncs device/settings/system-channel on factory boots whenever the base p2
+# image changed (fresh card flash or PC keep-data update) or a PC update reset
+# p1 from an A/B OS slot back to factory. Never touches system-channel on A/B
+# slots or when p2 is unchanged, so manual Settings channel choices persist.
+sync_factory_channel() {
+    fv=${1-}
+    reset_from_ab=${2-}
+    [ "$(os_slot)" = factory ] || return 0
+    valid_version "$fv" || return 0
+    prev_fv=
+    if [ -r "$factory_version_file" ]; then
+        IFS= read -r prev_fv < "$factory_version_file" || prev_fv=
+    fi
+    [ "$fv" != "$prev_fv" ] || [ -n "$reset_from_ab" ] || return 0
+    mkdir -p "$settings_dir" || return 1
+    if dev_version "$fv"; then
+        target_channel=dev
+    else
+        target_channel=stable
+    fi
+    printf '%s\n' "$target_channel" > "$channel_file.new" &&
+        chmod 0644 "$channel_file.new" &&
+        mv -fT "$channel_file.new" "$channel_file" &&
+        printf '%s\n' "$fv" > "$factory_version_file.new" &&
+        chmod 0644 "$factory_version_file.new" &&
+        mv -fT "$factory_version_file.new" "$factory_version_file" || {
+        rm -f "$channel_file.new" "$factory_version_file.new" 2>/dev/null || :
+        return 1
+    }
+    sync -f "$settings_dir" || :
+    # When a PC keep-data update flashes a Stable p2 over a card that previously
+    # ran or staged a higher-numbered Dev OTA generation, clear stale Dev OTA
+    # pointers so the freshly flashed Stable p2 boots immediately.
+    if [ "$target_channel" = stable ] && [ -d "$store" ]; then
+        cleared_ota=
+        committed=$(pointer current || :)
+        if [ -n "$committed" ]; then
+            committed_ver=${committed%.*}
+            committed_ver=${committed_ver#v}
+            if dev_version "$committed_ver" && newer "$committed_ver" "$fv"; then
+                rm -f "$store/current" "$store/previous" "$store/pending" "$store/attempt"
+                cleared_ota=yes
+            fi
+        fi
+        if [ -z "$cleared_ota" ]; then
+            pend=$(pointer pending || :)
+            if [ -n "$pend" ]; then
+                pend_ver=${pend%.*}
+                pend_ver=${pend_ver#v}
+                if dev_version "$pend_ver" && newer "$pend_ver" "$fv"; then
+                    rm -f "$store/pending" "$store/attempt"
+                    cleared_ota=yes
+                fi
+            fi
+        fi
+        [ -z "$cleared_ota" ] || sync -f "$store" || :
+    fi
+}
+
 restore() {
     legacy_version=$1
+    fv=${2-}
     rm -f "$launcher" "$runtime" "$restored_stamp"
     if os_trial_active; then
         return 0
     fi
+    pc_reset_os=
     reconcile_os_boot || :
+    sync_factory_channel "$fv" "$pc_reset_os" || :
     committed=$(pointer current || :)
     [ -n "$committed" ] || return 0
     if ! mount_candidate "$committed" confirmed; then
@@ -483,7 +551,7 @@ run() {
 
 case ${1-} in
     run) run "$2" "$3" ;;
-    restore) restore "$2" ;;
+    restore) restore "$2" "${3-}" ;;
     confirm) confirm ;;
     supervise) shift; supervise "$@" ;;
     *) exit 2 ;;

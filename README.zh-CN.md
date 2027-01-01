@@ -236,5 +236,5 @@ bazel test  --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ---
 
-**参与贡献：** `gizlet/os` 的外部 PR 聚焦于**实板适配、硬件修复与新 SoC 移植**，详见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)）与 [AGENTS.md](AGENTS.md#where-new-code-goes)。硬件验证可通过 [Dev card images](.github/workflows/dev-cards.yml) 按 dev tag 构建测试卡镜像。
+**参与贡献：** `gizlet/os` 的外部 PR 聚焦于**实板适配、硬件修复与新 SoC 移植**，详见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)）与 [AGENTS.md](AGENTS.md#where-new-code-goes)。每次合入 `main` 都会由 [Dev release](.github/workflows/dev-release.yml) 自动发布带卡镜像的开发版，可直接在质子桌面端选择「开发版」刷卡或更新。
 **许可证：** 原创代码采用 [Apache License 2.0](LICENSE) 许可，第三方组件遵循各自上游许可证（见 [third_party/README.md](third_party/README.md)）。

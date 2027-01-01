@@ -119,14 +119,31 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (stable_out / lp3["boot_script"]["path"]).is_file()
     assert (stable_out / lp3["dtbs"]["path"]).is_file()
 
-    # Dev release: no card image, no boards key, includes multi-SoC os_base OTA artifacts
+    # Dev release: includes all per-SoC card images + boards key alongside multi-SoC os_base OTA
     dev_out = work / "dev-out"
     dev_out.mkdir()
     release.assemble("v0.9.1-dev.7", commit, build, dev_out, signing_key, channel="dev")
-    dev_manifest = json.loads((dev_out / "manifest.json").read_text())
+    dev_manifest_path = dev_out / "manifest.json"
+    dev_sig_path = dev_out / "manifest.json.sig"
+    subprocess.run(
+        ["ssh-keygen", "-Y", "verify", "-f", str(allowed), "-I", "launcher", "-n", "gizlet-launcher", "-s", str(dev_sig_path)],
+        input=dev_manifest_path.read_bytes(),
+        check=True,
+    )
+    dev_manifest = json.loads(dev_manifest_path.read_text())
     assert dev_manifest["channel"] == "dev"
-    assert "boards" not in dev_manifest
-    assert not list((dev_out / "soc").rglob("*.img.gz"))
+    assert sorted(dev_manifest["boards"].keys()) == ["allwinner", "rockchip"]
+    for vendor, soc, filename, img_bytes in soc_fixtures:
+        entry = dev_manifest["boards"][vendor][soc]["image"]
+        expected_sha = hashlib.sha256(img_bytes).hexdigest()
+        assert entry == {
+            "path": f"soc/{vendor}/{soc}/{filename}",
+            "checksum": f"soc/{vendor}/{soc}/SHA256SUMS",
+            "sha256": expected_sha,
+            "bytes": len(img_bytes),
+        }, (vendor, soc, entry)
+        assert (dev_out / f"soc/{vendor}/{soc}/{filename}").is_file()
+        assert (dev_out / f"soc/{vendor}/{soc}/SHA256SUMS").read_text() == f"{expected_sha}  {filename}\n"
     dev_os_base = dev_manifest["ota"]["os_base"]
     assert dev_os_base["format"] == 1
     assert sorted(dev_os_base["socs"].keys()) == sorted(
@@ -135,6 +152,19 @@ with tempfile.TemporaryDirectory() as tmp:
     for vendor, soc in release.OS_BASE_SOCS:
         for filename in ("Image", "boot.scr", "dtbs.tar", "rootfs.sqfs"):
             assert (dev_out / "soc" / vendor / soc / "ota" / filename).is_file()
+
+    # Dev release pruning retains the newest 2 complete builds and deletes older + incomplete dirs.
+    pruned = release.dev_releases_to_prune(
+        {
+            "v0.9.0-dev.99": ["releases/v0.9.0-dev.99/manifest.json", "releases/v0.9.0-dev.99/a"],
+            "v0.9.1-dev.8": ["releases/v0.9.1-dev.8/manifest.json", "releases/v0.9.1-dev.8/a"],
+            "v0.9.1-dev.9": ["releases/v0.9.1-dev.9/manifest.json", "releases/v0.9.1-dev.9/a"],
+            "v0.9.1-dev.10": ["releases/v0.9.1-dev.10/manifest.json", "releases/v0.9.1-dev.10/a"],
+            "v0.9.1-dev.11": ["releases/v0.9.1-dev.11/partial.img.gz"],
+        },
+        current_tag="v0.9.1-dev.10",
+    )
+    assert [name for name, _ in pruned] == ["v0.9.0-dev.99", "v0.9.1-dev.8", "v0.9.1-dev.11"], pruned
 
 print("release_test: all assertions passed")
 PY
