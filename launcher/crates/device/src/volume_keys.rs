@@ -230,11 +230,14 @@ fn valid_full_screen(info: OsdInfo) -> Option<(u32, u32)> {
 }
 
 fn update_cached_info(cached: &mut Option<OsdInfo>, fresh: OsdInfo) {
-    // Keep a known-good full-screen geometry across transient DRM modeset 0×0
-    // readouts while `osd_worker` holds `/dev/gizlet-osd` open; otherwise
-    // `full_screen()` would fall through to `open_if_present()`, hit EBUSY,
-    // and reply `fn 0` during app/desktop registration.
-    if valid_full_screen(fresh).is_some() || cached.and_then(valid_full_screen).is_none() {
+    // Keep a known-good full-screen geometry across transient blank DRM modesets
+    // (`crtc_w == 0 || crtc_h == 0`) while `osd_worker` holds `/dev/gizlet-osd`
+    // open; otherwise `full_screen()` would fall through to `open_if_present()`,
+    // hit EBUSY, and reply `fn 0` during app/desktop registration. Genuine
+    // nonzero mode changes (including modes exceeding `max_w`/`max_h`) always
+    // overwrite the cache so `full_screen()` reflects current hardware capability.
+    let blank_modeset = fresh.crtc_w == 0 || fresh.crtc_h == 0;
+    if !blank_modeset || cached.and_then(valid_full_screen).is_none() {
         *cached = Some(fresh);
     }
 }
@@ -1006,6 +1009,7 @@ mod tests {
         let screen_720p = OsdInfo { crtc_w: 1280, crtc_h: 720, max_w: 1280, max_h: 720, ..OsdInfo::default() };
         let blank_modeset = OsdInfo { crtc_w: 0, crtc_h: 0, max_w: 640, max_h: 480, ..OsdInfo::default() };
         let capsule_only = OsdInfo { crtc_w: 640, crtc_h: 480, max_w: 320, max_h: 96, ..OsdInfo::default() };
+        let oversized_hdmi = OsdInfo { crtc_w: 1280, crtc_h: 720, max_w: 640, max_h: 480, ..OsdInfo::default() };
 
         // Before the display is active, 0x0 or capsule-only info is stored as-is.
         let mut cached = None;
@@ -1014,7 +1018,7 @@ mod tests {
         update_cached_info(&mut cached, capsule_only);
         assert_eq!(cached.and_then(valid_full_screen), None);
 
-        // Once a full-screen display is observed, a transient 0x0 modeset must not clobber it.
+        // Once a full-screen display is observed, a transient blank modeset must not clobber it.
         update_cached_info(&mut cached, screen_640);
         assert_eq!(cached.and_then(valid_full_screen), Some((640, 480)));
         update_cached_info(&mut cached, blank_modeset);
@@ -1023,5 +1027,9 @@ mod tests {
         // A genuine full-screen mode change (e.g. HDMI plug-in) updates the cached geometry.
         update_cached_info(&mut cached, screen_720p);
         assert_eq!(cached.and_then(valid_full_screen), Some((1280, 720)));
+
+        // A nonzero mode whose CRTC exceeds overlay buffer bounds updates capability to unsupported.
+        update_cached_info(&mut cached, oversized_hdmi);
+        assert_eq!(cached.and_then(valid_full_screen), None);
     }
 }
