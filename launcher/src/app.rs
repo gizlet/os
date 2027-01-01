@@ -23805,6 +23805,29 @@ mod tests {
         assert_eq!(app.page(), Page::Settings);
         assert_eq!(app.focused_category(), Category::Storage);
 
+        // Opening via `system.open("screenshots")` with a return target stays open until B leaves the subview.
+        app.open_for_launcher(
+            "screenshots",
+            Some(gizlet_session::handoff::Target::App {
+                id: "io.caller.app".into(),
+                args: Vec::new(),
+            }),
+        );
+        assert_eq!(app.page(), Page::Home);
+        assert_eq!(app.redesign.home_view, HomeView::Screenshots);
+        assert!(!app.leave, "system.open(screenshots) must not immediately hand off back to caller");
+        assert!(app.opened_for.is_some());
+        // Enter and exit fullscreen lightbox without prematurely returning to caller.
+        app.update(&press(Action::A), 0.016);
+        assert!(app.screenshots_fullscreen_viewer_open());
+        assert!(!app.leave);
+        app.update(&press(Action::B), 0.016);
+        assert!(!app.screenshots_fullscreen_viewer_open());
+        assert!(!app.leave);
+        // Pressing B from the grid leaves the subview and hands control back to caller.
+        app.update(&press(Action::B), 0.016);
+        assert!(app.leave, "pressing B from system.open(screenshots) grid should return to caller");
+
         let _ = std::fs::remove_dir_all(prefix);
     }
 }

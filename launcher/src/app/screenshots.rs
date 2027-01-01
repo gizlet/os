@@ -462,6 +462,12 @@ impl App {
                 self.open_settings_cat_focus(Category::Storage, true);
                 return true;
             }
+            Action::B if self.opened_for.as_ref().is_some_and(|o| o.is_home_screenshots()) => {
+                self.ui_sound(Sfx::Back);
+                self.redesign.home_view = HomeView::Shelf;
+                self.revision += 1;
+                return true;
+            }
             Action::Up if total == 0 || cur < cols => {
                 self.enter_sub_or_top_nav();
                 return true;

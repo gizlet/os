@@ -32,6 +32,7 @@ pub const SYSTEM_APP_ID: &str = "system";
 pub const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
 pub const MAX_IMAGE_BYTES: u64 = 16 << 20;
 pub const MAX_SCAN_ENTRIES: usize = 2000;
+const MAX_SCAN_INSPECTED: usize = 20_000;
 
 struct AppScanSpec {
     sub_parts: &'static [&'static str],
@@ -438,15 +439,16 @@ fn scan_image_dir(
     remaining_depth: usize,
     out: &mut Vec<ScreenshotEntry>,
 ) {
-    if out.len() >= MAX_SCAN_ENTRIES {
+    if out.len() >= MAX_SCAN_INSPECTED {
         return;
     }
     let Ok(mut names) = read_dir_names(dir_fd) else {
         return;
     };
-    names.sort();
+    // Inspect newest timestamp-named entries first so even huge directories keep newest captures.
+    names.sort_by(|a, b| b.cmp(a));
     for name in names {
-        if out.len() >= MAX_SCAN_ENTRIES {
+        if out.len() >= MAX_SCAN_INSPECTED {
             break;
         }
         if name.starts_with('.') {
@@ -500,6 +502,14 @@ fn scan_image_dir(
 /// directories (`<profile>/apps/<id>/{screenshots,ScreenShots,PSP/SCREENSHOT}`), safely
 /// skipping symlinks, non-regular files, cross-device mounts, and oversized/invalid images.
 pub fn list_screenshots(profile_dir: &Path, app_names: &HashMap<String, String>) -> ScreenshotIndex {
+    list_screenshots_with_limit(profile_dir, app_names, MAX_SCAN_ENTRIES)
+}
+
+fn list_screenshots_with_limit(
+    profile_dir: &Path,
+    app_names: &HashMap<String, String>,
+    max_entries: usize,
+) -> ScreenshotIndex {
     let mut items = Vec::new();
     let Ok(profile_fd) = open_dir_root(profile_dir) else {
         return ScreenshotIndex::default();
@@ -525,9 +535,9 @@ pub fn list_screenshots(profile_dir: &Path, app_names: &HashMap<String, String>)
         if let Ok(shots_fd) = open_dir_at_nofollow(home_fd.as_raw_fd(), SYSTEM_DIR_NAME, root_dev) {
             let shots_path = system_dir(profile_dir);
             if let Ok(mut top_names) = read_dir_names(shots_fd.as_raw_fd()) {
-                top_names.sort();
+                top_names.sort_by(|a, b| b.cmp(a));
                 for name in top_names {
-                    if items.len() >= MAX_SCAN_ENTRIES {
+                    if items.len() >= MAX_SCAN_INSPECTED {
                         break;
                     }
                     if name.starts_with('.') {
@@ -580,7 +590,7 @@ pub fn list_screenshots(profile_dir: &Path, app_names: &HashMap<String, String>)
         if let Ok(mut app_ids) = read_dir_names(apps_fd.as_raw_fd()) {
             app_ids.sort();
             for app_id in app_ids {
-                if items.len() >= MAX_SCAN_ENTRIES {
+                if items.len() >= MAX_SCAN_INSPECTED {
                     break;
                 }
                 if app_id.starts_with('.') {
@@ -633,6 +643,7 @@ pub fn list_screenshots(profile_dir: &Path, app_names: &HashMap<String, String>)
     }
 
     items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.id.cmp(&a.id)));
+    items.truncate(max_entries);
     let total_bytes = items.iter().map(|i| i.size).sum();
     ScreenshotIndex { items, total_bytes }
 }
@@ -879,5 +890,26 @@ mod tests {
         let c_fresh = CString::new("fresh.png").unwrap();
         publish_no_replace(dir_fd.as_raw_fd(), &c_tmp, &c_fresh, false).unwrap();
         assert_eq!(std::fs::read(dir.join("fresh.png")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn scan_limit_keeps_newest_screenshots_instead_of_oldest() {
+        let profile = gizlet_base::testing::temp("shots-newest-cap");
+        let dir = system_dir(&profile).join("io.demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = sample_png(8, 8);
+        for name in [
+            "20270101-000001.png",
+            "20270101-000002.png",
+            "20270101-000003.png",
+            "20270101-000004.png",
+            "20270101-000005.png",
+        ] {
+            std::fs::write(dir.join(name), &png).unwrap();
+        }
+        let capped = list_screenshots_with_limit(&profile, &HashMap::new(), 2);
+        assert_eq!(capped.items.len(), 2);
+        assert!(capped.items[0].id.ends_with("20270101-000005.png"));
+        assert!(capped.items[1].id.ends_with("20270101-000004.png"));
     }
 }

@@ -359,7 +359,7 @@ pub mod linux {
 
     pub fn capture_active_rgb_from(dri_dir: &Path) -> Result<CapturedFrame, CaptureError> {
         let card = drm::open_kms_card(dri_dir).map_err(CaptureError::Unavailable)?;
-        let drm_fd = card.handle.as_raw_fd();
+        let drm_fd = card.fd.as_raw_fd();
         let mut unsupported: Option<CaptureError> = None;
 
         for &plane_id in &card.plane_ids {
