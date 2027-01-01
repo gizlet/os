@@ -380,8 +380,8 @@ impl App {
                                 self.lang(),
                                 &[
                                     &summary.copied.to_string(),
-                                    &summary.skipped.to_string(),
                                     target_name,
+                                    &summary.skipped.to_string(),
                                 ],
                             ));
                         }

@@ -454,6 +454,24 @@ fn scan_image_dir(
         if name.starts_with('.') {
             continue;
         }
+        if remaining_depth > 0 {
+            if let Ok(sub_fd) = open_dir_at_nofollow(dir_fd, &name, expected_dev) {
+                let sub_path = dir_path.join(&name);
+                let sub_rel = format!("{rel_prefix}/{name}");
+                scan_image_dir(
+                    sub_fd.as_raw_fd(),
+                    &sub_path,
+                    &sub_rel,
+                    expected_dev,
+                    source,
+                    app_id,
+                    app_name,
+                    remaining_depth - 1,
+                    out,
+                );
+                continue;
+            }
+        }
         if is_supported_image_name(&name) {
             if let Ok((file, st)) = open_reg_at_nofollow(dir_fd, &name, expected_dev) {
                 let size = st.st_size.max(0) as u64;
@@ -477,22 +495,6 @@ fn scan_image_dir(
                     size,
                     modified,
                 });
-            }
-        } else if remaining_depth > 0 {
-            if let Ok(sub_fd) = open_dir_at_nofollow(dir_fd, &name, expected_dev) {
-                let sub_path = dir_path.join(&name);
-                let sub_rel = format!("{rel_prefix}/{name}");
-                scan_image_dir(
-                    sub_fd.as_raw_fd(),
-                    &sub_path,
-                    &sub_rel,
-                    expected_dev,
-                    source,
-                    app_id,
-                    app_name,
-                    remaining_depth - 1,
-                    out,
-                );
             }
         }
     }
@@ -543,7 +545,22 @@ fn list_screenshots_with_limit(
                     if name.starts_with('.') {
                         continue;
                     }
-                    if is_supported_image_name(&name) {
+                    if let Ok(app_fd) = open_dir_at_nofollow(shots_fd.as_raw_fd(), &name, root_dev) {
+                        let app_label = display_for(&name);
+                        let sub_path = shots_path.join(&name);
+                        let rel = format!("home/{SYSTEM_DIR_NAME}/{name}");
+                        scan_image_dir(
+                            app_fd.as_raw_fd(),
+                            &sub_path,
+                            &rel,
+                            root_dev,
+                            ScreenshotSource::System,
+                            &name,
+                            &app_label,
+                            0,
+                            &mut items,
+                        );
+                    } else if is_supported_image_name(&name) {
                         if let Ok((file, st)) = open_reg_at_nofollow(shots_fd.as_raw_fd(), &name, root_dev) {
                             let size = st.st_size.max(0) as u64;
                             if size > 0 && size <= MAX_IMAGE_BYTES {
@@ -564,21 +581,6 @@ fn list_screenshots_with_limit(
                                 }
                             }
                         }
-                    } else if let Ok(app_fd) = open_dir_at_nofollow(shots_fd.as_raw_fd(), &name, root_dev) {
-                        let app_label = display_for(&name);
-                        let sub_path = shots_path.join(&name);
-                        let rel = format!("home/{SYSTEM_DIR_NAME}/{name}");
-                        scan_image_dir(
-                            app_fd.as_raw_fd(),
-                            &sub_path,
-                            &rel,
-                            root_dev,
-                            ScreenshotSource::System,
-                            &name,
-                            &app_label,
-                            0,
-                            &mut items,
-                        );
                     }
                 }
             }
@@ -911,5 +913,18 @@ mod tests {
         assert_eq!(capped.items.len(), 2);
         assert!(capped.items[0].id.ends_with("20270101-000005.png"));
         assert!(capped.items[1].id.ends_with("20270101-000004.png"));
+    }
+
+    #[test]
+    fn app_id_ending_with_image_extension_still_scans_its_system_screenshots() {
+        let profile = gizlet_base::testing::temp("shots-appid-ext");
+        let png = sample_png(8, 8);
+        let saved = save_png_bytes_with_reserve(&profile, Some("io.demo.png"), 8, 8, &png, 0).unwrap();
+        assert!(saved.path.is_file());
+
+        let index = list_screenshots(&profile, &HashMap::new());
+        assert_eq!(index.items.len(), 1);
+        assert_eq!(index.items[0].app_id, "io.demo.png");
+        assert_eq!(index.items[0].path, saved.path);
     }
 }

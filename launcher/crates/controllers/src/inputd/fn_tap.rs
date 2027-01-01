@@ -56,7 +56,7 @@ enum TapPhase {
     WaitSecond { until: Instant },
     DoubleDown,
     ModePulse { until: Instant },
-    PassedThrough,
+    PassedThrough { min_until: Option<Instant> },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -71,7 +71,7 @@ impl DeviceTapState {
         match self.phase {
             TapPhase::FirstDown { since } => Some(since + HOLD_PASSTHROUGH_THRESHOLD),
             TapPhase::WaitSecond { until } | TapPhase::ModePulse { until } => Some(until),
-            TapPhase::Idle | TapPhase::DoubleDown | TapPhase::PassedThrough => None,
+            TapPhase::Idle | TapPhase::DoubleDown | TapPhase::PassedThrough { .. } => None,
         }
     }
 
@@ -86,7 +86,7 @@ impl DeviceTapState {
 
         if bypass {
             self.debounce.reset();
-            self.phase = if raw_mode { TapPhase::PassedThrough } else { TapPhase::Idle };
+            self.phase = if raw_mode { TapPhase::PassedThrough { min_until: None } } else { TapPhase::Idle };
             return FnTapOutput { mode_out: raw_mode, ..FnTapOutput::default() };
         }
 
@@ -108,7 +108,7 @@ impl DeviceTapState {
                     self.phase = TapPhase::WaitSecond { until: now + DOUBLE_TAP_WINDOW };
                     FnTapOutput::default()
                 } else if now.saturating_duration_since(since) >= HOLD_PASSTHROUGH_THRESHOLD {
-                    self.phase = TapPhase::PassedThrough;
+                    self.phase = TapPhase::PassedThrough { min_until: Some(now + SINGLE_TAP_MODE_PULSE) };
                     FnTapOutput { mode_out: true, ..FnTapOutput::default() }
                 } else {
                     FnTapOutput::default()
@@ -151,8 +151,11 @@ impl DeviceTapState {
                     FnTapOutput { mode_out: true, ..FnTapOutput::default() }
                 }
             }
-            TapPhase::PassedThrough => {
+            TapPhase::PassedThrough { min_until } => {
                 if raw_mode {
+                    FnTapOutput { mode_out: true, ..FnTapOutput::default() }
+                } else if let Some(until) = min_until.filter(|&u| now < u) {
+                    self.phase = TapPhase::ModePulse { until };
                     FnTapOutput { mode_out: true, ..FnTapOutput::default() }
                 } else {
                     self.phase = TapPhase::Idle;
@@ -176,7 +179,7 @@ impl FnTapFilter {
             self.devices.insert(
                 device_id.to_string(),
                 DeviceTapState {
-                    phase: TapPhase::PassedThrough,
+                    phase: TapPhase::PassedThrough { min_until: None },
                     raw_down: true,
                     debounce: FnDebounce::default(),
                 },
@@ -316,5 +319,26 @@ mod tests {
         let seeded = f.update("builtin", true, false, t0 + ms(50));
         assert_eq!(seeded, FnTapOutput { mode_out: true, pre_capture: false, commit_screenshot: false });
         assert_eq!(f.update("builtin", false, false, t0 + ms(80)), FnTapOutput::default());
+    }
+
+    #[test]
+    fn hold_passthrough_released_right_after_threshold_keeps_60ms_minimum_pulse() {
+        let mut f = FnTapFilter::default();
+        let t0 = Instant::now();
+
+        assert!(f.update("builtin", true, false, t0).pre_capture);
+        let t_hold = t0 + HOLD_PASSTHROUGH_THRESHOLD;
+        let o_hold = f.update("builtin", true, false, t_hold);
+        assert!(o_hold.mode_out);
+
+        // Release 10 ms after hold passthrough started -> must still keep BTN_MODE high
+        // until 60 ms have elapsed so system-ui's 40 ms EVIOCGKEY probe never misses it.
+        let o_rel = f.update("builtin", false, false, t_hold + ms(10));
+        assert!(o_rel.mode_out);
+        assert_eq!(f.next_deadline(), Some(t_hold + SINGLE_TAP_MODE_PULSE));
+
+        assert!(f.update("builtin", false, false, t_hold + ms(50)).mode_out);
+        assert_eq!(f.update("builtin", false, false, t_hold + SINGLE_TAP_MODE_PULSE), FnTapOutput::default());
+        assert_eq!(f.next_deadline(), None);
     }
 }
