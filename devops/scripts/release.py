@@ -30,6 +30,9 @@ OS_BASE_SOCS = (
     ("allwinner", "a133"),
 )
 OS_BASE_ID = re.compile(r"b1-[0-9a-f]{8}")
+# Retain the newest two complete dev releases in R2 so in-flight ~250 MiB desktop
+# card image downloads do not 404 when a newer push finishes publishing.
+KEEP_DEV_RELEASES = 2
 
 
 def artifact(output, path):
@@ -45,8 +48,7 @@ def assemble(tag, commit, build, output, signing_key, channel="stable"):
     images = [(vendor, soc, Path("soc") / vendor / soc / filename) for vendor, soc, filename in SOC_IMAGES]
     runtime = Path("runtime/gizlet-runtime-1.sqfs")
     launcher = Path(f"launcher/gizlet-launcher-{version}.gizlet")
-    # A dev release is a system update only: no card image.
-    copied = (runtime,) if channel == "dev" else (*[image for _, _, image in images], runtime)
+    copied = (*[image for _, _, image in images], runtime)
     for relative_path in (*copied, launcher):
         (output / relative_path).parent.mkdir(parents=True, exist_ok=True)
     for relative_path in copied:
@@ -56,21 +58,20 @@ def assemble(tag, commit, build, output, signing_key, channel="stable"):
     if channel == "dev":
         manifest["channel"] = "dev"
     manifest["commit"] = commit
-    if channel != "dev":
-        boards = {}
-        for vendor, soc, image in images:
-            checksum = image.with_name("SHA256SUMS")
-            packed = artifact(output, image)
-            (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
-            boards.setdefault(vendor, {})[soc] = {
-                "image": {
-                    "path": image.as_posix(),
-                    "checksum": checksum.as_posix(),
-                    "sha256": packed["sha256"],
-                    "bytes": packed["bytes"],
-                },
-            }
-        manifest["boards"] = boards
+    boards = {}
+    for vendor, soc, image in images:
+        checksum = image.with_name("SHA256SUMS")
+        packed = artifact(output, image)
+        (output / checksum).write_text(f"{packed['sha256']}  {image.name}\n")
+        boards.setdefault(vendor, {})[soc] = {
+            "image": {
+                "path": image.as_posix(),
+                "checksum": checksum.as_posix(),
+                "sha256": packed["sha256"],
+                "bytes": packed["bytes"],
+            },
+        }
+    manifest["boards"] = boards
     manifest["runtime"] = {"arm64": runtime.as_posix()}
     manifest["launcher"] = {"arm64": launcher.as_posix()}
     with tempfile.TemporaryDirectory() as key_dir:
@@ -196,11 +197,9 @@ def publish(tag, output, credentials, channel="stable"):
         print(f"Uploaded {key}", flush=True)
 
     if channel == "dev":
-        # R2 keeps only the newest dev release. This also removes directories
-        # without a manifest that cancelled runs left behind.
-        for other, keys in dev_releases(command, environment, bucket).items():
-            if other == tag:
-                continue
+        # Retain the newest KEEP_DEV_RELEASES complete dev releases and remove
+        # older ones as well as incomplete directories cancelled runs left behind.
+        for other, keys in dev_releases_to_prune(dev_releases(command, environment, bucket), tag):
             # The manifest goes first, so a directory being removed never looks complete.
             for key in sorted(keys, key=lambda key: not key.endswith("/manifest.json")):
                 subprocess.run([*command, "delete-object", "--bucket", bucket, "--key", key],
@@ -210,6 +209,19 @@ def publish(tag, output, credentials, channel="stable"):
 
 def dev_order(tag):
     return tuple(int(number) for number in DEV_TAG.fullmatch(tag).groups())
+
+
+def dev_releases_to_prune(releases, current_tag, keep=KEEP_DEV_RELEASES):
+    """Returns `(tag, keys)` pairs to delete from R2, retaining `current_tag` and
+    up to `keep` newest complete dev releases while removing incomplete directories."""
+    complete = sorted(
+        (name for name, keys in releases.items() if name == current_tag or f"releases/{name}/manifest.json" in keys),
+        key=dev_order,
+        reverse=True,
+    )
+    kept = set(complete[:keep])
+    kept.add(current_tag)
+    return [(name, keys) for name, keys in sorted(releases.items(), key=lambda item: dev_order(item[0])) if name not in kept]
 
 
 def dev_releases(command, environment, bucket):
@@ -238,7 +250,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--assemble-only", action="store_true")
     parser.add_argument("--channel", choices=("stable", "dev"), default="stable",
-                        help="dev: a vMAJOR.MINOR.PATCH-dev.N system update without a card image")
+                        help="dev: a vMAJOR.MINOR.PATCH-dev.N development release with card images and OTA")
     args = parser.parse_args()
     if args.channel == "dev":
         if not DEV_TAG.fullmatch(args.tag) or not re.fullmatch(r"[0-9a-f]{40}", args.commit):

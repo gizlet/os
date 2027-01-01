@@ -236,5 +236,5 @@ bazel test  --config=rk3326 --test_output=errors --local_test_jobs=1 \
 
 ---
 
-**Contributing:** External PRs for `gizlet/os` focus on **real-hardware board bring-up, hardware fixes, and new SoCs** — see [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) and [AGENTS.md](AGENTS.md#where-new-code-goes). Test cards can be built from dev tags via [Dev card images](.github/workflows/dev-cards.yml).
+**Contributing:** External PRs for `gizlet/os` focus on **real-hardware board bring-up, hardware fixes, and new SoCs** — see [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) and [AGENTS.md](AGENTS.md#where-new-code-goes). Development card images are published on every push to `main` via [Dev release](.github/workflows/dev-release.yml) and can be flashed directly from Gizlet Desktop on the Dev channel.
 **License:** Original code is under the [Apache License 2.0](LICENSE); third-party components retain their upstream licenses ([third_party/README.md](third_party/README.md)).

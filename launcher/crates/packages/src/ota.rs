@@ -92,7 +92,7 @@ struct Metadata {
 struct Manifest {
     schema_version: u32,
     tag: String,
-    /// `dev` for a development release, which has no card image; stable ones do not say.
+    /// `dev` for a development release; stable ones omit this or say `stable`.
     #[serde(default)]
     channel: Option<String>,
     /// Kept as raw JSON so future `schema_version` / `ota.protocol` / `ota.runtime_abi`
@@ -1795,12 +1795,40 @@ pub enum LocalStaged {
     Current(String),
 }
 
+/// Resolves the target channel for a verified local inbox manifest (`stage_local`).
+/// Rejects invalid/mismatched tags, channel inconsistencies, and dev releases on
+/// cards whose boot scripts do not support system update channels.
+#[cfg(any(target_os = "linux", test))]
+fn local_target_channel(manifest: &Manifest, tag: &str, supports_channel: bool) -> Result<Channel, String> {
+    if manifest.schema_version == 0 || manifest.tag != tag {
+        return Err("Unexpected release manifest".into());
+    }
+    let Some(parsed) = tag.strip_prefix('v').and_then(version) else {
+        return Err("Unexpected release manifest".into());
+    };
+    let target = parsed.channel();
+    if manifest.schema_version == 1 {
+        let dev = target == Channel::Dev;
+        if dev != (manifest.channel.as_deref() == Some("dev"))
+            || manifest.channel.as_deref().is_some_and(|c| c != "dev" && c != "stable")
+        {
+            return Err("Unexpected release manifest".into());
+        }
+    }
+    if target == Channel::Dev && !supports_channel {
+        return Err(format!("{tag} is a development release; this card does not support system update channels"));
+    }
+    Ok(target)
+}
+
 /// Stages the release `tag` from `dir`, a folder on the data partition laid out as
 /// `<site>/assets/releases/<tag>/` (`manifest.json`, `manifest.json.sig` and the two files its
 /// `ota` field names), for the next restart, as [`install`] stages a download: the manifest's
 /// signature must verify with the built-in key, and the Runtime image and Launcher bundle must
 /// match its sizes and SHA-256 hashes. The Launcher keeps the previous pair until the new one
-/// starts, as for any system update.
+/// starts, as for any system update. Once staged (or confirmed already current), a verified
+/// desktop inbox update also aligns `device/settings/system-channel` to the release's channel
+/// on cards that support channels.
 #[cfg(target_os = "linux")]
 pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, String)> {
     let manifest_file = dir.join("manifest.json");
@@ -1814,19 +1842,27 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
     verify_manifest(&manifest_file, &signature).map_err(|_| (LocalFailure::Signature, "the update's signature does not verify".to_string()))?;
     let manifest: Manifest = File::open(&manifest_file).map_err(error).and_then(|file| serde_json::from_reader(file).map_err(error))
         .map_err(|err| (LocalFailure::Invalid, format!("the update's manifest is invalid: {err}")))?;
-    let dev = version(tag.strip_prefix('v').unwrap_or("")).is_some_and(|release| release.channel() == Channel::Dev);
+    let supports_channel = channel_supported();
+    let target_channel = local_target_channel(&manifest, tag, supports_channel)
+        .map_err(|err| (LocalFailure::Invalid, err))?;
     let active_channel = channel();
-    if dev && active_channel == Channel::Stable {
-        return Err((LocalFailure::Invalid, format!("{tag} is a development release; this device follows stable system updates")));
-    }
+    let sync_channel = || -> Result<(), (LocalFailure, String)> {
+        if supports_channel && target_channel != active_channel {
+            follow_channel(&gizlet_base::paths::prefix(), target_channel)
+                .map_err(|err| (LocalFailure::Failed, err))?;
+        }
+        Ok(())
+    };
     let current = installed();
     // Staged by an apply cut short before it recorded so.
     if current.pending.as_deref() == Some(tag) {
+        sync_channel()?;
         return Ok(LocalStaged::Staged);
     }
-    let mut offer = match offer(manifest, tag, &current, active_channel).map_err(|err| (LocalFailure::Invalid, err.to_string()))? {
+    let mut offer = match offer(manifest, tag, &current, target_channel).map_err(|err| (LocalFailure::Invalid, err.to_string()))? {
         CheckOutcome::Available(offer) => offer,
         CheckOutcome::Current => {
+            sync_channel()?;
             let running = current.launcher_tag().unwrap_or(current.launcher);
             return Ok(LocalStaged::Current(format!("{running} already runs")));
         }
@@ -1849,6 +1885,7 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
             offer.os_base = None;
             offer.os_base_changed = false;
             if !offer.runtime_changed && !offer.launcher_changed {
+                sync_channel()?;
                 let running = current.launcher_tag().unwrap_or(current.launcher);
                 return Ok(LocalStaged::Current(format!("{running} already runs")));
             }
@@ -1866,6 +1903,7 @@ pub fn stage_local(dir: &Path, tag: &str) -> Result<LocalStaged, (LocalFailure, 
         };
         (kind, err.to_string())
     })?;
+    sync_channel()?;
     Ok(LocalStaged::Staged)
 }
 
@@ -2139,7 +2177,7 @@ mod tests {
         assert!(matches!(offer(older, "v1.0.10", &newer_installed, Channel::Stable).unwrap(), CheckOutcome::Current));
     }
 
-    /// A development release's manifest: `channel: "dev"`, no card image.
+    /// A development release's manifest: `channel: "dev"`.
     fn dev_manifest(tag: &str) -> Manifest {
         let mut dev = manifest();
         dev.tag = tag.into();
@@ -2294,8 +2332,9 @@ mod tests {
         let mut stable = manifest();
         stable.channel = Some("stable".into());
         assert!(offer(stable, "v1.0.10", &current(), Channel::Stable).is_ok());
-        // The dev manifest as dev-release.yml writes it: a channel and no boards.
+        // The dev manifest as dev-release.yml writes it: channel "dev" plus boards.
         let written: Manifest = serde_json::from_str(r#"{"schema_version":1,"tag":"v0.4.59-dev.2","channel":"dev","commit":"0123456789abcdef0123456789abcdef01234567",
+            "boards":{"rockchip":{"rk3326":{"image":{"path":"soc/rockchip/rk3326/gizlet-os-rk3326.img.gz","checksum":"soc/rockchip/rk3326/SHA256SUMS","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","bytes":1}}}},
             "runtime":{"arm64":"runtime/gizlet-runtime-1.sqfs"},"launcher":{"arm64":"launcher/gizlet-launcher-0.4.59-dev.2.gizlet"},
             "ota":{"protocol":3,"arch":"aarch64","runtime_abi":1,
               "runtime":{"path":"runtime/gizlet-runtime-1.sqfs","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":1},
@@ -2306,6 +2345,26 @@ mod tests {
             panic!("expected Available");
         };
         assert_eq!(update.tag, "v0.4.59-dev.2");
+    }
+
+    #[test]
+    fn resolves_local_inbox_target_channel_and_rejects_mismatches() {
+        assert_eq!(local_target_channel(&manifest(), "v1.0.10", true).unwrap(), Channel::Stable);
+        assert_eq!(local_target_channel(&manifest(), "v1.0.10", false).unwrap(), Channel::Stable);
+        assert_eq!(
+            local_target_channel(&dev_manifest("v1.0.11-dev.4"), "v1.0.11-dev.4", true).unwrap(),
+            Channel::Dev,
+        );
+        // Pre-channel cards reject dev local inbox updates.
+        assert!(local_target_channel(&dev_manifest("v1.0.11-dev.4"), "v1.0.11-dev.4", false).is_err());
+        // Tag / manifest mismatches and unlabelled dev manifests are rejected before touching channel state.
+        assert!(local_target_channel(&manifest(), "v1.0.11-dev.4", true).is_err());
+        let mut unlabelled = dev_manifest("v1.0.11-dev.4");
+        unlabelled.channel = None;
+        assert!(local_target_channel(&unlabelled, "v1.0.11-dev.4", true).is_err());
+        let mut relabelled = manifest();
+        relabelled.channel = Some("dev".into());
+        assert!(local_target_channel(&relabelled, "v1.0.10", true).is_err());
     }
 
     #[test]

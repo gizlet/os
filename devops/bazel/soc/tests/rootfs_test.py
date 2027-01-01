@@ -1905,6 +1905,95 @@ esac
         r11_flash = subprocess.run(["sh", str(script), "restore", "2.1.0"], env=env, capture_output=True, text=True)
         assert r11_flash.returncode == 0, f"{r11_flash.stdout}{r11_flash.stderr}"
         assert not (run_dir / "gizlet-ota-launcher").exists()
+
+        # 12) Fresh Dev card first boot (os_slot=factory, fv=0.43.6-dev.12, no factory-version):
+        #     seeds system-channel=dev and factory-version, then preserves a manual Settings switch
+        #     to stable across subsequent reboots with the same factory version.
+        for p in ("current", "previous", "pending", "attempt"):
+            if (ota_store / p).exists() or (ota_store / p).is_symlink():
+                (ota_store / p).unlink()
+        for f in ("system-channel", "factory-version"):
+            if (settings_dir / f).exists():
+                (settings_dir / f).unlink()
+        (run_dir / "gizlet-os-slot").write_text("factory\n")
+        r12_dev = subprocess.run(["sh", str(script), "restore", "0.43.6-dev.12", "0.43.6-dev.12"], env=env, capture_output=True, text=True)
+        assert r12_dev.returncode == 0, f"{r12_dev.stdout}{r12_dev.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "dev\n"
+        assert (settings_dir / "factory-version").read_text() == "0.43.6-dev.12\n"
+
+        (settings_dir / "system-channel").write_text("stable\n")
+        r12_manual = subprocess.run(["sh", str(script), "restore", "0.43.6-dev.12", "0.43.6-dev.12"], env=env, capture_output=True, text=True)
+        assert r12_manual.returncode == 0, f"{r12_manual.stdout}{r12_manual.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "stable\n", "unchanged factory version must preserve manual channel choice"
+
+        # 13) PC keep-data update flashing Stable p2 (0.43.5) over a card with a higher-numbered
+        #     Dev OTA generation (v0.43.6-dev.15): flips system-channel to stable and clears stale
+        #     Dev OTA pointers so the freshly flashed Stable p2 boots immediately.
+        (ota_store / "v0.43.6-dev.15.dev015/launcher").mkdir(parents=True)
+        (ota_store / "v0.43.6-dev.15.dev015/image.sqfs").write_bytes(b"hsqs-dev015")
+        (ota_store / "v0.43.6-dev.15.dev015/confirmed").write_text("")
+        (ota_store / "v0.43.6-dev.15.dev015/legacy-runtime").write_text("")
+        (ota_store / "current").symlink_to("v0.43.6-dev.15.dev015")
+        (ota_store / "previous").symlink_to("v0.37.0.old000")
+        (settings_dir / "system-channel").write_text("dev\n")
+        (settings_dir / "factory-version").write_text("0.43.6-dev.12\n")
+        r13_pc_stable = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        assert r13_pc_stable.returncode == 0, f"{r13_pc_stable.stdout}{r13_pc_stable.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "stable\n"
+        assert (settings_dir / "factory-version").read_text() == "0.43.5\n"
+        assert not (ota_store / "current").exists() and not (ota_store / "current").is_symlink()
+        assert not (ota_store / "previous").exists() and not (ota_store / "previous").is_symlink()
+        assert not (run_dir / "gizlet-ota-launcher").exists()
+
+        # 14) PC keep-data update flashing the SAME Stable p2 (0.43.5 == factory-version) over an
+        #     A/B Dev slot (os/slot_a present while p1 reset to factory): reconcile_os_boot detects
+        #     the A/B->factory reset, flips system-channel to stable, and clears Dev ota/current.
+        (os_store / "slot_a").mkdir(parents=True, exist_ok=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-dev-slot-a")
+        (ota_store / "current").symlink_to("v0.43.6-dev.15.dev015")
+        (settings_dir / "system-channel").write_text("dev\n")
+        (settings_dir / "factory-version").write_text("0.43.5\n")
+        r14_same_fv = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        assert r14_same_fv.returncode == 0, f"{r14_same_fv.stdout}{r14_same_fv.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "stable\n"
+        assert not (os_store / "slot_a").exists()
+        assert not (ota_store / "current").exists() and not (ota_store / "current").is_symlink()
+
+        # 15) Running on an A/B slot (os_slot=b) must NEVER overwrite system-channel even if
+        #     factory-version differs or is missing.
+        (settings_dir / "system-channel").write_text("dev\n")
+        (settings_dir / "factory-version").unlink()
+        (run_dir / "gizlet-os-slot").write_text("b\n")
+        (boot_mnt / "ota_curb.flg").write_text("slot=b\n")
+        r15_ab = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        assert r15_ab.returncode == 0, f"{r15_ab.stdout}{r15_ab.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "dev\n"
+        assert not (settings_dir / "factory-version").exists()
+
+        # 16) Power-loss / sync failure mid-factory-channel reset: if sync fails before Dev OTA
+        #     pointers are cleared, factory-version and stale slot_a must remain intact so the
+        #     next boot retries and completes the cleanup cleanly.
+        (run_dir / "gizlet-os-slot").write_text("factory\n")
+        if (boot_mnt / "ota_curb.flg").exists():
+            (boot_mnt / "ota_curb.flg").unlink()
+        (os_store / "slot_a").mkdir(parents=True, exist_ok=True)
+        (os_store / "slot_a/rootfs.sqfs").write_bytes(b"hsqs-dev-slot-a")
+        (ota_store / "current").symlink_to("v0.43.6-dev.15.dev015")
+        (settings_dir / "system-channel").write_text("dev\n")
+        (settings_dir / "factory-version").write_text("0.43.5\n")
+        sync_fail.write_text("1")
+        r16_fail = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        sync_fail.unlink()
+        assert r16_fail.returncode == 0, f"{r16_fail.stdout}{r16_fail.stderr}"
+        assert (os_store / "slot_a").is_dir(), "failed factory channel sync must preserve slot_a marker for retry"
+        assert (ota_store / "current").is_symlink(), "failed sync before pointer cleanup left current intact"
+
+        r16_retry = subprocess.run(["sh", str(script), "restore", "0.43.5", "0.43.5"], env=env, capture_output=True, text=True)
+        assert r16_retry.returncode == 0, f"{r16_retry.stdout}{r16_retry.stderr}"
+        assert (settings_dir / "system-channel").read_text() == "stable\n"
+        assert (settings_dir / "factory-version").read_text() == "0.43.5\n"
+        assert not (os_store / "slot_a").exists()
+        assert not (ota_store / "current").exists() and not (ota_store / "current").is_symlink()
     print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
 
 

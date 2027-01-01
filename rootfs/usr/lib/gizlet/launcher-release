@@ -266,8 +266,9 @@ else
     case ${1-} in
         select)
             select_release
-            if [ -L /var/lib/gizlet/device/ota/current ] || [ -f /run/gizlet-os-trial ] || [ -d /var/lib/gizlet/device/os ]; then
-                exec /usr/lib/gizlet/gizlet-ota-boot restore "$(legacy_version)"
+            fv=$(factory_version)
+            if [ -L /var/lib/gizlet/device/ota/current ] || [ -f /run/gizlet-os-trial ] || [ -d /var/lib/gizlet/device/os ] || valid_version "$fv"; then
+                exec /usr/lib/gizlet/gizlet-ota-boot restore "$(legacy_version)" "$fv"
             fi
             ;;
         stage)
