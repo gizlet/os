@@ -166,6 +166,139 @@ legacy_dir() {
     fi
 }
 
+# Constructs the only allowed CDN URL locally for versioned gizlet.cc release
+# downloads, matching launcher/crates/packages/src/ota.rs (release_cdn_url).
+release_cdn_url() {
+    case $1 in
+        https://gizlet.cc/assets/releases/v*/*) ;;
+        *) return 1 ;;
+    esac
+    dl_path=${1#https://gizlet.cc/assets/releases/}
+    dl_tag=${dl_path%%/*}
+    dl_file=${dl_path#*/}
+    valid_version "${dl_tag#v}" || return 1
+    case $dl_file in
+        ''|/*|*/|*//*|*[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    case "/$dl_file/" in
+        */./*|*/../*) return 1 ;;
+    esac
+    printf 'https://dl.gizway.com/assets/releases/%s\n' "$dl_path"
+}
+
+# Accepts a bounded, character-safe signed CDN query string (1..=2048 bytes),
+# matching launcher/crates/packages/src/ota.rs (is_safe_cdn_query).
+is_safe_cdn_query() {
+    dl_q=$1
+    [ -n "$dl_q" ] && [ "${#dl_q}" -le 2048 ] || return 1
+    case $dl_q in
+        *[!A-Za-z0-9_.~="&"+/:,%-]*) return 1 ;;
+    esac
+    dl_rest=$dl_q
+    while :; do
+        case $dl_rest in
+            *%*)
+                dl_rest=${dl_rest#*%}
+                case $dl_rest in
+                    [0-9A-Fa-f][0-9A-Fa-f]*) dl_rest=${dl_rest#??} ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            *) break ;;
+        esac
+    done
+    return 0
+}
+
+# Accepts the exact locally constructed CDN URL, optionally with a safe signed
+# query string, matching launcher/crates/packages/src/ota.rs (cdn_redirect_target).
+cdn_redirect_target() {
+    dl_loc=$1
+    dl_base=$2
+    if [ "$dl_loc" = "$dl_base" ]; then
+        printf '%s\n' "$dl_base"
+        return 0
+    fi
+    case $dl_loc in
+        "$dl_base"'?'*)
+            dl_q=${dl_loc#"$dl_base"'?'}
+            is_safe_cdn_query "$dl_q" || return 1
+            printf '%s?%s\n' "$dl_base" "$dl_q"
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+redact_url_queries() {
+    sed \
+        -e 's|\(https://[^][:space:]'\''"<>)]*\)?[^][:space:]'\''"<>)]*|\1?<redacted>|g' \
+        -e 's|\(http://[^][:space:]'\''"<>)]*\)?[^][:space:]'\''"<>)]*|\1?<redacted>|g'
+}
+
+download_bundle() {
+    dl_url=$1
+    dl_dest=$2
+    if ! dl_cdn=$(release_cdn_url "$dl_url"); then
+        curl -q -g -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 \
+            --connect-timeout 15 --max-time 300 --max-filesize "$max_bytes" \
+            --output "$dl_dest" -- "$dl_url" || fail 'download failed'
+        return 0
+    fi
+    dl_meta=$staging/http
+    dl_err=$staging/curl.err
+    dl_attempt=0
+    while :; do
+        rm -f -- "$dl_dest" "$dl_meta" "$dl_err"
+        # Send X-Gizlet-Download-Redirect only to gizlet.cc and never forward it
+        # across redirects; validate the single 307 target explicitly.
+        curl -q -g -fsS --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 300 --max-filesize "$max_bytes" \
+            -H 'X-Gizlet-Download-Redirect: 1' \
+            --write-out '%{response_code}\n%header{location}\n' \
+            --output "$dl_dest" -- "$dl_url" > "$dl_meta" || fail 'download failed'
+        dl_code=
+        dl_loc=
+        dl_extra=
+        dl_has_extra=0
+        {
+            IFS= read -r dl_code || :
+            IFS= read -r dl_loc || :
+            if IFS= read -r dl_extra || [ -n "$dl_extra" ]; then
+                dl_has_extra=1
+            fi
+        } < "$dl_meta"
+        [ "$dl_has_extra" -eq 0 ] || fail 'unexpected release redirect'
+        if [ "$dl_code" = 200 ]; then
+            return 0
+        fi
+        [ "$dl_code" = 307 ] || fail 'unexpected release redirect'
+        dl_next=$(cdn_redirect_target "$dl_loc" "$dl_cdn") || fail 'unexpected release redirect'
+        rm -f -- "$dl_dest" "$dl_meta" "$dl_err"
+        if curl -q -g -fsS --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 300 --max-filesize "$max_bytes" \
+            --write-out '%{response_code}\n' \
+            --output "$dl_dest" -- "$dl_next" > "$dl_meta" 2> "$dl_err"; then
+            dl_code=
+            IFS= read -r dl_code < "$dl_meta" || :
+            [ "$dl_code" = 200 ] || fail 'unexpected release redirect'
+            return 0
+        fi
+        dl_code=
+        IFS= read -r dl_code < "$dl_meta" || :
+        # A signed CDN URL may expire before the transfer finishes; ask gizlet.cc
+        # once for a fresh redirect instead of looping on the expired token.
+        if [ "$dl_attempt" -eq 0 ] && [ "$dl_code" = 403 ]; then
+            dl_attempt=1
+            continue
+        fi
+        if [ -s "$dl_err" ]; then
+            redact_url_queries < "$dl_err" >&2 || :
+        fi
+        fail 'download failed'
+    done
+}
+
 install_release() {
     lock_releases
     if [ "$#" -eq 3 ] || { [ ! -e "$trusted" ] && [ ! -L "$trusted" ]; }; then
@@ -178,9 +311,7 @@ install_release() {
     trap 'exit 1' HUP INT TERM
     case $1 in
         https://*)
-            curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 5 \
-                --connect-timeout 15 --max-time 300 --max-filesize "$max_bytes" \
-                --output "$staging/bundle" -- "$1" || fail 'download failed'
+            download_bundle "$1" "$staging/bundle"
             ;;
         *://*) fail 'update URLs must use HTTPS' ;;
         *)
