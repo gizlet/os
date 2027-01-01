@@ -145,8 +145,10 @@ unsafe fn unpack_rgbx_row_neon(src: &[u8], dst: &mut [u8], width: usize) {
 /// Unpacks one scanline of `format` (`width` pixels) into packed RGB24 (`width * 3` bytes).
 pub fn unpack_row_to_rgb(format: PixelFormat, src: &[u8], dst: &mut [u8], width: usize) {
     let bpp = format.bytes_per_pixel();
-    debug_assert!(src.len() >= width * bpp);
-    debug_assert!(dst.len() >= width * 3);
+    let src_need = width.checked_mul(bpp).expect("unpack_row_to_rgb src length overflow");
+    let dst_need = width.checked_mul(3).expect("unpack_row_to_rgb dst length overflow");
+    assert!(src.len() >= src_need, "unpack_row_to_rgb src buffer too small ({} < {src_need})", src.len());
+    assert!(dst.len() >= dst_need, "unpack_row_to_rgb dst buffer too small ({} < {dst_need})", dst.len());
     match format {
         PixelFormat::Bgrx8888 => {
             #[cfg(target_arch = "aarch64")]

@@ -751,7 +751,8 @@ pub struct ValidatedScreenshot {
 }
 
 impl ValidatedScreenshot {
-    /// Reads the already-opened screenshot descriptor up to [`MAX_IMAGE_BYTES`].
+    /// Reads the already-opened screenshot descriptor up to [`MAX_IMAGE_BYTES`] and
+    /// re-validates image dimensions on the exact buffered bytes before returning them.
     pub fn read_bounded(self) -> Result<Vec<u8>, String> {
         let mut buf = Vec::with_capacity((self.stamp.2 as usize).min(1 << 20));
         self.file
@@ -760,6 +761,10 @@ impl ValidatedScreenshot {
             .map_err(|e| format!("failed reading screenshot: {e}"))?;
         if buf.is_empty() || buf.len() as u64 > MAX_IMAGE_BYTES {
             return Err("screenshot size exceeded bounds during read".to_string());
+        }
+        let dims = image_size::dimensions(io::Cursor::new(&buf));
+        if !image_size::fits(dims, MAX_IMAGE_PIXELS) {
+            return Err("screenshot dimensions exceeded bounds during read".to_string());
         }
         Ok(buf)
     }
