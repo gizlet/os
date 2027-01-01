@@ -32,7 +32,7 @@ def check(dtb, fdt, check_device_tree):
     # Direct RK817 speaker/headphone routing with GPIO2_PC6 jack detect.
     board.has([["/rk817-sound", "simple-audio-card,name", "rk817_int"]])
     board.gpios(("/rk817-sound", "simple-audio-card,hp-det-gpios", GPIO2, 22, 0))
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     # 17-button rocknix-singleadc-joypad with dedicated GPIO2_PA1 FN key.
     pad = "/retrogame_joypad_s2_f1"
     board.has([
