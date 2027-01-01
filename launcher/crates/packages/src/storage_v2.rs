@@ -41,11 +41,83 @@ pub const MIN_P4_MIB: u64 = 512;
 /// Minimum battery percentage required when not connected to external power.
 pub const MIN_BATTERY_PERCENT: u8 = 50;
 
-/// Only two canonical top-level directories on TF1 exFAT `GIZLETDATA`.
+/// Canonical top-level directories on TF1 exFAT `GIZLETDATA`.
 pub const TF1_APPS_DIR_NAME: &str = "apps";
+/// Default user ROM directory seeded once on a fresh TF1 exFAT `GIZLETDATA` partition.
+pub const TF1_ROMS_DIR_NAME: &str = "roms";
+/// One-time sentinel recorded on `p3` once TF1 `roms/` initial seeding has been evaluated.
+pub const TF1_ROMS_SEEDED_REL: &str = "device/settings/tf1-roms-seeded";
 /// Guide file seeded inside TF1 `apps/README.md` explaining manual `.gzl` & ROM placement.
 pub const TF1_APPS_README_NAME: &str = "README.md";
 pub const TF1_APPS_README_CONTENT: &str = include_str!("../assets/tf1-apps-README.md");
+
+/// Returns `true` for system-managed or OS-metadata top-level entries on TF1 exFAT
+/// that do not indicate the user has already organized files on the card.
+fn is_tf1_system_or_metadata_entry(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case(TF1_APPS_DIR_NAME)
+        || name.eq_ignore_ascii_case(gizlet_base::paths::TF1_SHARED_DIR)
+        || name.eq_ignore_ascii_case("system volume information")
+        || name.eq_ignore_ascii_case("$recycle.bin")
+}
+
+/// Seeds `<tf1_rw>/roms` at most once when TF1 Storage V2 is active and has no
+/// user-created top-level entries yet. Errors are silently ignored so unprivileged
+/// or read-only callers never fail.
+pub fn ensure_tf1_roms_dir_once(library: &Library) {
+    let Some(tf1) = library.tf1() else { return };
+    let sentinel = library.prefix().join(TF1_ROMS_SEEDED_REL);
+    let _ = seed_tf1_roms_dir_once(&tf1.rw_root, &sentinel);
+}
+
+/// Seeds `<tf1_rw>/roms` at most once for `prefix` when TF1 Storage V2 is active.
+///
+/// Records `<prefix>/device/settings/tf1-roms-seeded` so a user who deletes or
+/// renames `roms/` (or already uses a custom layout like `Games/`) never has an
+/// empty `roms/` recreated on future boots or OTA updates.
+pub fn ensure_tf1_roms_dir_once_for_prefix(prefix: &Path) -> io::Result<bool> {
+    let Some(tf1) = detect_tf1(prefix) else {
+        return Ok(false);
+    };
+    let sentinel = prefix.join(TF1_ROMS_SEEDED_REL);
+    seed_tf1_roms_dir_once(&tf1.rw_root, &sentinel)
+}
+
+/// Pure implementation of one-time TF1 `roms/` seeding.
+/// Returns `Ok(true)` when `roms/` was created, `Ok(false)` when already evaluated
+/// or when user-created entries already exist on `tf1_rw_root`.
+pub fn seed_tf1_roms_dir_once(tf1_rw_root: &Path, sentinel: &Path) -> io::Result<bool> {
+    if sentinel.exists() {
+        return Ok(false);
+    }
+    let mut has_user_entry = false;
+    for entry in fs::read_dir(tf1_rw_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !is_tf1_system_or_metadata_entry(&name.to_string_lossy()) {
+            has_user_entry = true;
+            break;
+        }
+    }
+    let created = if has_user_entry {
+        false
+    } else {
+        let roms = tf1_rw_root.join(TF1_ROMS_DIR_NAME);
+        match fs::create_dir(&roms) {
+            Ok(()) => {
+                let _ = gizlet_base::sync_dir(tf1_rw_root);
+                true
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(err) => return Err(err),
+        }
+    };
+    if let Some(parent) = sentinel.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    gizlet_base::write_atomic(sentinel, b"")?;
+    Ok(created)
+}
 
 /// Seeds or refreshes `<tf1_rw>/apps/README.md` if TF1 Storage V2 is active.
 /// Other files in `apps/` are never touched; errors are silently ignored so
@@ -1798,6 +1870,7 @@ pub fn finish_migrate_v2(
     clean_staging_entries(&tf1_apps_rw);
     clean_staging_entries(&tf1_shared_rw);
     ensure_tf1_apps_readme(library);
+    ensure_tf1_roms_dir_once(library);
 
     let mut summary = MigrateSummary::default();
 

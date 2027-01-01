@@ -35,7 +35,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
             expect_lines(
                 console,
                 "test \"$(readlink /data)\" = /var/lib/gizlet && echo symlink-ok; "
-                "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ok; "
+                "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && test -d /media/tf1/roms && test -f /var/lib/gizlet/device/settings/tf1-roms-seeded && echo tf1-ok; "
                 "test -f /media/tf1/apps/README.md && cmp -s /usr/lib/gizlet/apps-README.md /media/tf1/apps/README.md && echo apps-readme-ok; "
                 "test -f /media/tf1/shared/launcher/README.md && cmp -s /usr/lib/gizlet/launcher-audio-readme.md /media/tf1/shared/launcher/README.md && echo launcher-readme-ok; "
                 "test \"$(stat -c %a /run/gizlet/tf1-rw)\" = 700 && echo guard-0700; "
@@ -63,7 +63,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
                 expect_lines(
                     console,
                     "grep -q 'recovered interrupted fresh-card init: formatted GIZLETDATA' /run/gizlet-boot.log && echo init-recovered; "
-                    "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && echo tf1-ready",
+                    "test -f /run/gizlet-tf1.ready && test -d /media/tf1/apps && test -d /media/tf1/shared && test -d /media/tf1/roms && echo tf1-ready",
                     b"init-recovered", b"tf1-ready",
                 )
                 console.stop(clean=True)
@@ -140,7 +140,7 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         console.expect(PROMPT, timeout=300)
         expect_lines(
             console,
-            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-done; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && test -d /media/tf1/roms && test -f /var/lib/gizlet/device/settings/tf1-roms-seeded && echo stage5-done; "
             "cat /media/tf1/shared/dev.test.app/data.bin; "
             "test ! -e /var/lib/gizlet/device/shared/dev.test.app && echo old-shared-removed; "
             "cat /var/lib/gizlet/device/settings/keep.txt; "
@@ -216,7 +216,8 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         expect_lines(
             console,
             "grep -q 'recovered interrupted storage-v2 migration: formatted GIZLETDATA' /run/gizlet-boot.log && echo recovered; "
-            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && echo stage5-finished; "
+            "test -f /run/gizlet-tf1.ready && test ! -e /run/gizlet-migrate-v2.stage5 && test -d /media/tf1/roms && echo stage5-finished; "
+            "rmdir /run/gizlet/tf1-rw/mnt/roms && "
             "printf 'survives-update\\n' > /run/gizlet/tf1-rw/mnt/shared/keep.txt && "
             "printf 'stale-apps-readme\\n' > /run/gizlet/tf1-rw/mnt/apps/README.md && "
             "printf 'stale-readme\\n' > /run/gizlet/tf1-rw/mnt/shared/launcher/README.md && "
@@ -236,10 +237,11 @@ def migrate_v2_scenarios(image, kernel_name, flash, flash_card, work):
         expect_lines(
             console,
             "cat /var/lib/gizlet/device/settings/keep.txt; cat /media/tf1/shared/keep.txt; "
+            "test ! -e /media/tf1/roms && echo roms-stay-removed; "
             "cmp -s /usr/lib/gizlet/apps-README.md /media/tf1/apps/README.md && echo apps-readme-refreshed; "
             "cmp -s /usr/lib/gizlet/launcher-audio-readme.md /media/tf1/shared/launcher/README.md && echo readme-refreshed; "
             "cat /media/tf1/shared/launcher/bgm.mp3",
-            b"keep-settings", b"survives-update", b"apps-readme-refreshed", b"readme-refreshed", b"custom-bgm",
+            b"keep-settings", b"survives-update", b"roms-stay-removed", b"apps-readme-refreshed", b"readme-refreshed", b"custom-bgm",
         )
         console.stop(clean=True)
     check_4part_host_fs(legacy_card, work, 2048)

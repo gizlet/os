@@ -2240,3 +2240,63 @@ fn tf1_apps_readme_syncs_cleanly_fits_exfat_cluster_and_reports_unpack_stages() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tf1_roms_dir_seeds_once_on_clean_card_and_respects_user_changes() {
+    use gizlet_packages::storage_v2::{
+        ensure_tf1_roms_dir_once, seed_tf1_roms_dir_once, TF1_ROMS_DIR_NAME, TF1_ROMS_SEEDED_REL,
+    };
+
+    // 1. Fresh TF1 (only system/OS metadata dirs): creates `roms/` once and writes sentinel.
+    let root = temp_dir("roms-seed-once");
+    let (lib, tf1) = make_tf1_library(&root);
+    fs::create_dir_all(tf1.rw_root.join("System Volume Information")).unwrap();
+    fs::create_dir_all(tf1.rw_root.join("$RECYCLE.BIN")).unwrap();
+    fs::create_dir_all(tf1.rw_root.join(".Spotlight-V100")).unwrap();
+    let sentinel = lib.prefix().join(TF1_ROMS_SEEDED_REL);
+
+    assert!(seed_tf1_roms_dir_once(&tf1.rw_root, &sentinel).unwrap());
+    assert!(tf1.rw_root.join(TF1_ROMS_DIR_NAME).is_dir());
+    assert!(sentinel.is_file());
+
+    // 2. Deleting `roms/` after seeding must NOT resurrect it on subsequent boots/OTA runs.
+    fs::remove_dir(tf1.rw_root.join(TF1_ROMS_DIR_NAME)).unwrap();
+    assert!(!seed_tf1_roms_dir_once(&tf1.rw_root, &sentinel).unwrap());
+    ensure_tf1_roms_dir_once(&lib);
+    assert!(!tf1.rw_root.join(TF1_ROMS_DIR_NAME).exists());
+
+    // 3. Existing TF1 card that already has a user folder (`Games/`): leaves card untouched
+    //    and records the sentinel so future checks short-circuit.
+    let root_existing = temp_dir("roms-seed-existing");
+    let (lib2, tf1_existing) = make_tf1_library(&root_existing);
+    fs::create_dir_all(tf1_existing.rw_root.join("Games/GBA")).unwrap();
+    let sentinel2 = lib2.prefix().join(TF1_ROMS_SEEDED_REL);
+
+    assert!(!seed_tf1_roms_dir_once(&tf1_existing.rw_root, &sentinel2).unwrap());
+    assert!(!tf1_existing.rw_root.join(TF1_ROMS_DIR_NAME).exists());
+    assert!(sentinel2.is_file());
+
+    // 4. Unwritable TF1 mount (read-only error) must NOT write the sentinel so a later
+    //    healthy writable boot can still seed `roms/`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_ro = temp_dir("roms-seed-ro");
+        let (lib3, tf1_ro) = make_tf1_library(&root_ro);
+        let sentinel3 = lib3.prefix().join(TF1_ROMS_SEEDED_REL);
+        fs::set_permissions(&tf1_ro.rw_root, fs::Permissions::from_mode(0o555)).unwrap();
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            assert!(seed_tf1_roms_dir_once(&tf1_ro.rw_root, &sentinel3).is_err());
+            assert!(!sentinel3.exists(), "sentinel must not be recorded when mkdir fails");
+        }
+        fs::set_permissions(&tf1_ro.rw_root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(seed_tf1_roms_dir_once(&tf1_ro.rw_root, &sentinel3).unwrap());
+        assert!(tf1_ro.rw_root.join(TF1_ROMS_DIR_NAME).is_dir());
+        assert!(sentinel3.is_file());
+        let _ = fs::remove_dir_all(&root_ro);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root_existing);
+}

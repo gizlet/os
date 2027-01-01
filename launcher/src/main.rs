@@ -529,6 +529,9 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         if let Err(error) = gizlet_packages::storage_v2::sync_tf1_apps_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync apps/README.md: {error}");
         }
+        if let Err(error) = gizlet_packages::storage_v2::ensure_tf1_roms_dir_once_for_prefix(&paths::prefix()) {
+            eprintln!("Gizlet launcher: cannot seed TF1 roms/: {error}");
+        }
         if let Err(error) = crate::custom_audio::sync_launcher_readme_for_prefix(&paths::prefix()) {
             eprintln!("Gizlet launcher: cannot sync shared/launcher/README.md: {error}");
         }

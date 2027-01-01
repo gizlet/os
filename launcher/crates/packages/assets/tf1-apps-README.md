@@ -13,7 +13,7 @@ TF1 卡 `GIZLETDATA/apps/` 分区目录用于存放已安装的应用和游戏�
 | --- | --- |
 | `apps/` | Installed apps (`<app-id>/`) or dropped `.gzl` (+ `.gzla`) packages. / 已安装程序目录或直接放入的 `.gzl`（+ `.gzla`）包。 |
 | `shared/` | Cross-profile writable app data (`shared/<app-id>/`, e.g. `shared/launcher/`). / 应用共享可写目录（如 `shared/launcher/`）。 |
-| Any other folder (`roms/`, `ports/`, …) | Your own ROMs & local port game files (keep outside `apps/` and `shared/`). / 你自己的 ROM 与移植游戏原版文件（放在 `apps/`、`shared/` 之外）。 |
+| `roms/` (or any other folder) | Your own ROMs & local port game files (pre-created empty on fresh cards; keep outside `apps/` and `shared/`). / 你自己的 ROM 与移植游戏原版文件（新卡默认预建空 `roms/`，放在 `apps/`、`shared/` 之外）。 |
 
 ## Manual App Install (`.gzl`) / 手动安装程序（`.gzl`）
 
@@ -27,8 +27,8 @@ TF1 卡 `GIZLETDATA/apps/` 分区目录用于存放已安装的应用和游戏�
 
 ## ROMs & Local Port Files / 放入 ROM 与移植游戏文件
 
-Create any folder outside `apps/` and `shared/` (e.g. `roms/gba/`, `roms/psp/`, `ports/`) and copy ROMs or port game files there. After booting, open **My ROMs** and run **Fast/Deep Scan** (**Sync Rules** online) to play with shared runtimes (`runtime-rag`, `runtime-ppsspp`, etc.) and bind Store ROM/port shells.
+Place ROMs or port game files in `roms/` (e.g. `roms/gba/`, `roms/psp/`) or any other folder outside `apps/` and `shared/` (e.g. `ports/`). After booting, open **My ROMs** and run **Fast/Deep Scan** (**Sync Rules** online) to play with shared runtimes (`runtime-rag`, `runtime-ppsspp`, etc.) and bind Store ROM/port shells.
 
-在 `apps/` 和 `shared/` 外新建目录（如 `roms/gba/`、`roms/psp/`、`ports/`）放入 ROM 或移植文件。开机后打开 **我的 ROM** 执行 **快速/深度扫描**（联网 **同步规则**），即可配合共享运行时（`runtime-rag`、`runtime-ppsspp` 等）游玩并匹配商店壳。
+将 ROM 或移植游戏文件放入 `roms/`（如 `roms/gba/`、`roms/psp/`）或 `apps/`、`shared/` 外的任意目录（如 `ports/`）。开机后打开 **我的 ROM** 执行 **快速/深度扫描**（联网 **同步规则**），即可配合共享运行时（`runtime-rag`、`runtime-ppsspp` 等）游玩并匹配商店壳。
 
 Full guide / 完整图文教程: https://gizlet.io/blog/manual-install-tf1-card

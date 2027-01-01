@@ -301,6 +301,26 @@ mount_tf1_p4() {
             fi
         fi
     done
+    # Seed an empty user `roms/` directory once on fresh/clean TF1 cards; record a
+    # sentinel on p3 so deleting or renaming `roms/` (or keeping a custom layout)
+    # is permanently respected across reboots and updates.
+    if [ -n "${settings:-}" ] && [ -d "$settings" ] && [ ! -e "$settings/tf1-roms-seeded" ]; then
+        _has_user_entry=
+        for _e in "$TF1_RW"/*; do
+            [ -e "$_e" ] || [ -L "$_e" ] || continue
+            case "${_e##*/}" in
+                [aA][pP][pP][sS] | [sS][hH][aA][rR][eE][dD] | \
+                [sS][yY][sS][tT][eE][mM]' '[vV][oO][lL][uU][mM][eE]' '[iI][nN][fF][oO][rR][mM][aA][tT][iI][oO][nN] | \
+                '$'[rR][eE][cC][yY][cC][lL][eE].[bB][iI][nN]) ;;
+                *) _has_user_entry=yes; break ;;
+            esac
+        done
+        if [ -n "$_has_user_entry" ]; then
+            ( : > "$settings/tf1-roms-seeded" ) 2>/dev/null || :
+        elif [ -d "$TF1_RW/roms" ] || mkdir "$TF1_RW/roms" 2>/dev/null; then
+            ( : > "$settings/tf1-roms-seeded" ) 2>/dev/null || :
+        fi
+    fi
     if ! mountpoint -q /media; then
         mount -t tmpfs -o mode=0755,size=1M,nosuid,nodev,noexec tmpfs /media || {
             umount "$TF1_RW" || :
@@ -467,6 +487,7 @@ steps=$mig_steps" ""
         exit 1
     fi
     sync
+    p4_formatted=yes
     mig_step mkfs_exfat
 
     _stage4_log="status=stage4_ok
@@ -488,6 +509,7 @@ steps=$mig_steps"
 # the whole boot disk; remount it rw and bind it to /var/lib/gizlet.
 store=/var/lib/gizlet
 need_stage5=
+p4_formatted=
 if mountpoint -q /run/gizlet-os-backing && [ -r /run/gizlet-boot-disk ]; then
     IFS= read -r disk < /run/gizlet-boot-disk || disk=
     disk_sys=/sys/block/${disk##*/}
@@ -609,6 +631,7 @@ if [ -n "$p4_dev" ]; then
             splash_cmd status 'Formatting GIZLETDATA...'
             if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
                 sync
+                p4_formatted=yes
                 write_migrate_log "status=stage4_ok
 recovered=mkfs_exfat" ""
                 say 'recovered interrupted storage-v2 migration: formatted GIZLETDATA'
@@ -645,6 +668,7 @@ recovered=mkfs_exfat" ""
             splash_cmd status 'Initializing TF1 storage...'
             if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
                 sync
+                p4_formatted=yes
                 set_bootfs_marker remove gizlet-init-v2.pending
                 say 'recovered interrupted fresh-card init: formatted GIZLETDATA'
             else
@@ -701,6 +725,7 @@ elif [ "$last" = yes ]; then
             fi
             if mkfs.exfat -n GIZLETDATA "$p4_dev" > /run/gizlet-mkfs-exfat.log 2>&1; then
                 sync
+                p4_formatted=yes
                 set_bootfs_marker remove gizlet-init-v2.pending
                 say "created GIZLETDATA (exFAT) partition ($((a_p4_sectors / 2048)) MiB)"
                 step tf1_init
@@ -909,6 +934,9 @@ fi
 : > /run/gizlet-data.ready
 
 # Mount TF1 p4 (exFAT) on 4-partition cards.
+if [ "$p4_formatted" = yes ]; then
+    rm -f "$settings/tf1-roms-seeded" 2>/dev/null || :
+fi
 if [ -n "$p4_dev" ] && [ -b "$p4_dev" ]; then
     if has_exfat_signature "$p4_dev" && mount_tf1_p4 "$p4_dev"; then
         step tf1_mounted
