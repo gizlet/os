@@ -1,0 +1,669 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] media: rockchip/rga: enable PX30 RGA2 and export in-kernel rotation API
+
+Add the missing rga@ff480000 node to px30.dtsi (matching PX30 clocks, resets,
+GIC_SPI 76, and PX30_PD_VO) and export rockchip_rga_gizlet_rotate() for
+CONFIG_DRM_GIZLET_ROTATION display scanout rotation.
+
+Arbitrates cleanly with concurrent V4L2 M2M users (such as AirPlay casting)
+via ctrl_lock + deferred_ctx and programs a direct 1:1 RGB bitblt rotation
+command buffer that avoids rga-hw.c's version.minor==0 crop workaround.
+
+--- a/arch/arm64/boot/dts/rockchip/px30.dtsi
++++ b/arch/arm64/boot/dts/rockchip/px30.dtsi
+@@ -1213,6 +1213,17 @@
+ 		status = "disabled";
+ 	};
+ 
++	rga: rga@ff480000 {
++		compatible = "rockchip,px30-rga", "rockchip,rk3288-rga";
++		reg = <0x0 0xff480000 0x0 0x1000>;
++		interrupts = <GIC_SPI 76 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&cru ACLK_RGA>, <&cru HCLK_RGA>, <&cru SCLK_RGA_CORE>;
++		clock-names = "aclk", "hclk", "sclk";
++		resets = <&cru SRST_RGA>, <&cru SRST_RGA_A>, <&cru SRST_RGA_H>;
++		reset-names = "core", "axi", "ahb";
++		power-domains = <&power PX30_PD_VO>;
++	};
++
+ 	vopl: vop@ff470000 {
+ 		compatible = "rockchip,px30-vop-lit";
+ 		reg = <0x0 0xff470000 0x0 0xefc>;
+--- a/drivers/media/platform/rockchip/rga/rga-hw.c
++++ b/drivers/media/platform/rockchip/rga/rga-hw.c
+@@ -449,6 +449,100 @@
+ 	rga_write(rga, RGA_SYS_CTRL, 0x22);
+ 
+ 	rga_write(rga, RGA_INT, 0x600);
++
++	rga_write(rga, RGA_CMD_CTRL, 0x1);
++}
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++/*
++ * Program a direct 1:1 RGB bitblt rotation for in-kernel display scanout.
++ * Bypasses rga_cmd_set_trans_info()'s scaling path (and its version.minor==0
++ * crop workaround) so PX30/RK3326 RGA2 rotates exact logical sub-rectangles
++ * with zero scaling distortion and raw bit-exact pixel preservation.
++ */
++void rga_hw_start_kern_rot(struct rockchip_rga *rga,
++			   const struct rga_kern_rot_params *p)
++{
++	u32 *dest = rga->cmdbuf_virt;
++	union rga_mode_ctrl mode = { .val = 0 };
++	union rga_src_info src_info = { .val = 0 };
++	union rga_dst_info dst_info = { .val = 0 };
++	union rga_src_vir_info src_vir = { .val = 0 };
++	union rga_src_act_info src_act = { .val = 0 };
++	union rga_dst_vir_info dst_vir = { .val = 0 };
++	union rga_dst_act_info dst_act = { .val = 0 };
++	u32 dst_w, dst_h, dst_start;
++	u8 hw_fmt;
++
++	memset(dest, 0, RGA_CMDBUF_SIZE * 4);
++
++	/* Enable MMU and flush TLB for src, src1, and dst. */
++	dest[(RGA_MMU_SRC_BASE - RGA_MODE_BASE_REG) >> 2] = p->src_desc_pa >> 4;
++	dest[(RGA_MMU_SRC1_BASE - RGA_MODE_BASE_REG) >> 2] = p->dst_desc_pa >> 4;
++	dest[(RGA_MMU_DST_BASE - RGA_MODE_BASE_REG) >> 2] = p->dst_desc_pa >> 4;
++	dest[(RGA_MMU_CTRL1 - RGA_MODE_BASE_REG) >> 2] = 0x7 | (0x7 << 4) | (0x7 << 8);
++
++	mode.data.gradient_sat = 1;
++	mode.data.render = RGA_MODE_RENDER_BITBLT;
++	mode.data.bitblt = RGA_MODE_BITBLT_MODE_SRC_TO_DST;
++	dest[(RGA_MODE_CTRL - RGA_MODE_BASE_REG) >> 2] = mode.val;
++
++	hw_fmt = (p->cpp == 2) ? RGA_COLOR_FMT_BGR565 : RGA_COLOR_FMT_ABGR8888;
++	src_info.data.format = hw_fmt;
++	src_info.data.swap = RGA_COLOR_NONE_SWAP;
++	src_info.data.hscl_mode = RGA_SRC_HSCL_MODE_NO;
++	src_info.data.vscl_mode = RGA_SRC_VSCL_MODE_NO;
++
++	dst_info.data.format = hw_fmt;
++	dst_info.data.swap = RGA_COLOR_NONE_SWAP;
++
++	if (p->angle == 90) {
++		src_info.data.rot_mode = RGA_SRC_ROT_MODE_90_DEGREE;
++		dst_w = p->src_h;
++		dst_h = p->src_w;
++		/* Start corner RT */
++		dst_start = p->dst_base + (dst_w - 1) * p->cpp;
++	} else if (p->angle == 180) {
++		src_info.data.rot_mode = RGA_SRC_ROT_MODE_180_DEGREE;
++		dst_w = p->src_w;
++		dst_h = p->src_h;
++		/* Start corner RB */
++		dst_start = p->dst_base + (dst_h - 1) * p->dst_stride +
++			    (dst_w - 1) * p->cpp;
++	} else {
++		src_info.data.rot_mode = RGA_SRC_ROT_MODE_270_DEGREE;
++		dst_w = p->src_h;
++		dst_h = p->src_w;
++		/* Start corner LB */
++		dst_start = p->dst_base + (dst_h - 1) * p->dst_stride;
++	}
+ 
++	src_vir.data.vir_stride = p->src_stride >> 2;
++	src_vir.data.vir_width = p->src_stride >> 2;
++	src_act.data.act_width = p->src_w - 1;
++	src_act.data.act_height = p->src_h - 1;
++
++	dst_vir.data.vir_stride = p->dst_stride >> 2;
++	dst_act.data.act_width = dst_w - 1;
++	dst_act.data.act_height = dst_h - 1;
++
++	dest[(RGA_SRC_Y_RGB_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] = p->src_base;
++	dest[(RGA_DST_Y_RGB_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] = dst_start;
++	dest[(RGA_SRC_VIR_INFO - RGA_MODE_BASE_REG) >> 2] = src_vir.val;
++	dest[(RGA_SRC_ACT_INFO - RGA_MODE_BASE_REG) >> 2] = src_act.val;
++	dest[(RGA_SRC_INFO - RGA_MODE_BASE_REG) >> 2] = src_info.val;
++	dest[(RGA_DST_VIR_INFO - RGA_MODE_BASE_REG) >> 2] = dst_vir.val;
++	dest[(RGA_DST_ACT_INFO - RGA_MODE_BASE_REG) >> 2] = dst_act.val;
++	dest[(RGA_DST_INFO - RGA_MODE_BASE_REG) >> 2] = dst_info.val;
++
++	rga_write(rga, RGA_CMD_BASE, rga->cmdbuf_phy);
++	wmb();
++	dma_sync_single_for_device(rga->dev, rga->cmdbuf_phy,
++				   PAGE_SIZE, DMA_BIDIRECTIONAL);
++
++	rga_write(rga, RGA_SYS_CTRL, 0x00);
++	rga_write(rga, RGA_SYS_CTRL, 0x22);
++	rga_write(rga, RGA_INT, 0x600);
+ 	rga_write(rga, RGA_CMD_CTRL, 0x1);
+ }
++#endif
+--- a/drivers/media/platform/rockchip/rga/rga.c
++++ b/drivers/media/platform/rockchip/rga/rga.c
+@@ -13,7 +13,11 @@
+ #include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
++#include <linux/mm.h>
++#include <linux/scatterlist.h>
+ #include <linux/sched.h>
++#include <drm/drm_fourcc.h>
++#include <media/rockchip-rga-rot.h>
+ #include <linux/slab.h>
+ #include <linux/timer.h>
+ 
+@@ -31,24 +35,53 @@
+ static int debug;
+ module_param(debug, int, 0644);
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static DEFINE_SPINLOCK(rockchip_rga_global_lock);
++static struct rockchip_rga *rockchip_rga_global;
++
++static void rga_kick_v4l2_locked(struct rockchip_rga *rga,
++				 struct rga_ctx *ctx)
++{
++	struct vb2_v4l2_buffer *src, *dst;
++
++	rga->curr = ctx;
++	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++	src->sequence = ctx->osequence++;
++	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++	rga_hw_start(rga, vb_to_rga(src), vb_to_rga(dst));
++}
++#endif
++
+ static void device_run(void *prv)
+ {
+ 	struct rga_ctx *ctx = prv;
+ 	struct rockchip_rga *rga = ctx->rga;
+-	struct vb2_v4l2_buffer *src, *dst;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&rga->ctrl_lock, flags);
+ 
+-	rga->curr = ctx;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (rga->kern_running || rga->kern_waiting) {
++		rga->deferred_ctx = ctx;
++		spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++		return;
++	}
++	rga_kick_v4l2_locked(rga, ctx);
++#else
++	{
++		struct vb2_v4l2_buffer *src, *dst;
+ 
+-	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+-	src->sequence = ctx->osequence++;
++		rga->curr = ctx;
+ 
+-	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
++		src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
++		src->sequence = ctx->osequence++;
+ 
+-	rga_hw_start(rga, vb_to_rga(src), vb_to_rga(dst));
++		dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+ 
++		rga_hw_start(rga, vb_to_rga(src), vb_to_rga(dst));
++	}
++#endif
++
+ 	spin_unlock_irqrestore(&rga->ctrl_lock, flags);
+ }
+ 
+@@ -56,7 +89,59 @@
+ {
+ 	struct rockchip_rga *rga = prv;
+ 	int intr;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	unsigned long flags;
++	struct rga_ctx *ctx = NULL;
++	bool wake_kern = false;
+ 
++	spin_lock_irqsave(&rga->ctrl_lock, flags);
++	intr = rga_read(rga, RGA_INT) & 0xf;
++	rga_mod(rga, RGA_INT, intr << 4, 0xf << 4);
++
++	if (rga->kern_running && (intr & 0x05)) {
++		rga->kern_err = (intr & 0x01) ? -EIO : 0;
++		rga->kern_running = false;
++		complete(&rga->kern_done);
++		if (rga->deferred_ctx && !rga->kern_waiting) {
++			struct rga_ctx *next = rga->deferred_ctx;
++
++			rga->deferred_ctx = NULL;
++			rga_kick_v4l2_locked(rga, next);
++		}
++		spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++		return IRQ_HANDLED;
++	}
++
++	if (intr & 0x04) {
++		ctx = rga->curr;
++		rga->curr = NULL;
++		wake_kern = rga->kern_waiting;
++	}
++	spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++
++	if (wake_kern)
++		wake_up(&rga->hw_idle_wq);
++
++	if (ctx) {
++		struct vb2_v4l2_buffer *src, *dst;
++
++		src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++		WARN_ON(!src);
++		WARN_ON(!dst);
++
++		v4l2_m2m_buf_copy_metadata(src, dst);
++
++		dst->sequence = ctx->csequence++;
++
++		v4l2_m2m_buf_done(src, VB2_BUF_STATE_DONE);
++		v4l2_m2m_buf_done(dst, VB2_BUF_STATE_DONE);
++		v4l2_m2m_job_finish(rga->m2m_dev, ctx->fh.m2m_ctx);
++	}
++
++	return IRQ_HANDLED;
++#else
+ 	intr = rga_read(rga, RGA_INT) & 0xf;
+ 
+ 	rga_mod(rga, RGA_INT, intr << 4, 0xf << 4);
+@@ -85,6 +170,7 @@
+ 	}
+ 
+ 	return IRQ_HANDLED;
++#endif
+ }
+ 
+ static const struct v4l2_m2m_ops rga_m2m_ops = {
+@@ -809,6 +895,11 @@
+ 	rga->dev = &pdev->dev;
+ 	spin_lock_init(&rga->ctrl_lock);
+ 	mutex_init(&rga->mutex);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	mutex_init(&rga->kern_lock);
++	init_waitqueue_head(&rga->hw_idle_wq);
++	init_completion(&rga->kern_done);
++#endif
+ 
+ 	ret = rga_parse_dt(rga);
+ 	if (ret)
+@@ -898,6 +989,16 @@
+ 	v4l2_info(&rga->v4l2_dev, "Registered %s as /dev/%s\n",
+ 		  vfd->name, video_device_node_name(vfd));
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&rockchip_rga_global_lock, flags);
++		rockchip_rga_global = rga;
++		spin_unlock_irqrestore(&rockchip_rga_global_lock, flags);
++	}
++#endif
++
+ 	return 0;
+ 
+ free_dma:
+@@ -919,6 +1020,35 @@
+ {
+ 	struct rockchip_rga *rga = platform_get_drvdata(pdev);
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&rockchip_rga_global_lock, flags);
++		if (rockchip_rga_global == rga)
++			rockchip_rga_global = NULL;
++		spin_unlock_irqrestore(&rockchip_rga_global_lock, flags);
++
++		mutex_lock(&rga->kern_lock);
++		rga->removing = true;
++		if (rga->kern_src_desc) {
++			dma_free_coherent(rga->dev,
++					  rga->kern_src_n_desc * sizeof(*rga->kern_src_desc),
++					  rga->kern_src_desc, rga->kern_src_desc_pa);
++			rga->kern_src_desc = NULL;
++			rga->kern_src_n_desc = 0;
++		}
++		if (rga->kern_dst_desc) {
++			dma_free_coherent(rga->dev,
++					  rga->kern_dst_n_desc * sizeof(*rga->kern_dst_desc),
++					  rga->kern_dst_desc, rga->kern_dst_desc_pa);
++			rga->kern_dst_desc = NULL;
++			rga->kern_dst_n_desc = 0;
++		}
++		mutex_unlock(&rga->kern_lock);
++	}
++#endif
++
+ 	dma_free_attrs(rga->dev, RGA_CMDBUF_SIZE, rga->cmdbuf_virt,
+ 		       rga->cmdbuf_phy, DMA_ATTR_WRITE_COMBINE);
+ 
+@@ -974,6 +1104,249 @@
+ 	},
+ };
+ 
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static int rga_kern_ensure_desc(struct rockchip_rga *rga,
++				struct rga_dma_desc **desc,
++				dma_addr_t *desc_pa, size_t *cap,
++				size_t need)
++{
++	struct rga_dma_desc *buf;
++	dma_addr_t pa;
++
++	if (*cap >= need && *desc)
++		return 0;
++
++	if (*desc) {
++		dma_free_coherent(rga->dev, *cap * sizeof(**desc),
++				  *desc, *desc_pa);
++		*desc = NULL;
++		*desc_pa = 0;
++		*cap = 0;
++	}
++
++	buf = dma_alloc_coherent(rga->dev, need * sizeof(*buf), &pa, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	*desc = buf;
++	*desc_pa = pa;
++	*cap = need;
++	return 0;
++}
++
++static int rga_kern_fill_mmu(struct rockchip_rga *rga,
++			     struct rga_dma_desc **desc,
++			     dma_addr_t *desc_pa, size_t *cap,
++			     struct sg_table *sgt, phys_addr_t contig_phys,
++			     size_t buf_size, size_t min_bytes)
++{
++	size_t n_pages, i = 0;
++	int ret;
++
++	if (min_bytes > buf_size)
++		return -EINVAL;
++
++	if (sgt) {
++		struct sg_page_iter piter;
++
++		if (!sgt->sgl || (sgt->sgl->offset & ~PAGE_MASK))
++			return -EOPNOTSUPP;
++
++		n_pages = DIV_ROUND_UP(buf_size, PAGE_SIZE);
++		ret = rga_kern_ensure_desc(rga, desc, desc_pa, cap, n_pages);
++		if (ret)
++			return ret;
++
++		for_each_sgtable_page(sgt, &piter, 0) {
++			phys_addr_t phys;
++
++			if (i >= n_pages)
++				break;
++			phys = page_to_phys(sg_page_iter_page(&piter));
++			if (phys >> 32)
++				return -EOPNOTSUPP;
++			(*desc)[i++].addr = lower_32_bits(phys);
++		}
++		if (i * PAGE_SIZE < min_bytes)
++			return -EINVAL;
++		return 0;
++	}
++
++	if (!contig_phys || (contig_phys & ~PAGE_MASK))
++		return -EOPNOTSUPP;
++	if (((u64)contig_phys + buf_size - 1) >> 32)
++		return -EOPNOTSUPP;
++
++	n_pages = DIV_ROUND_UP(buf_size, PAGE_SIZE);
++	ret = rga_kern_ensure_desc(rga, desc, desc_pa, cap, n_pages);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < n_pages; i++)
++		(*desc)[i].addr = lower_32_bits(contig_phys +
++						(phys_addr_t)i * PAGE_SIZE);
++	return 0;
++}
++
++int rockchip_rga_gizlet_rotate(const struct drm_gizlet_rot_job *job)
++{
++	struct rockchip_rga *rga;
++	struct rga_kern_rot_params params;
++	unsigned long flags;
++	size_t src_end, dst_end;
++	u32 dst_w, dst_h;
++	long timeout;
++	int ret;
++
++	if (!job)
++		return -EINVAL;
++
++	if (job->angle != 90 && job->angle != 180 && job->angle != 270)
++		return -EINVAL;
++
++	if (job->cpp == 2) {
++		if (job->fourcc &&
++		    job->fourcc != DRM_FORMAT_RGB565 &&
++		    job->fourcc != DRM_FORMAT_BGR565)
++			return -EOPNOTSUPP;
++	} else if (job->cpp != 4) {
++		return -EOPNOTSUPP;
++	}
++
++	/*
++	 * Keep small rects (<34px) on the fast CPU tiled path to avoid any
++	 * RGA2 minimum-dimension quirks, and guard RGA2's 10-bit src vir_stride.
++	 */
++	if (job->src_w < MIN_WIDTH || job->src_h < MIN_HEIGHT ||
++	    job->src_w > 4096 || job->src_h > 4096 ||
++	    (job->src_stride & 3) || (job->dst_stride & 3) ||
++	    (job->src_stride >> 2) >= 1024 ||
++	    (job->dst_stride >> 2) >= 32768)
++		return -EOPNOTSUPP;
++
++	dst_w = (job->angle == 90 || job->angle == 270) ? job->src_h : job->src_w;
++	dst_h = (job->angle == 90 || job->angle == 270) ? job->src_w : job->src_h;
++	if ((size_t)(job->src_x + job->src_w) * job->cpp > job->src_stride ||
++	    (size_t)dst_w * job->cpp > job->dst_stride)
++		return -EINVAL;
++	src_end = (size_t)job->src_offset +
++		  (size_t)(job->src_y + job->src_h) * job->src_stride;
++	dst_end = (size_t)job->dst_offset + (size_t)dst_h * job->dst_stride;
++	if (!job->src_size || !job->dst_size ||
++	    src_end > U32_MAX || dst_end > U32_MAX)
++		return -EINVAL;
++
++	spin_lock_irqsave(&rockchip_rga_global_lock, flags);
++	rga = rockchip_rga_global;
++	if (rga)
++		get_device(rga->dev);
++	spin_unlock_irqrestore(&rockchip_rga_global_lock, flags);
++
++	if (!rga)
++		return -ENODEV;
++
++	mutex_lock(&rga->kern_lock);
++	if (rga->removing) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	ret = rga_kern_fill_mmu(rga, &rga->kern_src_desc, &rga->kern_src_desc_pa,
++				&rga->kern_src_n_desc, job->src_sgt,
++				job->src_phys, job->src_size, src_end);
++	if (ret)
++		goto out_unlock;
++
++	ret = rga_kern_fill_mmu(rga, &rga->kern_dst_desc, &rga->kern_dst_desc_pa,
++				&rga->kern_dst_n_desc, job->dst_sgt,
++				job->dst_phys, job->dst_size, dst_end);
++	if (ret)
++		goto out_unlock;
++
++	ret = pm_runtime_resume_and_get(rga->dev);
++	if (ret < 0)
++		goto out_unlock;
++
++	params.src_desc_pa = rga->kern_src_desc_pa;
++	params.dst_desc_pa = rga->kern_dst_desc_pa;
++	params.src_base = job->src_offset +
++			  job->src_y * job->src_stride +
++			  job->src_x * job->cpp;
++	params.dst_base = job->dst_offset;
++	params.src_w = job->src_w;
++	params.src_h = job->src_h;
++	params.src_stride = job->src_stride;
++	params.dst_stride = job->dst_stride;
++	params.angle = job->angle;
++	params.cpp = job->cpp;
++
++	/* Flush WC writes to source pixels and coherent MMU tables before DMA. */
++	wmb();
++
++	spin_lock_irqsave(&rga->ctrl_lock, flags);
++	if (rga->curr) {
++		rga->kern_waiting = true;
++		spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++
++		timeout = wait_event_timeout(rga->hw_idle_wq,
++					     !READ_ONCE(rga->curr),
++					     msecs_to_jiffies(100));
++		spin_lock_irqsave(&rga->ctrl_lock, flags);
++		rga->kern_waiting = false;
++		if (!timeout || rga->curr) {
++			if (!rga->curr && rga->deferred_ctx) {
++				struct rga_ctx *next = rga->deferred_ctx;
++
++				rga->deferred_ctx = NULL;
++				rga_kick_v4l2_locked(rga, next);
++			}
++			spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++			ret = -EBUSY;
++			goto out_pm;
++		}
++	}
++
++	reinit_completion(&rga->kern_done);
++	rga->kern_err = 0;
++	rga->kern_running = true;
++	rga_hw_start_kern_rot(rga, &params);
++	spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++
++	timeout = wait_for_completion_timeout(&rga->kern_done,
++					      msecs_to_jiffies(100));
++	if (!timeout) {
++		spin_lock_irqsave(&rga->ctrl_lock, flags);
++		if (rga->kern_running) {
++			rga_write(rga, RGA_SYS_CTRL, 0x08);
++			rga_write(rga, RGA_SYS_CTRL, 0x00);
++			rga_write(rga, RGA_INT, 0xf0);
++			rga->kern_running = false;
++			if (rga->deferred_ctx) {
++				struct rga_ctx *next = rga->deferred_ctx;
++
++				rga->deferred_ctx = NULL;
++				rga_kick_v4l2_locked(rga, next);
++			}
++			ret = -ETIMEDOUT;
++		} else {
++			ret = rga->kern_err;
++		}
++		spin_unlock_irqrestore(&rga->ctrl_lock, flags);
++	} else {
++		ret = rga->kern_err;
++	}
++
++out_pm:
++	pm_runtime_put(rga->dev);
++out_unlock:
++	mutex_unlock(&rga->kern_lock);
++	put_device(rga->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(rockchip_rga_gizlet_rotate);
++#endif
++
+ module_platform_driver(rga_pdrv);
+ 
+ MODULE_AUTHOR("Jacob Chen <jacob-chen@iotwrt.com>");
+--- a/drivers/media/platform/rockchip/rga/rga.h
++++ b/drivers/media/platform/rockchip/rga/rga.h
+@@ -6,7 +6,9 @@
+ #ifndef __RGA_H__
+ #define __RGA_H__
+ 
++#include <linux/completion.h>
+ #include <linux/platform_device.h>
++#include <linux/wait.h>
+ #include <media/videobuf2-v4l2.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+@@ -94,6 +96,22 @@
+ 	struct rga_ctx *curr;
+ 	dma_addr_t cmdbuf_phy;
+ 	void *cmdbuf_virt;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct mutex kern_lock;
++	wait_queue_head_t hw_idle_wq;
++	struct completion kern_done;
++	struct rga_ctx *deferred_ctx;
++	bool kern_waiting;
++	bool kern_running;
++	bool removing;
++	int kern_err;
++	struct rga_dma_desc *kern_src_desc;
++	dma_addr_t kern_src_desc_pa;
++	size_t kern_src_n_desc;
++	struct rga_dma_desc *kern_dst_desc;
++	dma_addr_t kern_dst_desc_pa;
++	size_t kern_dst_n_desc;
++#endif
+ };
+ 
+ struct rga_addr_offset {
+@@ -146,5 +164,21 @@
+ 
+ void rga_hw_start(struct rockchip_rga *rga,
+ 		  struct rga_vb_buffer *src, struct rga_vb_buffer *dst);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++struct rga_kern_rot_params {
++	dma_addr_t src_desc_pa;
++	dma_addr_t dst_desc_pa;
++	u32 src_base;
++	u32 dst_base;
++	u32 src_w;
++	u32 src_h;
++	u32 src_stride;
++	u32 dst_stride;
++	u16 angle;
++	u8 cpp;
++};
++void rga_hw_start_kern_rot(struct rockchip_rga *rga,
++			   const struct rga_kern_rot_params *p);
++#endif
+ 
+ #endif
+--- /dev/null
++++ b/include/media/rockchip-rga-rot.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MEDIA_ROCKCHIP_RGA_ROT_H_
++#define _MEDIA_ROCKCHIP_RGA_ROT_H_
++
++#include <linux/errno.h>
++#include <drm/drm_gizlet_rot.h>
++
++#if IS_REACHABLE(CONFIG_VIDEO_ROCKCHIP_RGA) && defined(CONFIG_DRM_GIZLET_ROTATION)
++int rockchip_rga_gizlet_rotate(const struct drm_gizlet_rot_job *job);
++#else
++static inline int
++rockchip_rga_gizlet_rotate(const struct drm_gizlet_rot_job *job)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif /* _MEDIA_ROCKCHIP_RGA_ROT_H_ */

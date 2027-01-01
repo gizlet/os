@@ -13,10 +13,11 @@ use super::normalize::{
     classify_physical_group, detect_right_stick_layout, AbsAxis, ExtEvent, PhysicalDeviceInfo,
     PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter, ABS_BRAKE, ABS_GAS,
     ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_DPAD_RIGHT,
-    BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2,
-    BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
+    BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
+    BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
+use super::virtual_fn::{SelectHoldFilter, SelectPreSync};
 use super::{InputdCommand, InputdEvent, InputdSnapshot, RUNTIME_UDEV_RULE_PATH, SOCKET_PATH};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString};
@@ -28,6 +29,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 const EV_SYN: u16 = 0x00;
 const SYN_REPORT: u16 = 0x00;
@@ -471,6 +473,7 @@ struct Daemon {
     input_gid: Option<libc::gid_t>,
     nodes: HashMap<PathBuf, OpenPhysicalNode>,
     router: SlotRouter,
+    virtual_fn: SelectHoldFilter,
     vpads: BTreeMap<u8, VirtualGamepad>,
     clients: Vec<IpcClient>,
     next_client_id: u64,
@@ -486,11 +489,16 @@ impl Daemon {
             input_gid: input_group_gid(),
             nodes: HashMap::new(),
             router: SlotRouter::default(),
+            virtual_fn: SelectHoldFilter::default(),
             vpads: BTreeMap::new(),
             clients: Vec::new(),
             next_client_id: 1,
             screen_off: false,
         }
+    }
+
+    fn is_virtual_fn_bypassed(&self) -> bool {
+        self.screen_off || self.clients.iter().any(|c| c.subscribe_raw)
     }
 
     /// Retries `EVIOCGRAB` for physical gamepad nodes whose initial grab failed
@@ -633,13 +641,20 @@ impl Daemon {
                         dev.abs.entry(code).or_insert(ax);
                     }
                     dev.refresh_layout();
+                    let had_select = dev.select_held();
                     dev.seed_keys(&probed.initial_keys);
+                    if !had_select && dev.select_held() {
+                        self.virtual_fn.seed_state(&group_id, true);
+                    }
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
                     }
                 } else if probed.kind == NodeKind::Gamepad {
                     let mut dev = PhysicalDeviceState::new(probed.info.clone(), probed.abs);
                     dev.seed_keys(&probed.initial_keys);
+                    if dev.select_held() {
+                        self.virtual_fn.seed_state(&group_id, true);
+                    }
                     if let Some(sw) = probed.initial_fn_switch {
                         dev.seed_fn_switch(sw);
                     }
@@ -686,21 +701,30 @@ impl Daemon {
             .any(|n| n.group_id == group_id && n.kind == NodeKind::Gamepad);
         if !still_has_primary {
             self.router.remove_device(&group_id);
+            self.virtual_fn.remove_device(&group_id);
         }
     }
 
     fn reconcile_vpads(&mut self) {
-        let desired = self.router.compute_slots(&self.cfg);
+        let bypass = self.is_virtual_fn_bypassed();
+        let (desired, pre_sync) = self.router.compute_slots_filtered(
+            &self.cfg,
+            &mut self.virtual_fn,
+            bypass,
+            Instant::now(),
+        );
         let desired_slots: HashSet<u8> = desired.keys().copied().collect();
         self.vpads.retain(|slot, _| desired_slots.contains(slot));
 
         let mut created_any = false;
         for (&slot, state) in &desired {
+            let mut created_this = false;
             if !self.vpads.contains_key(&slot) {
                 match VirtualGamepad::create(slot) {
                     Ok(vpad) => {
                         self.vpads.insert(slot, vpad);
                         created_any = true;
+                        created_this = true;
                     }
                     Err(e) => {
                         eprintln!("gizlet-inputd: failed creating virtual gamepad slot {slot}: {e}");
@@ -709,6 +733,28 @@ impl Daemon {
                 }
             }
             if let Some(vpad) = self.vpads.get_mut(&slot) {
+                if slot == 0 && !created_this {
+                    match pre_sync {
+                        SelectPreSync::PressSelectFirst => {
+                            let mut pre = vpad.last_state();
+                            pre.select = true;
+                            let _ = vpad.sync_state(&pre);
+                        }
+                        SelectPreSync::TapSelectFirst => {
+                            let mut pre = vpad.last_state();
+                            pre.select = true;
+                            let _ = vpad.sync_state(&pre);
+                            pre.select = false;
+                            let _ = vpad.sync_state(&pre);
+                        }
+                        SelectPreSync::ReleaseSelectFirst => {
+                            let mut pre = vpad.last_state();
+                            pre.select = false;
+                            let _ = vpad.sync_state(&pre);
+                        }
+                        SelectPreSync::None => {}
+                    }
+                }
                 let _ = vpad.sync_state(state);
             }
         }
@@ -779,6 +825,8 @@ impl Daemon {
                 }
             }
         }
+        let select_held = dev.select_held();
+        self.virtual_fn.seed_state(group_id, select_held);
     }
 
     fn handle_physical_readable(&mut self, path: &Path) {
@@ -1000,6 +1048,7 @@ impl Daemon {
                 if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
                     c.subscribe_raw = active;
                 }
+                self.reconcile_vpads();
             }
             InputdCommand::InjectRemote { state } => {
                 self.router.set_remote_state(state.map(|s| s.into_canonical()));
@@ -1174,7 +1223,8 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             tags.push(FdTag::Client(client.id));
         }
 
-        let timeout_ms = if inotify_fd.is_none() { 100 } else { 500 };
+        let base_timeout_ms = if inotify_fd.is_none() { 100 } else { 500 };
+        let timeout_ms = daemon.virtual_fn.poll_timeout_ms(base_timeout_ms, Instant::now());
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
@@ -1184,6 +1234,9 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
             break;
         }
         if rc == 0 {
+            if daemon.virtual_fn.has_due_deadline(Instant::now()) {
+                daemon.reconcile_vpads();
+            }
             if !daemon.screen_off && daemon.retry_ungrabbed_nodes() {
                 daemon.resync_all_from_kernel();
             }
@@ -1258,6 +1311,8 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
                         if off != daemon.screen_off {
                             daemon.screen_off = off;
                             if off {
+                                daemon.virtual_fn.reset_all();
+                                daemon.reconcile_vpads();
                                 for node in daemon.nodes.values_mut() {
                                     node.stop_rumble();
                                 }
@@ -1320,11 +1375,18 @@ pub fn run(device_dir: PathBuf) -> io::Result<()> {
         }
 
         if !dead_clients.is_empty() {
+            let was_bypassed = daemon.is_virtual_fn_bypassed();
             daemon.clients.retain(|c| !dead_clients.contains(&c.id));
+            if was_bypassed != daemon.is_virtual_fn_bypassed() {
+                daemon.reconcile_vpads();
+            }
         }
         if need_rescan {
             daemon.scan_input_dir();
             daemon.ensure_managed_permissions();
+        }
+        if daemon.virtual_fn.has_due_deadline(Instant::now()) {
+            daemon.reconcile_vpads();
         }
     }
 

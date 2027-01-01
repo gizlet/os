@@ -1,0 +1,1152 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm: add CONFIG_DRM_GIZLET_ROTATION transparent panel rotation helper
+
+Add a compact, optional DRM helper (gated behind CONFIG_DRM_GIZLET_ROTATION,
+default n) that presents physically rotated portrait panels (DT rotation =
+90/180/270) as upright logical landscape displays to userspace, fbdev, and
+kernel overlays while preserving physical panel timings in
+crtc_state->adjusted_mode.
+
+SoC drivers register an optional hardware rotation callback on each CRTC;
+when NULL or unsupported for a given buffer, the helper falls back to a
+cache-blocked 16x16 tiled software rotator optimized for write-combining
+scanout memory. Zero allocations and zero overhead on 0-degree panels.
+
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -170,6 +170,17 @@
+ 
+ 	  If in doubt, say "N".
+ 
++config DRM_GIZLET_ROTATION
++	bool "Transparent kernel-level DRM panel rotation"
++	depends on DRM_KMS_HELPER
++	default n
++	help
++	  Presents a physically rotated panel (DT rotation = 90/180/270) as an
++	  upright logical landscape display to userspace, fbdev, and overlays,
++	  rotating plane framebuffers into physical scanout buffers via an
++	  optional SoC hardware-accelerator hook (e.g. Rockchip RGA2) or a
++	  cache-blocked software fallback. Zero overhead on 0-degree panels.
++
+ config DRM_CLIENT
+ 	bool
+ 	depends on DRM
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -158,6 +158,7 @@
+ 	drm_vblank_helper.o
+ drm_kms_helper-$(CONFIG_DRM_PANEL_BRIDGE) += bridge/panel.o
+ drm_kms_helper-$(CONFIG_DRM_FBDEV_EMULATION) += drm_fb_helper.o
++drm_kms_helper-$(CONFIG_DRM_GIZLET_ROTATION) += drm_gizlet_rot.o
+ obj-$(CONFIG_DRM_KMS_HELPER) += drm_kms_helper.o
+ 
+ #
+--- a/drivers/gpu/drm/drm_atomic_helper.c
++++ b/drivers/gpu/drm/drm_atomic_helper.c
+@@ -40,6 +40,7 @@
+ #include <drm/drm_drv.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_panic.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_self_refresh_helper.h>
+@@ -430,7 +431,8 @@
+ 		    !new_crtc_state->connectors_changed)
+ 			continue;
+ 
+-		drm_mode_copy(&new_crtc_state->adjusted_mode, &new_crtc_state->mode);
++		drm_gizlet_rot_mode_to_phys(crtc, &new_crtc_state->mode,
++					    &new_crtc_state->adjusted_mode);
+ 	}
+ 
+ 	for_each_new_connector_in_state(state, connector, new_conn_state, i) {
+@@ -568,7 +570,7 @@
+ 		if (!crtc_state->mode_changed && !crtc_state->connectors_changed)
+ 			continue;
+ 
+-		mode = &crtc_state->mode;
++		mode = drm_gizlet_rot_phys_mode(crtc, &crtc_state->mode);
+ 
+ 		mode_status = mode_valid_path(connector, encoder, crtc, mode);
+ 		if (mode_status != MODE_OK)
+--- /dev/null
++++ b/drivers/gpu/drm/drm_gizlet_rot.c
+@@ -0,0 +1,810 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Transparent kernel-level DRM panel rotation helper.
++ */
++
++#include <linux/dma-buf.h>
++#include <linux/errno.h>
++#include <linux/export.h>
++#include <linux/iosys-map.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_device.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_gizlet_rot.h>
++#include <drm/drm_mode_object.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_plane.h>
++#include <drm/drm_print.h>
++#include <drm/drm_property.h>
++#include <uapi/drm/drm_mode.h>
++
++/* GIZLET_ROT_PURE_BEGIN */
++#define GIZLET_ROT_TILE 16U
++
++struct drm_gizlet_rot_timings {
++	u16 hdisplay;
++	u16 hsync_start;
++	u16 hsync_end;
++	u16 htotal;
++	u16 vdisplay;
++	u16 vsync_start;
++	u16 vsync_end;
++	u16 vtotal;
++};
++
++static u16 drm_gizlet_rot_angle_from_ori(int orientation)
++{
++	switch (orientation) {
++	case DRM_MODE_PANEL_ORIENTATION_RIGHT_UP:
++		return 90;
++	case DRM_MODE_PANEL_ORIENTATION_BOTTOM_UP:
++		return 180;
++	case DRM_MODE_PANEL_ORIENTATION_LEFT_UP:
++		return 270;
++	default:
++		return 0;
++	}
++}
++
++static bool drm_gizlet_rot_swaps_axes_pure(u16 angle)
++{
++	return angle == 90 || angle == 270;
++}
++
++static void drm_gizlet_rot_swap_timings(struct drm_gizlet_rot_timings *t)
++{
++	u16 hdisplay = t->hdisplay;
++	u16 hfp = t->hsync_start - t->hdisplay;
++	u16 hsync = t->hsync_end - t->hsync_start;
++	u16 hbp = t->htotal - t->hsync_end;
++	u16 vdisplay = t->vdisplay;
++	u16 vfp = t->vsync_start - t->vdisplay;
++	u16 vsync = t->vsync_end - t->vsync_start;
++	u16 vbp = t->vtotal - t->vsync_end;
++
++	t->hdisplay = vdisplay;
++	t->hsync_start = vdisplay + vfp;
++	t->hsync_end = t->hsync_start + vsync;
++	t->htotal = t->hsync_end + vbp;
++
++	t->vdisplay = hdisplay;
++	t->vsync_start = hdisplay + hfp;
++	t->vsync_end = t->vsync_start + hsync;
++	t->vtotal = t->vsync_end + hbp;
++}
++
++static void drm_gizlet_rot_rect_to_phys_pure(u16 angle,
++					     u32 logical_w, u32 logical_h,
++					     const struct drm_gizlet_rot_rect *in,
++					     struct drm_gizlet_rot_rect *out)
++{
++	struct drm_gizlet_rot_rect r = *in;
++
++	switch (angle) {
++	case 90:
++		/* RIGHT_UP: x_p = (H_l - 1) - y_l, y_p = x_l */
++		out->x = (s32)logical_h - r.y - (s32)r.h;
++		out->y = r.x;
++		out->w = r.h;
++		out->h = r.w;
++		break;
++	case 180:
++		/* BOTTOM_UP: x_p = (W_l - 1) - x_l, y_p = (H_l - 1) - y_l */
++		out->x = (s32)logical_w - r.x - (s32)r.w;
++		out->y = (s32)logical_h - r.y - (s32)r.h;
++		out->w = r.w;
++		out->h = r.h;
++		break;
++	case 270:
++		/* LEFT_UP: x_p = y_l, y_p = (W_l - 1) - x_l */
++		out->x = r.y;
++		out->y = (s32)logical_w - r.x - (s32)r.w;
++		out->w = r.h;
++		out->h = r.w;
++		break;
++	default:
++		*out = r;
++		break;
++	}
++}
++
++/*
++ * Cache-blocked 16x16 tiled rotation that reads source rows sequentially into
++ * an L1-hot stack tile and flushes transposed rows sequentially via memcpy so
++ * write-combining physical scanout buffers receive full burst writes.
++ */
++static void drm_gizlet_rot_sw_blit32(const u8 *src, u32 src_stride,
++				     u8 *dst, u32 dst_stride,
++				     u32 src_x, u32 src_y,
++				     u32 src_w, u32 src_h, u16 angle)
++{
++	u32 tile[GIZLET_ROT_TILE][GIZLET_ROT_TILE];
++	u32 bx, by, tx, ty, dy;
++
++	if (angle == 270) {
++		for (by = 0; by < src_h; by += GIZLET_ROT_TILE) {
++			u32 bh = (src_h - by < GIZLET_ROT_TILE) ?
++				 (src_h - by) : GIZLET_ROT_TILE;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++				u32 dst_x0 = by;
++				u32 dst_y0 = src_w - bx - bw;
++
++				for (ty = 0; ty < bh; ty++) {
++					const u32 *srow = (const u32 *)(src +
++						(size_t)(src_y + by + ty) * src_stride +
++						(size_t)(src_x + bx) * 4U);
++
++					for (tx = 0; tx < bw; tx++)
++						tile[bw - 1U - tx][ty] = srow[tx];
++				}
++				for (dy = 0; dy < bw; dy++) {
++					u8 *drow = dst +
++						(size_t)(dst_y0 + dy) * dst_stride +
++						(size_t)dst_x0 * 4U;
++
++					memcpy(drow, tile[dy], (size_t)bh * 4U);
++				}
++			}
++		}
++	} else if (angle == 90) {
++		for (by = 0; by < src_h; by += GIZLET_ROT_TILE) {
++			u32 bh = (src_h - by < GIZLET_ROT_TILE) ?
++				 (src_h - by) : GIZLET_ROT_TILE;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++				u32 dst_x0 = src_h - by - bh;
++				u32 dst_y0 = bx;
++
++				for (ty = 0; ty < bh; ty++) {
++					const u32 *srow = (const u32 *)(src +
++						(size_t)(src_y + by + ty) * src_stride +
++						(size_t)(src_x + bx) * 4U);
++
++					for (tx = 0; tx < bw; tx++)
++						tile[tx][bh - 1U - ty] = srow[tx];
++				}
++				for (dy = 0; dy < bw; dy++) {
++					u8 *drow = dst +
++						(size_t)(dst_y0 + dy) * dst_stride +
++						(size_t)dst_x0 * 4U;
++
++					memcpy(drow, tile[dy], (size_t)bh * 4U);
++				}
++			}
++		}
++	} else if (angle == 180) {
++		for (by = 0; by < src_h; by++) {
++			const u32 *sline = (const u32 *)(src +
++				(size_t)(src_y + by) * src_stride +
++				(size_t)src_x * 4U);
++			u8 *dline = dst +
++				(size_t)(src_h - 1U - by) * dst_stride;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++
++				for (tx = 0; tx < bw; tx++)
++					tile[0][bw - 1U - tx] = sline[bx + tx];
++				memcpy(dline + (size_t)(src_w - bx - bw) * 4U,
++				       tile[0], (size_t)bw * 4U);
++			}
++		}
++	}
++}
++
++static void drm_gizlet_rot_sw_blit16(const u8 *src, u32 src_stride,
++				     u8 *dst, u32 dst_stride,
++				     u32 src_x, u32 src_y,
++				     u32 src_w, u32 src_h, u16 angle)
++{
++	u16 tile[GIZLET_ROT_TILE][GIZLET_ROT_TILE];
++	u32 bx, by, tx, ty, dy;
++
++	if (angle == 270) {
++		for (by = 0; by < src_h; by += GIZLET_ROT_TILE) {
++			u32 bh = (src_h - by < GIZLET_ROT_TILE) ?
++				 (src_h - by) : GIZLET_ROT_TILE;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++				u32 dst_x0 = by;
++				u32 dst_y0 = src_w - bx - bw;
++
++				for (ty = 0; ty < bh; ty++) {
++					const u16 *srow = (const u16 *)(src +
++						(size_t)(src_y + by + ty) * src_stride +
++						(size_t)(src_x + bx) * 2U);
++
++					for (tx = 0; tx < bw; tx++)
++						tile[bw - 1U - tx][ty] = srow[tx];
++				}
++				for (dy = 0; dy < bw; dy++) {
++					u8 *drow = dst +
++						(size_t)(dst_y0 + dy) * dst_stride +
++						(size_t)dst_x0 * 2U;
++
++					memcpy(drow, tile[dy], (size_t)bh * 2U);
++				}
++			}
++		}
++	} else if (angle == 90) {
++		for (by = 0; by < src_h; by += GIZLET_ROT_TILE) {
++			u32 bh = (src_h - by < GIZLET_ROT_TILE) ?
++				 (src_h - by) : GIZLET_ROT_TILE;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++				u32 dst_x0 = src_h - by - bh;
++				u32 dst_y0 = bx;
++
++				for (ty = 0; ty < bh; ty++) {
++					const u16 *srow = (const u16 *)(src +
++						(size_t)(src_y + by + ty) * src_stride +
++						(size_t)(src_x + bx) * 2U);
++
++					for (tx = 0; tx < bw; tx++)
++						tile[tx][bh - 1U - ty] = srow[tx];
++				}
++				for (dy = 0; dy < bw; dy++) {
++					u8 *drow = dst +
++						(size_t)(dst_y0 + dy) * dst_stride +
++						(size_t)dst_x0 * 2U;
++
++					memcpy(drow, tile[dy], (size_t)bh * 2U);
++				}
++			}
++		}
++	} else if (angle == 180) {
++		for (by = 0; by < src_h; by++) {
++			const u16 *sline = (const u16 *)(src +
++				(size_t)(src_y + by) * src_stride +
++				(size_t)src_x * 2U);
++			u8 *dline = dst +
++				(size_t)(src_h - 1U - by) * dst_stride;
++
++			for (bx = 0; bx < src_w; bx += GIZLET_ROT_TILE) {
++				u32 bw = (src_w - bx < GIZLET_ROT_TILE) ?
++					 (src_w - bx) : GIZLET_ROT_TILE;
++
++				for (tx = 0; tx < bw; tx++)
++					tile[0][bw - 1U - tx] = sline[bx + tx];
++				memcpy(dline + (size_t)(src_w - bx - bw) * 2U,
++				       tile[0], (size_t)bw * 2U);
++			}
++		}
++	}
++}
++
++static void drm_gizlet_rot_sw_blit_pure(const void *src, u32 src_stride,
++					void *dst, u32 dst_stride,
++					u32 src_x, u32 src_y,
++					u32 src_w, u32 src_h,
++					u8 cpp, u16 angle)
++{
++	if (!src || !dst || !src_w || !src_h)
++		return;
++
++	if (cpp == 4)
++		drm_gizlet_rot_sw_blit32(src, src_stride, dst, dst_stride,
++					 src_x, src_y, src_w, src_h, angle);
++	else if (cpp == 2)
++		drm_gizlet_rot_sw_blit16(src, src_stride, dst, dst_stride,
++					 src_x, src_y, src_w, src_h, angle);
++}
++
++static bool drm_gizlet_rot_can_rotate_fmt_pure(bool is_yuv, u8 num_planes,
++					       u8 cpp0)
++{
++	return !is_yuv && num_planes == 1 && (cpp0 == 2 || cpp0 == 4);
++}
++
++static unsigned int drm_gizlet_rot_filter_mods_pure(u64 *mods,
++						    unsigned int count,
++						    u64 linear_mod)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++) {
++		if (mods[i] == linear_mod) {
++			mods[0] = linear_mod;
++			return 1;
++		}
++	}
++
++	return 0;
++}
++
++static int drm_gizlet_rot_dispatch_pure(drm_gizlet_hw_rotate_fn hw_rotate,
++					const struct drm_gizlet_rot_job *job)
++{
++	if (!job || !job->src_w || !job->src_h)
++		return -EINVAL;
++
++	if (job->angle != 90 && job->angle != 180 && job->angle != 270)
++		return -EINVAL;
++
++	if (hw_rotate && hw_rotate(job) == 0)
++		return 0;
++
++	if (!job->src_vaddr || !job->dst_vaddr)
++		return -EOPNOTSUPP;
++
++	if (job->cpp != 2 && job->cpp != 4)
++		return -EOPNOTSUPP;
++
++	drm_gizlet_rot_sw_blit_pure((const u8 *)job->src_vaddr + job->src_offset,
++				    job->src_stride,
++				    (u8 *)job->dst_vaddr + job->dst_offset,
++				    job->dst_stride,
++				    job->src_x, job->src_y,
++				    job->src_w, job->src_h,
++				    job->cpp, job->angle);
++	return 0;
++}
++/* GIZLET_ROT_PURE_END */
++
++u16 drm_gizlet_rot_from_orientation(enum drm_panel_orientation orientation)
++{
++	return drm_gizlet_rot_angle_from_ori((int)orientation);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_from_orientation);
++
++bool drm_gizlet_rot_swaps_axes(u16 angle)
++{
++	return drm_gizlet_rot_swaps_axes_pure(angle);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_swaps_axes);
++
++void drm_gizlet_rot_rect_to_phys(u16 angle, u32 logical_w, u32 logical_h,
++				 const struct drm_gizlet_rot_rect *in,
++				 struct drm_gizlet_rot_rect *out)
++{
++	drm_gizlet_rot_rect_to_phys_pure(angle, logical_w, logical_h, in, out);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_rect_to_phys);
++
++void drm_gizlet_rot_sw_blit(const void *src, u32 src_stride,
++			    void *dst, u32 dst_stride,
++			    u32 src_x, u32 src_y, u32 src_w, u32 src_h,
++			    u8 cpp, u16 angle)
++{
++	drm_gizlet_rot_sw_blit_pure(src, src_stride, dst, dst_stride,
++				    src_x, src_y, src_w, src_h, cpp, angle);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_sw_blit);
++
++static void drm_gizlet_rot_swap_mode(struct drm_display_mode *mode)
++{
++	struct drm_gizlet_rot_timings t = {
++		.hdisplay = mode->hdisplay,
++		.hsync_start = mode->hsync_start,
++		.hsync_end = mode->hsync_end,
++		.htotal = mode->htotal,
++		.vdisplay = mode->vdisplay,
++		.vsync_start = mode->vsync_start,
++		.vsync_end = mode->vsync_end,
++		.vtotal = mode->vtotal,
++	};
++
++	drm_gizlet_rot_swap_timings(&t);
++	mode->hdisplay = t.hdisplay;
++	mode->hsync_start = t.hsync_start;
++	mode->hsync_end = t.hsync_end;
++	mode->htotal = t.htotal;
++	mode->vdisplay = t.vdisplay;
++	mode->vsync_start = t.vsync_start;
++	mode->vsync_end = t.vsync_end;
++	mode->vtotal = t.vtotal;
++	swap(mode->width_mm, mode->height_mm);
++	drm_mode_set_name(mode);
++}
++
++int drm_gizlet_rot_enable_crtc(struct drm_crtc *crtc,
++			       drm_gizlet_hw_rotate_fn hw_rotate)
++{
++	struct drm_gizlet_rot *rot;
++
++	if (!crtc)
++		return -EINVAL;
++
++	if (crtc->gizlet_rot) {
++		crtc->gizlet_rot->hw_rotate = hw_rotate;
++		return 0;
++	}
++
++	rot = kzalloc(sizeof(*rot), GFP_KERNEL);
++	if (!rot)
++		return -ENOMEM;
++
++	rot->hw_rotate = hw_rotate;
++	crtc->gizlet_rot = rot;
++	return 0;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_enable_crtc);
++
++void drm_gizlet_rot_cleanup_crtc(struct drm_crtc *crtc)
++{
++	if (!crtc || !crtc->gizlet_rot)
++		return;
++
++	kfree(crtc->gizlet_rot);
++	crtc->gizlet_rot = NULL;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_cleanup_crtc);
++
++static void drm_gizlet_rot_rebuild_in_formats(struct drm_device *drm,
++					      struct drm_plane *plane,
++					      struct drm_property *prop,
++					      bool (*mod_ok)(struct drm_plane *,
++							     u32, u64))
++{
++	struct drm_property_blob *blob, *old_blob;
++	struct drm_format_modifier_blob *blob_data;
++	struct drm_format_modifier *mod;
++	size_t formats_size, modifiers_size, blob_size;
++	uint64_t old_blob_id = 0;
++	unsigned int i, j, chunk, num_chunks;
++
++	if (!prop || !plane->format_count || !plane->modifier_count)
++		return;
++
++	if (drm_object_immutable_property_get_value(&plane->base, prop,
++						    &old_blob_id) != 0)
++		return;
++
++	num_chunks = DIV_ROUND_UP(plane->format_count, 64U);
++	formats_size = sizeof(__u32) * plane->format_count;
++	modifiers_size = sizeof(struct drm_format_modifier) *
++			 plane->modifier_count * num_chunks;
++	blob_size = sizeof(struct drm_format_modifier_blob) +
++		    ALIGN(formats_size, 8) + modifiers_size;
++
++	blob = drm_property_create_blob(drm, blob_size, NULL);
++	if (IS_ERR(blob))
++		return;
++
++	blob_data = blob->data;
++	blob_data->version = FORMAT_BLOB_CURRENT;
++	blob_data->count_formats = plane->format_count;
++	blob_data->formats_offset = sizeof(struct drm_format_modifier_blob);
++	blob_data->count_modifiers = plane->modifier_count * num_chunks;
++	blob_data->modifiers_offset =
++		ALIGN(blob_data->formats_offset + formats_size, 8);
++
++	memcpy((char *)blob_data + blob_data->formats_offset,
++	       plane->format_types, formats_size);
++
++	mod = (struct drm_format_modifier *)
++	      ((char *)blob_data + blob_data->modifiers_offset);
++	for (chunk = 0; chunk < num_chunks; chunk++) {
++		unsigned int base = chunk * 64U;
++		unsigned int end = min(plane->format_count, base + 64U);
++
++		for (i = 0; i < plane->modifier_count; i++) {
++			u64 mask = 0;
++
++			for (j = base; j < end; j++) {
++				if (!mod_ok ||
++				    mod_ok(plane, plane->format_types[j],
++					   plane->modifiers[i]))
++					mask |= 1ULL << (j - base);
++			}
++			mod->formats = mask;
++			mod->offset = base;
++			mod->pad = 0;
++			mod->modifier = plane->modifiers[i];
++			mod++;
++		}
++	}
++
++	if (drm_object_property_set_value(&plane->base, prop,
++					  blob->base.id) != 0) {
++		drm_property_blob_put(blob);
++		return;
++	}
++
++	if (old_blob_id) {
++		old_blob = drm_property_lookup_blob(drm, old_blob_id);
++		if (old_blob) {
++			drm_property_blob_put(old_blob);
++			drm_property_blob_put(old_blob);
++		}
++	}
++}
++
++static void drm_gizlet_rot_restrict_plane_caps(struct drm_device *drm,
++					       struct drm_plane *plane)
++{
++	unsigned int i, kept = 0;
++
++	for (i = 0; i < plane->format_count; i++) {
++		const struct drm_format_info *info =
++			drm_format_info(plane->format_types[i]);
++
++		if (info && drm_gizlet_rot_can_rotate_fmt_pure(info->is_yuv,
++							       info->num_planes,
++							       info->cpp[0]))
++			plane->format_types[kept++] = plane->format_types[i];
++	}
++	if (kept)
++		plane->format_count = kept;
++
++	if (plane->modifier_count) {
++		unsigned int new_mc = drm_gizlet_rot_filter_mods_pure(
++			plane->modifiers, plane->modifier_count,
++			DRM_FORMAT_MOD_LINEAR);
++
++		if (new_mc)
++			plane->modifier_count = new_mc;
++	}
++
++	drm_gizlet_rot_rebuild_in_formats(drm, plane,
++					  drm->mode_config.modifiers_property,
++					  plane->funcs ?
++					  plane->funcs->format_mod_supported :
++					  NULL);
++	if (plane->funcs && plane->funcs->format_mod_supported_async)
++		drm_gizlet_rot_rebuild_in_formats(
++			drm, plane, drm->mode_config.async_modifiers_property,
++			plane->funcs->format_mod_supported_async);
++}
++
++bool drm_gizlet_rot_prepare_device(struct drm_device *drm)
++{
++	struct drm_connector_list_iter conn_iter;
++	struct drm_connector *connector;
++	bool any_active = false;
++
++	drm_connector_list_iter_begin(drm, &conn_iter);
++	drm_for_each_connector_iter(connector, &conn_iter) {
++		u16 angle = drm_gizlet_rot_from_orientation(
++				connector->display_info.panel_orientation);
++		struct drm_encoder *encoder;
++		struct drm_crtc *crtc;
++		bool attached = false;
++
++		if (!angle)
++			continue;
++
++		drm_connector_for_each_possible_encoder(connector, encoder) {
++			drm_for_each_crtc(crtc, drm) {
++				if (!(encoder->possible_crtcs &
++				      drm_crtc_mask(crtc)))
++					continue;
++				if (!crtc->gizlet_rot)
++					continue;
++				crtc->gizlet_rot->angle = angle;
++				crtc->gizlet_rot->connector = connector;
++				attached = true;
++			}
++		}
++
++		if (attached) {
++			connector->display_info.panel_orientation =
++				DRM_MODE_PANEL_ORIENTATION_NORMAL;
++			if (drm->mode_config.panel_orientation_property)
++				drm_object_property_set_value(
++					&connector->base,
++					drm->mode_config.panel_orientation_property,
++					DRM_MODE_PANEL_ORIENTATION_NORMAL);
++			drm_info(drm,
++				 "gizlet-rot: [CONNECTOR:%d:%s] %u deg transparent rotation enabled\n",
++				 connector->base.id, connector->name, angle);
++			any_active = true;
++		}
++	}
++	drm_connector_list_iter_end(&conn_iter);
++
++	if (any_active) {
++		struct drm_crtc *crtc;
++		struct drm_plane *plane;
++		u32 rotated_crtc_mask = 0;
++
++		drm_for_each_crtc(crtc, drm) {
++			if (drm_gizlet_rot_crtc_active(crtc))
++				rotated_crtc_mask |= drm_crtc_mask(crtc);
++		}
++		drm_for_each_plane(plane, drm) {
++			if (plane->possible_crtcs &&
++			    (plane->possible_crtcs & ~rotated_crtc_mask) == 0)
++				drm_gizlet_rot_restrict_plane_caps(drm, plane);
++		}
++	}
++
++	return any_active;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_prepare_device);
++
++static struct drm_gizlet_rot *
++drm_gizlet_rot_for_connector(struct drm_connector *connector)
++{
++	struct drm_crtc *crtc;
++
++	if (!connector || !connector->dev)
++		return NULL;
++
++	drm_for_each_crtc(crtc, connector->dev) {
++		if (crtc->gizlet_rot && crtc->gizlet_rot->angle &&
++		    crtc->gizlet_rot->connector == connector)
++			return crtc->gizlet_rot;
++	}
++
++	return NULL;
++}
++
++void drm_gizlet_rot_fixup_connector(struct drm_connector *connector)
++{
++	struct drm_gizlet_rot *rot = drm_gizlet_rot_for_connector(connector);
++	struct drm_display_mode *mode, *preferred = NULL;
++	struct drm_crtc *crtc;
++
++	if (!rot || list_empty(&connector->modes))
++		return;
++
++	list_for_each_entry(mode, &connector->modes, head) {
++		if (mode->type & DRM_MODE_TYPE_PREFERRED) {
++			preferred = mode;
++			break;
++		}
++	}
++	if (!preferred)
++		preferred = list_first_entry(&connector->modes,
++					     struct drm_display_mode, head);
++
++	drm_for_each_crtc(crtc, connector->dev) {
++		struct drm_gizlet_rot *crot = crtc->gizlet_rot;
++
++		if (!crot || crot->connector != connector)
++			continue;
++
++		if (!crot->has_phys_mode) {
++			crot->phys_width_mm = connector->display_info.width_mm;
++			crot->phys_height_mm = connector->display_info.height_mm;
++		}
++		drm_mode_copy(&crot->phys_mode, preferred);
++		drm_mode_set_crtcinfo(&crot->phys_mode, CRTC_INTERLACE_HALVE_V);
++		crot->has_phys_mode = true;
++		if (drm_gizlet_rot_swaps_axes_pure(crot->angle)) {
++			crot->logical_w = preferred->vdisplay;
++			crot->logical_h = preferred->hdisplay;
++		} else {
++			crot->logical_w = preferred->hdisplay;
++			crot->logical_h = preferred->vdisplay;
++		}
++	}
++
++	if (drm_gizlet_rot_swaps_axes_pure(rot->angle)) {
++		list_for_each_entry(mode, &connector->modes, head)
++			drm_gizlet_rot_swap_mode(mode);
++
++		connector->display_info.width_mm = rot->phys_height_mm;
++		connector->display_info.height_mm = rot->phys_width_mm;
++	}
++}
++EXPORT_SYMBOL(drm_gizlet_rot_fixup_connector);
++
++const struct drm_display_mode *
++drm_gizlet_rot_phys_mode(struct drm_crtc *crtc,
++			 const struct drm_display_mode *mode)
++{
++	struct drm_gizlet_rot *rot = crtc ? crtc->gizlet_rot : NULL;
++
++	if (!rot || !rot->angle || !rot->has_phys_mode)
++		return mode;
++
++	if (mode->hdisplay == rot->logical_w &&
++	    mode->vdisplay == rot->logical_h &&
++	    mode->clock == rot->phys_mode.clock)
++		return &rot->phys_mode;
++
++	return mode;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_phys_mode);
++
++void drm_gizlet_rot_mode_to_phys(struct drm_crtc *crtc,
++				 const struct drm_display_mode *mode,
++				 struct drm_display_mode *out)
++{
++	struct drm_gizlet_rot *rot = crtc ? crtc->gizlet_rot : NULL;
++
++	if (!rot || !rot->angle) {
++		drm_mode_copy(out, mode);
++		return;
++	}
++
++	if (rot->has_phys_mode &&
++	    mode->hdisplay == rot->logical_w &&
++	    mode->vdisplay == rot->logical_h &&
++	    mode->clock == rot->phys_mode.clock) {
++		drm_mode_copy(out, &rot->phys_mode);
++		return;
++	}
++
++	drm_mode_copy(out, mode);
++	if (drm_gizlet_rot_swaps_axes_pure(rot->angle)) {
++		drm_gizlet_rot_swap_mode(out);
++		drm_mode_set_crtcinfo(out, CRTC_INTERLACE_HALVE_V);
++	}
++}
++EXPORT_SYMBOL(drm_gizlet_rot_mode_to_phys);
++
++int drm_gizlet_rot_try_hw(struct drm_gizlet_rot *rot,
++			  const struct drm_gizlet_rot_job *job)
++{
++	if (!rot || !rot->hw_rotate || !job)
++		return -EOPNOTSUPP;
++
++	return rot->hw_rotate(job);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_try_hw);
++
++int drm_gizlet_rot_blit(struct drm_gizlet_rot *rot,
++			const struct drm_gizlet_rot_job *job)
++{
++	return drm_gizlet_rot_dispatch_pure(rot ? rot->hw_rotate : NULL, job);
++}
++EXPORT_SYMBOL(drm_gizlet_rot_blit);
++
++int drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			    struct iosys_map *map, bool *from_dmabuf)
++{
++	int ret;
++
++	*from_dmabuf = false;
++	iosys_map_clear(map);
++
++	if (!obj)
++		return -EINVAL;
++
++	if (drm_gem_is_imported(obj) && obj->import_attach &&
++	    obj->import_attach->dmabuf) {
++		ret = dma_buf_vmap_unlocked(obj->import_attach->dmabuf, map);
++		if (ret)
++			return ret;
++		if (iosys_map_is_null(map) || map->is_iomem) {
++			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, map);
++			return -EOPNOTSUPP;
++		}
++		*from_dmabuf = true;
++		return 0;
++	}
++
++	ret = drm_gem_vmap(obj, map);
++	if (ret)
++		return ret;
++	if (iosys_map_is_null(map) || map->is_iomem) {
++		drm_gem_vunmap(obj, map);
++		return -EOPNOTSUPP;
++	}
++	return 0;
++}
++EXPORT_SYMBOL(drm_gizlet_rot_gem_vmap);
++
++void drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			       struct iosys_map *map, bool from_dmabuf)
++{
++	if (!obj || iosys_map_is_null(map))
++		return;
++
++	if (from_dmabuf) {
++		if (obj->import_attach && obj->import_attach->dmabuf)
++			dma_buf_vunmap_unlocked(obj->import_attach->dmabuf, map);
++	} else {
++		drm_gem_vunmap(obj, map);
++	}
++}
++EXPORT_SYMBOL(drm_gizlet_rot_gem_vunmap);
+--- a/drivers/gpu/drm/drm_probe_helper.c
++++ b/drivers/gpu/drm/drm_probe_helper.c
+@@ -37,6 +37,7 @@
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_fourcc.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_modeset_helper_vtables.h>
+ #include <drm/drm_print.h>
+@@ -696,6 +697,8 @@
+ 	if (list_empty(&connector->modes))
+ 		return 0;
+ 
++	drm_gizlet_rot_fixup_connector(connector);
++
+ 	drm_mode_sort(&connector->modes);
+ 
+ 	drm_dbg_kms(dev, "[CONNECTOR:%d:%s] probed modes:\n",
+--- a/include/drm/drm_crtc.h
++++ b/include/drm/drm_crtc.h
+@@ -41,6 +41,7 @@
+ struct drm_mode_set;
+ struct drm_file;
+ struct drm_printer;
++struct drm_gizlet_rot;
+ struct drm_self_refresh_data;
+ struct device_node;
+ struct edid;
+@@ -1204,6 +1205,12 @@
+ 	 * Initialized via drm_self_refresh_helper_init().
+ 	 */
+ 	struct drm_self_refresh_data *self_refresh_data;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	/**
++	 * @gizlet_rot: Optional transparent panel rotation state
++	 */
++	struct drm_gizlet_rot *gizlet_rot;
++#endif
+ };
+ 
+ /**
+--- /dev/null
++++ b/include/drm/drm_gizlet_rot.h
+@@ -0,0 +1,221 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Transparent kernel-level DRM panel rotation helper.
++ *
++ * Presents a physically mounted portrait/rotated panel (DT rotation =
++ * 90/180/270) as an upright logical landscape display to userspace, fbdev,
++ * and kernel overlays while preserving real physical panel timings in
++ * crtc_state->adjusted_mode.
++ *
++ * SoC display drivers register an optional hardware rotation callback
++ * (e.g. Rockchip RGA2) on each eligible CRTC; if NULL or unsupported for a
++ * given buffer, the helper falls back to a cache-blocked tiled software
++ * rotator. On 0-degree panels all helpers short-circuit with zero allocations.
++ */
++#ifndef _DRM_GIZLET_ROT_H_
++#define _DRM_GIZLET_ROT_H_
++
++#include <linux/types.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_crtc.h>
++#include <drm/drm_modes.h>
++
++struct drm_device;
++struct drm_gem_object;
++struct iosys_map;
++struct sg_table;
++
++struct drm_gizlet_rot_rect {
++	s32 x;
++	s32 y;
++	u32 w;
++	u32 h;
++};
++
++struct drm_gizlet_rot_job {
++	u16 angle;		/* 90, 180, or 270 */
++	u8 cpp;			/* 2 or 4 bytes per pixel */
++	u32 fourcc;		/* DRM_FORMAT_* (0 for raw byte-exact copy) */
++	u32 src_w;		/* logical sub-rect width in pixels */
++	u32 src_h;		/* logical sub-rect height in pixels */
++	u32 src_x;		/* logical sub-rect x in pixels */
++	u32 src_y;		/* logical sub-rect y in pixels */
++	u32 src_stride;		/* bytes per row in source buffer */
++	u32 dst_stride;		/* bytes per row in physical destination buffer */
++	u32 src_offset;		/* byte offset into source buffer */
++	u32 dst_offset;		/* byte offset into destination buffer */
++	size_t src_size;	/* total byte size of source buffer */
++	size_t dst_size;	/* total byte size of destination buffer */
++
++	/* Optional DMA backing for SoC hardware rotation hooks (e.g. RGA2). */
++	struct sg_table *src_sgt;
++	struct sg_table *dst_sgt;
++	phys_addr_t src_phys;
++	phys_addr_t dst_phys;
++
++	/* Optional CPU mappings for software fallback. */
++	const void *src_vaddr;
++	void *dst_vaddr;
++};
++
++typedef int (*drm_gizlet_hw_rotate_fn)(const struct drm_gizlet_rot_job *job);
++
++struct drm_gizlet_rot {
++	struct drm_connector *connector;
++	drm_gizlet_hw_rotate_fn hw_rotate;
++	u16 angle;		/* 0, 90, 180, or 270 */
++	bool has_phys_mode;
++	u32 phys_width_mm;
++	u32 phys_height_mm;
++	u16 logical_w;
++	u16 logical_h;
++	struct drm_display_mode phys_mode;
++};
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++
++u16 drm_gizlet_rot_from_orientation(enum drm_panel_orientation orientation);
++bool drm_gizlet_rot_swaps_axes(u16 angle);
++void drm_gizlet_rot_rect_to_phys(u16 angle, u32 logical_w, u32 logical_h,
++				 const struct drm_gizlet_rot_rect *in,
++				 struct drm_gizlet_rot_rect *out);
++void drm_gizlet_rot_sw_blit(const void *src, u32 src_stride,
++			    void *dst, u32 dst_stride,
++			    u32 src_x, u32 src_y, u32 src_w, u32 src_h,
++			    u8 cpp, u16 angle);
++
++int drm_gizlet_rot_enable_crtc(struct drm_crtc *crtc,
++			       drm_gizlet_hw_rotate_fn hw_rotate);
++void drm_gizlet_rot_cleanup_crtc(struct drm_crtc *crtc);
++bool drm_gizlet_rot_prepare_device(struct drm_device *drm);
++void drm_gizlet_rot_fixup_connector(struct drm_connector *connector);
++const struct drm_display_mode *
++drm_gizlet_rot_phys_mode(struct drm_crtc *crtc,
++			 const struct drm_display_mode *mode);
++void drm_gizlet_rot_mode_to_phys(struct drm_crtc *crtc,
++				 const struct drm_display_mode *mode,
++				 struct drm_display_mode *out);
++int drm_gizlet_rot_try_hw(struct drm_gizlet_rot *rot,
++			  const struct drm_gizlet_rot_job *job);
++int drm_gizlet_rot_blit(struct drm_gizlet_rot *rot,
++			const struct drm_gizlet_rot_job *job);
++int drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			    struct iosys_map *map, bool *from_dmabuf);
++void drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			       struct iosys_map *map, bool from_dmabuf);
++
++static inline u16 drm_gizlet_rot_crtc_angle(const struct drm_crtc *crtc)
++{
++	return (crtc && crtc->gizlet_rot) ? crtc->gizlet_rot->angle : 0;
++}
++
++static inline bool drm_gizlet_rot_crtc_active(const struct drm_crtc *crtc)
++{
++	return drm_gizlet_rot_crtc_angle(crtc) != 0;
++}
++
++#else /* !CONFIG_DRM_GIZLET_ROTATION */
++
++static inline u16
++drm_gizlet_rot_from_orientation(enum drm_panel_orientation orientation)
++{
++	return 0;
++}
++
++static inline bool drm_gizlet_rot_swaps_axes(u16 angle)
++{
++	return false;
++}
++
++static inline void
++drm_gizlet_rot_rect_to_phys(u16 angle, u32 logical_w, u32 logical_h,
++			    const struct drm_gizlet_rot_rect *in,
++			    struct drm_gizlet_rot_rect *out)
++{
++	*out = *in;
++}
++
++static inline void
++drm_gizlet_rot_sw_blit(const void *src, u32 src_stride,
++		       void *dst, u32 dst_stride,
++		       u32 src_x, u32 src_y, u32 src_w, u32 src_h,
++		       u8 cpp, u16 angle)
++{
++}
++
++static inline int
++drm_gizlet_rot_enable_crtc(struct drm_crtc *crtc,
++			   drm_gizlet_hw_rotate_fn hw_rotate)
++{
++	return 0;
++}
++
++static inline void drm_gizlet_rot_cleanup_crtc(struct drm_crtc *crtc)
++{
++}
++
++static inline bool drm_gizlet_rot_prepare_device(struct drm_device *drm)
++{
++	return false;
++}
++
++static inline void
++drm_gizlet_rot_fixup_connector(struct drm_connector *connector)
++{
++}
++
++static inline const struct drm_display_mode *
++drm_gizlet_rot_phys_mode(struct drm_crtc *crtc,
++			 const struct drm_display_mode *mode)
++{
++	return mode;
++}
++
++static inline void
++drm_gizlet_rot_mode_to_phys(struct drm_crtc *crtc,
++			    const struct drm_display_mode *mode,
++			    struct drm_display_mode *out)
++{
++	drm_mode_copy(out, mode);
++}
++
++static inline int
++drm_gizlet_rot_try_hw(struct drm_gizlet_rot *rot,
++		      const struct drm_gizlet_rot_job *job)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int
++drm_gizlet_rot_blit(struct drm_gizlet_rot *rot,
++		    const struct drm_gizlet_rot_job *job)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int
++drm_gizlet_rot_gem_vmap(struct drm_gem_object *obj,
++			struct iosys_map *map, bool *from_dmabuf)
++{
++	*from_dmabuf = false;
++	return -EOPNOTSUPP;
++}
++
++static inline void
++drm_gizlet_rot_gem_vunmap(struct drm_gem_object *obj,
++			  struct iosys_map *map, bool from_dmabuf)
++{
++}
++
++static inline u16 drm_gizlet_rot_crtc_angle(const struct drm_crtc *crtc)
++{
++	return 0;
++}
++
++static inline bool drm_gizlet_rot_crtc_active(const struct drm_crtc *crtc)
++{
++	return false;
++}
++
++#endif /* CONFIG_DRM_GIZLET_ROTATION */
++#endif /* _DRM_GIZLET_ROT_H_ */

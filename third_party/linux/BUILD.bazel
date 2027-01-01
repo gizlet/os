@@ -31,6 +31,7 @@ _COMMON_PATCHES = [
     "patches/common/rtl8xxxu-preserve-rx-urb-on-recoverable-error.patch",
     "patches/common/rtl8xxxu-isolate-usb-reg-buf.patch",
     "patches/common/rtw88-h2c-sleepable-poll.patch",
+    "patches/common/drm-gizlet-rotation.patch",
 ]
 
 patched_archive(
@@ -91,11 +92,14 @@ _RK3326_PATCHES = [
     "patches/rk3326/dwc2-host-suspend-preserve-vbus.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
+    "patches/rockchip/rk817-codec-audio-fixes.patch",
     "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
     "patches/rk3326/rockchip-i2s-pm-sleep.patch",
     "patches/rk3326/rockchip-px30-frac-max-prate.patch",
     "patches/rk3326/rockchip-usb2phy-role-switch.patch",
+    "patches/rk3326/rockchip-rga-kernel-rotate.patch",
     "patches/rk3326/rockchip-vop-gizlet-osd.patch",
+    "patches/rk3326/rockchip-vop-panel-rotation.patch",
 ]
 
 patched_archive(
@@ -133,6 +137,7 @@ _RK3566_PATCHES = [
     _ROCKNIX_RK3566 + "1012-pmdomain-rockchip-let-mali_kbase-own-the-rk3568-GPU-clocks.patch",
     "patches/rockchip/rk817-low-voltage-soc.patch",
     "patches/rockchip/rk817-charger-dc-det-and-calibration.patch",
+    "patches/rockchip/rk817-codec-audio-fixes.patch",
     "patches/rockchip/rk817-regulator-suspend-follow-active.patch",
 ]
 
@@ -193,6 +198,7 @@ _H700_PATCHES = [
     "patches/h700/h700-hardware-bringup.patch",
     "patches/h700/h700-sun50i-h616-uart.patch",
     "patches/h700/h700-sun4i-gizlet-osd.patch",
+    "patches/h700/h700-sun4i-panel-rotation.patch",
 ]
 
 patched_archive(
@@ -229,6 +235,7 @@ _A133_PATCHES = [
     "patches/a133/0014-clk-sunxi-ng-a100-gpu-set-rate-parent.patch",
     "patches/a133/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
     "patches/a133/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
+    "patches/a133/0017-clk-sunxi-ng-a100-audio-set-rate-parent.patch",
 ]
 
 patched_archive(
@@ -281,8 +288,35 @@ sh_test(
 )
 
 sh_test(
+    name = "drm_gizlet_rot_test",
+    srcs = ["drm_gizlet_rot_test.sh"],
+    args = ["$(rootpath patches/common/drm-gizlet-rotation.patch)"],
+    data = ["patches/common/drm-gizlet-rotation.patch"],
+)
+
+sh_test(
     name = "dwc2_vbus_suspend_test",
     srcs = ["dwc2_vbus_suspend_test.sh"],
     args = ["$(rootpath patches/rk3326/dwc2-host-suspend-preserve-vbus.patch)"],
     data = ["patches/rk3326/dwc2-host-suspend-preserve-vbus.patch"],
+)
+
+sh_test(
+    name = "rk817_codec_test",
+    srcs = ["rk817_codec_test.sh"],
+    args = ["$(rootpath patches/rockchip/rk817-codec-audio-fixes.patch)"],
+    data = ["patches/rockchip/rk817-codec-audio-fixes.patch"],
+)
+
+sh_test(
+    name = "a100_codec_test",
+    srcs = ["a100_codec_test.sh"],
+    args = [
+        "$(rootpath patches/a133/0005-asoc-sun4i-codec-add-a100-support.patch)",
+        "$(rootpath patches/a133/0017-clk-sunxi-ng-a100-audio-set-rate-parent.patch)",
+    ],
+    data = [
+        "patches/a133/0005-asoc-sun4i-codec-add-a100-support.patch",
+        "patches/a133/0017-clk-sunxi-ng-a100-audio-set-rate-parent.patch",
+    ],
 )

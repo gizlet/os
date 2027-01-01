@@ -150,11 +150,11 @@ impl Mount {
             if !has("ro") || !matches!(kind, "vfat" | "exfat" | "ext4" | "ntfs3") {
                 return None;
             }
-        } else if !matches!(kind, "vfat" | "exfat" | "ext2" | "ext3" | "ext4") {
+        } else if !matches!(kind, "vfat" | "exfat" | "ext2" | "ext3" | "ext4" | "ntfs3") {
             return None;
         }
         let exchange = disk.starts_with("mmcblk")
-            && matches!(kind, "vfat" | "exfat")
+            && matches!(kind, "vfat" | "exfat" | "ntfs3")
             && has("rw")
             && fs.next()?.split(',').any(|o| o == "gid=19999");
         Some(Self {
@@ -265,6 +265,16 @@ mod tests {
                 .exchange
         );
         assert!(!Mount::parse(&fat.replace("rw,", "ro,")).unwrap().exchange);
+        let ntfs = TF2
+            .replace("ext4", "ntfs3")
+            .replace("p4 rw", "p4 rw,gid=19999");
+        assert!(Mount::parse(&ntfs).unwrap().exchange);
+        assert!(
+            !Mount::parse(&ntfs.replace("gid=19999", "gid=0"))
+                .unwrap()
+                .exchange
+        );
+        assert!(!Mount::parse(&ntfs.replace("rw,", "ro,").replace(",gid=19999", "")).unwrap().exchange);
         let tf2 = Mount::parse(TF2).unwrap();
         for driver in ["GIZLET", "R36", "RK3566", "SUNXI"] {
             assert_eq!(

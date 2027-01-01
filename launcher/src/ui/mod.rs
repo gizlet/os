@@ -22,6 +22,7 @@ mod store;
 mod store_community;
 mod test;
 mod tile;
+mod video;
 mod welcome;
 
 use crate::app::{App, HomeButton, Page};
@@ -482,6 +483,8 @@ pub struct Ui {
     welcome: welcome::WelcomeUi,
     /// Unified async artwork cache (installed icons + Store art).
     art: ArtCache,
+    /// Active Store detail MP4 preview video decoder and GPU texture.
+    video: video::VideoPlayer,
     /// Staggered large-title prewarm tracker `(language, set of (kind, text_hash))`.
     prewarm_seen: (Option<gizlet_base::settings::Language>, HashSet<(u8, u64)>),
     /// The Store tab shown, and since when.
@@ -729,6 +732,14 @@ impl Ui {
             || (app.page() == Page::Store && self.scene.store_scrolling())
             || (app.page() == Page::Roms && self.roms_ui.scrolling());
         self.art.prepare_frame(app.time, defer_art);
+        if app.page() != Page::StoreDetail {
+            self.video.stop();
+        } else {
+            self.video.prepare_frame();
+            if let Some(missing) = self.video.take_missing_path() {
+                app.store.evict_missing_video(&missing);
+            }
+        }
         let missing = self.art.take_missing_paths();
         if !missing.is_empty() && app.store.evict_missing(&missing) && app.page() == Page::Roms {
             app.want_visible_rom_icons();
@@ -818,6 +829,7 @@ impl Ui {
                 || self.scene.moving(app.time, page, app)
                 || dense_list::az_flash_active(app)
                 || self.art.animating(app.time)
+                || self.video.is_active()
                 || store::expanding(self, app)
                 || store::ken_burns_moving(self, app)
                 || (matches!(page, Page::Store | Page::StoreDetail | Page::StoreComments) && app.store.loading())
@@ -1260,6 +1272,7 @@ impl Ui {
             || hero_moving
             || launch_t > 0.0
             || self.art.animating(app.time)
+            || self.video.is_active()
             || store::expanding(self, app)
             || store::ken_burns_moving(self, app)
             || app.time - self.store_tab.1 < 0.3

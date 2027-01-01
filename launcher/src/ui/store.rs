@@ -12,7 +12,7 @@ use crate::app::{App, Page, PlatformFilter, StoreDetailAssetProbe, STORE_COLUMNS
 use crate::i18n::{human_size, T};
 use crate::storefront::{CatalogStatus, DetailFocus, JobStatus, Load, Offer, RowKind};
 use gizlet_packages::local_assets::StoreAssetReadiness;
-use gizlet_packages::store::{Channel, Detail, Developer, Error, Link, Summary};
+use gizlet_packages::store::{Channel, Detail, Developer, Error, Link, StoreVideo, Summary};
 use rayui::ffi::Color;
 use rayui::icons;
 use rayui::paint::Painter;
@@ -1362,17 +1362,63 @@ pub(super) fn fullscreen_viewer_open(app: &App) -> bool {
     app.store_fullscreen_viewer_open()
 }
 
+enum DetailMedia<'a> {
+    Video(&'a StoreVideo),
+    Screenshot(&'a str),
+}
+
+fn format_duration(duration_ms: u64) -> String {
+    let secs = (duration_ms + 500) / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn draw_play_badge(p: &mut Painter, cx: f32, cy: f32, r: f32, a: f32) {
+    p.circle(cx, cy, r, alpha(rgb(0x000000), 0.62 * a));
+    p.ring(cx, cy, r - 1.5, r, 0.0, 360.0, alpha(WHITE, 0.72 * a));
+    let tri = r * 0.44;
+    let ox = cx + r * 0.07;
+    p.triangle(
+        (ox - tri * 0.75, cy - tri * 0.9),
+        (ox - tri * 0.75, cy + tri * 0.9),
+        (ox + tri * 0.95, cy),
+        alpha(WHITE, 0.96 * a),
+    );
+}
+
+fn draw_video_pill(p: &mut Painter, clip: &StoreVideo, x: f32, y: f32, a: f32) {
+    let label = clip
+        .duration_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| format!("▶ {}", format_duration(ms)))
+        .unwrap_or_else(|| "▶ MP4".into());
+    let w = p.measure(&label, 15.0, Weight::Bold) + 16.0;
+    p.rect(x, y, w, 24.0, 12.0, alpha(rgb(0x000000), 0.68 * a));
+    p.text_center(&label, x + w * 0.5, y + 12.0, 15.0, Weight::Bold, alpha(WHITE, 0.95 * a));
+}
+
 /// A gizlet's page: its cover, what it is, what can be done, and more about it.
 pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     let pal = p.colors();
     let Some(view) = &app.store.detail else { return };
     let data = view.data.ready();
     let shots = data.map_or(&[][..], |d| d.device_screenshots.as_slice());
+    let mp4_videos = data.map_or_else(Vec::new, |d| d.mp4_videos());
+    let mut media: Vec<DetailMedia<'_>> = Vec::with_capacity(mp4_videos.len() + shots.len());
+    for clip in &mp4_videos {
+        media.push(DetailMedia::Video(clip));
+    }
+    for url in shots {
+        media.push(DetailMedia::Screenshot(url.as_str()));
+    }
+    let poster_url = shots
+        .first()
+        .map(String::as_str)
+        .or_else(|| view.summary().and_then(|s| s.device_cover_url.as_deref()));
 
-    // Fast path: full-screen opaque screenshot/QR viewers cover 100% of the viewport,
+    // Fast path: full-screen opaque media/QR viewers cover 100% of the viewport,
     // so skip laying out and drawing the entire underlying detail page.
     if let Some(index) = view.viewer {
-        viewer(ui, p, app, shots, index);
+        viewer(ui, p, app, &media, poster_url, index);
         return;
     }
     let lang = app.lang_code();
@@ -1414,6 +1460,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         ui.detail_cache = DetailCache { key: cache_key, desc_lines, control_lines, permissions, permission_note, links };
     }
     if let Some(index) = view.qr {
+        ui.video.stop();
         let links = ui.detail_cache.links.clone();
         qr_viewer(ui, p, app, &links, index);
         return;
@@ -1517,7 +1564,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         DetailFocus::About => {
             let end = (ui.about_end - (p.h - BOTTOM_H - 22.0)).max(0.0);
             let start = (ui.about_top - (TOP_H + 10.0)).max(0.0);
-            let base = if shots.is_empty() { 210.0f32 } else { 460.0 };
+            let base = if media.is_empty() { 210.0f32 } else { 460.0 };
             let first = if end <= start { end.max(base.min(start)) } else { start };
             view.about_steps.set(((end - first) / ABOUT_STEP).ceil().max(0.0) as usize);
             (first + view.about_step as f32 * ABOUT_STEP).min(end.max(first))
@@ -1658,54 +1705,142 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         dt,
     );
 
-    // Screenshots, culled vertically when outside `[0, p.h]`.
+    // Preview videos & screenshots, culled vertically when outside `[0, p.h]`.
     let mut y = fy + fact_h + 32.0;
     ui.shots_span = (y - 16.0 + ui.detail_y, y + 30.0 + 216.0 + ui.detail_y);
-    if !shots.is_empty() {
+    if !media.is_empty() {
         let (sw, sh) = (288.0, 216.0);
         let step = sw + 22.0;
         let focus = match view.focus { DetailFocus::Shots(i) => i, _ => 0 };
-        let row_w = shots.len() as f32 * step - 22.0;
+        let row_w = media.len() as f32 * step - 22.0;
         let view_w = p.w - MARGIN * 2.0;
         let target = MARGIN - (focus as f32 * step + sw / 2.0 - view_w / 2.0).clamp(0.0, (row_w - view_w).max(0.0));
         ui.shots_x = if ui.shots_x.is_nan() { target } else { approach(ui.shots_x, target, 14.0, dt) };
-        if y + 30.0 + sh + 20.0 >= 0.0 && y - 20.0 <= p.h {
-            p.text_mid(app.t(T::StoreScreenshots), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { alpha(pal.focus_text, a) } else { fg });
+        let strip_visible = y + 30.0 + sh + 20.0 >= 0.0 && y - 20.0 <= p.h;
+        let card_onscreen = |idx: usize| -> bool {
+            let x = ui.shots_x + idx as f32 * step;
+            x + sw >= 0.0 && x <= p.w
+        };
+        let active_inline_video = if strip_visible && crate::ui::video::VideoPlayer::available() {
+            let preferred = match media.get(focus) {
+                Some(DetailMedia::Video(clip)) if card_onscreen(focus) => Some(*clip),
+                _ => mp4_videos
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, _)| card_onscreen(*idx))
+                    .map(|(_, clip)| clip),
+            };
+            preferred.and_then(|clip| {
+                let path = app.store.video_path(&clip.url)?;
+                ui.video.ensure(path);
+                Some((clip.url.as_str(), path.as_path()))
+            })
+        } else {
+            None
+        };
+        if active_inline_video.is_none() {
+            ui.video.stop();
+        }
+        if strip_visible {
+            let heading = match (!mp4_videos.is_empty(), !shots.is_empty()) {
+                (true, true) => T::StoreMedia,
+                (true, false) => T::StoreVideos,
+                (false, _) => T::StoreScreenshots,
+            };
+            p.text_mid(app.t(heading), MARGIN, y, 26.0, Weight::Display, if matches!(view.focus, DetailFocus::Shots(_)) { alpha(pal.focus_text, a) } else { fg });
             let pop = ui.button_pop.update((41, focus), dt);
-            for (i, url) in shots.iter().enumerate() {
+            for (i, item) in media.iter().enumerate() {
                 let x = ui.shots_x + i as f32 * step;
                 let sy = y + 30.0;
                 if x + sw < 0.0 || x > p.w {
                     continue;
                 }
-                let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
-                match art {
-                    Some((texture, fade)) => {
-                        let shown = ease_out(fade) * a;
-                        if shown < 1.0 {
+                match item {
+                    DetailMedia::Video(clip) => {
+                        let live_tex = active_inline_video
+                            .filter(|(active_url, _)| *active_url == clip.url.as_str())
+                            .and_then(|(_, path)| ui.video.texture_for(path));
+                        if let Some(texture) = live_tex {
+                            p.rect(x, sy, sw, sh, 16.0, alpha(rgb(0x0b0e14), a));
+                            ui.art.draw_frame(
+                                p,
+                                texture,
+                                FrameDraw {
+                                    x,
+                                    y: sy,
+                                    w: sw,
+                                    h: sh,
+                                    radius: 16.0,
+                                    scrim: false,
+                                    tint: tint(a),
+                                    window: None,
+                                    parallax_x: 0.0,
+                                    zoom: 1.0,
+                                    border: None,
+                                },
+                            );
+                        } else {
+                            let poster = app.store.art_path(poster_url).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
                             p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                            if let Some((texture, fade)) = poster {
+                                let shown = ease_out(fade) * a;
+                                ui.art.draw_frame(
+                                    p,
+                                    texture,
+                                    FrameDraw {
+                                        x,
+                                        y: sy,
+                                        w: sw,
+                                        h: sh,
+                                        radius: 16.0,
+                                        scrim: true,
+                                        tint: tint(shown),
+                                        window: None,
+                                        parallax_x: 0.0,
+                                        zoom: 1.0,
+                                        border: None,
+                                    },
+                                );
+                            }
+                            if app.store.video_loading(&clip.url) {
+                                icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(WHITE, 0.85 * a));
+                            } else {
+                                draw_play_badge(p, x + sw / 2.0, sy + sh / 2.0, 24.0, a);
+                            }
                         }
-                        ui.art.draw_frame(
-                            p,
-                            texture,
-                            FrameDraw {
-                                x,
-                                y: sy,
-                                w: sw,
-                                h: sh,
-                                radius: 16.0,
-                                scrim: false,
-                                tint: tint(shown),
-                                window: None,
-                                parallax_x: 0.0,
-                                zoom: 1.0,
-                                border: None,
-                            },
-                        );
+                        draw_video_pill(p, clip, x + 10.0, sy + 10.0, a);
                     }
-                    None => {
-                        p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
-                        icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a));
+                    DetailMedia::Screenshot(url) => {
+                        let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
+                        match art {
+                            Some((texture, fade)) => {
+                                let shown = ease_out(fade) * a;
+                                if shown < 1.0 {
+                                    p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                                }
+                                ui.art.draw_frame(
+                                    p,
+                                    texture,
+                                    FrameDraw {
+                                        x,
+                                        y: sy,
+                                        w: sw,
+                                        h: sh,
+                                        radius: 16.0,
+                                        scrim: false,
+                                        tint: tint(shown),
+                                        window: None,
+                                        parallax_x: 0.0,
+                                        zoom: 1.0,
+                                        border: None,
+                                    },
+                                );
+                            }
+                            None => {
+                                p.rect(x, sy, sw, sh, 16.0, alpha(pal.surface, a));
+                                icons::spinner(p, x + sw / 2.0, sy + sh / 2.0, 14.0, 3.0, alpha(pal.on_surface_variant, 0.6 * a));
+                            }
+                        }
                     }
                 }
                 if view.focus == DetailFocus::Shots(i) && view.viewer.is_none() {
@@ -1715,6 +1850,7 @@ pub fn detail(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
         }
         y += 30.0 + sh + 46.0;
     } else {
+        ui.video.stop();
         ui.shots_x = f32::NAN;
     }
 
@@ -2095,39 +2231,134 @@ pub(super) fn channel_name(channel: Channel) -> T {
     }
 }
 
-/// A screenshot over the whole screen.
-fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, shots: &[String], index: usize) {
+/// A preview video or screenshot over the whole screen.
+fn viewer(ui: &mut Ui, p: &mut Painter, app: &App, media: &[DetailMedia<'_>], poster_url: Option<&str>, index: usize) {
     let pal = p.colors();
     p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05060a));
     let usable_h = (p.h - BOTTOM_H).max(200.0);
     let (max_w, max_h) = (p.w - 120.0, (usable_h - 84.0).max(120.0));
-    let (w, h) = if max_w / max_h > 4.0 / 3.0 { (max_h * 4.0 / 3.0, max_h) } else { (max_w, max_w * 3.0 / 4.0) };
+    let aspect = match media.get(index) {
+        Some(DetailMedia::Video(clip)) => match (clip.width, clip.height) {
+            (Some(vw), Some(vh)) if vw > 0 && vh > 0 => (vw as f32 / vh as f32).clamp(0.5, 2.4),
+            _ => 4.0 / 3.0,
+        },
+        _ => 4.0 / 3.0,
+    };
+    let (w, h) = if max_w / max_h > aspect { (max_h * aspect, max_h) } else { (max_w, max_w / aspect) };
     let block_h = h + 36.0;
     let (x, y) = ((p.w - w) / 2.0, ((usable_h - block_h) * 0.5).max(16.0));
-    if let Some(url) = shots.get(index) {
-        let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
-        match art {
-            Some((texture, _)) => ui.art.draw_frame(
-                p,
-                texture,
-                FrameDraw {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius: 12.0 * (h / 216.0),
-                    scrim: false,
-                    tint: WHITE,
-                    window: None,
-                    parallax_x: 0.0,
-                    zoom: 1.0,
-                    border: None,
-                },
-            ),
-            None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary),
+    match media.get(index) {
+        Some(DetailMedia::Video(clip)) => {
+            if let Some(path) = app.store.video_path(&clip.url) {
+                ui.video.ensure(path);
+                if let Some(texture) = ui.video.texture_for(path) {
+                    let tex_aspect = if texture.width > 0 && texture.height > 0 {
+                        (texture.width as f32 / texture.height as f32).clamp(0.5, 2.4)
+                    } else {
+                        aspect
+                    };
+                    let (vw, vh) = if max_w / max_h > tex_aspect { (max_h * tex_aspect, max_h) } else { (max_w, max_w / tex_aspect) };
+                    let (vx, vy) = ((p.w - vw) / 2.0, ((usable_h - (vh + 36.0)) * 0.5).max(16.0));
+                    ui.art.draw_frame(
+                        p,
+                        texture,
+                        FrameDraw {
+                            x: vx,
+                            y: vy,
+                            w: vw,
+                            h: vh,
+                            radius: 12.0 * (vh / 216.0),
+                            scrim: false,
+                            tint: WHITE,
+                            window: None,
+                            parallax_x: 0.0,
+                            zoom: 1.0,
+                            border: None,
+                        },
+                    );
+                } else {
+                    if let Some((texture, _)) = app.store.art_path(poster_url).and_then(|path| ui.art.get(path, Shape::Frame, app.time)) {
+                        ui.art.draw_frame(
+                            p,
+                            texture,
+                            FrameDraw {
+                                x,
+                                y,
+                                w,
+                                h,
+                                radius: 12.0 * (h / 216.0),
+                                scrim: true,
+                                tint: WHITE,
+                                window: None,
+                                parallax_x: 0.0,
+                                zoom: 1.0,
+                                border: None,
+                            },
+                        );
+                    }
+                    if !ui.video.failed_for(path) {
+                        icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary);
+                    } else {
+                        draw_play_badge(p, p.w / 2.0, y + h / 2.0, 34.0, 1.0);
+                    }
+                }
+            } else {
+                ui.video.stop();
+                if let Some((texture, _)) = app.store.art_path(poster_url).and_then(|path| ui.art.get(path, Shape::Frame, app.time)) {
+                    ui.art.draw_frame(
+                        p,
+                        texture,
+                        FrameDraw {
+                            x,
+                            y,
+                            w,
+                            h,
+                            radius: 12.0 * (h / 216.0),
+                            scrim: true,
+                            tint: WHITE,
+                            window: None,
+                            parallax_x: 0.0,
+                            zoom: 1.0,
+                            border: None,
+                        },
+                    );
+                }
+                icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary);
+            }
+            if let Some(title) = clip.title.as_deref().filter(|t| !t.trim().is_empty()) {
+                let fit = p.fit(title, w - 24.0, 19.0, Weight::Bold);
+                p.text_center(&fit, p.w / 2.0, (y - 16.0).max(16.0), 19.0, Weight::Bold, alpha(WHITE, 0.88));
+            }
+        }
+        Some(DetailMedia::Screenshot(url)) => {
+            ui.video.stop();
+            let art = app.store.art_path(Some(url)).and_then(|path| ui.art.get(path, Shape::Frame, app.time));
+            match art {
+                Some((texture, _)) => ui.art.draw_frame(
+                    p,
+                    texture,
+                    FrameDraw {
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius: 12.0 * (h / 216.0),
+                        scrim: false,
+                        tint: WHITE,
+                        window: None,
+                        parallax_x: 0.0,
+                        zoom: 1.0,
+                        border: None,
+                    },
+                ),
+                None => icons::spinner(p, p.w / 2.0, y + h / 2.0, 20.0, 4.0, pal.primary),
+            }
+        }
+        None => {
+            ui.video.stop();
         }
     }
-    let n = shots.len();
+    let n = media.len();
     for i in 0..n {
         let on = i == index;
         p.circle(p.w / 2.0 + (i as f32 - (n as f32 - 1.0) / 2.0) * 20.0, y + h + 30.0, if on { 6.0 } else { 4.0 }, tint(if on { 1.0 } else { 0.4 }));
@@ -2272,6 +2503,9 @@ pub fn opened(ui: &mut Ui, app: &App, page: Page) {
     ui.detail_end = 0.0;
     ui.about_end = 0.0;
     ui.shots_x = f32::NAN;
+    if page != Page::StoreDetail {
+        ui.video.stop();
+    }
     if page == Page::StoreDetail {
         if let Some(rect) = ui.card_rect.take() {
             ui.expand = Some((rect, app.time));

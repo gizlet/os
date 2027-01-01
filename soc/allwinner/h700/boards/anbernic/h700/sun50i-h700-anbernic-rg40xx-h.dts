@@ -9,18 +9,6 @@
 	model = "Anbernic RG40XX H";
 	compatible = "anbernic,rg40xx-h", "allwinner,sun50i-h700";
 	rocknix-dt-id = "sun50i-h700-anbernic-rg40xx-h";
-
-	/*
-	 * Real-hardware verification on RG40XX H showed slight speaker clipping
-	 * at Line Out 31/31 (0 dB) with onboard digital boost active; 28/31
-	 * (-4.5 dB) stays loud and clean while allowing users to raise 29..31
-	 * in Settings -> Sound (highlighted as high gain) and keeping 31/31 on
-	 * headphones.
-	 */
-	gizlet-audio {
-		line-out-default = <28>;
-		line-out-stock-max = <28>;
-	};
 };
 
 &joypad {

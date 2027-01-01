@@ -114,12 +114,15 @@ mod evdev {
     impl Gamepads {
         pub fn open() -> Gamepads {
             let Ok(dir) = std::fs::read_dir("/dev/input") else { return Gamepads(Vec::new()) };
+            // Sample live EVIOCGKEY bitmaps on both physical gamepads and gizlet-vpad/*
+            // without skipping physical pads: hold_select does not consume events, and
+            // reading physical EVIOCGKEY guarantees holding SELECT escapes a crashing
+            // custom launcher even while gizlet-inputd defers SELECT for virtual FN.
             let pads = dir
                 .flatten()
                 .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
                 .filter_map(|entry| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(entry.path()).ok())
                 .filter(|file| !gizlet_device::virtual_input::is_broker_device_fd(file.as_raw_fd()))
-                .filter(|file| !gizlet_controllers::inputd::should_skip_physical_gamepad(file.as_raw_fd()))
                 .filter(|file| bits(file, EVIOCGBIT_KEY).is_some_and(|caps| FACE.iter().any(|&code| bit(&caps, code))))
                 .map(|file| {
                     let mut axes = [0u8; 8];

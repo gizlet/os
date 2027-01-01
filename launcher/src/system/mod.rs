@@ -1613,7 +1613,11 @@ fn persist_active_volume(persister: &LevelPersister, value: f32) {
             }
         }
     }
-    persister.save_onboard_volume(vol);
+    #[cfg(target_os = "linux")]
+    let headphones = gizlet_device::audio_volume::JackSwitch::default().headphones_inserted();
+    #[cfg(not(target_os = "linux"))]
+    let headphones = false;
+    persister.save_onboard_volume_for(headphones, vol);
 }
 
 fn fast_worker(
@@ -2766,7 +2770,7 @@ mod tests {
             fn run(&mut self, action: PowerAction) -> Result<(), String> {
                 if action == PowerAction::Reboot {
                     let b = gizlet_device::device_levels::load_brightness(&self.prefix);
-                    let v = gizlet_device::device_levels::AudioVolumeStore::load(&self.prefix).onboard;
+                    let v = gizlet_device::device_levels::AudioVolumeStore::load(&self.prefix).speaker;
                     let ok = b == Some(35) && v == Some(SavedVolume::new(40, false));
                     self.saw_persisted_on_reboot.store(ok, Ordering::Release);
                     self.done.wait();

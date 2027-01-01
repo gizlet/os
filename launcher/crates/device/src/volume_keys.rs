@@ -324,7 +324,7 @@ impl OsdController {
     /// capsule, or before the display is up.
     pub fn full_screen(&self) -> Option<(u32, u32)> {
         let valid = |info: OsdInfo| -> Option<(u32, u32)> {
-            let (w, h) = (info.crtc_w & !3, info.crtc_h & !3);
+            let (w, h) = (info.crtc_w & !1, info.crtc_h & !1);
             (w >= 160 && h >= 120 && info.max_w >= w && info.max_h >= h).then_some((w, h))
         };
         let (lock, _) = &*self.shared;

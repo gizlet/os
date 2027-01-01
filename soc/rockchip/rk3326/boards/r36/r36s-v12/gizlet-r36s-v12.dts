@@ -22,8 +22,8 @@
 		speaker-headroom-default-db = <0>;
 		speaker-headroom-stock-min-db = <0>;
 		speaker-headroom-min-db = <0>;
-		speaker-boost-default-db = <8>;
-		speaker-boost-stock-max-db = <8>;
+		speaker-boost-default-db = <4>;
+		speaker-boost-stock-max-db = <6>;
 		speaker-boost-max-db = <12>;
 	};
 

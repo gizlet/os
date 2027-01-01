@@ -3868,6 +3868,7 @@ mod tests {
             title: "Mother 3".into(),
             display_path: "roms/gba/mother3.gba".into(),
             zip_entry: None,
+            zip_entry_b64: None,
         };
         app.roms.match_caches.insert(
             "uuid:TF1-DATA".into(),

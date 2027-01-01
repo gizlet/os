@@ -52,19 +52,19 @@
              handle_line(buf, dsi, ctx);
              kfree(buf);
          }
-@@ -378,6 +382,12 @@
+@@ -377,6 +381,12 @@
+         } else {
              ret = mipi_dsi_dcs_write(dsi, iseq->dcs, iseq->data, iseq->len);
              dev_dbg(dev, "iseq %02x len=%d -> %d\n", iseq->dcs, iseq->len, ret);
-         }
++        }
 +        if (!iseq->read && ret < 0 &&
 +            (ctx->profile_selected ||
 +             of_property_read_bool(dev->of_node, "gizlet,full-panel-init"))) {
 +            dev_err(dev, "DSI initialization write failed: %d\n", ret);
 +            return ret;
-+        }
+         }
          if (iseq->wait) {
              msleep(iseq->wait);
-         }
 @@ -407,6 +417,9 @@
      if (ret < 0)
          dev_err(ctx->dev, "failed to enter sleep mode: %d\n", ret);
@@ -104,7 +104,7 @@
      }
  
      msleep(ctx->delays.enable);
-@@ -480,8 +496,120 @@
+@@ -480,8 +496,130 @@
  disable_vdd:
      regulator_disable(ctx->vdd);
      return ret;
@@ -158,6 +158,16 @@
 +        ctx->iseq = alternate.iseq;
 +        ctx->size = alternate.size;
 +        ctx->delays = alternate.delays;
++        if (of_property_present(profile, "rotation")) {
++            enum drm_panel_orientation ori;
++
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0))
++            if (!drm_of_get_panel_orientation(profile, &ori))
++#else
++            if (!of_drm_get_panel_orientation(profile, &ori))
++#endif
++                ctx->orientation = ori;
++        }
 +        gizlet_selected_panel_profile = profile->name;
 +        dev_info(ctx->dev, "display ID %*ph matched %pOFn\n", (int)len, id, profile);
 +        return;

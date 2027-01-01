@@ -8,8 +8,10 @@
 //! on every host platform.
 
 use super::config::{DeviceProfile, InputdConfig, MAX_SLOTS};
+use super::virtual_fn::{SelectHoldFilter, SelectPreSync};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 // Standard Linux evdev constants (linux/input-event-codes.h).
 pub const EV_KEY: u16 = 0x01;
@@ -565,6 +567,12 @@ impl PhysicalDeviceState {
         self.fn_switch
     }
 
+    /// Whether the normalized `SELECT` key (`BTN_SELECT` or `KEY_BACK` alias) is
+    /// currently held on this physical device.
+    pub fn select_held(&self) -> bool {
+        self.select
+    }
+
     /// Recomputes axis layout after sibling nodes merge additional `EV_ABS` axes.
     pub fn refresh_layout(&mut self) {
         self.right_stick_layout = detect_right_stick_layout(&self.abs, self.info.has_right_stick);
@@ -726,6 +734,55 @@ impl SlotRouter {
             slots.entry(0).or_default().merge(&remote);
         }
         slots
+    }
+
+    /// Computes active virtual slots while applying the system-reserved Hold-`SELECT`
+    /// virtual-FN filter to Player 1 (`slot0`) physical controllers.
+    ///
+    /// Slots `1..MAX_SLOTS` and BT remote inputs pass through untouched.
+    pub fn compute_slots_filtered(
+        &self,
+        cfg: &InputdConfig,
+        filter: &mut SelectHoldFilter,
+        bypass: bool,
+        now: Instant,
+    ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync) {
+        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
+        let mut slot0_ids: Vec<&str> = Vec::new();
+        let mut pre_sync = SelectPreSync::None;
+        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
+
+        for dev in self.devices.values() {
+            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
+            let Some(slot) = prof.slot_mode.target_slot() else {
+                continue;
+            };
+            if slot >= MAX_SLOTS {
+                continue;
+            }
+            let mut state = dev.resolve(&prof, cfg.dpad_as_left_stick);
+            if slot == 0 {
+                slot0_ids.push(&dev.info.id);
+                let out = filter.update(&dev.info.id, &state, bypass, now);
+                state.select = out.select_out;
+                state.mode |= out.mode_out;
+                if out.select_out && out.pre_sync != SelectPreSync::ReleaseSelectFirst {
+                    non_releasing_select = true;
+                }
+                pre_sync = pre_sync.merge(out.pre_sync);
+            }
+            slots.entry(slot).or_default().merge(&state);
+        }
+        filter.retain_devices(&slot0_ids);
+        if let Some(remote) = self.remote_state {
+            slots.entry(0).or_default().merge(&remote);
+        }
+        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
+            && non_releasing_select
+        {
+            pre_sync = SelectPreSync::None;
+        }
+        (slots, pre_sync)
     }
 
     /// Whether the built-in handheld controller lacks physical analog sticks.

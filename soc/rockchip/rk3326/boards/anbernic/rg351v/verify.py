@@ -20,7 +20,7 @@ def check(dtb, fdt, check_device_tree):
         "G size=52,70 delays=20,96,20,120,20 format=rgb888 lanes=4 flags=0xa03",
         "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1",
     ], init="c0b3d8d711c85d52b43925a1f532f13f56a08b6ce0800b291d263f0aa37af791")
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     board.gpios(("/rk817-sound", "simple-audio-card,hp-det-gpios", GPIO2, 22, 1))
 
     # An internal USB hub connects the gamepad, the Wi-Fi and the outer port, so this port is always a host.

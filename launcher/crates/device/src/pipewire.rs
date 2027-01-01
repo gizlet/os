@@ -31,6 +31,10 @@ pub const ONBOARD_HW_SINK_NAME: &str = "gizlet_hw_onboard";
 pub const CAST_NULL_SINK_NAME: &str = "gizlet_cast_sink";
 pub const ATVV_MIC_SOURCE_NAME: &str = "gizlet_atvv_mic";
 pub const BOOST_PARAM_NAME: &str = "gizlet_boost:gain_db";
+pub const BOOST_HPF_PARAM_NAME: &str = "gizlet_boost:hpf_hz";
+pub const SPEAKER_HPF_HZ: f32 = 200.0;
+pub const HPF_BYPASS_HZ: f32 = 0.0;
+pub const BOOST_HPF_MAX_HZ: f32 = 400.0;
 pub const BOOST_LADSPA_PLUGIN: &str = "/usr/lib/ladspa/libgizlet_boost_ladspa.so";
 pub const BOOST_MIN_DB: f32 = -12.0;
 /// Maximum boost supported by the current LADSPA plugin (`GIZLET_BOOST_MAX_DB`).
@@ -217,16 +221,23 @@ pub mod pod {
     pub const SPA_TYPE_OBJECT_PROPS: u32 = 0x40002;
     pub const SPA_TYPE_OBJECT_FORMAT: u32 = 0x40003;
     pub const SPA_TYPE_OBJECT_PARAM_PROFILE: u32 = 0x40007;
+    pub const SPA_TYPE_OBJECT_PARAM_ROUTE: u32 = 0x40009;
 
     pub const SPA_PARAM_PROPS: u32 = 2;
     pub const SPA_PARAM_ENUM_FORMAT: u32 = 3;
     pub const SPA_PARAM_PROFILE: u32 = 9;
+    pub const SPA_PARAM_ROUTE: u32 = 13;
 
     pub const SPA_PROP_MUTE: u32 = 0x10004;
     pub const SPA_PROP_CHANNEL_VOLUMES: u32 = 0x10008;
     pub const SPA_PROP_PARAMS: u32 = 0x80001;
 
     pub const SPA_PARAM_PROFILE_INDEX: u32 = 1;
+
+    pub const SPA_PARAM_ROUTE_INDEX: u32 = 1;
+    pub const SPA_PARAM_ROUTE_DEVICE: u32 = 3;
+    pub const SPA_PARAM_ROUTE_PROPS: u32 = 10;
+    pub const SPA_PARAM_ROUTE_SAVE: u32 = 13;
 
     pub const SPA_MEDIA_TYPE_AUDIO: u32 = 1;
     pub const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
@@ -340,6 +351,19 @@ pub mod pod {
             self.pad8();
         }
 
+        fn pod_object(&mut self, obj_type: u32, obj_id: u32, build: impl FnOnce(&mut Self)) {
+            let header_pos = self.buf.len();
+            self.u32(0);
+            self.u32(SPA_TYPE_OBJECT);
+            let body_start = self.buf.len();
+            self.u32(obj_type);
+            self.u32(obj_id);
+            build(self);
+            let body_size = (self.buf.len() - body_start) as u32;
+            self.buf[header_pos..header_pos + 4].copy_from_slice(&body_size.to_le_bytes());
+            self.pad8();
+        }
+
         fn prop(&mut self, key: u32, build_val: impl FnOnce(&mut Self)) {
             self.u32(key);
             self.u32(0); // flags
@@ -348,15 +372,7 @@ pub mod pod {
 
         fn finish_object(obj_type: u32, obj_id: u32, build: impl FnOnce(&mut Self)) -> Vec<u8> {
             let mut w = Self::default();
-            w.u32(0);
-            w.u32(SPA_TYPE_OBJECT);
-            let body_start = w.buf.len();
-            w.u32(obj_type);
-            w.u32(obj_id);
-            build(&mut w);
-            let body_size = (w.buf.len() - body_start) as u32;
-            w.buf[0..4].copy_from_slice(&body_size.to_le_bytes());
-            w.pad8();
+            w.pod_object(obj_type, obj_id, build);
             w.buf
         }
     }
@@ -371,16 +387,53 @@ pub mod pod {
         })
     }
 
-    /// Encodes `SPA_PARAM_Props` updating `gizlet_boost:gain_db` on the
+    /// Encodes `SPA_PARAM_Props` updating one float control parameter on the
     /// filter-chain node (`SPA_PROP_params = Struct(String, Float)`).
-    pub fn build_props_boost_gain_db(gain_db: f32) -> Vec<u8> {
+    fn build_props_filter_param_f32(param_name: &str, value: f32) -> Vec<u8> {
         Writer::finish_object(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
             w.prop(SPA_PROP_PARAMS, |w| {
                 w.pod_struct(|w| {
-                    w.pod_string(super::BOOST_PARAM_NAME);
-                    w.pod_float(gain_db);
+                    w.pod_string(param_name);
+                    w.pod_float(value);
                 });
             });
+        })
+    }
+
+    /// Encodes `SPA_PARAM_Props` updating `gizlet_boost:gain_db` on the
+    /// filter-chain node (`SPA_PROP_params = Struct(String, Float)`).
+    pub fn build_props_boost_gain_db(gain_db: f32) -> Vec<u8> {
+        build_props_filter_param_f32(super::BOOST_PARAM_NAME, gain_db)
+    }
+
+    /// Encodes `SPA_PARAM_Props` updating `gizlet_boost:hpf_hz` on the
+    /// filter-chain node (`SPA_PROP_params = Struct(String, Float)`).
+    pub fn build_props_boost_hpf_hz(hz: f32) -> Vec<u8> {
+        build_props_filter_param_f32(super::BOOST_HPF_PARAM_NAME, hz)
+    }
+
+    /// Encodes `SPA_PARAM_Route` setting `channelVolumes` / `mute` and `save`
+    /// on a PipeWire Device route, matching WirePlumber's mixer API so BlueZ
+    /// AVRCP `SetAbsoluteVolume` and `state-routes.lua` persistence stay in sync.
+    pub fn build_route_volume_mute(
+        index: i32,
+        device: i32,
+        channel_volumes: &[f32],
+        mute: Option<bool>,
+        save: bool,
+    ) -> Vec<u8> {
+        Writer::finish_object(SPA_TYPE_OBJECT_PARAM_ROUTE, SPA_PARAM_ROUTE, |w| {
+            w.prop(SPA_PARAM_ROUTE_INDEX, |w| w.pod_int(index));
+            w.prop(SPA_PARAM_ROUTE_DEVICE, |w| w.pod_int(device));
+            w.prop(SPA_PARAM_ROUTE_PROPS, |w| {
+                w.pod_object(SPA_TYPE_OBJECT_PROPS, SPA_PARAM_PROPS, |w| {
+                    w.prop(SPA_PROP_CHANNEL_VOLUMES, |w| w.pod_array_f32(channel_volumes));
+                    if let Some(m) = mute {
+                        w.prop(SPA_PROP_MUTE, |w| w.pod_bool(m));
+                    }
+                });
+            });
+            w.prop(SPA_PARAM_ROUTE_SAVE, |w| w.pod_bool(save));
         })
     }
 
@@ -429,11 +482,32 @@ pub enum SinkKind {
     Other,
 }
 
+/// Addressing tuple for updating a PipeWire Device's `SPA_PARAM_Route`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteTarget {
+    pub device_id: u32,
+    pub route_index: i32,
+    pub route_device: i32,
+}
+
+/// Active route exposed in `PipeWire:Interface:Device` `info.params.Route`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteInfo {
+    pub index: i32,
+    pub device: i32,
+    pub direction: String,
+    pub channels: Option<usize>,
+    pub volume: Option<f32>,
+    pub mute: Option<bool>,
+}
+
 /// Snapshot of one PipeWire `Audio/Sink` node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SinkInfo {
     pub id: u32,
     pub device_id: Option<u32>,
+    pub card_profile_device: Option<i32>,
+    pub route_index: Option<i32>,
     pub name: String,
     pub description: String,
     pub kind: SinkKind,
@@ -444,10 +518,21 @@ pub struct SinkInfo {
     pub mute: bool,
     /// `gizlet_boost:gain_db` if exposed on this filter-chain node.
     pub boost_gain_db: Option<f32>,
+    /// `gizlet_boost:hpf_hz` if exposed on this filter-chain node.
+    pub boost_hpf_hz: Option<f32>,
     pub priority_session: i32,
 }
 
 impl SinkInfo {
+    /// Returns the Device `SPA_PARAM_Route` target backing this sink, when known.
+    pub fn route_target(&self) -> Option<RouteTarget> {
+        Some(RouteTarget {
+            device_id: self.device_id?,
+            route_index: self.route_index?,
+            route_device: self.card_profile_device?,
+        })
+    }
+
     /// Returns the UI perceptual volume (`0.0..=1.0`), or `0.0` when muted.
     pub fn slider_level(&self) -> Option<f32> {
         if self.mute {
@@ -487,7 +572,7 @@ pub struct SourceInfo {
 }
 
 /// Snapshot of one PipeWire `Device` object (ALSA or BlueZ card).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
     pub id: u32,
     pub name: String,
@@ -495,6 +580,7 @@ pub struct DeviceInfo {
     pub usb_vid_pid: Option<String>,
     pub active_profile_index: Option<i32>,
     pub off_profile_index: Option<i32>,
+    pub routes: Vec<RouteInfo>,
 }
 
 /// Parsed snapshot of the live PipeWire graph (`pw-dump`).
@@ -513,6 +599,7 @@ impl GraphSnapshot {
             serde_json::from_str(json).map_err(|e| format!("invalid pw-dump json: {e}"))?;
         let mut snap = GraphSnapshot::default();
         let mut device_usb_map: HashMap<u32, (Option<String>, Option<u32>)> = HashMap::new();
+        let mut device_routes_map: HashMap<u32, Vec<RouteInfo>> = HashMap::new();
 
         // First pass: Metadata & Devices (so Nodes can inherit USB vid:pid / alsa.card).
         for obj in &arr {
@@ -585,6 +672,9 @@ impl GraphSnapshot {
                         .and_then(Value::as_i64)
                         .map(|i| i as i32);
 
+                    let routes = parse_device_routes(params);
+                    device_routes_map.insert(id, routes.clone());
+
                     snap.devices.push(DeviceInfo {
                         id,
                         name,
@@ -592,6 +682,7 @@ impl GraphSnapshot {
                         usb_vid_pid,
                         active_profile_index,
                         off_profile_index,
+                        routes,
                     });
                 }
                 _ => {}
@@ -627,6 +718,25 @@ impl GraphSnapshot {
             }
 
             let device_id = prop_u32(props, "device.id");
+            let mut card_profile_device = prop_i32(props, "card.profile.device");
+            let matched_route = device_id
+                .and_then(|did| device_routes_map.get(&did))
+                .and_then(|routes| {
+                    if let Some(cpd) = card_profile_device {
+                        routes
+                            .iter()
+                            .find(|r| r.device == cpd && !r.direction.eq_ignore_ascii_case("Input"))
+                            .or_else(|| routes.iter().find(|r| r.device == cpd))
+                    } else {
+                        routes
+                            .iter()
+                            .find(|r| r.direction.eq_ignore_ascii_case("Output"))
+                    }
+                });
+            let route_index = matched_route.map(|r| r.index);
+            if card_profile_device.is_none() {
+                card_profile_device = matched_route.map(|r| r.device);
+            }
             let (dev_vid_pid, dev_card) = device_id
                 .and_then(|did| device_usb_map.get(&did).cloned())
                 .unwrap_or((None, None));
@@ -635,11 +745,27 @@ impl GraphSnapshot {
                 .or(dev_card);
             let kind = classify_sink(&name, props, dev_vid_pid, alsa_card);
             let priority_session = prop_i32(props, "priority.session").unwrap_or(0);
-            let (channels, volume, mute, boost_gain_db) = parse_node_props_params(info);
+            let (mut channels, mut volume, mut mute, has_node_mute, boost_gain_db, boost_hpf_hz) =
+                parse_node_props_params(info);
+            if let Some(route) = matched_route {
+                if volume.is_none() {
+                    volume = route.volume;
+                }
+                if channels.is_none() {
+                    channels = route.channels;
+                }
+                if !has_node_mute {
+                    if let Some(rm) = route.mute {
+                        mute = rm;
+                    }
+                }
+            }
 
             snap.sinks.push(SinkInfo {
                 id,
                 device_id,
+                card_profile_device,
+                route_index,
                 name,
                 description,
                 kind,
@@ -648,6 +774,7 @@ impl GraphSnapshot {
                 volume,
                 mute,
                 boost_gain_db,
+                boost_hpf_hz,
                 priority_session,
             });
         }
@@ -882,23 +1009,78 @@ fn parse_node_sample_rate(props: Option<&Value>, info: Option<&Value>) -> Option
     None
 }
 
-fn parse_node_props_params(info: Option<&Value>) -> (Option<usize>, Option<f32>, bool, Option<f32>) {
+fn parse_device_routes(params: Option<&Value>) -> Vec<RouteInfo> {
+    let Some(arr) = params.and_then(|p| p.get("Route")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(index) = entry.get("index").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(device) = entry.get("device").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) else {
+            continue;
+        };
+        let direction = entry
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let props = entry.get("props");
+        let mute = props.and_then(|p| p.get("mute")).and_then(Value::as_bool);
+        let mut channels = None;
+        let mut volume = None;
+        if let Some(cvs) = props
+            .and_then(|p| p.get("channelVolumes"))
+            .and_then(Value::as_array)
+        {
+            let vals: Vec<f32> = cvs
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|v| v as f32)
+                .collect();
+            if !vals.is_empty() {
+                channels = Some(vals.len());
+                let avg = vals.iter().sum::<f32>() / vals.len() as f32;
+                volume = Some(avg.clamp(0.0, 1.5));
+            }
+        } else if let Some(v) = props.and_then(|p| p.get("volume")).and_then(Value::as_f64) {
+            volume = Some((v as f32).clamp(0.0, 1.5));
+        }
+        out.push(RouteInfo {
+            index,
+            device,
+            direction,
+            channels,
+            volume,
+            mute,
+        });
+    }
+    out
+}
+
+fn parse_node_props_params(
+    info: Option<&Value>,
+) -> (Option<usize>, Option<f32>, bool, bool, Option<f32>, Option<f32>) {
     let mut channels = None;
     let mut volume = None;
     let mut mute = false;
+    let mut has_mute = false;
     let mut boost_gain_db = None;
+    let mut boost_hpf_hz = None;
 
     let Some(props_arr) = info
         .and_then(|i| i.get("params"))
         .and_then(|p| p.get("Props"))
         .and_then(Value::as_array)
     else {
-        return (channels, volume, mute, boost_gain_db);
+        return (channels, volume, mute, has_mute, boost_gain_db, boost_hpf_hz);
     };
 
     for entry in props_arr {
         if let Some(m) = entry.get("mute").and_then(Value::as_bool) {
             mute = m;
+            has_mute = true;
         }
         if let Some(cvs) = entry.get("channelVolumes").and_then(Value::as_array) {
             let vals: Vec<f32> = cvs
@@ -918,16 +1100,24 @@ fn parse_node_props_params(info: Option<&Value>) -> (Option<usize>, Option<f32>,
         }
         if let Some(params) = entry.get("params").and_then(Value::as_array) {
             for pair in params.chunks_exact(2) {
-                if pair[0].as_str() == Some(BOOST_PARAM_NAME) {
-                    if let Some(g) = pair[1].as_f64() {
-                        boost_gain_db = Some(g as f32);
+                match pair[0].as_str() {
+                    Some(BOOST_PARAM_NAME) => {
+                        if let Some(g) = pair[1].as_f64() {
+                            boost_gain_db = Some(g as f32);
+                        }
                     }
+                    Some(BOOST_HPF_PARAM_NAME) => {
+                        if let Some(h) = pair[1].as_f64() {
+                            boost_hpf_hz = Some(h as f32);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    (channels, volume, mute, boost_gain_db)
+    (channels, volume, mute, has_mute, boost_gain_db, boost_hpf_hz)
 }
 
 /// Queries the live PipeWire graph via `pw-dump` (preferring the manager socket
@@ -1902,8 +2092,12 @@ pub mod linux {
             }
         }
 
-        pub fn set_device_profile(&mut self, device_id: u32, profile_index: i32) -> Result<(), String> {
-            let pod_bytes = pod::build_profile_index(profile_index);
+        pub fn set_device_param(
+            &mut self,
+            device_id: u32,
+            param_id: u32,
+            pod_bytes: &[u8],
+        ) -> Result<(), String> {
             unsafe {
                 (self.lib.pw_thread_loop_lock)(self.thread_loop);
                 let res = (|| {
@@ -1922,20 +2116,51 @@ pub mod linux {
                     }
                     let rc = pw_device_set_param(
                         proxy,
-                        pod::SPA_PARAM_PROFILE,
+                        param_id,
                         0,
                         pod_bytes.as_ptr().cast(),
                     );
                     let sync_res = self.sync_locked();
                     (self.lib.pw_proxy_destroy)(proxy);
                     if rc < 0 {
-                        return Err(format!("pw_device_set_param({device_id}) failed ({rc})"));
+                        return Err(format!(
+                            "pw_device_set_param({device_id}, {param_id}) failed ({rc})"
+                        ));
                     }
                     sync_res
                 })();
                 (self.lib.pw_thread_loop_unlock)(self.thread_loop);
                 res
             }
+        }
+
+        pub fn set_device_profile(&mut self, device_id: u32, profile_index: i32) -> Result<(), String> {
+            let pod_bytes = pod::build_profile_index(profile_index);
+            self.set_device_param(device_id, pod::SPA_PARAM_PROFILE, &pod_bytes)
+        }
+
+        /// Sets linear `channelVolumes` (`0.0..=1.0`), `mute`, and `save` via
+        /// `SPA_PARAM_Route` on a PipeWire Device, matching WirePlumber's mixer
+        /// API so BlueZ AVRCP absolute volume and `state-routes.lua` persistence
+        /// stay in sync across reconnects and suspends.
+        pub fn set_device_route_volume_mute(
+            &mut self,
+            target: RouteTarget,
+            channels: usize,
+            linear_vol: f32,
+            mute: bool,
+            save: bool,
+        ) -> Result<(), String> {
+            let ch = channels.clamp(1, 8);
+            let vols = vec![linear_vol.clamp(0.0, 1.5); ch];
+            let pod_bytes = pod::build_route_volume_mute(
+                target.route_index,
+                target.route_device,
+                &vols,
+                Some(mute),
+                save,
+            );
+            self.set_device_param(target.device_id, pod::SPA_PARAM_ROUTE, &pod_bytes)
         }
 
         /// Sets linear `channelVolumes` (`0.0..=1.0`) and `mute` on `node_id`.
@@ -1952,6 +2177,26 @@ pub mod linux {
             self.set_node_param(node_id, pod::SPA_PARAM_PROPS, &pod_bytes)
         }
 
+        /// Sets volume and mute for `sink`, preferring Device `SPA_PARAM_Route`
+        /// (`save = true`) when the sink is backed by a PipeWire Device route
+        /// (Bluetooth A2DP / USB Audio) and falling back to Node `SPA_PARAM_Props`.
+        pub fn set_sink_volume_mute(
+            &mut self,
+            sink: &SinkInfo,
+            linear_vol: f32,
+            mute: bool,
+        ) -> Result<(), String> {
+            if let Some(route) = sink.route_target() {
+                if self
+                    .set_device_route_volume_mute(route, sink.channels, linear_vol, mute, true)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            self.set_node_volume_mute(sink.id, sink.channels, linear_vol, mute)
+        }
+
         /// Sets `gizlet_boost:gain_db` on `gizlet_onboard_sink` (no-op error if absent).
         pub fn set_onboard_boost_gain_db(&mut self, gain_db: f32) -> Result<(), String> {
             let Some(id) = self.find_node_id(ONBOARD_SINK_NAME) else {
@@ -1965,6 +2210,41 @@ pub mod linux {
             };
             let pod_bytes = pod::build_props_boost_gain_db(clamped);
             self.set_node_param(id, pod::SPA_PARAM_PROPS, &pod_bytes)
+        }
+
+        /// Sets `gizlet_boost:hpf_hz` on `gizlet_onboard_sink` (`200.0` for small
+        /// onboard speakers, `0.0` bypass for headphones and Cast).
+        pub fn set_onboard_boost_hpf_hz(&mut self, hz: f32) -> Result<(), String> {
+            let Some(id) = self.find_node_id(ONBOARD_SINK_NAME) else {
+                return Err(format!("{ONBOARD_SINK_NAME} node not found"));
+            };
+            let clamped = if hz.is_finite() {
+                hz.clamp(0.0, super::BOOST_HPF_MAX_HZ)
+            } else {
+                0.0
+            };
+            let pod_bytes = pod::build_props_boost_hpf_hz(clamped);
+            self.set_node_param(id, pod::SPA_PARAM_PROPS, &pod_bytes)
+        }
+
+        /// Pins the onboard hardware ALSA Device route (`alsa_card.platform-*`)
+        /// to digital unity (`1.0`, `save = true`) so WirePlumber's default
+        /// `0.216` route volume never re-attenuates `gizlet_hw_onboard` after
+        /// suspend/resume or service restart.
+        pub fn ensure_onboard_route_unity(&mut self) {
+            if let Ok(snap) = query_graph() {
+                if let Some(hw) = snap.onboard_hw_sink() {
+                    if let Some(route) = hw.route_target() {
+                        let _ = self.set_device_route_volume_mute(
+                            route,
+                            hw.channels,
+                            1.0,
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
         }
 
         /// Keeps `gizlet_hw_onboard` and `gizlet_onboard_sink` at digital unity (`1.0`)
@@ -2662,6 +2942,35 @@ pub mod linux {
         mgr.set_onboard_boost_gain_db(0.0)?;
         wait_boost_gain(0.0)?;
 
+        // Verify `gizlet_boost:hpf_hz` POD round-trip when the updated LADSPA plugin is installed.
+        if query_graph()
+            .ok()
+            .and_then(|g| g.onboard_boost_sink()?.boost_hpf_hz)
+            .is_some()
+        {
+            let wait_hpf = |expected: f32| -> Result<(), String> {
+                let mut last = None;
+                for _ in 0..20 {
+                    if let Ok(snap) = query_graph() {
+                        if let Some(h) = snap.onboard_boost_sink().and_then(|s| s.boost_hpf_hz) {
+                            last = Some(h);
+                            if (h - expected).abs() <= 0.5 {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(format!(
+                    "expected gizlet_boost:hpf_hz {expected} Hz, got {last:?}"
+                ))
+            };
+            mgr.set_onboard_boost_hpf_hz(SPEAKER_HPF_HZ)?;
+            wait_hpf(SPEAKER_HPF_HZ)?;
+            mgr.set_onboard_boost_hpf_hz(HPF_BYPASS_HZ)?;
+            wait_hpf(HPF_BYPASS_HZ)?;
+        }
+
         // Verify SPA vtable `pw_core_create_object` + Drop cleanup for `PwNullSink`.
         {
             let _cast = PwNullSink::create(CAST_NULL_SINK_NAME, "Gizlet Cast Selftest", 2000)?;
@@ -2934,6 +3243,40 @@ mod tests {
             pod::build_audio_raw_format(16_000, 1, true),
             expected_raw_16000_1ch
         );
+
+        // Verify SPA_PARAM_Route (index=1, device=0, props=build_props_volume_mute([0.5, 0.5], false), save=true)
+        // matches PipeWire 1.4.2 SPA_TYPE_OBJECT_ParamRoute (0x40009), SPA_PARAM_Route (13).
+        let route_pod = pod::build_route_volume_mute(1, 0, &[0.5, 0.5], Some(false), true);
+        assert_eq!(route_pod.len(), 168);
+        assert_eq!(route_pod.len() % 8, 0);
+        let u32_at = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        assert_eq!(u32_at(&route_pod, 0), 160); // body size
+        assert_eq!(u32_at(&route_pod, 4), pod::SPA_TYPE_OBJECT);
+        assert_eq!(u32_at(&route_pod, 8), pod::SPA_TYPE_OBJECT_PARAM_ROUTE);
+        assert_eq!(u32_at(&route_pod, 12), pod::SPA_PARAM_ROUTE);
+        // Prop 1: index = 1 (Int)
+        assert_eq!(u32_at(&route_pod, 16), pod::SPA_PARAM_ROUTE_INDEX);
+        assert_eq!(u32_at(&route_pod, 28), pod::SPA_TYPE_INT);
+        assert_eq!(u32_at(&route_pod, 32), 1);
+        // Prop 2: device = 0 (Int)
+        assert_eq!(u32_at(&route_pod, 40), pod::SPA_PARAM_ROUTE_DEVICE);
+        assert_eq!(u32_at(&route_pod, 52), pod::SPA_TYPE_INT);
+        assert_eq!(u32_at(&route_pod, 56), 0);
+        // Prop 3: props = exact nested SPA_TYPE_OBJECT_Props matching expected_vol_mute
+        assert_eq!(u32_at(&route_pod, 64), pod::SPA_PARAM_ROUTE_PROPS);
+        assert_eq!(&route_pod[72..144], &expected_vol_mute);
+        // Prop 4: save = true (Bool)
+        assert_eq!(u32_at(&route_pod, 144), pod::SPA_PARAM_ROUTE_SAVE);
+        assert_eq!(u32_at(&route_pod, 156), pod::SPA_TYPE_BOOL);
+        assert_eq!(u32_at(&route_pod, 160), 1);
+
+        // Verify gizlet_boost:hpf_hz POD encodes cleanly as 8-byte aligned SPA_PROP_params.
+        let hpf_pod = pod::build_props_boost_hpf_hz(SPEAKER_HPF_HZ);
+        assert_eq!(hpf_pod.len() % 8, 0);
+        assert_eq!(u32_at(&hpf_pod, 4), pod::SPA_TYPE_OBJECT);
+        assert_eq!(u32_at(&hpf_pod, 8), pod::SPA_TYPE_OBJECT_PROPS);
+        assert_eq!(u32_at(&hpf_pod, 16), pod::SPA_PROP_PARAMS);
+        assert!(hpf_pod.windows(BOOST_HPF_PARAM_NAME.len()).any(|w| w == BOOST_HPF_PARAM_NAME.as_bytes()));
     }
 
     #[test]
@@ -2976,6 +3319,35 @@ mod tests {
                         "api.alsa.card": 1,
                         "device.vendor.id": "0x3302",
                         "device.product.id": "0x29e3"
+                    },
+                    "params": {
+                        "Route": [
+                            {
+                                "index": 1,
+                                "device": 0,
+                                "direction": "Output",
+                                "props": { "mute": false, "channelVolumes": [0.216, 0.216] }
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "id": 42,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "device.name": "bluez_card.11_22_33_44_55_66"
+                    },
+                    "params": {
+                        "Route": [
+                            {
+                                "index": 2,
+                                "device": 0,
+                                "direction": "Output",
+                                "props": { "mute": false, "channelVolumes": [0.512, 0.512] }
+                            }
+                        ]
                     }
                 }
             },
@@ -2995,7 +3367,7 @@ mod tests {
                             {
                                 "mute": false,
                                 "channelVolumes": [1.0, 1.0],
-                                "params": ["gizlet_boost:gain_db", 4.5]
+                                "params": ["gizlet_boost:gain_db", 4.5, "gizlet_boost:hpf_hz", 200.0]
                             }
                         ]
                     }
@@ -3010,6 +3382,7 @@ mod tests {
                         "node.description": "Moondrop Dawn Pro",
                         "media.class": "Audio/Sink",
                         "device.id": 41,
+                        "card.profile.device": "0",
                         "priority.session": 2000,
                         "audio.rate": 48000
                     },
@@ -3028,6 +3401,8 @@ mod tests {
                         "node.name": "bluez_output.11_22_33_44_55_66.1",
                         "node.description": "AirPods Pro",
                         "media.class": "Audio/Sink",
+                        "device.id": 42,
+                        "card.profile.device": "0",
                         "api.bluez5.address": "11:22:33:44:55:66",
                         "api.bluez5.codec": "aptx_ll",
                         "priority.session": 3000,
@@ -3065,11 +3440,27 @@ mod tests {
             }
         );
         assert!((def.slider_level().unwrap() - 0.8).abs() < 1e-4);
+        assert_eq!(
+            def.route_target(),
+            Some(RouteTarget {
+                device_id: 42,
+                route_index: 2,
+                route_device: 0,
+            })
+        );
         assert_eq!(def.display_label(), "AirPods Pro · aptX LL · 48 kHz");
 
         let usb = snap
             .sink_by_name("alsa_output.usb-Moondrop-00.analog-stereo")
             .unwrap();
+        assert_eq!(
+            usb.route_target(),
+            Some(RouteTarget {
+                device_id: 41,
+                route_index: 1,
+                route_device: 0,
+            })
+        );
         assert_eq!(
             usb.kind,
             SinkKind::Usb {
@@ -3082,6 +3473,7 @@ mod tests {
 
         let onboard = snap.onboard_boost_sink().unwrap();
         assert_eq!(onboard.boost_gain_db, Some(4.5));
+        assert_eq!(onboard.boost_hpf_hz, Some(200.0));
 
         let dev0 = snap.device_for_alsa_card(0).unwrap();
         assert_eq!(dev0.off_profile_index, Some(0));

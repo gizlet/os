@@ -16,6 +16,7 @@ gizlet-device.workspace = true
 gizlet-account.workspace = true
 base64.workspace = true
 bytes.workspace = true
+encoding_rs.workspace = true
 flate2.workspace = true
 reqwest.workspace = true
 serde.workspace = true

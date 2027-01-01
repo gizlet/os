@@ -1161,14 +1161,37 @@ def main():
         "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
     ):
         assert (root / conf).is_file() and (root / conf).stat().st_size > 0, f"missing /{conf}"
+    pw_sys = (root / "etc/pipewire/pipewire.conf.d/10-gizlet-system.conf").read_text()
+    for setting in (
+        "default.clock.allowed-rates = [ 48000 ]",
+        "default.clock.quantum       = 1024",
+        "default.clock.min-quantum   = 512",
+        "default.clock.max-quantum   = 2048",
+    ):
+        assert setting in pw_sys, f"10-gizlet-system.conf lacks {setting}"
+    pw_boost = (root / "etc/pipewire/pipewire.conf.d/20-gizlet-boost.conf").read_text()
+    for setting in ('"gain_db" = 0.0', '"hpf_hz"  = 0.0'):
+        assert setting in pw_boost, f"20-gizlet-boost.conf lacks {setting}"
     wp_bluez = (root / "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf").read_text()
     for setting in (
         "a2dp_source",
         "bap_source",
         "bluez5.telephony-dbus-service = false",
         'bluez5.hfphsp-backend         = "none"',
+        "session.suspend-timeout-seconds = 15",
     ):
         assert setting in wp_bluez, f"20-gizlet-bluez.conf lacks {setting}"
+    assert "bluez5.enable-hw-volume = true" not in wp_bluez, (
+        "20-gizlet-bluez.conf must not override bluez-hardware.conf quirks with forced hw-volume"
+    )
+    wp_prio = (root / "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf").read_text()
+    for setting in (
+        "api.alsa.headroom               = 512",
+        "api.alsa.period-size            = 1024",
+        "api.alsa.period-num             = 4",
+        "session.suspend-timeout-seconds = 15",
+    ):
+        assert setting in wp_prio, f"30-gizlet-priority.conf lacks {setting}"
     # Rootfs ships the matched forky PipeWire client overlay for retained pre-PipeWire
     # Runtime 1 images preserved across `flash.sh --update`.
     pw_compat = root / "usr/lib/gizlet/runtime-1-pw"
@@ -1313,8 +1336,17 @@ def main():
                    "launcher/bin/gizlet-launcher", "launcher/bin/cli"):
         assert (root / "usr/lib/gizlet" / script).stat().st_mode & 0o111, f"/usr/lib/gizlet/{script} is executable"
     assert (root / "usr/bin/systemd-mount").stat().st_mode & 0o111, "/usr/bin/systemd-mount is executable"
+    assert (root / "usr/bin/systemd-escape").stat().st_mode & 0o111, "/usr/bin/systemd-escape is executable"
     assert (root / "usr/bin/grep").is_file(), "/usr/bin/grep"
     assert (root / "usr/lib/systemd/system/media.mount").is_file(), "/usr/lib/systemd/system/media.mount"
+    disk_dispatch = (root / "usr/lib/udev/rules.d/91-gizlet-disks.rules").read_text()
+    for token in (
+        'ENV{GIZLET_DISK_ROLE}=="tf2"',
+        'ENV{GIZLET_DISK_ROLE}=="emmc"',
+        'ENV{ID_FS_TYPE}=="vfat|exfat|ext2|ext3|ext4|ntfs"',
+        'ENV{SYSTEMD_WANTS}+="gizlet-disk@%k.service"',
+    ):
+        assert token in disk_dispatch, f"91-gizlet-disks.rules lacks {token}"
     disk_unit = (root / "usr/lib/systemd/system/gizlet-disk@.service").read_text()
     for setting in (
         "BindsTo=dev-%i.device",
@@ -1395,7 +1427,12 @@ def main():
                     "usr/lib/systemd/system/gizlet-tf2@.service"):
         assert not (root / removed).exists(), f"unexpected legacy automounter: /{removed}"
     for installed, source in zip(config["disk_rules"], sys.argv[7:], strict=True):
-        assert (root / installed).read_bytes() == Path(source).read_bytes(), installed
+        installed_path = root / installed
+        assert installed_path.read_bytes() == Path(source).read_bytes(), installed
+        rule_text = installed_path.read_text()
+        assert 'ENV{GIZLET_DISK_ROLE}=' in rule_text, f"{installed} must assign GIZLET_DISK_ROLE"
+        assert "ID_FS_TYPE" not in rule_text, f"{installed} must not duplicate filesystem policy (owned by 91-gizlet-disks.rules)"
+        assert "SYSTEMD_WANTS" not in rule_text, f"{installed} must not duplicate service dispatch (owned by 91-gizlet-disks.rules)"
     loader, = (root / "usr/lib/modules").glob("*/extra/aic_load_fw.ko")
     release = loader.parent.parent.name
     rootfs = Rootfs(root, release)

@@ -224,7 +224,8 @@ fn restore_device_levels_once() {
         bl.set(v)
     });
     let volume_stamp = device_levels::volume_stamp_path(&prefix);
-    device_levels::restore_onboard_volume_once(&prefix, &volume_stamp, |v| {
+    let headphones = gizlet_device::audio_volume::JackSwitch::default().headphones_inserted();
+    device_levels::restore_onboard_volume_for_once(&prefix, &volume_stamp, headphones, |v| {
         gizlet_device::audio_volume::set_onboard_volume(v)
     });
     gizlet_base::manual_time::restore_once(&prefix);

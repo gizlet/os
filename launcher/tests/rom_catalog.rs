@@ -1171,6 +1171,10 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
     assert_eq!(nes_row.state, RomGameState::ReadyDirectLaunch, "installed runtime-rag must be offline direct-launchable");
     let gba_row = games.iter().find(|g| g.platform.as_deref() == Some("gba")).expect("gba zip row");
     assert_eq!(gba_row.state, RomGameState::ReadyDirectLaunch);
+    assert_eq!(
+        gba_row.name, "[汉化]口袋妖怪",
+        "single-ROM .zip title must use the outer archive stem instead of inner Pokemon_CN.gba"
+    );
     let fbneo_row = games.iter().find(|g| g.platform.as_deref() == Some("fbneo")).expect("fbneo row");
     assert_eq!(fbneo_row.state, RomGameState::NeedPrepare, "missing runtime-fbneo must surface NeedPrepare");
     assert_eq!(
@@ -1462,6 +1466,498 @@ fn generic_direct_launch_preserves_multi_ext_and_arcade_romset_stems() {
                 plan.binds[0].source.display()
             );
         }
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn make_raw_single_entry_zip(raw_name: &[u8], payload: &[u8], flags: u16) -> Vec<u8> {
+    let mut crc = flate2::Crc::new();
+    crc.update(payload);
+    let crc32 = crc.sum();
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(payload).unwrap();
+    let comp = enc.finish().unwrap();
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&crc32.to_le_bytes());
+    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(raw_name);
+    out.extend_from_slice(&comp);
+
+    let cd_offset = out.len() as u32;
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cd.extend_from_slice(&0x0314u16.to_le_bytes());
+    cd.extend_from_slice(&20u16.to_le_bytes());
+    cd.extend_from_slice(&flags.to_le_bytes());
+    cd.extend_from_slice(&8u16.to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(&crc32.to_le_bytes());
+    cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    cd.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&0u16.to_le_bytes());
+    cd.extend_from_slice(&((0o100644u32) << 16).to_le_bytes());
+    cd.extend_from_slice(&0u32.to_le_bytes());
+    cd.extend_from_slice(raw_name);
+
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn generic_single_rom_zip_prefers_outer_title_decodes_gbk_sjis_and_preserves_b64_and_ota_compat() {
+    use base64::Engine as _;
+
+    let base = temp_dir("generic-zip-gbk-title");
+    let card = base.join("tf2");
+    for dir in ["Roms/FC", "Roms/GBC", "Roms/GBA"] {
+        fs::create_dir_all(card.join(dir)).unwrap();
+    }
+
+    // Real-world Topic #276 samples:
+    // 1. NES: GBK "1.古巴战士无闪烁不死H.nes" inside "g古巴战士无闪烁不死H.zip"
+    let gbk_nes_raw: &[u8] = b"1.\xb9\xc5\xb0\xcd\xd5\xbd\xca\xbf\xce\xde\xc9\xc1\xcb\xb8\xb2\xbb\xcb\xc0H.nes";
+    let gbk_nes_payload = b"NES\x1aGUBA_ROM_PAYLOAD";
+    fs::write(
+        card.join("Roms/FC/g古巴战士无闪烁不死H.zip"),
+        make_raw_single_entry_zip(gbk_nes_raw, gbk_nes_payload, 0),
+    )
+    .unwrap();
+
+    // 2. GBC: GBK "1942[无敌版].gbc" inside "1942[无敌版].zip"
+    let gbk_gbc_raw: &[u8] = b"1942[\xce\xde\xb5\xd0\xb0\xe6].gbc";
+    let gbk_gbc_payload = b"GBC_1942_INVINCIBLE_PAYLOAD";
+    fs::write(
+        card.join("Roms/GBC/1942[无敌版].zip"),
+        make_raw_single_entry_zip(gbk_gbc_raw, gbk_gbc_payload, 0),
+    )
+    .unwrap();
+
+    // 3. GBA: ASCII "hack013.gba" inside "G 哥基拉统治.zip"
+    let gba_payload = b"GBA_GODZILLA_HACK013_PAYLOAD";
+    fs::write(
+        card.join("Roms/GBA/G 哥基拉统治.zip"),
+        make_raw_single_entry_zip(b"hack013.gba", gba_payload, 0),
+    )
+    .unwrap();
+
+    // 4. NES: Shift-JIS "スーパーマリオ ソ.nes" (with 0x5C trail byte in ソ)
+    let sjis_nes_raw: &[u8] = b"\x83\x58\x81\x5b\x83\x70\x81\x5b\x83\x7d\x83\x8a\x83\x49 \x83\x5c.nes";
+    let sjis_nes_payload = b"NES\x1aSJIS_0X5C_PAYLOAD";
+    fs::write(
+        card.join("Roms/FC/超级马里奥(日版).zip"),
+        make_raw_single_entry_zip(sjis_nes_raw, sjis_nes_payload, 0),
+    )
+    .unwrap();
+
+    // 5. Nested `.zip` inside GBA folder must be rejected by unified `find_single_rom_in_zip`.
+    fs::write(
+        card.join("Roms/GBA/nested_bad.zip"),
+        make_raw_single_entry_zip(b"inner.zip", b"PK\x05\x06", 0),
+    )
+    .unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:GBK-TITLE-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    let empty_rules = RomRulesCache::default();
+    let mc = match_mounted_volume_and_save(&base, &empty_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("match cache");
+    assert_eq!(mc.generic_matches.len(), 4, "expected 4 valid single-ROM zips: {:?}", mc.generic_matches);
+
+    let nes_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("g古巴战士无闪烁不死H.zip"))
+        .expect("GBK NES match");
+    assert_eq!(nes_gm.title, "g古巴战士无闪烁不死H");
+    assert_eq!(nes_gm.zip_entry.as_deref(), Some("1.古巴战士无闪烁不死H.nes"));
+    assert_eq!(
+        nes_gm.zip_entry_b64.as_deref(),
+        Some(base64::engine::general_purpose::STANDARD.encode(gbk_nes_raw).as_str())
+    );
+
+    let gbc_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("1942[无敌版].zip"))
+        .expect("GBK GBC match");
+    assert_eq!(gbc_gm.title, "1942[无敌版]");
+    assert_eq!(gbc_gm.zip_entry.as_deref(), Some("1942[无敌版].gbc"));
+    assert_eq!(
+        gbc_gm.zip_entry_b64.as_deref(),
+        Some(base64::engine::general_purpose::STANDARD.encode(gbk_gbc_raw).as_str())
+    );
+
+    let gba_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("G 哥基拉统治.zip"))
+        .expect("GBA hack013 match");
+    assert_eq!(gba_gm.title, "G 哥基拉统治");
+    assert_eq!(gba_gm.zip_entry.as_deref(), Some("hack013.gba"));
+    assert_eq!(gba_gm.zip_entry_b64, None);
+
+    let sjis_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("超级马里奥(日版).zip"))
+        .expect("Shift-JIS NES match");
+    assert_eq!(sjis_gm.title, "超级马里奥(日版)");
+    assert_eq!(sjis_gm.zip_entry.as_deref(), Some("スーパーマリオ ソ.nes"));
+    assert_eq!(
+        sjis_gm.zip_entry_b64.as_deref(),
+        Some(base64::engine::general_purpose::STANDARD.encode(sjis_nes_raw).as_str())
+    );
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let games = build_rom_games(
+        &empty_rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+
+    // Provision & launch GBK GBC, ASCII GBA, and Shift-JIS NES shells and verify extracted bytes.
+    for &(suffix, expected_title, expected_payload, expect_b64) in &[
+        ("1942[无敌版].zip", "1942[无敌版]", gbk_gbc_payload.as_slice(), true),
+        ("G 哥基拉统治.zip", "G 哥基拉统治", gba_payload.as_slice(), false),
+        ("超级马里奥(日版).zip", "超级马里奥(日版)", sjis_nes_payload.as_slice(), true),
+    ] {
+        let row = games
+            .iter()
+            .find(|g| g.primary_path.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing row for {suffix}"));
+        assert_eq!(row.name, expected_title);
+        let shell_id = provision_direct_launch_shell(&base, &lib, &store, row, None, &mounted)
+            .unwrap_or_else(|e| panic!("provision failed for {suffix}: {e}"));
+        let bindings = local_assets::load_bindings(&base);
+        let slot = &bindings.apps[&shell_id]["rom"];
+        assert_eq!(slot.zip_entry_b64.is_some(), expect_b64, "zip_entry_b64 presence mismatch for {suffix}");
+
+        let installed = lib.get(&shell_id).unwrap();
+        let prepared = local_assets::prepare_launch(&lib, &installed, &mounted, false)
+            .unwrap_or_else(|e| panic!("prepare_launch failed for {suffix}: {e}"));
+        let plan = prepared.mount_plan.expect("mount_plan");
+        assert_eq!(
+            fs::read(&plan.binds[0].source).unwrap(),
+            expected_payload,
+            "extracted ROM bytes mismatch for {suffix}"
+        );
+    }
+
+    // Pre-OTA backward compatibility:
+    // (a) A pre-OTA schema-1 match cache with garbled inner `title` and missing `zip_entry_b64`
+    //     immediately renders clean outer titles in `build_rom_games` without rescanning.
+    let legacy_lossy_gbc = String::from_utf8_lossy(gbk_gbc_raw).into_owned();
+    let pre_ota_cache = rom_catalog::VolumeMatchCache {
+        schema: rom_catalog::ROM_MATCH_CACHE_SCHEMA,
+        volume_key: vol.key.clone(),
+        label: "TF2".into(),
+        indexed_at: "2026-12-31T00:00:00Z".into(),
+        scan_mode: ScanMode::Fast,
+        rules_epoch: 0,
+        rules_rev: 0,
+        rules_hash: 0,
+        offline_preview: false,
+        results: Vec::new(),
+        generic_matches: vec![
+            rom_catalog::GenericRomMatch {
+                synthetic_id: "io.gizlet.rom.gb.legacy000001".into(),
+                platform: "gb".into(),
+                title: "1942[\u{FFFD}\u{FFFD}\u{FFFD}]".into(),
+                descriptor_repo: "gizlet.io/idy/rom-gb".into(),
+                descriptor_id: "io.gizlet.platform.gb".into(),
+                asset: "rom".into(),
+                display_path: "Roms/GBC/1942[无敌版].zip".into(),
+                zip_entry: Some(legacy_lossy_gbc.clone()),
+                zip_entry_b64: None,
+            },
+            rom_catalog::GenericRomMatch {
+                synthetic_id: "io.gizlet.rom.gba.legacy000002".into(),
+                platform: "gba".into(),
+                title: "hack013".into(),
+                descriptor_repo: "gizlet.io/idy/rom-gba".into(),
+                descriptor_id: "io.gizlet.platform.gba".into(),
+                asset: "rom".into(),
+                display_path: "Roms/GBA/G 哥基拉统治.zip".into(),
+                zip_entry: Some("hack013.gba".into()),
+                zip_entry_b64: None,
+            },
+        ],
+    };
+    rom_catalog::save_volume_match_cache(&base, &pre_ota_cache).unwrap();
+    let (legacy_cards, legacy_caches) = list_rom_cards(&base, &mounted);
+    let legacy_rows = build_rom_games(
+        &empty_rules,
+        &legacy_cards,
+        &legacy_caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    let legacy_gbc_row = legacy_rows
+        .iter()
+        .find(|r| r.id == "io.gizlet.rom.gb.legacy000001")
+        .expect("pre-OTA GBC row");
+    assert_eq!(legacy_gbc_row.name, "1942[无敌版]", "pre-OTA cache must self-heal GBK title immediately");
+    let legacy_gba_row = legacy_rows
+        .iter()
+        .find(|r| r.id == "io.gizlet.rom.gba.legacy000002")
+        .expect("pre-OTA GBA row");
+    assert_eq!(legacy_gba_row.name, "G 哥基拉统治", "pre-OTA cache must self-heal hack013 title immediately");
+
+    // (b) Provisioning/launching from a pre-OTA binding (lossy `zip_entry`, `zip_entry_b64: None`)
+    //     still locates and extracts the exact GBK member without breaking existing shells.
+    let legacy_shell_id =
+        provision_direct_launch_shell(&base, &lib, &store, legacy_gbc_row, None, &mounted)
+            .expect("provision pre-OTA legacy GBK row");
+    let legacy_installed = lib.get(&legacy_shell_id).unwrap();
+    let legacy_prepared = local_assets::prepare_launch(&lib, &legacy_installed, &mounted, false)
+        .expect("pre-OTA binding with lossy zip_entry and zip_entry_b64=None must still launch");
+    assert_eq!(
+        fs::read(&legacy_prepared.mount_plan.unwrap().binds[0].source).unwrap(),
+        gbk_gbc_payload
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rescanning_installed_gbk_and_sjis_zip_preserves_synthetic_id_and_saves() {
+    use sha2::{Digest, Sha256};
+
+    let base = temp_dir("generic-zip-save-identity");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("Roms/GBC")).unwrap();
+    fs::create_dir_all(card.join("Roms/FC")).unwrap();
+
+    let gbk_gbc_raw: &[u8] = b"1942[\xce\xde\xb5\xd0\xb0\xe6].gbc";
+    let gbk_gbc_payload = b"GBC_1942_SAVED_PROGRESS_ROM";
+    fs::write(
+        card.join("Roms/GBC/1942[无敌版].zip"),
+        make_raw_single_entry_zip(gbk_gbc_raw, gbk_gbc_payload, 0),
+    )
+    .unwrap();
+
+    let sjis_nes_raw: &[u8] = b"\x83\x58\x81\x5b\x83\x70\x81\x5b\x83\x7d\x83\x8a\x83\x49 \x83\x5c.nes";
+    let sjis_nes_payload = b"NES\x1aSJIS_SAVED_PROGRESS_ROM";
+    fs::write(
+        card.join("Roms/FC/超级马里奥(日版).zip"),
+        make_raw_single_entry_zip(sjis_nes_raw, sjis_nes_payload, 0),
+    )
+    .unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:SAVE-ID-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    let legacy_synthetic_id = |plat: &str, rel: &str, raw_entry: &[u8]| -> String {
+        let lossy = String::from_utf8_lossy(raw_entry);
+        let key = format!(
+            "{plat}\0{}\0{}\0{}",
+            vol.key.to_ascii_lowercase(),
+            rel.replace('\\', "/").to_ascii_lowercase(),
+            lossy.replace('\\', "/").to_ascii_lowercase()
+        );
+        let digest = Sha256::digest(key.as_bytes());
+        let mut hex = String::with_capacity(12);
+        for b in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("io.gizlet.rom.{plat}.{hex}")
+    };
+
+    let pre_ota_gbc_id = legacy_synthetic_id("gb", "Roms/GBC/1942[无敌版].zip", gbk_gbc_raw);
+    let pre_ota_nes_id = legacy_synthetic_id("nes", "Roms/FC/超级马里奥(日版).zip", sjis_nes_raw);
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let empty_rules = RomRulesCache::default();
+
+    // Simulate a pre-OTA installed direct-launch shell + user save file under `lib.saves(id)`.
+    let pre_ota_cache = rom_catalog::VolumeMatchCache {
+        schema: rom_catalog::ROM_MATCH_CACHE_SCHEMA,
+        volume_key: vol.key.clone(),
+        label: "TF2".into(),
+        indexed_at: "2026-12-31T00:00:00Z".into(),
+        scan_mode: ScanMode::Fast,
+        rules_epoch: 0,
+        rules_rev: 0,
+        rules_hash: 0,
+        offline_preview: false,
+        results: Vec::new(),
+        generic_matches: vec![
+            rom_catalog::GenericRomMatch {
+                synthetic_id: pre_ota_gbc_id.clone(),
+                platform: "gb".into(),
+                title: "1942[\u{FFFD}\u{FFFD}\u{FFFD}]".into(),
+                descriptor_repo: "gizlet.io/idy/rom-gb".into(),
+                descriptor_id: "io.gizlet.platform.gb".into(),
+                asset: "rom".into(),
+                display_path: "Roms/GBC/1942[无敌版].zip".into(),
+                zip_entry: Some(String::from_utf8_lossy(gbk_gbc_raw).into_owned()),
+                zip_entry_b64: None,
+            },
+            rom_catalog::GenericRomMatch {
+                synthetic_id: pre_ota_nes_id.clone(),
+                platform: "nes".into(),
+                title: "pre-ota-sjis".into(),
+                descriptor_repo: "gizlet.io/idy/rom-nes".into(),
+                descriptor_id: "io.gizlet.platform.nes".into(),
+                asset: "rom".into(),
+                display_path: "Roms/FC/超级马里奥(日版).zip".into(),
+                zip_entry: Some(String::from_utf8_lossy(sjis_nes_raw).into_owned()),
+                zip_entry_b64: None,
+            },
+        ],
+    };
+    rom_catalog::save_volume_match_cache(&base, &pre_ota_cache).unwrap();
+    let (pre_cards, pre_caches) = list_rom_cards(&base, &mounted);
+    let pre_rows = build_rom_games(
+        &empty_rules,
+        &pre_cards,
+        &pre_caches,
+        None,
+        &[],
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    for row in &pre_rows {
+        let id = provision_direct_launch_shell(&base, &lib, &store, row, None, &mounted)
+            .expect("provision pre-OTA shell");
+        let save_dir = lib.saves(&id);
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::write(save_dir.join("game.srm"), format!("SAVE:{id}")).unwrap();
+    }
+
+    // Perform a full post-OTA rescan: decoded `zip_entry` changes to clean UTF-8,
+    // yet synthetic IDs MUST remain identical so installed shells and saves stay linked.
+    let mc = match_mounted_volume_and_save(&base, &empty_rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("post-OTA rescan match cache");
+    assert_eq!(mc.generic_matches.len(), 2);
+
+    let gbc_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("1942[无敌版].zip"))
+        .unwrap();
+    assert_eq!(gbc_gm.synthetic_id, pre_ota_gbc_id, "GBK zip synthetic_id must survive rescan");
+    assert_eq!(gbc_gm.zip_entry.as_deref(), Some("1942[无敌版].gbc"));
+    assert!(gbc_gm.zip_entry_b64.is_some());
+
+    let nes_gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("超级马里奥(日版).zip"))
+        .unwrap();
+    assert_eq!(nes_gm.synthetic_id, pre_ota_nes_id, "Shift-JIS zip synthetic_id must survive rescan");
+    assert_eq!(nes_gm.zip_entry.as_deref(), Some("スーパーマリオ ソ.nes"));
+    assert!(nes_gm.zip_entry_b64.is_some());
+
+    let installed_apps = lib.scan();
+    let (post_cards, post_caches) = list_rom_cards(&base, &mounted);
+    let post_rows = build_rom_games(
+        &empty_rules,
+        &post_cards,
+        &post_caches,
+        None,
+        &installed_apps,
+        &lib,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    assert_eq!(post_rows.len(), 2);
+    for (expected_id, expected_title, expected_payload) in [
+        (&pre_ota_gbc_id, "1942[无敌版]", gbk_gbc_payload.as_slice()),
+        (&pre_ota_nes_id, "超级马里奥(日版)", sjis_nes_payload.as_slice()),
+    ] {
+        let row = post_rows
+            .iter()
+            .find(|r| &r.id == expected_id)
+            .unwrap_or_else(|| panic!("missing rescanned row for {expected_id}"));
+        assert_eq!(row.name, expected_title);
+        assert!(row.installed, "rescanned row must stay linked to existing installed shell");
+        assert_eq!(row.state, RomGameState::ReadyInstalled);
+        assert_eq!(
+            fs::read_to_string(lib.saves(&row.id).join("game.srm")).unwrap(),
+            format!("SAVE:{expected_id}"),
+            "existing save file must remain attached to rescanned row ID"
+        );
+        let pkg = lib.get(&row.id).unwrap();
+        let prepared = local_assets::prepare_launch(&lib, &pkg, &mounted, false)
+            .expect("existing installed shell must still launch cleanly after rescan");
+        assert_eq!(
+            fs::read(&prepared.mount_plan.unwrap().binds[0].source).unwrap(),
+            expected_payload
+        );
     }
 
     let _ = fs::remove_dir_all(&base);

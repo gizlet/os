@@ -10,6 +10,7 @@ use crate::local_assets::{
     ScanPhase, ScanProgress, ScanRunError, StatelessMatch, StatelessRuleResult, VolumeInfo,
 };
 use crate::store::{Channel, Origin, Store};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1139,6 +1140,10 @@ pub struct GenericRomMatch {
     /// Inner entry path when matched inside a transparent single-ROM `.zip`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zip_entry: Option<String>,
+    /// Base64 raw member name bytes when the `.zip` entry differs from UTF-8 `zip_entry`
+    /// (e.g. legacy GBK/Shift-JIS or Info-ZIP `0x7075`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zip_entry_b64: Option<String>,
 }
 
 /// Per-volume persisted ROM match results (`<prefix>/device/store/rom-matches/<hash>.json`),
@@ -1415,9 +1420,8 @@ fn generic_rule_dirs_match(rel_path_lower: &str, dirs: &[String]) -> bool {
         .any(|seg| dirs.iter().any(|d| d.eq_ignore_ascii_case(seg)))
 }
 
-fn generic_rom_title(display_path: &str, zip_entry: Option<&str>) -> String {
-    let raw = zip_entry.unwrap_or(display_path);
-    let fname = raw.rsplit('/').next().unwrap_or(raw);
+fn generic_rom_title(display_path: &str) -> String {
+    let fname = display_path.rsplit(['/', '\\']).next().unwrap_or(display_path);
     let lower = fname.to_ascii_lowercase();
     let stem = if lower.ends_with(".p8.png") && fname.len() > 7 {
         &fname[..fname.len() - 7]
@@ -1443,6 +1447,7 @@ fn generic_rom_synthetic_id(
     volume_key: &str,
     display_path: &str,
     zip_entry: Option<&str>,
+    zip_entry_b64: Option<&str>,
 ) -> String {
     let mut plat_seg: String = platform
         .bytes()
@@ -1461,7 +1466,14 @@ fn generic_rom_synthetic_id(
     }
     let vol_norm = volume_key.trim().to_ascii_lowercase();
     let rel_norm = display_path.replace('\\', "/").to_ascii_lowercase();
-    let key = match zip_entry {
+    // Anchor ZIP member identity to the raw central-directory bytes (`from_utf8_lossy`)
+    // rather than the decoded display name so GBK/Shift-JIS/0x7075 entries keep their
+    // pre-OTA synthetic IDs (and per-profile saves) across rescans and decoder updates.
+    let raw_entry_lossy = zip_entry_b64
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned());
+    let entry_id_key = raw_entry_lossy.as_deref().or(zip_entry);
+    let key = match entry_id_key {
         Some(ze) => format!(
             "{plat_seg}\0{vol_norm}\0{rel_norm}\0{}",
             ze.replace('\\', "/").to_ascii_lowercase()
@@ -1515,7 +1527,7 @@ fn match_generic_volume_entries(
             let fname_lower = rel_lower.rsplit('/').next().unwrap_or(&rel_lower);
             let ext_lower = fname_lower.rfind('.').map(|d| &fname_lower[d..]).unwrap_or("");
 
-            let mut matched_zip_entry: Option<Option<String>> = None;
+            let mut matched_file: Option<local_assets::rule_tree::GenericFileMatch> = None;
             for rule in &desc.detect {
                 if rule.extensions.is_empty() {
                     continue;
@@ -1545,26 +1557,34 @@ fn match_generic_volume_entries(
 
                 if let Some(root) = resolve_root {
                     let full_path = root.join(&f.p);
-                    if let Some(ze) = local_assets::rule_tree::verify_generic_file_candidate(
+                    if let Some(m) = local_assets::rule_tree::verify_generic_file_candidate(
                         &full_path, &f.p, f.s, rule,
                     ) {
-                        matched_zip_entry = Some(ze);
+                        matched_file = Some(m);
                         break;
                     }
                 } else if direct_ext {
-                    matched_zip_entry = Some(None);
+                    matched_file = Some(local_assets::rule_tree::GenericFileMatch::Direct);
                     break;
                 }
             }
 
-            if let Some(zip_entry) = matched_zip_entry {
+            if let Some(matched) = matched_file {
+                let (zip_entry, zip_entry_b64) = match matched {
+                    local_assets::rule_tree::GenericFileMatch::Direct => (None, None),
+                    local_assets::rule_tree::GenericFileMatch::ZipEntry {
+                        display_name,
+                        raw_name_b64,
+                    } => (Some(display_name), raw_name_b64),
+                };
                 claimed_paths.insert(rel_lower);
-                let title = generic_rom_title(&f.p, zip_entry.as_deref());
+                let title = generic_rom_title(&f.p);
                 let synthetic_id = generic_rom_synthetic_id(
                     &platform,
                     &file_idx.volume_key,
                     &f.p,
                     zip_entry.as_deref(),
+                    zip_entry_b64.as_deref(),
                 );
                 matches.push(GenericRomMatch {
                     synthetic_id,
@@ -1575,6 +1595,7 @@ fn match_generic_volume_entries(
                     asset: desc.asset.clone(),
                     display_path: f.p.clone(),
                     zip_entry,
+                    zip_entry_b64,
                 });
             }
         }
@@ -2531,6 +2552,7 @@ pub struct GenericRomSource {
     pub volume_key: String,
     pub display_path: String,
     pub zip_entry: Option<String>,
+    pub zip_entry_b64: Option<String>,
 }
 
 /// One aggregated game row displayed in `我的 ROM`.
@@ -3000,6 +3022,7 @@ pub fn build_rom_games_with_runtimes(
                             volume_key: card.volume_key.clone(),
                             display_path: gm.display_path.clone(),
                             zip_entry: gm.zip_entry.clone(),
+                            zip_entry_b64: gm.zip_entry_b64.clone(),
                         });
                         if row.state == RomGameState::CardOffline {
                             row.state = if row.installed {
@@ -3044,7 +3067,7 @@ pub fn build_rom_games_with_runtimes(
                     repo: String::new(),
                     id: gm.synthetic_id.clone(),
                     platform: Some(gm.platform.clone()),
-                    name: gm.title.clone(),
+                    name: generic_rom_title(&gm.display_path),
                     names: BTreeMap::new(),
                     tags: desc.tags.clone(),
                     color,
@@ -3072,6 +3095,7 @@ pub fn build_rom_games_with_runtimes(
                         volume_key: card.volume_key.clone(),
                         display_path: gm.display_path.clone(),
                         zip_entry: gm.zip_entry.clone(),
+                        zip_entry_b64: gm.zip_entry_b64.clone(),
                     }),
                 });
                 emitted_idx.insert(gm.synthetic_id.clone(), rows.len() - 1);
@@ -3152,7 +3176,7 @@ pub fn provision_direct_launch_shell(
                 volume_root: Some(vol_root),
                 path: full_path.to_string_lossy().into_owned(),
                 zip_entry: src.zip_entry.clone(),
-                zip_entry_b64: None,
+                zip_entry_b64: src.zip_entry_b64.clone(),
             },
         ))
     } else {

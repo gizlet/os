@@ -8337,7 +8337,7 @@ impl App {
                 continue;
             }
             if let Some(shot) = detail.viewer {
-                let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
+                let shots = detail.data.ready().map_or(0, |d| d.media_count());
                 match action {
                     Action::Left | Action::L => detail.viewer = Some(shot.saturating_sub(1)),
                     Action::Right | Action::R => detail.viewer = Some((shot + 1).min(shots.saturating_sub(1))),
@@ -15881,7 +15881,7 @@ mod tests {
         assert_eq!(Settings::load(&settings_path).theme, Theme::Dark);
         assert_eq!(gizlet_device::device_levels::load_brightness(&prefix), Some(45));
         assert_eq!(
-            gizlet_device::device_levels::AudioVolumeStore::load(&prefix).onboard,
+            gizlet_device::device_levels::AudioVolumeStore::load(&prefix).speaker,
             Some(gizlet_device::device_levels::SavedVolume::new(55, false))
         );
         let _ = std::fs::remove_dir_all(prefix);
@@ -18829,7 +18829,7 @@ mod tests {
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
-            stock_max_boost_db: DEFAULT_BOOST_DB,
+            stock_max_boost_db: gizlet_device::audio_tuning::STOCK_MAX_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
             min_headroom_db: 0,
@@ -18863,32 +18863,39 @@ mod tests {
         assert!(!items.iter().any(|i| i.id == ItemId::AudioHeadroom));
         assert!(!items.iter().any(|i| i.id == ItemId::AudioTuningReset));
 
-        // Step boost +8 -> +10 dB: persists file immediately (no perf_dirty), marks red danger notice,
-        // shows reset button, sends SetAudioTuning.
+        // Step boost +4 -> +6 dB (within stock_max 6 -> clean, shows reset button, sends SetAudioTuning),
+        // then +6 -> +8 dB (above stock_max 6 -> marks red danger notice).
         app.focus.item = items.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
         app.settings_input(&press(Action::Right));
         app.flush_writes();
         assert!(!app.perf_dirty(), "Speaker Tuning applies immediately without staging PerfDraft");
-        let expected_10 = AudioTuning { speaker_boost_max_db: Some(10), ..AudioTuning::default() };
-        assert_eq!(AudioTuning::load(&prefix), expected_10);
+        let expected_6 = AudioTuning { speaker_boost_max_db: Some(6), ..AudioTuning::default() };
+        assert_eq!(AudioTuning::load(&prefix), expected_6);
         assert!(audio_tuning_path(&prefix).is_file());
-        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_10)));
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_6)));
 
-        // Stale snapshot with default tuning must not clobber pending +10 dB.
+        // Stale snapshot with default tuning must not clobber pending +6 dB; step to +8 dB for warn notice.
         app.on_event(Event::Snapshot(Box::new(snap.clone())));
         let items_after = app.settings_items(Category::Performance);
         assert!(items_after.iter().any(|i| i.id == ItemId::AudioTuningReset));
-        assert!(items_after.contains(&Item::danger_notice(
+        app.focus.item = items_after.iter().position(|i| i.id == ItemId::AudioBoostMax).unwrap();
+        app.settings_input(&press(Action::Right));
+        app.flush_writes();
+        let expected_8 = AudioTuning { speaker_boost_max_db: Some(8), ..AudioTuning::default() };
+        assert_eq!(AudioTuning::load(&prefix), expected_8);
+        assert_eq!(requests.try_recv().ok(), Some(Request::SetAudioTuning(expected_8)));
+        let items_warn = app.settings_items(Category::Performance);
+        assert!(items_warn.contains(&Item::danger_notice(
             app.t(T::AudioTuningWarnTitle),
             app.t(T::AudioTuningWarnBody),
         )));
 
         // Step Line Out 31 -> 30.
-        app.focus.item = items_after.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
+        app.focus.item = items_warn.iter().position(|i| i.id == ItemId::AudioLineOut).unwrap();
         app.settings_input(&press(Action::Left));
         app.flush_writes();
         let expected_lo = AudioTuning {
-            speaker_boost_max_db: Some(10),
+            speaker_boost_max_db: Some(8),
             line_out_level: Some(30),
             ..AudioTuning::default()
         };
@@ -19244,7 +19251,7 @@ mod tests {
         let h700_caps = AudioTuningCaps {
             has_boost: true,
             max_boost_db: 12,
-            stock_max_boost_db: DEFAULT_BOOST_DB,
+            stock_max_boost_db: gizlet_device::audio_tuning::STOCK_MAX_BOOST_DB,
             default_boost_db: DEFAULT_BOOST_DB,
             has_headroom: false,
             min_headroom_db: 0,
@@ -19310,7 +19317,7 @@ mod tests {
             app.audio_test.focus = rows.iter().position(|r| *r == row).unwrap();
         };
 
-        // Rapidly adjust Line Out (31 -> 28), DAC (63 -> 62), Headphone (7 -> 6), Boost (0 -> +5).
+        // Rapidly adjust Line Out (31 -> 28), DAC (63 -> 62), Headphone (7 -> 6), Boost (0 -> +7).
         focus_row(&mut app, AudioTestRow::LineOut);
         for _ in 0..3 {
             app.audio_test_input(&press(Action::Left));
@@ -19320,15 +19327,15 @@ mod tests {
         focus_row(&mut app, AudioTestRow::Headphone);
         app.audio_test_input(&press(Action::Left));
         focus_row(&mut app, AudioTestRow::Boost);
-        for _ in 0..5 {
+        for _ in 0..7 {
             app.audio_test_input(&press(Action::Right));
         }
         assert_eq!(app.audio_test.line_out_vol, 28);
         assert_eq!(app.audio_test.dac_vol, 62);
         assert_eq!(app.audio_test.headphone_vol, 6);
-        assert_eq!(app.audio_test.boost_db, 5.0);
+        assert_eq!(app.audio_test.boost_db, 7.0);
         let pre_save_seq = app.audio_test.mixer_seq_for_test();
-        assert!(pre_save_seq >= 10);
+        assert!(pre_save_seq >= 12);
 
         // A stale worker report captured before these edits arrives in flight:
         // it must not clobber any optimistic control value.
@@ -19337,28 +19344,28 @@ mod tests {
         assert_eq!(app.audio_test.line_out_vol, 28);
         assert_eq!(app.audio_test.dac_vol, 62);
         assert_eq!(app.audio_test.headphone_vol, 6);
-        assert_eq!(app.audio_test.boost_db, 5.0);
+        assert_eq!(app.audio_test.boost_db, 7.0);
 
-        // Pressing START persists the user's edited Line Out (28) and snapped Boost (+4 dB),
+        // Pressing START persists the user's edited Line Out (28) and snapped Boost (+6 dB),
         // never the stale report's values (31 / 0 dB).
         app.audio_test_input(&press(Action::Start));
         app.flush_writes();
         let expected_saved = AudioTuning {
             line_out_level: Some(28),
-            speaker_boost_max_db: Some(4),
+            speaker_boost_max_db: Some(6),
             ..AudioTuning::default()
         };
         assert_eq!(AudioTuning::load(&prefix), expected_saved);
         assert_eq!(app.audio_test.line_out_vol, 28);
-        assert_eq!(app.audio_test.boost_db, 4.0);
+        assert_eq!(app.audio_test.boost_db, 6.0);
         let commit_seq = app.audio_test.mixer_seq_for_test();
         assert!(commit_seq > pre_save_seq);
 
-        // An intermediate pre-commit report (unsnapped boost = 5.0) must not revert the snapped value.
+        // An intermediate pre-commit report (unsnapped boost = 7.0) must not revert the snapped value.
         app.audio_test
-            .inject_worker_update_for_test(make_report(28, 62, 6, 5.0), pre_save_seq);
+            .inject_worker_update_for_test(make_report(28, 62, 6, 7.0), pre_save_seq);
         app.update_audio_test();
-        assert_eq!(app.audio_test.boost_db, 4.0);
+        assert_eq!(app.audio_test.boost_db, 6.0);
 
         // Once the worker acknowledges CommitTuningBaseline, live reports resume syncing.
         app.audio_test

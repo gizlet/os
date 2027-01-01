@@ -1,0 +1,1243 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZLET_ROTATION
+
+1. Call drm_connector_set_orientation_from_panel() in sun4i_rgb_init() so
+   rotated panels such as Anbernic RG28XX (480x640, rotation = <270>) expose
+   their orientation before device registration.
+2. Enable CONFIG_DRM_GIZLET_ROTATION on mixer 0's CRTC with hw_rotate = NULL
+   so rotated panels transparently expose upright landscape modes, fbdev
+   (via drm_gem_fb_create_with_dirty ONLY when rotated), DRM planes, and
+   /dev/gizlet-osd using the shared cache-blocked tiled software rotator.
+3. Leave 0-degree H700 boards and HDMI mixer 1 on the exact unmodified
+   zero-copy path.
+
+--- a/drivers/gpu/drm/sun4i/sun4i_crtc.c
++++ b/drivers/gpu/drm/sun4i/sun4i_crtc.c
+@@ -18,6 +18,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_crtc.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+@@ -182,12 +183,18 @@
+ 	DRM_DEBUG_DRIVER("Disabling VBLANK on crtc %p\n", crtc);
+ 
+ 	sun4i_tcon_enable_vblank(scrtc->tcon, false);
++}
++
++static void sun4i_crtc_destroy(struct drm_crtc *crtc)
++{
++	drm_gizlet_rot_cleanup_crtc(crtc);
++	drm_crtc_cleanup(crtc);
+ }
+ 
+ static const struct drm_crtc_funcs sun4i_crtc_funcs = {
+ 	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_crtc_duplicate_state,
+-	.destroy		= drm_crtc_cleanup,
++	.destroy		= sun4i_crtc_destroy,
+ 	.page_flip		= drm_atomic_helper_page_flip,
+ 	.reset			= drm_atomic_helper_crtc_reset,
+ 	.set_config		= drm_atomic_helper_set_config,
+@@ -258,6 +265,9 @@
+ 			plane->possible_crtcs = possible_crtcs;
+ 	}
+ 
++	if (engine->id == 0)
++		drm_gizlet_rot_enable_crtc(&scrtc->crtc, NULL);
++
+ 	if (engine->ops && engine->ops->crtc_init)
+ 		engine->ops->crtc_init(engine, &scrtc->crtc);
+ 
+--- a/drivers/gpu/drm/sun4i/sun4i_drv.c
++++ b/drivers/gpu/drm/sun4i/sun4i_drv.c
+@@ -19,6 +19,7 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_drv.h>
+ #include <drm/drm_fbdev_dma.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_module.h>
+ #include <drm/drm_of.h>
+@@ -41,6 +42,24 @@
+ 	args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 2);
+ 
+ 	return drm_gem_dma_dumb_create_internal(file_priv, drm, args);
++}
++
++static struct drm_gem_object *
++sun4i_prime_import_sg_table(struct drm_device *drm,
++			    struct dma_buf_attachment *attach,
++			    struct sg_table *sgt)
++{
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, drm) {
++		if (drm_gizlet_rot_crtc_active(crtc))
++			return drm_gem_dma_prime_import_sg_table_vmap(drm,
++								      attach,
++								      sgt);
++	}
++#endif
++	return drm_gem_dma_prime_import_sg_table(drm, attach, sgt);
+ }
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(sun4i_drv_fops);
+@@ -56,7 +75,8 @@
+ 	.minor			= 0,
+ 
+ 	/* GEM Operations */
+-	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(drm_sun4i_gem_dumb_create),
++	.dumb_create		   = drm_sun4i_gem_dumb_create,
++	.gem_prime_import_sg_table = sun4i_prime_import_sg_table,
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ };
+ 
+@@ -106,6 +126,8 @@
+ 	if (ret)
+ 		goto unbind_all;
+ 
++	drm_gizlet_rot_prepare_device(drm);
++
+ 	sun4i_framebuffer_init(drm);
+ 
+ 	/* Enable connectors polling */
+--- a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+@@ -10,9 +10,12 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ 
++#include "sun4i_crtc.h"
+ #include "sun4i_drv.h"
+ #include "sun4i_framebuffer.h"
++#include "sunxi_engine.h"
+ 
+ static int sun4i_de_atomic_check(struct drm_device *dev,
+ 				 struct drm_atomic_state *state)
+@@ -40,13 +43,83 @@
+ 	.atomic_commit_tail	= drm_atomic_helper_commit_tail_rpm,
+ };
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static void sun4i_rot_atomic_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *new_crtc_state;
++	int i;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_modeset_enables(dev, state);
++
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++		struct sun4i_crtc *scrtc = drm_crtc_to_sun4i_crtc(crtc);
++
++		if (scrtc->engine && scrtc->engine->ops &&
++		    scrtc->engine->ops->prepare_commit)
++			scrtc->engine->ops->prepare_commit(scrtc->engine,
++							   crtc, state);
++	}
++
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
++
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_vblanks(dev, state);
++
++	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++		struct sun4i_crtc *scrtc = drm_crtc_to_sun4i_crtc(crtc);
++
++		if (scrtc->engine && scrtc->engine->ops &&
++		    scrtc->engine->ops->cleanup_commit)
++			scrtc->engine->ops->cleanup_commit(scrtc->engine,
++							   crtc, state);
++	}
++
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
++static const struct drm_mode_config_funcs sun4i_de_rot_mode_config_funcs = {
++	.atomic_check		= sun4i_de_atomic_check,
++	.atomic_commit		= drm_atomic_helper_commit,
++	.fb_create		= drm_gem_fb_create_with_dirty,
++};
++
++static const struct drm_mode_config_helper_funcs sun4i_de_rot_mode_config_helpers = {
++	.atomic_commit_tail	= sun4i_rot_atomic_commit_tail,
++};
++#endif
++
+ void sun4i_framebuffer_init(struct drm_device *drm)
+ {
++	bool has_rot = false;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct drm_crtc *crtc;
++
++	drm_for_each_crtc(crtc, drm) {
++		if (drm_gizlet_rot_crtc_active(crtc)) {
++			has_rot = true;
++			break;
++		}
++	}
++#endif
++
+ 	drm_mode_config_reset(drm);
+ 
+ 	drm->mode_config.max_width = 8192;
+ 	drm->mode_config.max_height = 8192;
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (has_rot) {
++		drm->mode_config.funcs = &sun4i_de_rot_mode_config_funcs;
++		drm->mode_config.helper_private = &sun4i_de_rot_mode_config_helpers;
++		return;
++	}
++#endif
++	(void)has_rot;
+ 	drm->mode_config.funcs = &sun4i_de_mode_config_funcs;
+ 	drm->mode_config.helper_private = &sun4i_de_mode_config_helpers;
+ }
+--- a/drivers/gpu/drm/sun4i/sun4i_rgb.c
++++ b/drivers/gpu/drm/sun4i/sun4i_rgb.c
+@@ -228,6 +228,9 @@
+ 			goto err_cleanup_connector;
+ 		}
+ 
++		drm_connector_set_orientation_from_panel(&rgb->connector,
++							 rgb->panel);
++
+ 		drm_connector_attach_encoder(&rgb->connector,
+ 						  &rgb->encoder);
+ 	}
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -11,6 +11,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/fs.h>
++#include <linux/iosys-map.h>
+ #include <linux/kref.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+@@ -29,7 +30,11 @@
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_fb_dma_helper.h>
++#include <drm/drm_gem.h>
+ #include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
+@@ -49,7 +54,7 @@
+  */
+ #define GIZLET_OSD_MAGIC	'G'
+ #define GIZLET_OSD_MAX_W	1024U
+-#define GIZLET_OSD_MAX_H	768U
++#define GIZLET_OSD_MAX_H	1024U
+ #define GIZLET_OSD_BUF_COUNT	2U
+ #define GIZLET_OSD_MAX_COORD	4096
+ 
+@@ -87,6 +92,14 @@
+ 	void *vaddr;
+ 	dma_addr_t dma_addr;
+ 	size_t total_size;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	void *rot_vaddr;
++	dma_addr_t rot_dma_addr;
++	size_t rot_total_size;
++	u32 rot_stride;
++	u32 rot_buf_size;
++	u32 rot_slot;
++#endif
+ 	u32 max_w;
+ 	u32 max_h;
+ 	u32 stride;
+@@ -346,10 +359,22 @@
+ 
+ 		enable = plane_state->crtc && plane_state->visible;
+ 		zpos = plane_state->normalized_zpos;
+-		x = plane_state->dst.x1;
+-		y = plane_state->dst.y1;
+-		w = drm_rect_width(&plane_state->dst);
+-		h = drm_rect_height(&plane_state->dst);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		if (drm_gizlet_rot_crtc_active(crtc)) {
++			if (!layer->rot_active)
++				enable = false;
++			x = layer->rot_dst_x;
++			y = layer->rot_dst_y;
++			w = layer->rot_dst_w;
++			h = layer->rot_dst_h;
++		} else
++#endif
++		{
++			x = plane_state->dst.x1;
++			y = plane_state->dst.y1;
++			w = drm_rect_width(&plane_state->dst);
++			h = drm_rect_height(&plane_state->dst);
++		}
+ 
+ 		DRM_DEBUG_DRIVER("  plane %d: chan=%d ovl=%d en=%d zpos=%d x=%d y=%d w=%d h=%d\n",
+ 				 plane->base.id, layer->index, layer->overlay,
+@@ -389,8 +414,295 @@
+ 			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
+ 
+ 	mutex_unlock(&mixer->osd_hw_lock);
++}
++
++void sun8i_layer_rot_fini(struct sun8i_layer *layer)
++{
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct sun8i_rot_retire *retire, *tmp;
++	LIST_HEAD(to_free);
++	int i;
++
++	if (!layer || !layer->rot_dma_dev)
++		return;
++
++	spin_lock(&layer->rot_retire_lock);
++	list_splice_init(&layer->rot_retire_list, &to_free);
++	spin_unlock(&layer->rot_retire_lock);
++
++	list_for_each_entry_safe(retire, tmp, &to_free, node) {
++		for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
++			if (retire->vaddr[i])
++				dma_free_wc(layer->rot_dma_dev,
++					    retire->buf_size,
++					    retire->vaddr[i], retire->dma[i]);
++		}
++		list_del(&retire->node);
++		kfree(retire);
++	}
++
++	for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
++		if (layer->rot_vaddr[i]) {
++			dma_free_wc(layer->rot_dma_dev, layer->rot_buf_size,
++				    layer->rot_vaddr[i], layer->rot_dma[i]);
++			layer->rot_vaddr[i] = NULL;
++			layer->rot_dma[i] = 0;
++		}
++	}
++	put_device(layer->rot_dma_dev);
++	layer->rot_dma_dev = NULL;
++	layer->rot_buf_size = 0;
++	layer->rot_active = false;
++#endif
++}
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static int sun8i_layer_rot_ensure_bufs(struct sun8i_mixer *mixer,
++				       struct drm_crtc *crtc,
++				       struct sun8i_layer *layer,
++				       struct drm_atomic_state *state,
++				       size_t need_size)
++{
++	void *new_va[SUN8I_ROT_BUF_COUNT] = { };
++	dma_addr_t new_da[SUN8I_ROT_BUF_COUNT] = { };
++	struct sun8i_rot_retire *retire = NULL;
++	int i;
++
++	if (layer->rot_buf_size >= need_size && layer->rot_vaddr[0])
++		return 0;
++
++	if (crtc->gizlet_rot && crtc->gizlet_rot->has_phys_mode) {
++		u32 pw = crtc->gizlet_rot->phys_mode.hdisplay;
++		u32 ph = crtc->gizlet_rot->phys_mode.vdisplay;
++		size_t panel_sz = PAGE_ALIGN((size_t)ALIGN(pw * 4U, 64) * ph);
++
++		if (need_size < panel_sz)
++			need_size = panel_sz;
++	}
++
++	if (layer->rot_vaddr[0]) {
++		retire = kzalloc(sizeof(*retire), GFP_KERNEL);
++		if (!retire)
++			return -ENOMEM;
++	}
++
++	for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
++		new_va[i] = dma_alloc_wc(mixer->dev, need_size,
++					 &new_da[i], GFP_KERNEL);
++		if (!new_va[i]) {
++			while (--i >= 0)
++				dma_free_wc(mixer->dev, need_size,
++					    new_va[i], new_da[i]);
++			kfree(retire);
++			return -ENOMEM;
++		}
++	}
++
++	/*
++	 * Retain previous rotation buffers until this commit programs the
++	 * replacement DMA address and its post-flush vblank wait completes.
++	 */
++	if (retire) {
++		retire->state = state;
++		retire->buf_size = layer->rot_buf_size;
++		for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
++			retire->vaddr[i] = layer->rot_vaddr[i];
++			retire->dma[i] = layer->rot_dma[i];
++		}
++		spin_lock(&layer->rot_retire_lock);
++		list_add_tail(&retire->node, &layer->rot_retire_list);
++		spin_unlock(&layer->rot_retire_lock);
++	} else {
++		layer->rot_dma_dev = get_device(mixer->dev);
++	}
++
++	for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
++		layer->rot_vaddr[i] = new_va[i];
++		layer->rot_dma[i] = new_da[i];
++	}
++	layer->rot_buf_size = need_size;
++	layer->rot_slot = 0;
++	return 0;
+ }
+ 
++static void sun8i_mixer_rot_cleanup_commit(struct sunxi_engine *engine,
++					   struct drm_crtc *crtc,
++					   struct drm_atomic_state *state)
++{
++	struct drm_crtc_state *crtc_state =
++		drm_atomic_get_new_crtc_state(state, crtc);
++	struct drm_plane *plane;
++	struct drm_plane_state *new_plane_state;
++	int i;
++
++	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		struct sun8i_layer *layer;
++		struct sun8i_rot_retire *retire, *tmp;
++		LIST_HEAD(to_free);
++
++		if (!(plane->possible_crtcs & drm_crtc_mask(crtc)))
++			continue;
++
++		layer = plane_to_sun8i_layer(plane);
++
++		spin_lock(&layer->rot_retire_lock);
++		list_for_each_entry_safe(retire, tmp, &layer->rot_retire_list,
++					 node) {
++			if (retire->state == state)
++				list_move_tail(&retire->node, &to_free);
++		}
++		spin_unlock(&layer->rot_retire_lock);
++
++		if (list_empty(&to_free))
++			continue;
++
++		if (state->legacy_cursor_update && crtc_state &&
++		    crtc_state->active)
++			drm_crtc_wait_one_vblank(crtc);
++
++		list_for_each_entry_safe(retire, tmp, &to_free, node) {
++			int j;
++
++			for (j = 0; j < SUN8I_ROT_BUF_COUNT; j++) {
++				if (retire->vaddr[j])
++					dma_free_wc(layer->rot_dma_dev,
++						    retire->buf_size,
++						    retire->vaddr[j],
++						    retire->dma[j]);
++			}
++			list_del(&retire->node);
++			kfree(retire);
++		}
++	}
++}
++
++static void sun8i_mixer_rot_prepare_commit(struct sunxi_engine *engine,
++					   struct drm_crtc *crtc,
++					   struct drm_atomic_state *state)
++{
++	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
++	struct drm_crtc_state *crtc_state =
++		drm_atomic_get_new_crtc_state(state, crtc);
++	struct drm_plane *plane;
++	struct drm_plane_state *new_plane_state;
++	u16 angle = drm_gizlet_rot_crtc_angle(crtc);
++	int i;
++
++	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
++		struct sun8i_layer *layer;
++		struct drm_framebuffer *fb;
++		struct drm_gem_dma_object *dma_obj;
++		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
++		struct drm_gizlet_rot_rect in_dst, phys_dst;
++		struct drm_gizlet_rot_job job = { };
++		const void *src_vaddr;
++		bool vmapped = false;
++		bool from_dmabuf = false;
++		u32 src_x, src_y, src_w, src_h;
++		u32 phys_src_w, phys_src_h, phys_pitch;
++		size_t need_size;
++		u8 cpp;
++
++		if (!(plane->possible_crtcs & drm_crtc_mask(crtc)))
++			continue;
++
++		layer = plane_to_sun8i_layer(plane);
++		layer->rot_active = false;
++
++		if (!angle || !crtc_state || !crtc_state->active ||
++		    new_plane_state->crtc != crtc || !new_plane_state->visible)
++			continue;
++
++		fb = new_plane_state->fb;
++		if (!fb || !fb->obj[0])
++			continue;
++
++		cpp = fb->format->cpp[0];
++		src_x = new_plane_state->src.x1 >> 16;
++		src_y = new_plane_state->src.y1 >> 16;
++		src_w = drm_rect_width(&new_plane_state->src) >> 16;
++		src_h = drm_rect_height(&new_plane_state->src) >> 16;
++		if (!src_w || !src_h)
++			continue;
++
++		if (drm_gizlet_rot_swaps_axes(angle)) {
++			phys_src_w = src_h;
++			phys_src_h = src_w;
++		} else {
++			phys_src_w = src_w;
++			phys_src_h = src_h;
++		}
++		phys_pitch = ALIGN(phys_src_w * cpp, 64);
++		need_size = PAGE_ALIGN((size_t)phys_pitch * phys_src_h);
++
++		if (sun8i_layer_rot_ensure_bufs(mixer, crtc, layer, state,
++						need_size))
++			continue;
++
++		layer->rot_slot = (layer->rot_slot + 1) % SUN8I_ROT_BUF_COUNT;
++		dma_obj = drm_fb_dma_get_gem_obj(fb, 0);
++		src_vaddr = dma_obj ? dma_obj->vaddr : NULL;
++
++		drm_gem_fb_begin_cpu_access(fb, DMA_FROM_DEVICE);
++		if (!src_vaddr) {
++			if (drm_gizlet_rot_gem_vmap(fb->obj[0], &map,
++						    &from_dmabuf) == 0) {
++				src_vaddr = map.vaddr;
++				vmapped = true;
++			}
++		}
++
++		if (src_vaddr) {
++			job.angle = angle;
++			job.cpp = cpp;
++			job.fourcc = fb->format->format;
++			job.src_w = src_w;
++			job.src_h = src_h;
++			job.src_x = src_x;
++			job.src_y = src_y;
++			job.src_stride = fb->pitches[0];
++			job.dst_stride = phys_pitch;
++			job.src_offset = fb->offsets[0];
++			job.dst_offset = 0;
++			job.src_size = fb->obj[0]->size;
++			job.dst_size = layer->rot_buf_size;
++			job.src_vaddr = src_vaddr;
++			job.dst_vaddr = layer->rot_vaddr[layer->rot_slot];
++
++			drm_gizlet_rot_blit(crtc->gizlet_rot, &job);
++			wmb();
++		}
++
++		if (vmapped)
++			drm_gizlet_rot_gem_vunmap(fb->obj[0], &map,
++						  from_dmabuf);
++		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
++
++		if (!src_vaddr)
++			continue;
++
++		in_dst.x = new_plane_state->dst.x1;
++		in_dst.y = new_plane_state->dst.y1;
++		in_dst.w = drm_rect_width(&new_plane_state->dst);
++		in_dst.h = drm_rect_height(&new_plane_state->dst);
++		drm_gizlet_rot_rect_to_phys(angle,
++					    crtc_state->mode.hdisplay,
++					    crtc_state->mode.vdisplay,
++					    &in_dst, &phys_dst);
++
++		layer->rot_dma_addr = layer->rot_dma[layer->rot_slot];
++		layer->rot_pitch = phys_pitch;
++		layer->rot_src_w = phys_src_w;
++		layer->rot_src_h = phys_src_h;
++		layer->rot_dst_x = phys_dst.x;
++		layer->rot_dst_y = phys_dst.y;
++		layer->rot_dst_w = phys_dst.w;
++		layer->rot_dst_h = phys_dst.h;
++		layer->rot_active = true;
++	}
++}
++#endif
++
+ static struct drm_plane **sun8i_layers_init(struct drm_device *drm,
+ 					    struct sunxi_engine *engine)
+ {
+@@ -634,6 +946,11 @@
+ 	if (osd->vaddr)
+ 		dma_free_wc(osd->dma_dev, osd->total_size,
+ 			    osd->vaddr, osd->dma_addr);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (osd->rot_vaddr)
++		dma_free_wc(osd->dma_dev, osd->rot_total_size,
++			    osd->rot_vaddr, osd->rot_dma_addr);
++#endif
+ 	put_device(osd->dma_dev);
+ 	kfree(osd);
+ }
+@@ -657,6 +974,50 @@
+ 	.close	= sun8i_osd_vm_close,
+ };
+ 
++static void sun8i_osd_logical_dims(struct sun8i_mixer *mixer,
++				   u16 phys_w, u16 phys_h,
++				   u32 *log_w, u32 *log_h)
++{
++	if (drm_gizlet_rot_swaps_axes(drm_gizlet_rot_crtc_angle(mixer->osd_crtc))) {
++		*log_w = phys_h;
++		*log_h = phys_w;
++	} else {
++		*log_w = phys_w;
++		*log_h = phys_h;
++	}
++}
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++static int sun8i_osd_ensure_rot_buf(struct sun8i_osd *osd,
++				    struct sun8i_mixer *mixer)
++{
++	u16 phys_w, phys_h;
++	u32 rot_w, rot_h;
++
++	if (osd->rot_vaddr)
++		return 0;
++
++	mutex_lock(&mixer->osd_hw_lock);
++	phys_w = mixer->osd_hdisplay;
++	phys_h = mixer->osd_vdisplay;
++	mutex_unlock(&mixer->osd_hw_lock);
++
++	rot_w = phys_w ? clamp_t(u32, ALIGN(phys_w, 4), 4, GIZLET_OSD_MAX_W) : GIZLET_OSD_MAX_W;
++	rot_h = phys_h ? clamp_t(u32, ALIGN(phys_h, 4), 4, GIZLET_OSD_MAX_H) : GIZLET_OSD_MAX_H;
++	osd->rot_stride = ALIGN(rot_w * 4U, 64);
++	osd->rot_buf_size = PAGE_ALIGN(osd->rot_stride * rot_h);
++	osd->rot_total_size = (size_t)osd->rot_buf_size * GIZLET_OSD_BUF_COUNT;
++	osd->rot_vaddr = dma_alloc_wc(osd->dma_dev, osd->rot_total_size,
++				      &osd->rot_dma_addr, GFP_KERNEL);
++	if (!osd->rot_vaddr) {
++		osd->rot_total_size = 0;
++		return -ENOMEM;
++	}
++	osd->rot_slot = 0;
++	return 0;
++}
++#endif
++
+ static int sun8i_osd_open(struct inode *inode, struct file *filp)
+ {
+ 	struct sun8i_osd *osd = container_of(filp->private_data,
+@@ -683,13 +1044,18 @@
+ 		vdisplay = mixer->osd_vdisplay;
+ 		mutex_unlock(&mixer->osd_hw_lock);
+ 
+-		alloc_w = hdisplay ?
+-			  clamp_t(u32, ALIGN(hdisplay, 4), 4, GIZLET_OSD_MAX_W) :
+-			  GIZLET_OSD_MAX_W;
+-		alloc_h = vdisplay ?
+-			  clamp_t(u32, ALIGN(vdisplay, 4), 4, GIZLET_OSD_MAX_H) :
+-			  GIZLET_OSD_MAX_H;
++		{
++			u32 lw = 0, lh = 0;
+ 
++			sun8i_osd_logical_dims(mixer, hdisplay, vdisplay, &lw, &lh);
++			alloc_w = lw ?
++				  clamp_t(u32, ALIGN(lw, 4), 4, GIZLET_OSD_MAX_W) :
++				  GIZLET_OSD_MAX_W;
++			alloc_h = lh ?
++				  clamp_t(u32, ALIGN(lh, 4), 4, GIZLET_OSD_MAX_H) :
++				  GIZLET_OSD_MAX_H;
++		}
++
+ 		osd->max_w = alloc_w;
+ 		osd->max_h = alloc_h;
+ 		osd->stride = alloc_w * 4U;
+@@ -781,8 +1147,9 @@
+ 			return -ENODEV;
+ 		}
+ 		mutex_lock(&mixer->osd_hw_lock);
+-		info.crtc_w = mixer->osd_hdisplay;
+-		info.crtc_h = mixer->osd_vdisplay;
++		sun8i_osd_logical_dims(mixer, mixer->osd_hdisplay,
++				       mixer->osd_vdisplay,
++				       &info.crtc_w, &info.crtc_h);
+ 		mutex_unlock(&mixer->osd_hw_lock);
+ 
+ 		info.max_w = osd->max_w;
+@@ -821,55 +1188,135 @@
+ 			return 0;
+ 		}
+ 
+-		if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
+-		    req.w == 0 || req.h == 0 ||
+-		    req.w > osd->max_w || req.h > osd->max_h ||
+-		    (req.w & 3) || (req.h & 3) ||
+-		    req.x < 0 || req.y < 0 ||
+-		    req.x > GIZLET_OSD_MAX_COORD ||
+-		    req.y > GIZLET_OSD_MAX_COORD) {
+-			mutex_unlock(&osd->lock);
+-			return -EINVAL;
+-		}
++		{
++			u32 log_w = 0, log_h = 0;
++			dma_addr_t scan_dma;
++			u32 scan_stride;
++			struct drm_gizlet_rot_rect phys_rect = {
++				.x = req.x, .y = req.y, .w = req.w, .h = req.h,
++			};
++			u16 angle = drm_gizlet_rot_crtc_angle(mixer->osd_crtc);
+ 
+-		/* Ensure write-combining pixels reach RAM before DE33 scanout. */
+-		wmb();
++			if (req.buf_idx >= GIZLET_OSD_BUF_COUNT ||
++			    req.w == 0 || req.h == 0 ||
++			    req.w > osd->max_w || req.h > osd->max_h ||
++			    (req.w & 1) || (req.h & 1) ||
++			    req.x < 0 || req.y < 0 ||
++			    req.x > GIZLET_OSD_MAX_COORD ||
++			    req.y > GIZLET_OSD_MAX_COORD) {
++				mutex_unlock(&osd->lock);
++				return -EINVAL;
++			}
+ 
+-		mutex_lock(&mixer->osd_hw_lock);
+-		if (mixer->osd_hdisplay && mixer->osd_vdisplay &&
+-		    ((u64)req.x + req.w > mixer->osd_hdisplay ||
+-		     (u64)req.y + req.h > mixer->osd_vdisplay)) {
++			mutex_lock(&mixer->osd_hw_lock);
++			sun8i_osd_logical_dims(mixer, mixer->osd_hdisplay,
++					       mixer->osd_vdisplay, &log_w, &log_h);
+ 			mutex_unlock(&mixer->osd_hw_lock);
+-			mutex_unlock(&osd->lock);
+-			return -EINVAL;
+-		}
+ 
+-		if (mixer->osd_crtc_active && !mixer->clocks_suspended &&
+-		    mixer->osd_crtc)
+-			vblank_armed = (drm_crtc_vblank_get(mixer->osd_crtc) == 0);
++			if (log_w && log_h &&
++			    ((u64)req.x + req.w > log_w ||
++			     (u64)req.y + req.h > log_h)) {
++				mutex_unlock(&osd->lock);
++				return -EINVAL;
++			}
+ 
+-		mixer->osd_visible = true;
+-		mixer->osd_dma_addr = osd->dma_addr +
+-				      (dma_addr_t)req.buf_idx * osd->buf_size;
+-		mixer->osd_stride = osd->stride;
+-		mixer->osd_x = req.x;
+-		mixer->osd_y = req.y;
+-		mixer->osd_w = req.w;
+-		mixer->osd_h = req.h;
+-		mixer->osd_alpha = req.alpha;
++			/* Ensure write-combining pixels reach RAM before DE33/CPU read. */
++			wmb();
+ 
+-		sun8i_mixer_osd_apply_locked(mixer);
+-		if (vblank_armed) {
+-			mb();
+-			frame_seq = atomic64_read(&mixer->osd_frame_seq);
+-		}
+-		mutex_unlock(&mixer->osd_hw_lock);
++			scan_dma = osd->dma_addr +
++				   (dma_addr_t)req.buf_idx * osd->buf_size;
++			scan_stride = osd->stride;
+ 
+-		if (vblank_armed)
+-			sun8i_osd_wait_latch(mixer, frame_seq);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++			if (angle) {
++				struct drm_gizlet_rot_rect in_rect = phys_rect;
++				struct drm_gizlet_rot_job job = { };
++				u32 rot_slot;
++				int ret;
+ 
+-		mutex_unlock(&osd->lock);
+-		return 0;
++				if (!log_w || !log_h) {
++					mutex_unlock(&osd->lock);
++					return -ENODEV;
++				}
++				ret = sun8i_osd_ensure_rot_buf(osd, mixer);
++				if (ret) {
++					mutex_unlock(&osd->lock);
++					return ret;
++				}
++				drm_gizlet_rot_rect_to_phys(angle, log_w, log_h,
++							    &in_rect, &phys_rect);
++				if ((u64)phys_rect.w * 4U > osd->rot_stride ||
++				    (u64)phys_rect.h * osd->rot_stride > osd->rot_buf_size) {
++					mutex_unlock(&osd->lock);
++					return -EINVAL;
++				}
++				rot_slot = osd->rot_slot ^ 1U;
++				osd->rot_slot = rot_slot;
++
++				job.angle = angle;
++				job.cpp = 4;
++				job.fourcc = DRM_FORMAT_ARGB8888;
++				job.src_w = req.w;
++				job.src_h = req.h;
++				job.src_x = 0;
++				job.src_y = 0;
++				job.src_stride = osd->stride;
++				job.dst_stride = osd->rot_stride;
++				job.src_offset = req.buf_idx * osd->buf_size;
++				job.dst_offset = rot_slot * osd->rot_buf_size;
++				job.src_size = osd->total_size;
++				job.dst_size = osd->rot_total_size;
++				job.src_vaddr = osd->vaddr;
++				job.dst_vaddr = osd->rot_vaddr;
++
++				ret = drm_gizlet_rot_blit(mixer->osd_crtc->gizlet_rot, &job);
++				if (ret) {
++					mutex_unlock(&osd->lock);
++					return ret;
++				}
++				wmb();
++				scan_dma = osd->rot_dma_addr +
++					   (dma_addr_t)rot_slot * osd->rot_buf_size;
++				scan_stride = osd->rot_stride;
++			}
++#endif
++
++			mutex_lock(&mixer->osd_hw_lock);
++			if (mixer->osd_hdisplay && mixer->osd_vdisplay &&
++			    (phys_rect.x < 0 || phys_rect.y < 0 ||
++			     (u64)phys_rect.x + phys_rect.w > mixer->osd_hdisplay ||
++			     (u64)phys_rect.y + phys_rect.h > mixer->osd_vdisplay)) {
++				mutex_unlock(&mixer->osd_hw_lock);
++				mutex_unlock(&osd->lock);
++				return -EINVAL;
++			}
++
++			if (mixer->osd_crtc_active && !mixer->clocks_suspended &&
++			    mixer->osd_crtc)
++				vblank_armed = (drm_crtc_vblank_get(mixer->osd_crtc) == 0);
++
++			mixer->osd_visible = true;
++			mixer->osd_dma_addr = scan_dma;
++			mixer->osd_stride = scan_stride;
++			mixer->osd_x = phys_rect.x;
++			mixer->osd_y = phys_rect.y;
++			mixer->osd_w = phys_rect.w;
++			mixer->osd_h = phys_rect.h;
++			mixer->osd_alpha = req.alpha;
++
++			sun8i_mixer_osd_apply_locked(mixer);
++			if (vblank_armed) {
++				mb();
++				frame_seq = atomic64_read(&mixer->osd_frame_seq);
++			}
++			mutex_unlock(&mixer->osd_hw_lock);
++
++			if (vblank_armed)
++				sun8i_osd_wait_latch(mixer, frame_seq);
++
++			mutex_unlock(&osd->lock);
++			return 0;
++		}
+ 	}
+ 	default:
+ 		return -ENOTTY;
+@@ -1075,6 +1522,10 @@
+ 	.crtc_init	= sun50i_mixer_crtc_init,
+ 	.crtc_enable	= sun50i_mixer_crtc_enable,
+ 	.crtc_disable	= sun50i_mixer_crtc_disable,
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	.prepare_commit	= sun8i_mixer_rot_prepare_commit,
++	.cleanup_commit	= sun8i_mixer_rot_cleanup_commit,
++#endif
+ };
+ 
+ static const struct regmap_config sun8i_mixer_regmap_config = {
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.h
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.h
+@@ -8,7 +8,9 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/clk.h>
++#include <linux/list.h>
+ #include <linux/mutex.h>
++#include <linux/spinlock.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/wait.h>
+@@ -262,6 +264,18 @@
+ 	SUN8I_LAYER_TYPE_VI,
+ };
+ 
++#define SUN8I_ROT_BUF_COUNT		3U
++
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++struct sun8i_rot_retire {
++	struct list_head		node;
++	struct drm_atomic_state		*state;
++	void				*vaddr[SUN8I_ROT_BUF_COUNT];
++	dma_addr_t			dma[SUN8I_ROT_BUF_COUNT];
++	size_t				buf_size;
++};
++#endif
++
+ struct sun8i_layer {
+ 	struct drm_plane		plane;
+ 	int				type;
+@@ -270,8 +284,36 @@
+ 	int				overlay;
+ 	struct regmap			*regs;
+ 	const struct sun8i_layer_cfg	*cfg;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	struct device			*rot_dma_dev;
++	void				*rot_vaddr[SUN8I_ROT_BUF_COUNT];
++	dma_addr_t			rot_dma[SUN8I_ROT_BUF_COUNT];
++	spinlock_t			rot_retire_lock;
++	struct list_head		rot_retire_list;
++	size_t				rot_buf_size;
++	u32				rot_slot;
++	bool				rot_active;
++	dma_addr_t			rot_dma_addr;
++	u32				rot_pitch;
++	u32				rot_src_w;
++	u32				rot_src_h;
++	s32				rot_dst_x;
++	s32				rot_dst_y;
++	u32				rot_dst_w;
++	u32				rot_dst_h;
++#endif
+ };
+ 
++static inline void sun8i_layer_rot_init(struct sun8i_layer *layer)
++{
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	spin_lock_init(&layer->rot_retire_lock);
++	INIT_LIST_HEAD(&layer->rot_retire_list);
++#endif
++}
++
++void sun8i_layer_rot_fini(struct sun8i_layer *layer);
++
+ static inline struct sun8i_layer *
+ plane_to_sun8i_layer(struct drm_plane *plane)
+ {
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -18,6 +18,7 @@
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ 
+@@ -70,13 +71,25 @@
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 
+-	src_w = drm_rect_width(&state->src) >> 16;
+-	src_h = drm_rect_height(&state->src) >> 16;
+-	dst_w = drm_rect_width(&state->dst);
+-	dst_h = drm_rect_height(&state->dst);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (layer->rot_active) {
++		src_w = layer->rot_src_w;
++		src_h = layer->rot_src_h;
++		dst_w = layer->rot_dst_w;
++		dst_h = layer->rot_dst_h;
++		hphase = 0;
++		vphase = 0;
++	} else
++#endif
++	{
++		src_w = drm_rect_width(&state->src) >> 16;
++		src_h = drm_rect_height(&state->src) >> 16;
++		dst_w = drm_rect_width(&state->dst);
++		dst_h = drm_rect_height(&state->dst);
+ 
+-	hphase = state->src.x1 & 0xffff;
+-	vphase = state->src.y1 & 0xffff;
++		hphase = state->src.x1 & 0xffff;
++		vphase = state->src.y1 & 0xffff;
++	}
+ 
+ 	insize = SUN8I_MIXER_SIZE(src_w, src_h);
+ 	outsize = SUN8I_MIXER_SIZE(dst_w, dst_h);
+@@ -97,8 +110,16 @@
+ 
+ 		DRM_DEBUG_DRIVER("HW scaling is enabled\n");
+ 
+-		hscale = state->src_w / state->crtc_w;
+-		vscale = state->src_h / state->crtc_h;
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		if (layer->rot_active) {
++			hscale = (src_w << 16) / dst_w;
++			vscale = (src_h << 16) / dst_h;
++		} else
++#endif
++		{
++			hscale = state->src_w / state->crtc_w;
++			vscale = state->src_h / state->crtc_h;
++		}
+ 
+ 		if (layer->cfg->de_type == SUN8I_MIXER_DE33) {
+ 			sun8i_vi_scaler_setup(layer, src_w, src_h, dst_w, dst_h,
+@@ -129,15 +150,27 @@
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 
+-	/* Get the start of the displayed memory */
+-	dma_addr = drm_fb_dma_get_gem_addr(fb, state, 0);
++	{
++		u32 pitch;
+ 
+-	/* Set the line width */
+-	DRM_DEBUG_DRIVER("Layer line width: %d bytes\n", fb->pitches[0]);
+-	regmap_write(layer->regs,
+-		     SUN8I_MIXER_CHAN_UI_LAYER_PITCH(ch_base, layer->overlay),
+-		     fb->pitches[0]);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++		if (layer->rot_active) {
++			dma_addr = layer->rot_dma_addr;
++			pitch = layer->rot_pitch;
++		} else
++#endif
++		{
++			dma_addr = drm_fb_dma_get_gem_addr(fb, state, 0);
++			pitch = fb->pitches[0];
++		}
+ 
++		/* Set the line width */
++		DRM_DEBUG_DRIVER("Layer line width: %d bytes\n", pitch);
++		regmap_write(layer->regs,
++			     SUN8I_MIXER_CHAN_UI_LAYER_PITCH(ch_base, layer->overlay),
++			     pitch);
++	}
++
+ 	DRM_DEBUG_DRIVER("Setting buffer address to %pad\n", &dma_addr);
+ 
+ 	regmap_write(layer->regs,
+@@ -171,6 +204,11 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (drm_gizlet_rot_crtc_active(crtc) &&
++	    (new_plane_state->fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++	     fmt->num_planes != 1 || (fmt->cpp[0] != 2 && fmt->cpp[0] != 4)))
++		return -EINVAL;
++
+ 	min_scale = DRM_PLANE_NO_SCALING;
+ 	max_scale = DRM_PLANE_NO_SCALING;
+ 
+@@ -193,7 +231,9 @@
+ 									   plane);
+ 	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
+ 
+-	if (!new_state->crtc || !new_state->visible) {
++	if (!new_state->crtc || !new_state->visible ||
++	    (drm_gizlet_rot_crtc_active(new_state->crtc) &&
++	     !layer->rot_active)) {
+ 		sun8i_ui_layer_disable(layer);
+ 		return;
+ 	}
+@@ -208,10 +248,16 @@
+ 	.atomic_update	= sun8i_ui_layer_atomic_update,
+ };
+ 
++static void sun8i_ui_layer_destroy(struct drm_plane *plane)
++{
++	sun8i_layer_rot_fini(plane_to_sun8i_layer(plane));
++	drm_plane_cleanup(plane);
++}
++
+ static const struct drm_plane_funcs sun8i_ui_layer_funcs = {
+ 	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_plane_duplicate_state,
+-	.destroy		= drm_plane_cleanup,
++	.destroy		= sun8i_ui_layer_destroy,
+ 	.disable_plane		= drm_atomic_helper_disable_plane,
+ 	.reset			= drm_atomic_helper_plane_reset,
+ 	.update_plane		= drm_atomic_helper_update_plane,
+@@ -265,6 +311,7 @@
+ 	layer->overlay = 0;
+ 	layer->regs = regs;
+ 	layer->cfg = cfg;
++	sun8i_layer_rot_init(layer);
+ 
+ 	/* possible crtcs are set later */
+ 	ret = drm_universal_plane_init(drm, &layer->plane, 0,
+--- a/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_vi_layer.c
+@@ -11,6 +11,7 @@
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_atomic_helper.h>
+ #include <drm/drm_gem_dma_helper.h>
++#include <drm/drm_gizlet_rot.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ 
+@@ -80,13 +81,25 @@
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 
+-	src_w = drm_rect_width(&state->src) >> 16;
+-	src_h = drm_rect_height(&state->src) >> 16;
+-	dst_w = drm_rect_width(&state->dst);
+-	dst_h = drm_rect_height(&state->dst);
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (layer->rot_active) {
++		src_w = layer->rot_src_w;
++		src_h = layer->rot_src_h;
++		dst_w = layer->rot_dst_w;
++		dst_h = layer->rot_dst_h;
++		hphase = 0;
++		vphase = 0;
++	} else
++#endif
++	{
++		src_w = drm_rect_width(&state->src) >> 16;
++		src_h = drm_rect_height(&state->src) >> 16;
++		dst_w = drm_rect_width(&state->dst);
++		dst_h = drm_rect_height(&state->dst);
+ 
+-	hphase = state->src.x1 & 0xffff;
+-	vphase = state->src.y1 & 0xffff;
++		hphase = state->src.x1 & 0xffff;
++		vphase = state->src.y1 & 0xffff;
++	}
+ 
+ 	/* make coordinates dividable by subsampling factor */
+ 	if (format->hsub > 1) {
+@@ -136,7 +149,9 @@
+ 
+ 		DRM_DEBUG_DRIVER("HW scaling is enabled\n");
+ 
+-		mode = &plane->state->crtc->state->mode;
++		mode = drm_gizlet_rot_crtc_active(plane->state->crtc) ?
++		       &plane->state->crtc->state->adjusted_mode :
++		       &plane->state->crtc->state->mode;
+ 		fps = (mode->clock * 1000) / (mode->vtotal * mode->htotal);
+ 		ability = clk_get_rate(mixer->mod_clk);
+ 		/* BSP algorithm assumes 80% efficiency of VI scaler unit */
+@@ -203,6 +218,21 @@
+ 
+ 	ch_base = sun8i_channel_base(layer);
+ 
++#ifdef CONFIG_DRM_GIZLET_ROTATION
++	if (layer->rot_active) {
++		dma_addr = layer->rot_dma_addr;
++		regmap_write(layer->regs,
++			     SUN8I_MIXER_CHAN_VI_LAYER_PITCH(ch_base,
++							     layer->overlay, 0),
++			     layer->rot_pitch);
++		regmap_write(layer->regs,
++			     SUN8I_MIXER_CHAN_VI_LAYER_TOP_LADDR(ch_base,
++								 layer->overlay, 0),
++			     lower_32_bits(dma_addr));
++		return;
++	}
++#endif
++
+ 	for (i = 0; i < format->num_planes; i++) {
+ 		/* Get the start of the displayed memory */
+ 		dma_addr = drm_fb_dma_get_gem_addr(fb, state, i);
+@@ -251,6 +281,12 @@
+ 		return ret;
+ 	}
+ 
++	if (drm_gizlet_rot_crtc_active(crtc) &&
++	    (new_plane_state->fb->modifier != DRM_FORMAT_MOD_LINEAR ||
++	     fmt->is_yuv || fmt->num_planes != 1 ||
++	     (fmt->cpp[0] != 2 && fmt->cpp[0] != 4)))
++		return -EINVAL;
++
+ 	min_scale = DRM_PLANE_NO_SCALING;
+ 	max_scale = DRM_PLANE_NO_SCALING;
+ 
+@@ -272,7 +308,9 @@
+ 									   plane);
+ 	struct sun8i_layer *layer = plane_to_sun8i_layer(plane);
+ 
+-	if (!new_state->crtc || !new_state->visible) {
++	if (!new_state->crtc || !new_state->visible ||
++	    (drm_gizlet_rot_crtc_active(new_state->crtc) &&
++	     !layer->rot_active)) {
+ 		sun8i_vi_layer_disable(layer);
+ 		return;
+ 	}
+@@ -288,10 +326,16 @@
+ 	.atomic_update	= sun8i_vi_layer_atomic_update,
+ };
+ 
++static void sun8i_vi_layer_destroy(struct drm_plane *plane)
++{
++	sun8i_layer_rot_fini(plane_to_sun8i_layer(plane));
++	drm_plane_cleanup(plane);
++}
++
+ static const struct drm_plane_funcs sun8i_vi_layer_funcs = {
+ 	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
+ 	.atomic_duplicate_state	= drm_atomic_helper_plane_duplicate_state,
+-	.destroy		= drm_plane_cleanup,
++	.destroy		= sun8i_vi_layer_destroy,
+ 	.disable_plane		= drm_atomic_helper_disable_plane,
+ 	.reset			= drm_atomic_helper_plane_reset,
+ 	.update_plane		= drm_atomic_helper_update_plane,
+@@ -439,6 +483,7 @@
+ 	layer->overlay = 0;
+ 	layer->regs = regs;
+ 	layer->cfg = cfg;
++	sun8i_layer_rot_init(layer);
+ 
+ 	if (layer->cfg->de_type == SUN8I_MIXER_DE33) {
+ 		formats = sun8i_vi_layer_de33_formats;
+--- a/drivers/gpu/drm/sun4i/sunxi_engine.h
++++ b/drivers/gpu/drm/sun4i/sunxi_engine.h
+@@ -145,6 +145,27 @@
+ 	 * Optional callback invoked just before the CRTC and vblank disable.
+ 	 */
+ 	void (*crtc_disable)(struct sunxi_engine *engine, struct drm_crtc *crtc);
++
++	/**
++	 * @prepare_commit:
++	 *
++	 * Optional callback invoked in atomic_commit_tail before
++	 * drm_atomic_helper_commit_planes() for transparent panel rotation.
++	 */
++	void (*prepare_commit)(struct sunxi_engine *engine,
++			       struct drm_crtc *crtc,
++			       struct drm_atomic_state *state);
++
++	/**
++	 * @cleanup_commit:
++	 *
++	 * Optional callback invoked in atomic_commit_tail after
++	 * drm_atomic_helper_wait_for_vblanks() to release retired rotation
++	 * scanout buffers once hardware has switched to their replacement.
++	 */
++	void (*cleanup_commit)(struct sunxi_engine *engine,
++			       struct drm_crtc *crtc,
++			       struct drm_atomic_state *state);
+ };
+ 
+ /**

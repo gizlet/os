@@ -20,7 +20,7 @@ def check(dtb, fdt, check_device_tree):
         "G size=52,70 delays=10,10,20,0,0 format=rgb888 lanes=4 flags=0xa03",
         "M clock=50000 horizontal=640,450,70,450 vertical=480,17,5,13 default=1",
     ], init="5afdd35b33a0798dff165a89b138da75fba804fd7a5d4f89105419c65ee1f884")
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
 
     # OTG 5 V VBUS is gated by GPIO0_PB7 (pin 15, active-high); PWM0 must stay disabled.
     board.otg_port(vbus="/regulator-vcc-host", modes=("disabled", "host"))

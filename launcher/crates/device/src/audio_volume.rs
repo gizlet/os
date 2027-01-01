@@ -1,11 +1,12 @@
 //! Shared Linux audio volume control:
 //! - Onboard speaker / 3.5 mm headphones: `< 0.5 ms` in-process `libasound.so.2`
-//!   hardware mixer (`Master` / `DAC`, with `amixer` fallback) paired with
-//!   PipeWire's LADSPA `gizlet_boost:gain_db` filter-chain control (`0..+8 dB`
-//!   speaker boost) while keeping `gizlet_hw_onboard` and `gizlet_onboard_sink`
-//!   at digital unity (`1.0`).
+//!   hardware mixer (`Master` / `DAC` + analog-first `Line Out` on H700, with
+//!   `amixer` fallback) paired with PipeWire's LADSPA `gizlet_boost:gain_db`
+//!   and `gizlet_boost:hpf_hz` filter-chain controls while keeping
+//!   `gizlet_hw_onboard` and `gizlet_onboard_sink` at digital unity (`1.0`).
 //! - Bluetooth A2DP & USB Audio sinks: direct in-process PipeWire `PwManager`
-//!   `SPA_PARAM_Props` volume/mute control with cubic perceptual curve matching
+//!   Device `SPA_PARAM_Route` (`save = true`) volume/mute control (falling back
+//!   to Node `SPA_PARAM_Props`) with cubic perceptual curve matching
 //!   WirePlumber (`level^3`).
 //!
 //! Lives in the raylib/Mesa-free library crate so `gizlet-launcher`,
@@ -141,20 +142,20 @@ pub struct Curve {
 }
 
 impl Curve {
-    /// Minimal speaker headroom (dB) below 0 dB reserved for direct RK817
+    /// Speaker headroom (dB) below hardware max reserved for direct RK817
     /// Class-D `SPKO` speaker driving (`Playback Mux = SPK` without external amp).
     /// Headphones, external-amp boards via `HP` (`R36MAX2`/`R36S V12`), and
     /// Allwinner `DAC` use `0.0 dB` headroom.
-    pub const HEADROOM_DB: f32 = 2.0;
-    /// Attenuation span below `top` across `0%..=100%` (narrowed from 40 dB so
-    /// low steps stay audible while hardware steps stay distinct).
-    pub const SPAN_DB: f32 = 36.0;
+    pub const HEADROOM_DB: f32 = 4.0;
+    /// Attenuation span below `top` across `0%..=100%` (deep 48 dB span so 5%
+    /// quiet bedtime listening sits near -45 dB while upper steps stay crisp).
+    pub const SPAN_DB: f32 = 48.0;
     /// A narrower usable range is set by percentage instead.
     pub const MIN_SPAN_DB: f32 = 12.0;
-    /// Maximum positive digital speaker boost (dB) applied via PipeWire's
+    /// Default maximum positive digital speaker boost (dB) applied via PipeWire's
     /// LADSPA `gizlet_boost` filter-chain above hardware `top` (`0.0` on
     /// headphones and Cast).
-    pub const SPEAKER_BOOST_DB: f32 = 8.0;
+    pub const SPEAKER_BOOST_DB: f32 = 4.0;
     const KNEE_LEVEL: f32 = 0.5;
     const UPPER_SPAN_FRAC: f32 = 0.375;
 
@@ -287,7 +288,7 @@ impl OnboardPath {
     /// - `0.0 dB` on Allwinner `DAC` (`H700`/`A133`), headphones, external-amp
     ///   HP-routed boards (`R36MAX2`/`R36S V12` with `'Internal Speakers'`),
     ///   and cards without RK817 `'Playback Mux'`.
-    /// - `Curve::HEADROOM_DB` (`2.0 dB`) only when driving direct RK817 `SPK`
+    /// - `Curve::HEADROOM_DB` (`4.0 dB`) only when driving direct RK817 `SPK`
     ///   (`has_playback_mux && !has_internal_speakers && !jack_inserted`).
     pub fn headroom_db(self) -> f32 {
         self.headroom_db_with(crate::audio_tuning::AudioTuning::default())
@@ -336,6 +337,17 @@ impl OnboardPath {
         self.boost_db_with(crate::audio_tuning::AudioTuning::default(), Curve::SPEAKER_BOOST_DB)
     }
 
+    /// Target high-pass filter cutoff (Hz) for `gizlet_boost:hpf_hz`:
+    /// 200 Hz on onboard speakers to protect small drivers from sub-bass
+    /// over-excursion, bypassed (`0.0 Hz`) on 3.5 mm headphones and Cast.
+    pub fn hpf_hz(self) -> f32 {
+        if self.has_boost_control && !self.jack_inserted && !self.cast_active {
+            crate::pipewire::SPEAKER_HPF_HZ
+        } else {
+            crate::pipewire::HPF_BYPASS_HZ
+        }
+    }
+
     pub fn curve_with_tuning_and_board(
         self,
         min: f32,
@@ -364,6 +376,196 @@ impl OnboardPath {
 
     pub fn curve(self, min: f32, max: f32) -> Option<Curve> {
         Curve::new_with_headroom_and_boost(min, max, self.headroom_db(), self.boost_db())
+    }
+}
+
+/// Lowest `Line Out` raw step used during analog-first attenuation on Allwinner
+/// H700 (`2/31 = -43.5 dB`, safely above raw `0..=1` mute endpoints).
+pub const ANALOG_FIRST_LINE_OUT_FLOOR: u8 = 2;
+
+/// ALSA TLV mute sentinel (`SND_CTL_TLV_DB_GAIN_MUTE`, `-99999.99 dB` in
+/// centi-dB). Controls with mute endpoints report this sentinel for their mute
+/// raw value(s) and minimum dB bound.
+pub const ALSA_TLV_DB_GAIN_MUTE: i64 = -9_999_999;
+
+/// Default step size (dB per raw integer step) for Allwinner `Line Out`.
+pub const DEFAULT_LINE_OUT_STEP_DB: f32 = 1.5;
+
+/// Computes the positive dB-per-step slope of an ALSA `Line Out` control
+/// across non-mute raw steps, excluding `SND_CTL_TLV_DB_GAIN_MUTE` endpoints
+/// (such as Allwinner H700 `sun50i-h616-codec`, where raw `0..=1` are mute and
+/// `2..=31` span `-43.5..0.0 dB` at `1.5 dB/step`).
+pub fn compute_line_out_step_db(
+    raw_min: i64,
+    raw_max: i64,
+    mut ask_centi_db: impl FnMut(i64) -> Option<i64>,
+) -> f32 {
+    if raw_max <= raw_min {
+        return DEFAULT_LINE_OUT_STEP_DB;
+    }
+    let Some(hi_cb) = ask_centi_db(raw_max).filter(|&cb| cb > ALSA_TLV_DB_GAIN_MUTE) else {
+        return DEFAULT_LINE_OUT_STEP_DB;
+    };
+    let start = if raw_max > i64::from(ANALOG_FIRST_LINE_OUT_FLOOR) {
+        raw_min.max(i64::from(ANALOG_FIRST_LINE_OUT_FLOOR))
+    } else {
+        raw_min
+    };
+    for raw in start..raw_max {
+        if let Some(lo_cb) = ask_centi_db(raw) {
+            if lo_cb > ALSA_TLV_DB_GAIN_MUTE && hi_cb > lo_cb {
+                let step = (hi_cb - lo_cb) as f32 / (100.0 * (raw_max - raw) as f32);
+                if step.is_finite() && step > 0.0 {
+                    return step;
+                }
+            }
+        }
+    }
+    DEFAULT_LINE_OUT_STEP_DB
+}
+
+/// Parses the non-mute dB-per-step slope from `amixer cget` output for
+/// `Line Out`, handling both `dBrange-` (with mute lower sub-ranges) and
+/// single `dBscale-` controls while ignoring `SND_CTL_TLV_DB_GAIN_MUTE`.
+pub fn parse_amixer_line_out_step_db(out: &str, hw_max: i64) -> f32 {
+    let field = |line: &str, key: &str| -> Option<f32> {
+        let rest = &line[line.find(key)? + key.len()..];
+        rest.split(|c| c == ',' || c == ' ')
+            .next()?
+            .trim_end_matches("dB")
+            .parse()
+            .ok()
+    };
+    let mut best_scale_step = None;
+    for line in out.lines() {
+        if line.contains("dBscale-") {
+            if let Some(step) = field(line, ",step=").filter(|s| s.is_finite() && *s > 0.0) {
+                best_scale_step = Some(step);
+            }
+        }
+    }
+    if let Some(step) = best_scale_step {
+        return step;
+    }
+    if hw_max > 0 {
+        if let Some((lo_min, lo_max)) = db_range(out) {
+            let mute_floor_db = ALSA_TLV_DB_GAIN_MUTE as f32 / 100.0 + 1.0;
+            if lo_min > mute_floor_db && lo_max > lo_min {
+                let step = (lo_max - lo_min) / hw_max as f32;
+                if step.is_finite() && step > 0.0 {
+                    return step;
+                }
+            }
+        }
+    }
+    DEFAULT_LINE_OUT_STEP_DB
+}
+
+/// Target gain split across Allwinner `Line Out` (`1.5 dB/step`) and digital
+/// `DAC` (`1.16 dB/step`) for low-noise analog-first attenuation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnalogFirstSplit {
+    pub line_out_step: u8,
+    pub dac_db: f32,
+}
+
+/// Monotonic write ordering ("attenuate first, compensate second") so neither
+/// analog `Line Out` nor digital `DAC` produces a momentary loudness spike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalogFirstWriteOrder {
+    /// Lower `Line Out` first, then adjust `DAC`.
+    LineOutThenDac,
+    /// Adjust `DAC` first, then raise `Line Out`.
+    DacThenLineOut,
+    /// `Line Out` unchanged; only update `DAC`.
+    DacOnly,
+}
+
+/// Returns the active `Line Out` ceiling step when a board uses `DAC` +
+/// board-declared `Line Out` (Allwinner H700). Returns `None` on RK817,
+/// unconfigured boards, and A133 Brick Pro (whose `/gizlet-audio` omits
+/// `line-out-*` because speakers/headphones share `HPOUT`).
+pub fn analog_first_line_out_ceil(
+    is_dac: bool,
+    line_out_hw_max: Option<i64>,
+    tuning: crate::audio_tuning::AudioTuning,
+    headphones: bool,
+    board: Option<crate::audio_tuning::BoardAudioConfig>,
+) -> Option<u8> {
+    if !is_dac {
+        return None;
+    }
+    let hw_max = line_out_hw_max.filter(|&m| m >= i64::from(ANALOG_FIRST_LINE_OUT_FLOOR))?;
+    let board = board.filter(crate::audio_tuning::BoardAudioConfig::declares_line_out)?;
+    let hw_max_u8 = hw_max.min(i64::from(u8::MAX)) as u8;
+    let max_spk = board.line_out_max.unwrap_or(hw_max_u8).min(hw_max_u8);
+    let min_spk = board
+        .line_out_min
+        .unwrap_or(crate::audio_tuning::LINE_OUT_MIN_SAFE)
+        .min(max_spk.saturating_sub(1));
+    if headphones {
+        Some(
+            board
+                .line_out_headphone
+                .unwrap_or(hw_max_u8)
+                .clamp(ANALOG_FIRST_LINE_OUT_FLOOR, hw_max_u8),
+        )
+    } else {
+        let target = tuning
+            .line_out_level
+            .or(board.line_out_default)
+            .unwrap_or(max_spk);
+        Some(target.clamp(min_spk.max(ANALOG_FIRST_LINE_OUT_FLOOR), max_spk))
+    }
+}
+
+/// Splits `hw_db` (`<= 0.0` relative to `line_out_ceil`) into analog `Line Out`
+/// attenuation first (`ANALOG_FIRST_LINE_OUT_FLOOR..=line_out_ceil`) plus fine
+/// digital `DAC` trim (`<= 0.0 dB`).
+pub fn analog_first_split(hw_db: f32, line_out_ceil: u8, step_db: f32) -> AnalogFirstSplit {
+    let step = if step_db.is_finite() && step_db > 0.0 {
+        step_db
+    } else {
+        1.5
+    };
+    let ceil = line_out_ceil.max(ANALOG_FIRST_LINE_OUT_FLOOR);
+    let atten_db = (-hw_db).max(0.0);
+    let max_drop = ceil.saturating_sub(ANALOG_FIRST_LINE_OUT_FLOOR);
+    let drop_steps = (atten_db / step).floor().clamp(0.0, f32::from(max_drop)) as u8;
+    let line_out_step = ceil.saturating_sub(drop_steps);
+    let lo_atten_db = f32::from(drop_steps) * step;
+    let dac_db = -(atten_db - lo_atten_db).max(0.0);
+    AnalogFirstSplit {
+        line_out_step,
+        dac_db,
+    }
+}
+
+/// Reconstructs combined hardware dB (`<= 0.0` relative to `line_out_ceil`)
+/// from live `DAC` dB and live `Line Out` raw step.
+pub fn analog_first_total_db(
+    dac_db: f32,
+    line_out_step: u8,
+    line_out_ceil: u8,
+    step_db: f32,
+) -> f32 {
+    let step = if step_db.is_finite() && step_db > 0.0 {
+        step_db
+    } else {
+        1.5
+    };
+    let diff = i32::from(line_out_step) - i32::from(line_out_ceil);
+    dac_db + diff as f32 * step
+}
+
+/// Chooses monotonic write order when transitioning `Line Out` + `DAC`.
+pub fn analog_first_write_order(cur_line_out: u8, target_line_out: u8) -> AnalogFirstWriteOrder {
+    if target_line_out < cur_line_out {
+        AnalogFirstWriteOrder::LineOutThenDac
+    } else if target_line_out > cur_line_out {
+        AnalogFirstWriteOrder::DacThenLineOut
+    } else {
+        AnalogFirstWriteOrder::DacOnly
     }
 }
 
@@ -527,6 +729,8 @@ struct Amixer {
     card: String,
     control: String,
     db_bounds: Option<(f32, f32)>,
+    line_out_hw_max: Option<i64>,
+    line_out_step_db: f32,
     has_internal_speakers: bool,
     has_playback_mux: bool,
     jack: JackSwitch,
@@ -545,9 +749,12 @@ impl Amixer {
         }
         let mut has_internal_speakers = false;
         let mut has_playback_mux = false;
+        let mut line_out_hw_max = None;
         let names = match run_for(Duration::from_secs(5), "amixer", &["-c", card, "scontents"]) {
             Ok(out) => {
                 (has_internal_speakers, has_playback_mux) = parse_scontents_onboard_flags(&out);
+                let parsed = crate::mixer::parse_amixer_scontents(&out);
+                line_out_hw_max = parsed.line_out.map(|lo| lo.max);
                 let pvols = parse_amixer_playback_volume_controls(&out);
                 if pvols.is_empty() {
                     return Err(AudioMissing::NoHardware);
@@ -576,26 +783,32 @@ impl Amixer {
                 .ok()
                 .and_then(|out| db_range(&out))
         });
+        let line_out_step_db = line_out_hw_max
+            .filter(|&max| max > 0)
+            .and_then(|max| {
+                run_for(Duration::from_secs(5), "amixer", &["-c", card, "cget", "name=Line Out Playback Volume"])
+                    .ok()
+                    .map(|out| parse_amixer_line_out_step_db(&out, max))
+            })
+            .unwrap_or(DEFAULT_LINE_OUT_STEP_DB);
         Ok(Amixer {
             card: card.to_string(),
             control,
             db_bounds,
+            line_out_hw_max,
+            line_out_step_db,
             has_internal_speakers,
             has_playback_mux,
             jack: JackSwitch::default(),
         })
     }
 
-    fn current_curve(
+    fn current_path(
         &mut self,
         jack_override: Option<bool>,
         has_boost: bool,
         cast_active: bool,
-        tuning: crate::audio_tuning::AudioTuning,
-        max_boost_db: f32,
-        board: Option<crate::audio_tuning::BoardAudioConfig>,
-    ) -> Option<Curve> {
-        let (min, max) = self.db_bounds?;
+    ) -> OnboardPath {
         OnboardPath {
             is_dac: self.control == "DAC",
             has_internal_speakers: self.has_internal_speakers,
@@ -604,7 +817,13 @@ impl Amixer {
             cast_active,
             has_boost_control: has_boost,
         }
-        .curve_with_tuning_and_board(min, max, tuning, max_boost_db, board)
+    }
+
+    fn read_line_out_step(&self) -> Option<u8> {
+        let out = run_for(Duration::from_secs(5), "amixer", &["-c", &self.card, "sget", "Line Out"]).ok()?;
+        let parsed = crate::mixer::parse_amixer_scontents(&out);
+        let lo = parsed.line_out?;
+        u8::try_from(lo.value.clamp(0, i64::from(u8::MAX))).ok()
     }
 
     fn set_control(card: &str, control: &str, level: &str, sw: Option<&str>) -> Result<(), String> {
@@ -626,7 +845,10 @@ impl Amixer {
         board: Option<crate::audio_tuning::BoardAudioConfig>,
         read_boost_db: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db, board);
+        let path = self.current_path(jack_override, has_boost, cast_active);
+        let curve = self
+            .db_bounds
+            .and_then(|(min, max)| path.curve_with_tuning_and_board(min, max, tuning, max_boost_db, board));
         let out = run_for(Duration::from_secs(5), "amixer", &["-c", &self.card, "sget", &self.control]).ok()?;
         if amixer_playback_muted(&out) {
             return Some(0.0);
@@ -635,12 +857,24 @@ impl Amixer {
         match (curve, bracket(&out, "dB]")) {
             (Some(_), Some(_)) if pct == 0.0 => Some(0.0),
             (Some(curve), Some(db)) => {
-                let boost = if curve.boost > 0.0 && db >= curve.top - 0.5 {
+                let hw_db = if let Some(ceil) = analog_first_line_out_ceil(
+                    path.is_dac,
+                    self.line_out_hw_max,
+                    tuning,
+                    path.jack_inserted,
+                    board,
+                ) {
+                    self.read_line_out_step()
+                        .map_or(db, |lo| analog_first_total_db(db, lo, ceil, self.line_out_step_db))
+                } else {
+                    db
+                };
+                let boost = if curve.boost > 0.0 && hw_db >= curve.top - 0.5 {
                     read_boost_db().clamp(0.0, curve.boost)
                 } else {
                     0.0
                 };
-                Some(curve.level(db + boost))
+                Some(curve.level(hw_db + boost))
             }
             _ => Some(pct / 100.0),
         }
@@ -654,22 +888,61 @@ impl Amixer {
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
         board: Option<crate::audio_tuning::BoardAudioConfig>,
-    ) -> Result<f32, String> {
+    ) -> Result<(f32, f32), String> {
         let v = value.clamp(0.0, 1.0);
-        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db, board);
+        let path = self.current_path(None, has_boost, cast_active);
+        let hpf_hz = path.hpf_hz();
+        let curve = self
+            .db_bounds
+            .and_then(|(min, max)| path.curve_with_tuning_and_board(min, max, tuning, max_boost_db, board));
+        let analog_ceil = analog_first_line_out_ceil(
+            path.is_dac,
+            self.line_out_hw_max,
+            tuning,
+            path.jack_inserted,
+            board,
+        );
         if v <= 0.0 {
             Self::set_control(&self.card, &self.control, "0%", Some("mute"))?;
-            return Ok(0.0);
+            if analog_ceil.is_some() {
+                let _ = Self::set_control(
+                    &self.card,
+                    "Line Out",
+                    &ANALOG_FIRST_LINE_OUT_FLOOR.to_string(),
+                    None,
+                );
+            }
+            return Ok((0.0, hpf_hz));
         }
         if let Some(curve) = curve {
             if let Some((hw_db, sv_db)) = curve.split_db(v) {
+                if let Some(ceil) = analog_ceil {
+                    let split = analog_first_split(hw_db, ceil, self.line_out_step_db);
+                    let cur_lo = self.read_line_out_step().unwrap_or(ceil);
+                    let lo_s = split.line_out_step.to_string();
+                    let dac_s = format!("{:.2}dB", split.dac_db);
+                    match analog_first_write_order(cur_lo, split.line_out_step) {
+                        AnalogFirstWriteOrder::LineOutThenDac => {
+                            Self::set_control(&self.card, "Line Out", &lo_s, None)?;
+                            Self::set_control(&self.card, &self.control, &dac_s, Some("unmute"))?;
+                        }
+                        AnalogFirstWriteOrder::DacThenLineOut => {
+                            Self::set_control(&self.card, &self.control, &dac_s, Some("unmute"))?;
+                            Self::set_control(&self.card, "Line Out", &lo_s, None)?;
+                        }
+                        AnalogFirstWriteOrder::DacOnly => {
+                            Self::set_control(&self.card, &self.control, &dac_s, Some("unmute"))?;
+                        }
+                    }
+                    return Ok((sv_db, hpf_hz));
+                }
                 Self::set_control(&self.card, &self.control, &format!("{hw_db:.2}dB"), Some("unmute"))?;
-                return Ok(sv_db);
+                return Ok((sv_db, hpf_hz));
             }
         }
         let level = format!("{}%", (v * 100.0).round() as u32);
         Self::set_control(&self.card, &self.control, &level, Some("unmute"))?;
-        Ok(0.0)
+        Ok((0.0, hpf_hz))
     }
 }
 
@@ -683,6 +956,10 @@ struct AlsaMixer {
     raw_min: libc::c_long,
     raw_max: libc::c_long,
     db_bounds: Option<(f32, f32)>,
+    line_out_elem: Option<*mut libc::c_void>,
+    line_out_raw_min: libc::c_long,
+    line_out_raw_max: libc::c_long,
+    line_out_step_db: f32,
     has_switch: bool,
     control_name: String,
     has_internal_speakers: bool,
@@ -745,6 +1022,7 @@ impl AlsaMixer {
                 type NameFn = unsafe extern "C" fn(*mut libc::c_void) -> *const libc::c_char;
                 type HasFlagFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
                 type RangeFn = unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_long, *mut libc::c_long) -> libc::c_int;
+                type AskDbFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_long, *mut libc::c_long) -> libc::c_int;
 
                 let fn_open: OpenFn = Self::sym(lib, "snd_mixer_open")?;
                 let fn_close: CloseFn = Self::sym(lib, "snd_mixer_close")?;
@@ -759,6 +1037,7 @@ impl AlsaMixer {
                 let fn_has_switch: Option<HasFlagFn> = Self::sym(lib, "snd_mixer_selem_has_playback_switch");
                 let fn_vol_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_volume_range")?;
                 let fn_db_range: RangeFn = Self::sym(lib, "snd_mixer_selem_get_playback_dB_range")?;
+                let fn_ask_db: Option<AskDbFn> = Self::sym(lib, "snd_mixer_selem_ask_playback_vol_dB");
                 let fn_get_vol = Self::sym(lib, "snd_mixer_selem_get_playback_volume")?;
                 let fn_set_vol_all = Self::sym(lib, "snd_mixer_selem_set_playback_volume_all")?;
                 let fn_get_db = Self::sym(lib, "snd_mixer_selem_get_playback_dB")?;
@@ -815,6 +1094,35 @@ impl AlsaMixer {
                 } else {
                     None
                 };
+                let mut line_out_elem = None;
+                let mut line_out_raw_min = 0 as libc::c_long;
+                let mut line_out_raw_max = 0 as libc::c_long;
+                let mut line_out_step_db = DEFAULT_LINE_OUT_STEP_DB;
+                if let Some((_, lo_ptr)) = candidates.iter().find(|(n, _)| n == "Line Out") {
+                    let (mut lmin, mut lmax) = (0 as libc::c_long, 0 as libc::c_long);
+                    if fn_vol_range(*lo_ptr, &mut lmin, &mut lmax) == 0 && lmax > lmin {
+                        line_out_elem = Some(*lo_ptr);
+                        line_out_raw_min = lmin;
+                        line_out_raw_max = lmax;
+                        if let Some(ask_db) = fn_ask_db {
+                            line_out_step_db = compute_line_out_step_db(lmin as i64, lmax as i64, |raw| {
+                                let mut cb: libc::c_long = 0;
+                                (ask_db(*lo_ptr, raw as libc::c_long, &mut cb) == 0).then_some(cb as i64)
+                            });
+                        } else {
+                            let (mut ldmin, mut ldmax) = (0 as libc::c_long, 0 as libc::c_long);
+                            if fn_db_range(*lo_ptr, &mut ldmin, &mut ldmax) == 0
+                                && (ldmin as i64) > ALSA_TLV_DB_GAIN_MUTE
+                                && ldmax > ldmin
+                            {
+                                let s = (ldmax - ldmin) as f32 / (100.0 * (lmax - lmin) as f32);
+                                if s.is_finite() && s > 0.0 {
+                                    line_out_step_db = s;
+                                }
+                            }
+                        }
+                    }
+                }
                 let has_switch = fn_has_switch.is_some_and(|f| f(elem) != 0);
                 Some(AlsaMixer {
                     lib,
@@ -823,6 +1131,10 @@ impl AlsaMixer {
                     raw_min,
                     raw_max,
                     db_bounds,
+                    line_out_elem,
+                    line_out_raw_min,
+                    line_out_raw_max,
+                    line_out_step_db,
                     has_switch,
                     control_name,
                     has_internal_speakers,
@@ -845,16 +1157,12 @@ impl AlsaMixer {
         }
     }
 
-    fn current_curve(
+    fn current_path(
         &mut self,
         jack_override: Option<bool>,
         has_boost: bool,
         cast_active: bool,
-        tuning: crate::audio_tuning::AudioTuning,
-        max_boost_db: f32,
-        board: Option<crate::audio_tuning::BoardAudioConfig>,
-    ) -> Option<Curve> {
-        let (min, max) = self.db_bounds?;
+    ) -> OnboardPath {
         OnboardPath {
             is_dac: self.control_name == "DAC",
             has_internal_speakers: self.has_internal_speakers,
@@ -863,7 +1171,6 @@ impl AlsaMixer {
             cast_active,
             has_boost_control: has_boost,
         }
-        .curve_with_tuning_and_board(min, max, tuning, max_boost_db, board)
     }
 
     fn read_level(
@@ -876,7 +1183,10 @@ impl AlsaMixer {
         board: Option<crate::audio_tuning::BoardAudioConfig>,
         read_boost_db: impl FnOnce() -> f32,
     ) -> Option<f32> {
-        let curve = self.current_curve(jack_override, has_boost, cast_active, tuning, max_boost_db, board);
+        let path = self.current_path(jack_override, has_boost, cast_active);
+        let curve = self
+            .db_bounds
+            .and_then(|(min, max)| path.curve_with_tuning_and_board(min, max, tuning, max_boost_db, board));
         unsafe {
             let _ = (self.fn_handle_events)(self.mixer);
             if self.has_switch {
@@ -897,7 +1207,23 @@ impl AlsaMixer {
             if let Some(curve) = curve {
                 let mut centi_db: libc::c_long = 0;
                 if (self.fn_get_db)(self.elem, 0, &mut centi_db) == 0 {
-                    let hw_db = centi_db as f32 / 100.0;
+                    let mut hw_db = centi_db as f32 / 100.0;
+                    if let (Some(lo_elem), Some(ceil)) = (
+                        self.line_out_elem,
+                        analog_first_line_out_ceil(
+                            path.is_dac,
+                            self.line_out_elem.map(|_| self.line_out_raw_max as i64),
+                            tuning,
+                            path.jack_inserted,
+                            board,
+                        ),
+                    ) {
+                        let mut lo_raw: libc::c_long = 0;
+                        if (self.fn_get_vol)(lo_elem, 0, &mut lo_raw) == 0 {
+                            let lo_step = lo_raw.clamp(0, libc::c_long::from(u8::MAX)) as u8;
+                            hw_db = analog_first_total_db(hw_db, lo_step, ceil, self.line_out_step_db);
+                        }
+                    }
                     let boost = if curve.boost > 0.0 && hw_db >= curve.top - 0.5 {
                         read_boost_db().clamp(0.0, curve.boost)
                     } else {
@@ -918,8 +1244,19 @@ impl AlsaMixer {
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
         board: Option<crate::audio_tuning::BoardAudioConfig>,
-    ) -> Result<f32, String> {
-        let curve = self.current_curve(None, has_boost, cast_active, tuning, max_boost_db, board);
+    ) -> Result<(f32, f32), String> {
+        let path = self.current_path(None, has_boost, cast_active);
+        let hpf_hz = path.hpf_hz();
+        let curve = self
+            .db_bounds
+            .and_then(|(min, max)| path.curve_with_tuning_and_board(min, max, tuning, max_boost_db, board));
+        let analog_ceil = analog_first_line_out_ceil(
+            path.is_dac,
+            self.line_out_elem.map(|_| self.line_out_raw_max as i64),
+            tuning,
+            path.jack_inserted,
+            board,
+        );
         unsafe {
             let v = value.clamp(0.0, 1.0);
             if v <= 0.0 {
@@ -929,7 +1266,16 @@ impl AlsaMixer {
                     }
                 }
                 let rc = (self.fn_set_vol_all)(self.elem, self.raw_min);
-                return if rc == 0 { Ok(0.0) } else { Err(format!("alsa volume mute failed ({rc})")) };
+                if let (Some(lo_elem), Some(_)) = (self.line_out_elem, analog_ceil) {
+                    let floor = libc::c_long::from(ANALOG_FIRST_LINE_OUT_FLOOR)
+                        .clamp(self.line_out_raw_min, self.line_out_raw_max);
+                    let _ = (self.fn_set_vol_all)(lo_elem, floor);
+                }
+                return if rc == 0 {
+                    Ok((0.0, hpf_hz))
+                } else {
+                    Err(format!("alsa volume mute failed ({rc})"))
+                };
             }
             if self.has_switch {
                 if let Some(set_sw) = self.fn_set_switch_all {
@@ -938,16 +1284,51 @@ impl AlsaMixer {
             }
             if let Some(curve) = curve {
                 if let Some((hw_db, sv_db)) = curve.split_db(v) {
-                    let centi_db = (hw_db * 100.0).round() as libc::c_long;
-                    let rc = (self.fn_set_db_all)(self.elem, centi_db, 0);
-                    if rc == 0 {
-                        return Ok(sv_db);
+                    if let (Some(lo_elem), Some(ceil)) = (self.line_out_elem, analog_ceil) {
+                        let _ = (self.fn_handle_events)(self.mixer);
+                        let mut cur_lo_raw: libc::c_long = libc::c_long::from(ceil);
+                        let _ = (self.fn_get_vol)(lo_elem, 0, &mut cur_lo_raw);
+                        let cur_lo = cur_lo_raw.clamp(0, libc::c_long::from(u8::MAX)) as u8;
+                        let split = analog_first_split(hw_db, ceil, self.line_out_step_db);
+                        let lo_target = libc::c_long::from(split.line_out_step)
+                            .clamp(self.line_out_raw_min, self.line_out_raw_max);
+                        let dac_centi_db = (split.dac_db * 100.0).round() as libc::c_long;
+                        let rc = match analog_first_write_order(cur_lo, split.line_out_step) {
+                            AnalogFirstWriteOrder::LineOutThenDac => {
+                                let rc_lo = (self.fn_set_vol_all)(lo_elem, lo_target);
+                                if rc_lo != 0 {
+                                    rc_lo
+                                } else {
+                                    (self.fn_set_db_all)(self.elem, dac_centi_db, 0)
+                                }
+                            }
+                            AnalogFirstWriteOrder::DacThenLineOut => {
+                                let rc_dac = (self.fn_set_db_all)(self.elem, dac_centi_db, 0);
+                                if rc_dac != 0 {
+                                    rc_dac
+                                } else {
+                                    (self.fn_set_vol_all)(lo_elem, lo_target)
+                                }
+                            }
+                            AnalogFirstWriteOrder::DacOnly => {
+                                (self.fn_set_db_all)(self.elem, dac_centi_db, 0)
+                            }
+                        };
+                        if rc == 0 {
+                            return Ok((sv_db, hpf_hz));
+                        }
+                    } else {
+                        let centi_db = (hw_db * 100.0).round() as libc::c_long;
+                        let rc = (self.fn_set_db_all)(self.elem, centi_db, 0);
+                        if rc == 0 {
+                            return Ok((sv_db, hpf_hz));
+                        }
                     }
                 }
             }
             let raw = self.raw_min + (((self.raw_max - self.raw_min) as f32) * v).round() as libc::c_long;
             let rc = (self.fn_set_vol_all)(self.elem, raw.clamp(self.raw_min, self.raw_max));
-            if rc == 0 { Ok(0.0) } else { Err(format!("alsa volume set failed ({rc})")) }
+            if rc == 0 { Ok((0.0, hpf_hz)) } else { Err(format!("alsa volume set failed ({rc})")) }
         }
     }
 }
@@ -1002,11 +1383,27 @@ impl HardwareMixer {
         tuning: crate::audio_tuning::AudioTuning,
         max_boost_db: f32,
         board: Option<crate::audio_tuning::BoardAudioConfig>,
-    ) -> Result<f32, String> {
+    ) -> Result<(f32, f32), String> {
         match self {
             HardwareMixer::Direct(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db, board),
             HardwareMixer::Cli(m) => m.write_level(value, has_boost, cast_active, tuning, max_boost_db, board),
         }
+    }
+
+    fn uses_analog_first_line_out(
+        &self,
+        tuning: crate::audio_tuning::AudioTuning,
+        headphones: bool,
+        board: Option<crate::audio_tuning::BoardAudioConfig>,
+    ) -> bool {
+        let (is_dac, line_out_hw_max) = match self {
+            HardwareMixer::Direct(m) => (
+                m.control_name == "DAC",
+                m.line_out_elem.map(|_| m.line_out_raw_max as i64),
+            ),
+            HardwareMixer::Cli(m) => (m.control == "DAC", m.line_out_hw_max),
+        };
+        analog_first_line_out_ceil(is_dac, line_out_hw_max, tuning, headphones, board).is_some()
     }
 
     fn headphones_inserted(&mut self) -> bool {
@@ -1063,9 +1460,13 @@ impl AudioVolume {
     pub fn detect() -> Result<AudioVolume, AudioMissing> {
         let onboard = HardwareMixer::detect_onboard();
         let mut pw = crate::pipewire::linux::PwManager::connect("gizlet-volume").ok();
-        let unity_applied = pw
-            .as_mut()
-            .map_or_else(Default::default, |mgr| mgr.ensure_onboard_unity(false));
+        let unity_applied = pw.as_mut().map_or_else(Default::default, |mgr| {
+            let applied = mgr.ensure_onboard_unity(false);
+            if applied.hw_id.is_some() {
+                mgr.ensure_onboard_route_unity();
+            }
+            applied
+        });
         let tuning = crate::audio_tuning::AudioTuning::load(&gizlet_base::paths::prefix());
         let max_boost_db = crate::pipewire::probe_boost_max_db();
         let board_audio = crate::audio_tuning::BoardAudioConfig::current();
@@ -1152,7 +1553,7 @@ impl AudioVolume {
             } else {
                 let live = self.read_onboard_for_jack(headphones);
                 let stored = crate::device_levels::AudioVolumeStore::load(&gizlet_base::paths::prefix())
-                    .onboard
+                    .onboard_for(headphones)
                     .map(crate::device_levels::SavedVolume::effective_level);
                 // Snap to the persisted level only when it matches the live mixer
                 // within half of a 5% volume step: avoids cumulative quantization
@@ -1168,19 +1569,33 @@ impl AudioVolume {
             None
         };
         self.tuning = tuning;
-        if let Some((card, _)) = self.onboard.as_ref() {
-            let card = *card;
-            crate::audio_tuning::apply_onboard_line_out(
-                card,
-                tuning,
-                headphones,
-                self.board_audio.as_ref(),
-            )?;
+        let analog_first_reapplies = prev_level.is_some()
+            && self.onboard.as_ref().is_some_and(|(_, m)| {
+                m.uses_analog_first_line_out(tuning, headphones, self.board_audio)
+            });
+        if !analog_first_reapplies {
+            if let Some((card, _)) = self.onboard.as_ref() {
+                let card = *card;
+                crate::audio_tuning::apply_onboard_line_out(
+                    card,
+                    tuning,
+                    headphones,
+                    self.board_audio.as_ref(),
+                )?;
+            }
         }
         if let Some(level) = prev_level {
             self.set_onboard(level)?;
         }
         Ok(())
+    }
+
+    /// Whether onboard volume uses analog-first `Line Out` + `DAC` splitting
+    /// for the current tuning and jack state.
+    pub fn uses_analog_first_line_out(&self, headphones: bool) -> bool {
+        self.onboard.as_ref().is_some_and(|(_, m)| {
+            m.uses_analog_first_line_out(self.tuning, headphones, self.board_audio)
+        })
     }
 
     fn reconnect_pw_if_needed(&mut self) {
@@ -1204,16 +1619,25 @@ impl AudioVolume {
         if let Some(mgr) = self.pw.as_mut() {
             let current = mgr.onboard_nodes();
             if current.needs_unity(self.unity_applied) {
+                let hw_new = current.hw_id.is_some() && current.hw_id != self.unity_applied.hw_id;
                 self.unity_applied = mgr.ensure_onboard_unity(false);
+                if hw_new {
+                    mgr.ensure_onboard_route_unity();
+                }
             }
         }
     }
 
     /// Forces onboard PipeWire nodes (`gizlet_hw_onboard`, `gizlet_onboard_sink`)
-    /// to digital unity (`1.0`), clearing WirePlumber's default first-boot route volume.
+    /// and the onboard ALSA device route to digital unity (`1.0`), clearing
+    /// WirePlumber's default first-boot route volume.
     pub fn ensure_onboard_unity(&mut self) {
         if let Some(mgr) = self.ensure_pw() {
-            self.unity_applied = mgr.ensure_onboard_unity(false);
+            let applied = mgr.ensure_onboard_unity(false);
+            if applied.hw_id.is_some() {
+                mgr.ensure_onboard_route_unity();
+            }
+            self.unity_applied = applied;
         }
     }
 
@@ -1257,40 +1681,78 @@ impl AudioVolume {
         )
     }
 
-    /// Sets the onboard hardware + PipeWire `gizlet_boost:gain_db` directly
-    /// according to the current onboard jack state.
+    /// Sets the onboard hardware + PipeWire `gizlet_boost:gain_db` and
+    /// `gizlet_boost:hpf_hz` directly according to the current onboard jack state.
     pub fn set_onboard(&mut self, value: f32) -> Result<(), String> {
         let v = value.clamp(0.0, 1.0);
         let (has_boost, cast_active) = self.onboard_flags();
         let tuning = self.tuning;
         let max_boost = self.max_boost_db;
         let board = self.board_audio;
-        let sv_db = match self.onboard_mixer_mut() {
+        let (sv_db, hpf_hz) = match self.onboard_mixer_mut() {
             Some(hw) => hw.write_level(v, has_boost, cast_active, tuning, max_boost, board)?,
             None => return Err("no onboard audio mixer".into()),
         };
         if let Some(mgr) = self.ensure_pw() {
             if has_boost {
                 let _ = mgr.set_onboard_boost_gain_db(sv_db);
+                let _ = mgr.set_onboard_boost_hpf_hz(hpf_hz);
             }
             self.unity_applied = mgr.ensure_onboard_unity(v <= 0.0);
         }
         Ok(())
     }
 
-    /// Clears PipeWire's `gizlet_boost:gain_db` back to `0.0 dB` unity pass-through.
+    /// Clears PipeWire's `gizlet_boost:gain_db` back to `0.0 dB` and bypasses
+    /// `gizlet_boost:hpf_hz` (`0.0 Hz`) for headphones / Cast.
     pub fn reset_onboard_boost(&mut self) {
         if let Some(mgr) = self.ensure_pw() {
             let _ = mgr.set_onboard_boost_gain_db(0.0);
+            let _ = mgr.set_onboard_boost_hpf_hz(crate::pipewire::HPF_BYPASS_HZ);
         }
+    }
+
+    /// Sets a PipeWire sink's perceptual slider volume (`0.0..=1.0`, cubic curve),
+    /// preferring Device `SPA_PARAM_Route` (`save = true`) so Bluetooth AVRCP
+    /// absolute volume and WirePlumber route persistence stay synchronized.
+    pub fn set_pipewire_sink_volume(
+        &mut self,
+        sink: &crate::pipewire::SinkInfo,
+        level: f32,
+    ) -> Result<(), String> {
+        let v = level.clamp(0.0, 1.0);
+        let linear = crate::pipewire::slider_to_pw_linear(v);
+        let mgr = self.ensure_pw().ok_or_else(|| "PipeWire manager unavailable".to_string())?;
+        mgr.set_sink_volume_mute(sink, linear, v <= 0.0)
+    }
+
+    /// Sets a PipeWire sink's perceptual slider volume (`0.0..=1.0`, cubic curve)
+    /// using Device `SPA_PARAM_Route` (`save = true`) when `route` is supplied,
+    /// falling back to Node `SPA_PARAM_Props`.
+    pub fn set_pipewire_route_or_node_level(
+        &mut self,
+        node_id: u32,
+        route: Option<crate::pipewire::RouteTarget>,
+        channels: usize,
+        level: f32,
+    ) -> Result<(), String> {
+        let v = level.clamp(0.0, 1.0);
+        let linear = crate::pipewire::slider_to_pw_linear(v);
+        let mgr = self.ensure_pw().ok_or_else(|| "PipeWire manager unavailable".to_string())?;
+        if let Some(rt) = route {
+            if mgr
+                .set_device_route_volume_mute(rt, channels, linear, v <= 0.0, true)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        mgr.set_node_volume_mute(node_id, channels, linear, v <= 0.0)
     }
 
     /// Sets a PipeWire node's perceptual slider volume (`0.0..=1.0`, cubic curve).
     pub fn set_pipewire_sink_level(&mut self, node_id: u32, channels: usize, level: f32) -> Result<(), String> {
-        let v = level.clamp(0.0, 1.0);
-        let linear = crate::pipewire::slider_to_pw_linear(v);
-        let mgr = self.ensure_pw().ok_or_else(|| "PipeWire manager unavailable".to_string())?;
-        mgr.set_node_volume_mute(node_id, channels, linear, v <= 0.0)
+        self.set_pipewire_route_or_node_level(node_id, None, channels, level)
     }
 }
 
@@ -1337,7 +1799,7 @@ impl VolumeLevel for AudioVolume {
                         crate::pipewire::SinkKind::Bluetooth { .. }
                             | crate::pipewire::SinkKind::Usb { .. }
                     ) {
-                        return self.set_pipewire_sink_level(sink.id, sink.channels, v);
+                        return self.set_pipewire_sink_volume(sink, v);
                     }
                 }
             }
@@ -1365,29 +1827,34 @@ mod tests {
         assert_eq!(db_range(scale), Some((-46.5, 0.75)));
         assert_eq!(db_range("  ; type=INTEGER,access=rw------,values=2,min=0,max=31,step=0\n"), None);
 
-        // Direct RK817 Class-D SPK curve reserves minimal 2 dB headroom over 36 dB span.
+        // Direct RK817 Class-D SPK curve reserves 4 dB headroom over a deep 48 dB span.
         let curve = Curve::new(-95.0, 0.0).unwrap();
-        assert_eq!(curve, Curve { top: -2.0, span: 36.0, boost: 0.0 });
+        assert_eq!(curve, Curve { top: -4.0, span: 48.0, boost: 0.0 });
         assert_eq!(curve.db(0.0), None);
-        assert!((curve.db(1.0).unwrap() - (-2.0)).abs() < 1e-4);
-        assert!((curve.db(0.5).unwrap() - (-15.5)).abs() < 1e-4);
-        assert!((curve.level(-2.0) - 1.0).abs() < 1e-4);
+        assert!((curve.db(1.0).unwrap() - (-4.0)).abs() < 1e-4);
+        assert!((curve.db(0.5).unwrap() - (-22.0)).abs() < 1e-4);
+        assert!((curve.level(-4.0) - 1.0).abs() < 1e-4);
         assert!((curve.level(0.0) - 1.0).abs() < 1e-4);
-        assert!((curve.level(-15.5) - 0.5).abs() < 1e-4);
-        assert_eq!(curve.level(-38.0), 0.0);
+        assert!((curve.level(-22.0) - 0.5).abs() < 1e-4);
+        assert_eq!(curve.level(-52.0), 0.0);
         assert_eq!(curve.level(-95.0), 0.0);
+
+        // 5% bedtime step on 0 dB headroom headphones sits at -45.0 dB.
+        let hp_curve = Curve::new_with_headroom(-95.62, -1.12, 0.0).unwrap();
+        assert!((hp_curve.db(0.05).unwrap() - (-46.12)).abs() < 1e-3);
 
         assert_eq!(Curve::new(-12.0, 0.0), None);
         assert_eq!(
-            Curve::new(-22.0, 0.0),
-            Some(Curve { top: -2.0, span: 20.0, boost: 0.0 })
+            Curve::new(-24.0, 0.0),
+            Some(Curve { top: -4.0, span: 20.0, boost: 0.0 })
         );
 
         assert_eq!(effective_headroom_db("Master", Curve::HEADROOM_DB), Curve::HEADROOM_DB);
         assert_eq!(effective_headroom_db("DAC", Curve::HEADROOM_DB), 0.0);
         let dac_curve = Curve::new_with_headroom(-73.08, 0.0, effective_headroom_db("DAC", Curve::HEADROOM_DB)).unwrap();
-        assert_eq!(dac_curve, Curve { top: 0.0, span: 36.0, boost: 0.0 });
+        assert_eq!(dac_curve, Curve { top: 0.0, span: 48.0, boost: 0.0 });
         assert!((dac_curve.db(1.0).unwrap() - 0.0).abs() < 1e-4);
+        assert!((dac_curve.db(0.05).unwrap() - (-45.0)).abs() < 1e-4);
     }
 
     #[test]
@@ -1402,15 +1869,17 @@ mod tests {
         };
         assert_eq!(max2_spk.headroom_db(), 0.0);
         assert_eq!(max2_spk.boost_db(), Curve::SPEAKER_BOOST_DB);
+        assert_eq!(max2_spk.hpf_hz(), crate::pipewire::SPEAKER_HPF_HZ);
         let c_max2 = max2_spk.curve(-95.0, 0.0).unwrap();
-        assert_eq!(c_max2, Curve { top: 0.0, span: 36.0, boost: 8.0 });
-        assert_eq!(c_max2.split_db(1.0), Some((0.0, 8.0)));
+        assert_eq!(c_max2, Curve { top: 0.0, span: 48.0, boost: 4.0 });
+        assert_eq!(c_max2.split_db(1.0), Some((0.0, 4.0)));
         let (hw75, sv75) = c_max2.split_db(0.75).unwrap();
         assert!(hw75 < 0.0 && sv75 == 0.0, "expected unity boost at 75%, got ({hw75}, {sv75})");
 
         let max2_hp = OnboardPath { jack_inserted: true, ..max2_spk };
         assert_eq!(max2_hp.headroom_db(), 0.0);
         assert_eq!(max2_hp.boost_db(), 0.0);
+        assert_eq!(max2_hp.hpf_hz(), crate::pipewire::HPF_BYPASS_HZ);
 
         let v30_spk = OnboardPath {
             is_dac: false,
@@ -1422,11 +1891,13 @@ mod tests {
         };
         assert_eq!(v30_spk.headroom_db(), Curve::HEADROOM_DB);
         assert_eq!(v30_spk.boost_db(), Curve::SPEAKER_BOOST_DB);
+        assert_eq!(v30_spk.hpf_hz(), crate::pipewire::SPEAKER_HPF_HZ);
         let c_v30 = v30_spk.curve(-95.0, 0.0).unwrap();
-        assert_eq!(c_v30.split_db(1.0), Some((-2.0, 8.0)));
+        assert_eq!(c_v30.split_db(1.0), Some((-4.0, 4.0)));
 
         let cast_spk = OnboardPath { cast_active: true, ..max2_spk };
         assert_eq!(cast_spk.boost_db(), 0.0);
+        assert_eq!(cast_spk.hpf_hz(), crate::pipewire::HPF_BYPASS_HZ);
 
         // User tuning adjusts speaker boost (capped to installed plugin max) and
         // RK817 headroom while leaving headphones, Cast, and DAC headroom intact.
@@ -1510,5 +1981,106 @@ Simple mixer control 'Mic',0
 ";
         assert_eq!(parse_scontents_onboard_flags(scontents), (true, true));
         assert_eq!(parse_amixer_playback_volume_controls(scontents), vec!["Master"]);
+    }
+
+    #[test]
+    fn h700_analog_first_split_reduces_noise_floor_monotonically_and_roundtrips() {
+        let h700_board = crate::audio_tuning::BoardAudioConfig {
+            line_out_min: Some(16),
+            line_out_default: Some(28),
+            line_out_stock_max: Some(28),
+            line_out_max: Some(31),
+            line_out_headphone: Some(31),
+            ..crate::audio_tuning::BoardAudioConfig::default()
+        };
+        let tuning = crate::audio_tuning::AudioTuning::default();
+
+        // Headphones use 31 ceiling; speakers use board default 28 ceiling.
+        assert_eq!(analog_first_line_out_ceil(true, Some(31), tuning, true, Some(h700_board)), Some(31));
+        assert_eq!(analog_first_line_out_ceil(true, Some(31), tuning, false, Some(h700_board)), Some(28));
+        // A133 Brick Pro omits line-out-* -> analog-first Line Out disabled (uses smooth DAC).
+        let a133_board = crate::audio_tuning::BoardAudioConfig {
+            headphone_default: Some(7),
+            ..crate::audio_tuning::BoardAudioConfig::default()
+        };
+        assert_eq!(analog_first_line_out_ceil(true, Some(31), tuning, true, Some(a133_board)), None);
+        assert_eq!(analog_first_line_out_ceil(false, Some(31), tuning, true, Some(h700_board)), None);
+
+        // Verify split + roundtrip across the entire 48 dB headphone curve.
+        let hp_curve = Curve::new_with_headroom(-73.08, 0.0, 0.0).unwrap();
+        for pct in [5, 10, 25, 50, 60, 75, 100] {
+            let v = pct as f32 / 100.0;
+            let (hw_db, boost_db) = hp_curve.split_db(v).unwrap();
+            assert_eq!(boost_db, 0.0);
+            let split = analog_first_split(hw_db, 31, 1.5);
+            assert!(split.line_out_step >= ANALOG_FIRST_LINE_OUT_FLOOR && split.line_out_step <= 31);
+            assert!(split.dac_db <= 0.0);
+            if hw_db >= -43.5 {
+                // Fine digital trim stays within one 1.5 dB Line Out step.
+                assert!(split.dac_db > -1.501, "pct={pct} dac_db={}", split.dac_db);
+            }
+            let combined = analog_first_total_db(split.dac_db, split.line_out_step, 31, 1.5);
+            assert!((combined - hw_db).abs() < 1e-4, "pct={pct}: {combined} vs {hw_db}");
+            assert!((hp_curve.level(combined) - v).abs() < 1e-4);
+        }
+        // At 50% (-18 dB), Line Out takes the full 18 dB attenuation (step 19, DAC = 0 dB).
+        assert_eq!(analog_first_split(-18.0, 31, 1.5), AnalogFirstSplit { line_out_step: 19, dac_db: 0.0 });
+        // At 5% (-45 dB), Line Out bottoms safely at step 2 (-43.5 dB) and DAC takes -1.5 dB.
+        assert_eq!(analog_first_split(-45.0, 31, 1.5), AnalogFirstSplit { line_out_step: 2, dac_db: -1.5 });
+
+        // Monotonic ordering: lower first, raise second.
+        assert_eq!(analog_first_write_order(25, 22), AnalogFirstWriteOrder::LineOutThenDac);
+        assert_eq!(analog_first_write_order(22, 25), AnalogFirstWriteOrder::DacThenLineOut);
+        assert_eq!(analog_first_write_order(22, 22), AnalogFirstWriteOrder::DacOnly);
+    }
+
+    #[test]
+    fn line_out_step_excludes_alsa_tlv_mute_sentinel() {
+        // Real Allwinner H700 sun50i-h616-codec Line Out TLV:
+        // raw 0..=1 -> SND_CTL_TLV_DB_GAIN_MUTE (-9999999 cB),
+        // raw 2..=31 -> -4350..=0 cB at 150 cB (1.5 dB) per step.
+        let h700_step = compute_line_out_step_db(0, 31, |raw| match raw {
+            0 | 1 => Some(ALSA_TLV_DB_GAIN_MUTE),
+            2..=31 => Some(-4350 + (raw - 2) * 150),
+            _ => None,
+        });
+        assert!((h700_step - 1.5).abs() < 1e-5, "expected 1.5 dB/step, got {h700_step}");
+
+        // Higher mute endpoint (raw 0..=3 mute) still resolves non-mute slope.
+        let shifted_step = compute_line_out_step_db(0, 31, |raw| match raw {
+            0..=3 => Some(ALSA_TLV_DB_GAIN_MUTE),
+            4..=31 => Some(-4050 + (raw - 4) * 150),
+            _ => None,
+        });
+        assert!((shifted_step - 1.5).abs() < 1e-5, "got {shifted_step}");
+
+        // Pure linear non-mute control with 2.0 dB/step.
+        let linear_step = compute_line_out_step_db(0, 15, |raw| Some(-3000 + raw * 200));
+        assert!((linear_step - 2.0).abs() < 1e-5, "got {linear_step}");
+
+        // All-mute or unavailable TLV falls back safely to 1.5 dB.
+        assert_eq!(compute_line_out_step_db(0, 31, |_| Some(ALSA_TLV_DB_GAIN_MUTE)), 1.5);
+        assert_eq!(compute_line_out_step_db(0, 31, |_| None), 1.5);
+
+        // amixer cget dBrange output with mute sub-range + 1.50 dB active sub-range.
+        let amixer_h700 = "\
+numid=4,iface=MIXER,name='Line Out Playback Volume'
+  ; type=INTEGER,access=rw---R--,values=1,min=0,max=31,step=0
+  : values=28
+  | dBrange-
+    rangemin=0,,rangemax=1
+      | dBscale-min=-99999.99dB,step=0.00dB,mute=1
+    rangemin=2,,rangemax=31
+      | dBscale-min=-43.50dB,step=1.50dB,mute=0
+";
+        assert!((parse_amixer_line_out_step_db(amixer_h700, 31) - 1.5).abs() < 1e-5);
+
+        // dBminmax containing the -99999.99 dB mute sentinel must fall back to 1.5 dB
+        // instead of dividing ~100,000 dB by 31.
+        let amixer_mute_minmax = "\
+  ; type=INTEGER,access=rw---R--,values=1,min=0,max=31,step=0
+  | dBminmax-min=-99999.99dB,max=0.00dB
+";
+        assert_eq!(parse_amixer_line_out_step_db(amixer_mute_minmax, 31), 1.5);
     }
 }

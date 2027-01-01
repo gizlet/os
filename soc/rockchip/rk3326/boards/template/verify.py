@@ -11,4 +11,4 @@ def check(dtb, fdt, check_device_tree):
     board.battery(3000000)
     board.charger_detect(GPIO0, 11)
     board.otg_port(vbus=PMIC + "/regulators/OTG_SWITCH")
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)

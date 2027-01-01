@@ -858,6 +858,10 @@ pub fn http_get_image(url: &str, limit: u64) -> Result<(u16, Vec<u8>), Error> {
     http_exchange(reqwest::Method::GET, url, None, None, limit, Duration::from_secs(60))
 }
 
+pub fn http_get_video(url: &str, limit: u64) -> Result<(u16, Vec<u8>), Error> {
+    http_exchange(reqwest::Method::GET, url, None, None, limit, Duration::from_secs(120))
+}
+
 pub fn json_status(status: u16, out: Vec<u8>) -> Result<Vec<u8>, Error> {
     if (200..300).contains(&status) {
         return Ok(out);

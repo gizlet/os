@@ -1,11 +1,12 @@
 //! Pure-Rust ZIP central-directory inspector, single-ROM streaming reader/cache
 //! extractor, and safe local archive importer (`.zip` / `.gzla`).
 //!
-//! Uses only `flate2`, `sha2`, and `O_NOFOLLOW` file descriptors so stock TF2
-//! cards (including GBK/Shift-JIS Chinese ROM filenames) are inspected and cached
-//! read-only with strict zip-bomb and symlink protection.
+//! Uses only `flate2`, `sha2`, `encoding_rs`, and `O_NOFOLLOW` file descriptors so
+//! stock TF2 cards (including GBK/Shift-JIS Chinese/Japanese ROM filenames) are
+//! inspected and cached read-only with strict zip-bomb and symlink protection.
 
 use crate::apps::{self, open_nofollow};
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -32,11 +33,117 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
+/// Parses an Info-ZIP Unicode Path Extra Field (`0x7075`, APPNOTE 4.6.9) when its
+/// version is `1`, its stored CRC32 matches `raw_name`, and its payload is valid UTF-8.
+fn parse_unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let id = u16_at(extra, pos);
+        let len = u16_at(extra, pos + 2) as usize;
+        let data_start = pos + 4;
+        let data_end = data_start.checked_add(len)?;
+        if data_end > extra.len() {
+            break;
+        }
+        if id == 0x7075 && len >= 5 && extra[data_start] == 1 {
+            let expected_crc = u32_at(extra, data_start + 1);
+            let mut crc = flate2::Crc::new();
+            crc.update(raw_name);
+            if crc.sum() == expected_crc {
+                if let Ok(utf8) = std::str::from_utf8(&extra[data_start + 5..data_end]) {
+                    return Some(utf8.to_owned());
+                }
+            }
+        }
+        pos = data_end;
+    }
+    None
+}
+
+/// Counts two-byte sequences falling in the GB2312 primary plane (`0xA1..=0xF7` × `0xA1..=0xFE`).
+fn gb2312_primary_count(raw: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 {
+            i += 1;
+        } else if i + 1 < raw.len() {
+            let b2 = raw[i + 1];
+            if (0xA1..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&b2) {
+                count += 1;
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Counts two-byte sequences falling in the Shift-JIS JIS X 0208 primary plane
+/// (`0x81..=0x9F` × `0x40..=0x7E | 0x80..=0xFC`, covering kana, punctuation, and Level 1 kanji),
+/// stepping single-byte halfwidth katakana (`0xA1..=0xDF`) by 1 byte.
+fn sjis_primary_count(raw: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b < 0x80 || (0xA1..=0xDF).contains(&b) {
+            i += 1;
+        } else if i + 1 < raw.len() {
+            let b2 = raw[i + 1];
+            if (0x81..=0x9F).contains(&b)
+                && ((0x40..=0x7E).contains(&b2) || (0x80..=0xFC).contains(&b2))
+            {
+                count += 1;
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Decodes a ZIP central-directory member name according to PKWARE APPNOTE & legacy CJK conventions:
+/// 1. Bit 11 (`0x0800`, Language Encoding Flag) -> UTF-8.
+/// 2. Info-ZIP `0x7075` Unicode Path Extra Field with matching `CRC32(raw_name)` -> UTF-8.
+/// 3. Valid UTF-8 without bit 11 (ASCII and modern Unix/macOS tools) -> UTF-8.
+/// 4. Lossless `GB18030` (GBK/CP936 superset) vs `SHIFT_JIS`, disambiguating dual matches by
+///    GB2312 vs JIS X 0208 primary-plane pair count.
+/// 5. Final fallback -> `String::from_utf8_lossy`.
+fn decode_zip_entry_name(raw_name: &[u8], flags: u16, extra: &[u8]) -> String {
+    if flags & 0x0800 != 0 {
+        return String::from_utf8_lossy(raw_name).into_owned();
+    }
+    if let Some(unicode_path) = parse_unicode_path_extra(extra, raw_name) {
+        return unicode_path;
+    }
+    if let Ok(utf8) = std::str::from_utf8(raw_name) {
+        return utf8.to_owned();
+    }
+    let gbk = encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(raw_name);
+    let sjis = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(raw_name);
+    match (gbk, sjis) {
+        (Some(g), None) => g.into_owned(),
+        (None, Some(s)) => s.into_owned(),
+        (Some(g), Some(s)) => {
+            if sjis_primary_count(raw_name) > gb2312_primary_count(raw_name) {
+                s.into_owned()
+            } else {
+                g.into_owned()
+            }
+        }
+        (None, None) => String::from_utf8_lossy(raw_name).into_owned(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ZipEntryInfo {
     /// Raw entry name bytes from the central directory (may be UTF-8, ASCII, GBK, Shift-JIS, etc.).
     pub raw_name: Vec<u8>,
-    /// Displayable UTF-8 entry name (lossy if raw bytes were non-UTF-8).
+    /// Displayable UTF-8 entry name (decoded from UTF-8, Info-ZIP `0x7075`, GB18030/GBK, or Shift-JIS).
     pub display_name: String,
     pub method: u16,
     pub crc32: u32,
@@ -50,24 +157,36 @@ pub struct ZipEntryInfo {
 }
 
 impl ZipEntryInfo {
+    /// Base64-encoded raw central-directory member name bytes whenever `raw_name`
+    /// is not byte-identical to `display_name` (e.g. legacy GBK/Shift-JIS entries
+    /// or entries carrying an Info-ZIP `0x7075` Unicode Path extra field).
+    pub fn raw_name_b64(&self) -> Option<String> {
+        if self.display_name.as_bytes() == self.raw_name.as_slice() {
+            None
+        } else {
+            Some(base64::engine::general_purpose::STANDARD.encode(&self.raw_name))
+        }
+    }
+
     /// Lowercase ASCII dot-prefixed extension of the basename (e.g. `".gba"`, `".nes"`), if any.
-    /// Operates on the raw bytes after the last `/` or `\` so GBK/Shift-JIS prefixes are safe.
+    /// Operates on the decoded UTF-8 `display_name` so GBK/Shift-JIS `0x5C` trail bytes
+    /// (e.g. `ソ`, `能`, `表`) are never misread as backslash path separators.
     pub fn ext_lower(&self) -> Option<String> {
         if self.is_dir {
             return None;
         }
-        let base_start = self
-            .raw_name
-            .iter()
-            .rposition(|&b| b == b'/' || b == b'\\')
-            .map_or(0, |i| i + 1);
-        let base = &self.raw_name[base_start..];
-        let dot = base.iter().rposition(|&b| b == b'.')?;
+        let base = self.display_name.rsplit(['/', '\\']).next().unwrap_or(&self.display_name);
+        let dot = base.rfind('.')?;
         let ext = &base[dot..];
-        if ext.len() < 2 || ext.len() > 16 || !ext[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        if ext.len() < 2
+            || ext.len() > 16
+            || !ext[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
             return None;
         }
-        Some(String::from_utf8_lossy(ext).to_ascii_lowercase())
+        Some(ext.to_ascii_lowercase())
     }
 
     /// Lowercase ASCII two-segment dot-prefixed extension (e.g. `".p8.png"`), if any.
@@ -75,22 +194,19 @@ impl ZipEntryInfo {
         if self.is_dir {
             return None;
         }
-        let base_start = self
-            .raw_name
-            .iter()
-            .rposition(|&b| b == b'/' || b == b'\\')
-            .map_or(0, |i| i + 1);
-        let base = &self.raw_name[base_start..];
-        let last_dot = base.iter().rposition(|&b| b == b'.')?;
-        let prev_dot = base[..last_dot].iter().rposition(|&b| b == b'.')?;
+        let base = self.display_name.rsplit(['/', '\\']).next().unwrap_or(&self.display_name);
+        let last_dot = base.rfind('.')?;
+        let prev_dot = base[..last_dot].rfind('.')?;
         let ext = &base[prev_dot..];
         if ext.len() < 4
             || ext.len() > 24
-            || !ext[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            || !ext[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         {
             return None;
         }
-        Some(String::from_utf8_lossy(ext).to_ascii_lowercase())
+        Some(ext.to_ascii_lowercase())
     }
 
     /// Normalized relative POSIX path (for ASCII/UTF-8 entries like `zip_entries` checks).
@@ -188,13 +304,16 @@ pub fn read_central_directory(file: &mut File) -> Result<Vec<ZipEntryInfo>, Stri
         if compressed == 0xffff_ffff || uncompressed == 0xffff_ffff || local_offset == 0xffff_ffff {
             return Err("ZIP64 entry is not supported".into());
         }
-        let raw_name = cd[p + 46..p + 46 + name_len].to_vec();
+        let name_start = p + 46;
+        let extra_start = name_start + name_len;
+        let raw_name = cd[name_start..extra_start].to_vec();
+        let extra = &cd[extra_start..extra_start + extra_len];
         p = end;
-        let display_name = String::from_utf8_lossy(&raw_name).into_owned();
+        let display_name = decode_zip_entry_name(&raw_name, flags, extra);
         let mode = if made_by >> 8 == 3 { external >> 16 } else { 0 };
         let file_type = mode & 0o170000;
         let is_symlink = file_type == 0o120000;
-        let is_dir = raw_name.ends_with(b"/") || raw_name.ends_with(b"\\") || file_type == 0o040000;
+        let is_dir = display_name.ends_with('/') || display_name.ends_with('\\') || file_type == 0o040000;
         let encrypted = flags & 0x41 != 0;
         let executable = mode & 0o111 != 0;
         out.push(ZipEntryInfo {
@@ -1013,4 +1132,185 @@ pub fn enforce_read_only_tree(root: &Path) -> Result<(), String> {
         Ok(())
     }
     walk(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestZipEntry<'a> = (&'a [u8], &'a [u8], u16, &'a [u8]);
+
+    fn build_test_zip(entries: &[TestZipEntry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, flags, extra) in entries {
+            let offset = out.len() as u32;
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+            let size = data.len() as u32;
+
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(extra);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&0x0314u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&flags.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&((0o100644u32) << 16).to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name);
+            cd.extend_from_slice(extra);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn unicode_path_extra(raw_name: &[u8], utf8_name: &str) -> Vec<u8> {
+        let mut crc = flate2::Crc::new();
+        crc.update(raw_name);
+        let mut data = Vec::with_capacity(5 + utf8_name.len());
+        data.push(1u8);
+        data.extend_from_slice(&crc.sum().to_le_bytes());
+        data.extend_from_slice(utf8_name.as_bytes());
+        let mut extra = Vec::with_capacity(4 + data.len());
+        extra.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&data);
+        extra
+    }
+
+    #[test]
+    fn decode_zip_entry_name_handles_utf8_extra_gbk_sjis_and_lossy_fallback() {
+        // 1. UTF-8 flag (bit 11) and raw UTF-8 without bit 11.
+        assert_eq!(decode_zip_entry_name("魂斗罗.nes".as_bytes(), 0x0800, &[]), "魂斗罗.nes");
+        assert_eq!(decode_zip_entry_name("中文UTF8无标志.gba".as_bytes(), 0, &[]), "中文UTF8无标志.gba");
+        assert_eq!(decode_zip_entry_name(b"hack013.gba", 0, &[]), "hack013.gba");
+
+        // 2. Info-ZIP 0x7075 Unicode Path extra field overrides legacy bytes when CRC matches.
+        let legacy_raw = b"fallback.gba";
+        let extra = unicode_path_extra(legacy_raw, "火焰纹章.gba");
+        assert_eq!(decode_zip_entry_name(legacy_raw, 0, &extra), "火焰纹章.gba");
+        let bad_crc_extra = unicode_path_extra(b"other.gba", "火焰纹章.gba");
+        assert_eq!(decode_zip_entry_name(legacy_raw, 0, &bad_crc_extra), "fallback.gba");
+
+        // 3. Simplified & Traditional Chinese GBK/GB18030 without UTF-8 flag.
+        for sample in [
+            "1.古巴战士无闪烁不死H.nes",
+            "1942[无敌版].gbc",
+            "[汉化]口袋妖怪绿宝石.gba",
+            "恶魔城晓月圆舞曲.gba",
+            "星之卡比 梦之泉の物语.nes",
+            "聖劍傳說3.sfc",
+            "惡魔城-曉月圓舞曲.gba",
+        ] {
+            let (raw, _, had_err) = encoding_rs::GB18030.encode(sample);
+            assert!(!had_err, "encode GB18030 failed for {sample}");
+            assert_eq!(decode_zip_entry_name(&raw, 0, &[]), sample, "GBK decode mismatch for {sample}");
+        }
+
+        // 4. Japanese Shift-JIS (kana, pure kanji, halfwidth katakana, and 0x5C trail bytes).
+        for sample in [
+            "ポケットモンスター エメラルド.gba",
+            "ゼルダの伝説 夢をみる島.gb",
+            "スーパーマリオ ソ.nes",
+            "能力開発.gba",
+            "三国志IV.sfc",
+            "真・女神転生.sfc",
+            "ロックマン(ｼﾞｬﾊﾟﾝ).sfc",
+        ] {
+            let (raw, _, had_err) = encoding_rs::SHIFT_JIS.encode(sample);
+            assert!(!had_err, "encode SHIFT_JIS failed for {sample}");
+            assert_eq!(decode_zip_entry_name(&raw, 0, &[]), sample, "Shift-JIS decode mismatch for {sample}");
+        }
+
+        // 5. Undecodable bytes fall back cleanly to lossy UTF-8.
+        let lossy = decode_zip_entry_name(b"\xff\xfe.nes", 0, &[]);
+        assert!(lossy.ends_with(".nes"));
+        assert!(lossy.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn read_central_directory_preserves_b64_and_avoids_0x5c_trail_byte_split() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-zip-inspect-cjk-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let (sjis_raw, _, _) = encoding_rs::SHIFT_JIS.encode("スーパーマリオ ソ.nes");
+        assert!(sjis_raw.contains(&b'\\'), "Shift-JIS ソ must contain 0x5C trail byte");
+        let (gbk_raw, _, _) = encoding_rs::GB18030.encode("1942[无敌版].gbc");
+        let extra_raw = b"slot.gba";
+        let extra_7075 = unicode_path_extra(extra_raw, "黄金太阳.gba");
+
+        let zip_bytes = build_test_zip(&[
+            (&sjis_raw, b"NES\x1aDATA", 0, &[]),
+            (&gbk_raw, b"GBCDATA", 0, &[]),
+            (b"plain.gba", b"GBADATA", 0x0800, &[]),
+            (extra_raw, b"GBA7075", 0, &extra_7075),
+        ]);
+        let zip_path = base.join("sample.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let mut file = File::open(&zip_path).unwrap();
+        let entries = read_central_directory(&mut file).unwrap();
+        assert_eq!(entries.len(), 4);
+
+        assert_eq!(entries[0].display_name, "スーパーマリオ ソ.nes");
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].ext_lower().as_deref(), Some(".nes"));
+        assert_eq!(
+            entries[0].raw_name_b64().as_deref(),
+            Some(base64::engine::general_purpose::STANDARD.encode(sjis_raw.as_ref()).as_str())
+        );
+
+        assert_eq!(entries[1].display_name, "1942[无敌版].gbc");
+        assert_eq!(entries[1].ext_lower().as_deref(), Some(".gbc"));
+        assert!(entries[1].raw_name_b64().is_some());
+
+        assert_eq!(entries[2].display_name, "plain.gba");
+        assert_eq!(entries[2].raw_name_b64(), None);
+
+        assert_eq!(entries[3].display_name, "黄金太阳.gba");
+        assert_eq!(
+            entries[3].raw_name_b64().as_deref(),
+            Some(base64::engine::general_purpose::STANDARD.encode(extra_raw).as_str())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
