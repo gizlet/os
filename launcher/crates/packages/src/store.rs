@@ -38,7 +38,7 @@ pub use community::{
 
 use crate::apps::{self, App, Kind, Library};
 pub use gizlet_account::gizlet_io::Error;
-use gizlet_account::gizlet_io::{get_many, http_exchange_full, http_exchange_with, http_get_image, json_status, other, JSON_LIMIT};
+use gizlet_account::gizlet_io::{get_many, http_exchange_full, http_exchange_with, http_get_image, http_get_video, json_status, other, JSON_LIMIT};
 use gizlet_account::Device;
 use gizlet_base::sites;
 pub use gizlet_base::version::Channel;
@@ -58,17 +58,22 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const IMAGE_LIMIT: u64 = 4 * 1024 * 1024;
+const VIDEO_LIMIT: u64 = 32 * 1024 * 1024;
 // Match MAX_PACKAGE_BYTES in the Store API for each native package.
 const PACKAGE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 /// Store art kept on the card; the least recently used goes first.
 const CACHE_LIMIT: u64 = 32 * 1024 * 1024;
+/// Cached Store preview MP4 clips kept on the card; least recently used goes first.
+const VIDEO_CACHE_LIMIT: u64 = 64 * 1024 * 1024;
 /// Run `prune()` on the first cached download per process (to enforce `CACHE_LIMIT`
 /// across restarts) and thereafter at most once per 4 MiB of newly cached Store art.
 const PRUNE_EVERY_BYTES: u64 = 4 * 1024 * 1024;
+const VIDEO_PRUNE_EVERY_BYTES: u64 = 8 * 1024 * 1024;
 /// In the Store's folder: the minimums the last update check named ([`Store::minimums`]).
 const MINIMUMS: &str = "unprivileged.json";
 
 static IMAGE_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(PRUNE_EVERY_BYTES);
+static VIDEO_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(VIDEO_PRUNE_EVERY_BYTES);
 
 /// Orders two gizlet versions as the Store does (`compareVersions` in gizlet.io's
 /// `src/schema.ts`): any number of numeric parts, then a release above its
@@ -413,6 +418,42 @@ impl Package {
     }
 }
 
+/// One official Store preview video clip (MP4/H.264) returned in a gizlet's detail payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StoreVideo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    pub url: String,
+}
+
+impl StoreVideo {
+    /// True when this clip is an MP4 video playable by the device decoder.
+    pub fn is_mp4(&self) -> bool {
+        let ct = self.content_type.as_deref().unwrap_or("").trim();
+        if !ct.is_empty() {
+            return ct.eq_ignore_ascii_case("video/mp4");
+        }
+        is_mp4_url(&self.url)
+    }
+}
+
+fn is_mp4_url(url: &str) -> bool {
+    let path = url.trim().split(['?', '#']).next().unwrap_or("");
+    path.to_ascii_lowercase().ends_with(".mp4")
+}
+
 /// A gizlet's page.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Detail {
@@ -422,6 +463,12 @@ pub struct Detail {
     pub owner: String,
     #[serde(default)]
     pub device_screenshots: Vec<String>,
+    /// Primary preview video URL, if any.
+    #[serde(default)]
+    pub video_url: Option<String>,
+    /// Ordered official preview video clips for this gizlet.
+    #[serde(default)]
+    pub videos: Vec<StoreVideo>,
     #[serde(default)]
     pub controls: Vec<Control>,
     #[serde(default)]
@@ -439,6 +486,37 @@ pub struct Detail {
 }
 
 impl Detail {
+    /// Curated MP4 preview clips in display order, falling back to `video_url` for older payloads.
+    pub fn mp4_videos(&self) -> Vec<StoreVideo> {
+        let list: Vec<StoreVideo> = self
+            .videos
+            .iter()
+            .filter(|v| !v.url.trim().is_empty() && v.is_mp4())
+            .cloned()
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+        if let Some(url) = self.video_url.as_deref().map(str::trim).filter(|u| !u.is_empty() && is_mp4_url(u)) {
+            return vec![StoreVideo {
+                id: String::new(),
+                title: None,
+                duration_ms: None,
+                width: None,
+                height: None,
+                size: None,
+                content_type: Some("video/mp4".into()),
+                url: url.to_string(),
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Total items in the detail media strip (`mp4_videos` followed by `device_screenshots`).
+    pub fn media_count(&self) -> usize {
+        self.mp4_videos().len() + self.device_screenshots.len()
+    }
+
     /// The package this device would install from the shown release, if any.
     pub fn package_here(&self) -> Option<&Package> {
         package_for(&self.packages, &apps::device_target(), &apps::device_tier())
@@ -3849,30 +3927,97 @@ impl Store {
         maybe_prune(&IMAGE_BYTES_SINCE_PRUNE, &dir, bytes.len() as u64, CACHE_LIMIT);
         Ok(path)
     }
+
+    /// Folder holding cached Store MP4 preview videos.
+    pub fn video_cache_dir(&self) -> PathBuf {
+        self.dir.join("videos")
+    }
+
+    /// Expected on-disk cache path for an MP4 preview video URL.
+    pub fn video_cache_path(&self, url: &str) -> PathBuf {
+        self.video_cache_dir().join(format!("{}.mp4", &sha256_hex(url.as_bytes())[..32]))
+    }
+
+    /// Scans the video cache directory once into an in-memory set of cached MP4 paths.
+    pub fn scan_video_cache(&self) -> HashSet<PathBuf> {
+        fs::read_dir(self.video_cache_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".mp4"))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// Downloads and caches a Store MP4 preview video on the card; enforces MP4 magic
+    /// (`ftyp`) and an LRU disk budget.
+    pub fn video(&self, url: &str) -> Result<PathBuf, Error> {
+        let dir = self.video_cache_dir();
+        let path = self.video_cache_path(url);
+        if path.is_file() {
+            return Ok(path);
+        }
+        let url = self.asset_url(url);
+        let (status, bytes) = http_get_video(&url, VIDEO_LIMIT)?;
+        if !(200..300).contains(&status) {
+            return Err(if status >= 500 {
+                Error::Offline
+            } else {
+                Error::Other(format!("video download failed (HTTP {status})"))
+            });
+        }
+        if !is_valid_mp4(&bytes) {
+            return Err(Error::Other("not an MP4 video".into()));
+        }
+        fs::create_dir_all(&dir).map_err(other)?;
+        let tmp = dir.join(format!(".{}-{:?}.tmp", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+        fs::write(&tmp, &bytes).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            other(e)
+        })?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(other(e));
+        }
+        maybe_prune_ext(&VIDEO_BYTES_SINCE_PRUNE, &dir, ".mp4", bytes.len() as u64, VIDEO_CACHE_LIMIT, VIDEO_PRUNE_EVERY_BYTES);
+        Ok(path)
+    }
+}
+
+fn is_valid_mp4(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
 /// Runs [`prune`] when `counter` crosses [`PRUNE_EVERY_BYTES`]. Starting `counter`
 /// at `PRUNE_EVERY_BYTES` ensures every fresh launcher process enforces `limit`
 /// on its first download while throttling subsequent prunes within a session.
 fn maybe_prune(counter: &AtomicU64, dir: &Path, added: u64, limit: u64) -> bool {
+    maybe_prune_ext(counter, dir, ".png", added, limit, PRUNE_EVERY_BYTES)
+}
+
+fn maybe_prune_ext(counter: &AtomicU64, dir: &Path, ext: &str, added: u64, limit: u64, every: u64) -> bool {
     let prev = counter.fetch_add(added, Ordering::AcqRel);
-    if prev.saturating_add(added) >= PRUNE_EVERY_BYTES
-        && counter.swap(0, Ordering::AcqRel) >= PRUNE_EVERY_BYTES
-    {
-        prune(dir, limit);
+    if prev.saturating_add(added) >= every && counter.swap(0, Ordering::AcqRel) >= every {
+        prune_ext(dir, ext, limit);
         true
     } else {
         false
     }
 }
 
-/// Deletes the least recently used files until the folder fits in `limit`.
+/// Deletes the least recently used `.png` files until the folder fits in `limit`.
+#[cfg(test)]
 fn prune(dir: &Path, limit: u64) {
+    prune_ext(dir, ".png", limit);
+}
+
+/// Deletes the least recently used files ending with `ext` until the folder fits in `limit`.
+fn prune_ext(dir: &Path, ext: &str, limit: u64) {
     let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".png"))
+        .filter(|e| e.file_name().to_string_lossy().ends_with(ext))
         .filter_map(|e| {
             let m = e.metadata().ok()?;
             Some((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()))
@@ -5306,5 +5451,62 @@ mod tests {
             .count();
         assert!(count <= META_CACHE_MAX_FILES, "expected <= {META_CACHE_MAX_FILES}, got {count}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_mp4_videos_filters_non_mp4_and_supports_video_url_fallback() {
+        let with_list: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/demo",
+            "id": "io.gizlet.demo",
+            "name": "Demo",
+            "device_screenshots": ["https://gizlet.io/shot1.png"],
+            "video_url": "https://dl.gizway.com/assets/github.com/gizlet/demo/~videos/1-abcd.mp4",
+            "videos": [
+                {
+                    "id": "9b807ccb-4693-4d1e-8d3f-2191a227a003",
+                    "title": "Boss Fight",
+                    "duration_ms": 12000,
+                    "width": 640,
+                    "height": 480,
+                    "size": 1024000,
+                    "content_type": "video/mp4",
+                    "url": "https://dl.gizway.com/assets/github.com/gizlet/demo/~videos/1-abcd.mp4"
+                },
+                {
+                    "id": "11111111-2222-3333-4444-555555555555",
+                    "title": "Legacy WebM",
+                    "content_type": "video/webm",
+                    "url": "https://gizlet.io/assets/github.com/gizlet/demo/~videos/2-ef01.webm"
+                }
+            ]
+        })).unwrap();
+        let clips = with_list.mp4_videos();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].id, "9b807ccb-4693-4d1e-8d3f-2191a227a003");
+        assert_eq!(clips[0].title.as_deref(), Some("Boss Fight"));
+        assert_eq!(with_list.media_count(), 2);
+
+        let fallback_only: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/demo",
+            "id": "io.gizlet.demo",
+            "name": "Demo",
+            "video_url": "https://gizlet.io/assets/github.com/gizlet/demo/~videos/5-1234.mp4?v=1"
+        })).unwrap();
+        let fb = fallback_only.mp4_videos();
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].url, "https://gizlet.io/assets/github.com/gizlet/demo/~videos/5-1234.mp4?v=1");
+        assert_eq!(fallback_only.media_count(), 1);
+
+        let legacy: Detail = serde_json::from_value(serde_json::json!({
+            "repo": "github.com/gizlet/demo",
+            "id": "io.gizlet.demo",
+            "name": "Demo"
+        })).unwrap();
+        assert!(legacy.mp4_videos().is_empty());
+        assert_eq!(legacy.media_count(), 0);
+
+        assert!(is_valid_mp4(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"));
+        assert!(!is_valid_mp4(b"\x1a\x45\xdf\xa3webm"));
+        assert!(!is_valid_mp4(b"short"));
     }
 }

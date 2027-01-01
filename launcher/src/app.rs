@@ -8337,7 +8337,7 @@ impl App {
                 continue;
             }
             if let Some(shot) = detail.viewer {
-                let shots = detail.data.ready().map_or(0, |d| d.device_screenshots.len());
+                let shots = detail.data.ready().map_or(0, |d| d.media_count());
                 match action {
                     Action::Left | Action::L => detail.viewer = Some(shot.saturating_sub(1)),
                     Action::Right | Action::R => detail.viewer = Some((shot + 1).min(shots.saturating_sub(1))),

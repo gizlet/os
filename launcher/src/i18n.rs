@@ -288,6 +288,8 @@ strings! {
     StoreDownloads => "下载", "Downloads";
     StoreLicense => "许可", "License";
     StoreScreenshots => "截图", "Screenshots";
+    StoreVideos => "预览视频", "Preview Videos";
+    StoreMedia => "预览", "Previews";
     StoreControls => "按键", "Controls";
     StorePermissions => "可申请的权限", "Permissions it can ask for";
     StorePermissionsNote => "安装后均为关闭，需在应用详情里为每位用户逐项开启。", "All stay off after installing; turn each on per profile in the app's details.";
