@@ -3325,6 +3325,11 @@ impl Library {
         if app.manifest.kind() != Kind::App {
             return Err(not_an_app(&app.manifest));
         }
+        if app.manifest.is_generic_rom_descriptor() {
+            return Err(format!(
+                "{id} is a shared platform ROM descriptor and cannot be launched directly"
+            ));
+        }
         Ok((app, running))
     }
 

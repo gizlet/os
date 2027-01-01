@@ -1565,6 +1565,9 @@ strings! {
     RomsActionPlay => "游玩", "Play";
     RomsActionPrepare => "下载游玩", "Download";
     RomsActionInsertCard => "请插卡", "Insert Card";
+    RomsDetailFile => "ROM 文件", "ROM File";
+    RomsDetailLocalSource => "本地 ROM", "Local ROM";
+    RomsDetailPrepareNote => "首次启动将下载对应模拟器组件，完成后自动进入此游戏", "First launch downloads the emulator runtime, then opens this game";
     RomsEmptyRecentTitle => "暂无最近游玩记录", "No recently played ROMs";
     RomsEmptyRecentHint => "在「全部存储卡」中按 Start 游玩游戏后会出现在这里", "Launch any ROM with Start and it will appear here";
     RomsEmptyInitTitle => "尚未初始化我的 ROM", "My ROMs Not Initialized";

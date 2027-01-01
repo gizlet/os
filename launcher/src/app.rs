@@ -844,6 +844,10 @@ pub enum ItemId {
     OpenSystemService(SystemServiceKind),
     /// Opens the installed app with this ID.
     PackageOpen(String),
+    /// Provisions/downloads and launches the unprovisioned generic ROM shown in `Page::AppDetails`.
+    RomDetailActivate,
+    /// Cancels an active Store runtime/descriptor download from a generic ROM's `Page::AppDetails`.
+    RomDetailCancel(String),
     /// Opens the Store's page of the repository an installed gizlet came from.
     PackageStorePage(String),
     /// Asks before uninstalling the app or service with this ID.
@@ -3246,6 +3250,7 @@ impl App {
                 && self.services.list.is_none())
             || (self.page() == Page::Roms
                 && (self.roms.busy() || self.roms_celebrate_elapsed().is_some()))
+            || (self.page() == Page::AppDetails && self.store.busy())
             || self.roms.provisioning()
             || (matches!(self.page(), Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch) && self.store.loading())
             || (self.page() == Page::StoreDetail && self.store_asset_probe_checking())
@@ -4167,6 +4172,11 @@ impl App {
     fn launch(&mut self, id: &str) {
         let Some(app) = self.apps.iter().find(|app| app.id() == id).cloned() else { return };
         let name = app.manifest.name_for(self.lang_code()).to_string();
+        if app.manifest.is_generic_rom_descriptor() {
+            self.toast(T::LaunchNotRunnable.fmt(self.lang(), &[&name]));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
         if self.inbox_unpack_status(id).is_some() || self.store.unpack_job_for(id).is_some() {
             self.toast(T::HomeUnpackingWaitToast.fmt(self.lang(), &[&name]));
             return;
@@ -7793,15 +7803,19 @@ impl App {
         let id = self.store.detail.as_ref().and_then(|d| d.summary()).map(|s| s.id.as_str());
         let installed = id.and_then(|id| self.installed_kind(id));
         let mut offers = self.store.offers(installed);
-        if !self.kids && installed == Some(apps::Kind::App) {
+        if installed == Some(apps::Kind::App) {
             if let Some(pkg) = id.and_then(|id| self.apps.iter().find(|a| a.id() == id)) {
-                let manageable = !launcher::declared(pkg).is_empty()
-                    || self.is_hidden_from_home(pkg)
-                    || self.is_launcher_candidate(pkg)
-                    || !pkg.manifest.assets.is_empty();
-                if manageable && !offers.contains(&Offer::Manage) {
-                    if let Some(pos) = offers.iter().position(|o| matches!(o, Offer::Open)) {
-                        offers.insert(pos + 1, Offer::Manage);
+                if pkg.manifest.is_generic_rom_descriptor() {
+                    offers.retain(|o| !matches!(o, Offer::Open | Offer::Manage));
+                } else if !self.kids {
+                    let manageable = !launcher::declared(pkg).is_empty()
+                        || self.is_hidden_from_home(pkg)
+                        || self.is_launcher_candidate(pkg)
+                        || !pkg.manifest.assets.is_empty();
+                    if manageable && !offers.contains(&Offer::Manage) {
+                        if let Some(pos) = offers.iter().position(|o| matches!(o, Offer::Open)) {
+                            offers.insert(pos + 1, Offer::Manage);
+                        }
                     }
                 }
             }
@@ -7875,7 +7889,7 @@ impl App {
             if matches!(self.page(), Page::Library | Page::Services) {
                 self.refocus_grid(grid_id.as_deref());
             }
-            if changes.roms_affected && self.page() == Page::Roms {
+            if changes.roms_affected && self.pages.contains(&Page::Roms) {
                 self.rebuild_roms_games(None);
             }
             if self.store.detail.is_some() {
@@ -8572,7 +8586,16 @@ impl App {
     /// For the details of a gizlet installed from the Store: what each channel offers of it,
     /// and whether there is an update on the one it follows.
     fn ask_channels(&mut self, id: &str) {
-        let Some(repo) = self.store.origins.get(id).map(|origin| origin.repo.clone()) else { return };
+        let Some(repo) = self
+            .store
+            .origins
+            .get(id)
+            .map(|origin| origin.repo.trim())
+            .filter(|repo| !repo.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
         self.store.want_channels(&repo);
         if !self.store.checking {
             self.store.check_updates();
@@ -8585,6 +8608,7 @@ impl App {
             return self.open_service(id);
         }
         self.ask_channels(&id);
+        self.roms.detail_game = None;
         self.app_id = Some(id);
         self.push(Page::AppDetails);
         self.focus.item = self.app_items().iter().position(|item| item.id != ItemId::None).unwrap_or(1);
@@ -8631,6 +8655,7 @@ impl App {
         }
         if !self.pages.contains(&Page::AppDetails) {
             self.app_id = None;
+            self.roms.detail_game = None;
         }
         self.package_size = None;
         self.size_work = None;
@@ -8679,6 +8704,8 @@ impl App {
                 if self.in_roms_list() && self.redesign.quick_list {
                     self.redesign.drawer = Drawer::Search;
                     self.redesign.search.focus_list = true;
+                } else {
+                    self.want_visible_rom_icons();
                 }
             }
             _ => {}
@@ -8703,13 +8730,25 @@ impl App {
             }
         }
         let gone = match self.page() {
-            Page::AppDetails => self.selected_app().is_none(),
+            Page::AppDetails => self.selected_app().is_none() && self.selected_pending_rom().is_none(),
             // A list that cannot be read says so on the page instead.
             Page::ServiceDetails => matches!(self.services.list, Some(Ok(_))) && self.selected_service().is_none(),
             _ => return,
         };
         if gone {
             return self.close_details();
+        }
+        if self.page() == Page::AppDetails && self.selected_app().is_none() {
+            let items = self.app_items();
+            if self.focus.item >= items.len()
+                || (self.focus.item > 0 && !items[self.focus.item].focusable())
+            {
+                self.focus.item = items
+                    .iter()
+                    .position(|item| item.id != ItemId::None)
+                    .or_else(|| items.iter().position(Item::focusable))
+                    .unwrap_or(0);
+            }
         }
         let Some(dir) = self.details_package().map(|package| package.dir.clone()) else { return };
         if self.package_size.as_ref().is_some_and(|(measured, _)| *measured == dir) {
@@ -8780,8 +8819,12 @@ impl App {
                     }
                 }
                 Action::Start if self.page() == Page::AppDetails => {
-                    if let Some(id) = self.app_id.clone() {
-                        self.launch_installed_app(&id);
+                    if self.selected_app().is_some() {
+                        if let Some(id) = self.app_id.clone() {
+                            self.launch_installed_app(&id);
+                        }
+                    } else if let Some(game) = self.selected_pending_rom().cloned() {
+                        self.activate_rom_game(game);
                     }
                     return;
                 }
@@ -10158,6 +10201,15 @@ impl App {
             }
             ItemId::ServiceSettings(id) => self.open_service_settings(id),
             ItemId::PackageOpen(id) => self.launch(id),
+            ItemId::RomDetailActivate => {
+                if let Some(game) = self.selected_pending_rom().cloned() {
+                    self.activate_rom_game(game);
+                }
+            }
+            ItemId::RomDetailCancel(id) => {
+                let result = self.store.cancel(id);
+                self.store_job_result(result);
+            }
             ItemId::PackageStorePage(repo) => {
                 self.store.enter(self.boot_time());
                 self.store.open(repo, None);
@@ -12578,6 +12630,12 @@ impl App {
         // for this target when the displayed one has none. Resolve that offer off-thread.
         let fetch_offer = version != summary.version.as_deref();
         let package = if fetch_offer { None } else { detail.package_here() };
+        if package.is_some_and(gizlet_packages::store::Package::is_generic_rom_descriptor)
+            || self.apps.iter().any(|pkg| pkg.id() == summary.id && pkg.manifest.is_generic_rom_descriptor())
+        {
+            self.cancel_store_asset_probe();
+            return;
+        }
         let package_key = package.map(|p| p.sha256.as_deref().filter(|s| !s.is_empty()).unwrap_or(&p.file));
         let lang = self.lang_code();
         if let Some(probe) = &mut self.store_asset_probe {
@@ -12658,6 +12716,10 @@ impl App {
                 let required_local = if let Some((store, repo, expected)) = other_channel {
                     let Ok(offer) = store.offer(&repo, channel) else { return };
                     if offer.id != app_id || Some(&offer.version) != expected.as_ref() {
+                        return;
+                    }
+                    if offer.package.is_generic_rom_descriptor() {
+                        let _ = tx.send(Some(StoreAssetReadiness::NotRequired));
                         return;
                     }
                     offer.package.assets.unwrap_or_default()
@@ -13310,10 +13372,18 @@ impl App {
     /// An installed app's details: opening it, its Store page, uninstalling
     /// it, and what it is and where it came from.
     pub fn app_items(&self) -> Vec<Item> {
-        let Some(package) = self.selected_app() else { return Vec::new() };
+        let Some(package) = self.selected_app() else {
+            return self
+                .selected_pending_rom()
+                .map(|game| self.pending_rom_items(game))
+                .unwrap_or_default();
+        };
         let mut items = Vec::new();
         self.package_heading(&mut items, package);
-        if self.store.job_for_id(package.id()).is_none() && self.inbox_unpack_status(package.id()).is_none() {
+        if !package.manifest.is_generic_rom_descriptor()
+            && self.store.job_for_id(package.id()).is_none()
+            && self.inbox_unpack_status(package.id()).is_none()
+        {
             items.push(Item::new(ItemId::PackageOpen(package.id().into()), self.t(T::Open), ItemValue::Button));
         }
         self.app_launcher_items(&mut items, package);
@@ -13339,20 +13409,27 @@ impl App {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
         let id = package.id();
-        let origin = self.store.origins.get(id);
+        let store_origin = self
+            .store
+            .origins
+            .get(id)
+            .filter(|o| !o.repo.trim().is_empty());
         if let Some((_, status)) = self.store.job_for_id(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else if let Some(status) = self.inbox_unpack_status(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else {
-            if !self.kids && !package.manifest.assets.is_empty() {
+            if !self.kids
+                && !package.manifest.assets.is_empty()
+                && !package.manifest.is_generic_rom_descriptor()
+            {
                 self.package_asset_items(items, package);
             }
-            if let Some(origin) = origin.filter(|_| !self.kids) {
+            if let Some(origin) = store_origin.filter(|_| !self.kids) {
                 self.channel_items(items, package, origin);
             }
             // Details opened from the Store go back to its page with B instead.
-            if let Some(origin) = origin.filter(|_| !self.pages.contains(&Page::StoreDetail)) {
+            if let Some(origin) = store_origin.filter(|_| !self.pages.contains(&Page::StoreDetail)) {
                 items.push(Item::new(ItemId::PackageStorePage(origin.repo.clone()), t(T::StorePage), ItemValue::Button));
             }
             items.push(Item::new(ItemId::PackageUninstall(id.into()), t(T::StoreUninstall), ItemValue::Button));
@@ -13361,7 +13438,13 @@ impl App {
         let kind = self.package_kind_label(package);
         items.push(Item::info(t(T::PackageKind), t(kind)));
         // Its owner and name: a GitHub repository's, or a hosted gizlet's (gizlet.io/<owner>/<slug>).
-        let source = origin.map_or_else(|| t(T::PackageFromFile), |origin| gizlet_packages::store::source_name(&origin.repo).to_string());
+        let source = match store_origin {
+            Some(origin) => gizlet_packages::store::source_name(&origin.repo).to_string(),
+            None if package.manifest.version == gizlet_packages::rom_catalog::DIRECT_LAUNCH_VERSION => {
+                t(T::RomsDetailLocalSource)
+            }
+            None => t(T::PackageFromFile),
+        };
         items.push(Item::info(t(T::PackageSource), source));
         let size = self.package_size.as_ref().filter(|(dir, _)| *dir == package.dir).and_then(|(_, size)| *size);
         items.push(Item::info(t(T::StoreSize), size.map_or_else(|| "…".into(), human_size)));

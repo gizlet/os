@@ -358,6 +358,8 @@ pub struct AssetSpec {
     pub download: bool,
     #[serde(default = "default_true")]
     pub required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -398,6 +400,11 @@ pub struct Package {
 }
 
 impl Package {
+    /// True when this package declares a generic platform-wide ROM descriptor slot (`generic = true`).
+    pub fn is_generic_rom_descriptor(&self) -> bool {
+        self.assets.iter().flatten().any(|asset| asset.generic)
+    }
+
     /// Required local-only (`download == false && required == true`) asset slots for this package.
     pub fn required_local_assets(&self) -> impl Iterator<Item = &AssetSpec> {
         self.assets.iter().flatten().filter(|asset| asset.requires_local())

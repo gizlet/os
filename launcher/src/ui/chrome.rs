@@ -163,7 +163,10 @@ fn focused_aura_rgb(app: &App) -> Option<[u8; 3]> {
         }
         Page::Kids => app.kids_apps().get(app.home_tile).and_then(|pkg| pkg.manifest.rgb()),
         Page::Library | Page::Services => app.grid_package().and_then(|pkg| pkg.manifest.rgb()),
-        Page::AppDetails => app.selected_app().and_then(|pkg| pkg.manifest.rgb()),
+        Page::AppDetails => app
+            .selected_app()
+            .and_then(|pkg| pkg.manifest.rgb())
+            .or_else(|| app.selected_pending_rom().and_then(|g| g.rgb())),
         Page::ServiceDetails => app.selected_service().and_then(|svc| svc.package.manifest.rgb()),
         #[cfg(unix)]
         Page::NowPlaying => app.now_playing_session().and_then(|s| app.installed_package(&s.id)).and_then(|pkg| pkg.manifest.rgb()),
