@@ -25,7 +25,7 @@ def check(dtb, fdt, check_device_tree):
         [PANEL, "iovcc-supply", PMIC + "/regulators/LDO_REG8"],
     ])
     board.has([["/rk817-sound", "simple-audio-card,name", "rk817_int"]])
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     pad = "/retrogame_joypad_s2_f1"
     board.has([
         [pad, "compatible", "rocknix-singleadc-joypad"],

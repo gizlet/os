@@ -1,0 +1,291 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] ASoC: rk817: enforce legal DDAC volume floor, OCP auto-restart, APLL rate sync, and HP charge-pump anti-pop
+
+Align mainline rk817_codec.c with the RK817 datasheet and Rockchip vendor driver:
+1. Clamp Master Playback Volume to the legal 0x03..0xff register range
+   (-1.125..-95.625 dB) and initialize DDAC_VOLL/VOLR to 0x0a (-3.75 dB),
+   preventing the forbidden 0x00..0x02 registers from clipping/distorting.
+2. Enable ACLASSD_CFG2 bit 7 (0xf7) for Class-D over-current auto-restart.
+3. Read RK817_ID_LSB chip_ver (<= 0x4 vs > 0x4) for APLL_CFG0/4 and apply
+   per-rate MCLK / APLL_CFG3 / DDAC_SR_LMT0 / active digital clock restarts
+   in hw_params().
+4. Enable AHP_CFG1 HP_ANTIPOP_ENABLE and wait 20 ms on Headphone Charge Pump
+   POST_PMU so DAPM settles the charge-pump rail before downstream headphone
+   outputs or external speaker amplifiers (GPIO3_PA7) unmute.
+
+--- a/sound/soc/codecs/rk817_codec.c
++++ b/sound/soc/codecs/rk817_codec.c
+@@ -17,11 +17,71 @@
+ #include <sound/soc.h>
+ #include <sound/tlv.h>
+ 
++/* RK817 codec register bit definitions matching Rockchip vendor driver */
++#define RK817_DAC_DIG_CLK_MASK		(0x0f << 0)
++#define RK817_ADC_DIG_CLK_MASK		(0x0f << 4)
++#define RK817_DACSRT_MASK		(0x07 << 0)
++#define RK817_ADCSRT_MASK		(0x07 << 0)
++#define RK817_HP_ANTIPOP_ENABLE		BIT(4)
++#define RK817_PLL_PW_DOWN		BIT(0)
++#define RK817_PWD_DACBIAS_MASK		BIT(3)
++
++/* GIZLET_RK817_CODEC_HELPERS_BEGIN */
++/* Per RK817 datasheet and Rockchip vendor driver, DDAC_VOLL/VOLR values
++ * 0x00..0x02 are forbidden ("0~2 are not allowed to use"); legal range is
++ * 0x03 (-1.125 dB) .. 0xff (-95.625 dB) in 0.375 dB steps.
++ */
++#define RK817_DDAC_VOL_MIN_REG		0x03
++#define RK817_DDAC_VOL_MAX_REG		0xff
++#define RK817_DDAC_VOL_INIT_REG		0x0a /* -3.75 dB safe boot default */
++#define RK817_DDAC_VOL_MIN_CDB		(-9562)
++#define RK817_DDAC_VOL_MAX_CDB		(-112)
++
++static void rk817_apll_cfg_for_chip_ver(int chip_ver, u8 *cfg0, u8 *cfg4)
++{
++	if (chip_ver <= 0x4) {
++		*cfg0 = 0x0c;
++		*cfg4 = 0x95;
++	} else {
++		*cfg0 = 0x04;
++		*cfg4 = 0xa5;
++	}
++}
++
++static int rk817_rate_cfg(unsigned int rate, u8 *apll_cfg3, u8 *sr_val)
++{
++	switch (rate) {
++	case 8000:
++		*apll_cfg3 = 0x03;
++		*sr_val = 0x00;
++		return 0;
++	case 16000:
++		*apll_cfg3 = 0x06;
++		*sr_val = 0x01;
++		return 0;
++	case 32000:
++	case 44100:
++	case 48000:
++		*apll_cfg3 = 0x0c;
++		*sr_val = 0x02;
++		return 0;
++	case 96000:
++		*apll_cfg3 = 0x18;
++		*sr_val = 0x03;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++/* GIZLET_RK817_CODEC_HELPERS_END */
++
+ struct rk817_codec_priv {
+ 	struct snd_soc_component *component;
+ 	struct rk808 *rk808;
+ 	struct clk *mclk;
+ 	unsigned int stereo_sysclk;
++	unsigned int rate;
++	int chip_ver;
+ 	bool mic_in_differential;
+ };
+ 
+@@ -42,6 +102,13 @@
+ 	snd_soc_component_write(component, RK817_CODEC_DDAC_SR_LMT0, 0x02);
+ 	snd_soc_component_write(component, RK817_CODEC_DADC_SR_ACL0, 0x02);
+ 	snd_soc_component_write(component, RK817_CODEC_DTOP_VUCTIME, 0xf4);
++	/* Initialize DDAC volume inside the legal 0x03..0xff range (-3.75 dB). */
++	snd_soc_component_write(component, RK817_CODEC_DDAC_VOLL, RK817_DDAC_VOL_INIT_REG);
++	snd_soc_component_write(component, RK817_CODEC_DDAC_VOLR, RK817_DDAC_VOL_INIT_REG);
++	/* Enable headphone anti-pop bias circuitry matching vendor defaults (0x1f). */
++	snd_soc_component_update_bits(component, RK817_CODEC_AHP_CFG1,
++				      RK817_HP_ANTIPOP_ENABLE,
++				      RK817_HP_ANTIPOP_ENABLE);
+ 	if (rk817->mic_in_differential) {
+ 		snd_soc_component_update_bits(component, RK817_CODEC_AMIC_CFG0, MIC_DIFF_MASK,
+ 			MIC_DIFF_EN);
+@@ -54,20 +121,36 @@
+ 		int pll_id, int source, unsigned int freq_in,
+ 		unsigned int freq_out)
+ {
++	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
++	u8 cfg0, cfg4;
++
++	rk817_apll_cfg_for_chip_ver(rk817->chip_ver, &cfg0, &cfg4);
++	snd_soc_component_write(component, RK817_CODEC_APLL_CFG0, cfg0);
+ 	/* Set resistor value and charge pump current for PLL. */
+ 	snd_soc_component_write(component, RK817_CODEC_APLL_CFG1, 0x58);
+ 	/* Set the PLL feedback clock divide value (values not documented). */
+ 	snd_soc_component_write(component, RK817_CODEC_APLL_CFG2, 0x2d);
+ 	/* Set the PLL pre-divide value (values not documented). */
+ 	snd_soc_component_write(component, RK817_CODEC_APLL_CFG3, 0x0c);
+-	/* Set the PLL VCO output clock divide and PLL divided ratio of PLL High Clk (values not
+-	 * documented).
+-	 */
+-	snd_soc_component_write(component, RK817_CODEC_APLL_CFG4, 0xa5);
++	/* Set the PLL VCO output clock divide and PLL divided ratio of PLL High Clk. */
++	snd_soc_component_write(component, RK817_CODEC_APLL_CFG4, cfg4);
+ 
+ 	return 0;
+ }
+ 
++static int rk817_hp_cp_event(struct snd_soc_dapm_widget *w,
++			     struct snd_kcontrol *kcontrol, int event)
++{
++	if (event == SND_SOC_DAPM_POST_PMU) {
++		/* Allow the headphone charge pump rail to stabilize before
++		 * downstream headphone output stages and external speaker
++		 * amplifiers (e.g. simple-audio-amplifier GPIO3_PA7) unmute.
++		 */
++		msleep(20);
++	}
++	return 0;
++}
++
+ /*
+  * DDAC/DADC L/R volume setting
+  * 0db~-95db, 0.375db/step, for example:
+@@ -76,6 +159,9 @@
+  */
+ 
+ static const DECLARE_TLV_DB_MINMAX(rk817_vol_tlv, -9500, 0);
++static const DECLARE_TLV_DB_MINMAX(rk817_dac_vol_tlv,
++				   RK817_DDAC_VOL_MIN_CDB,
++				   RK817_DDAC_VOL_MAX_CDB);
+ 
+ /*
+  * PGA GAIN L/R volume setting
+@@ -88,7 +174,8 @@
+ 
+ static const struct snd_kcontrol_new rk817_volume_controls[] = {
+ 	SOC_DOUBLE_R_RANGE_TLV("Master Playback Volume", RK817_CODEC_DDAC_VOLL,
+-		RK817_CODEC_DDAC_VOLR, 0, 0x00, 0xff, 1, rk817_vol_tlv),
++		RK817_CODEC_DDAC_VOLR, 0, RK817_DDAC_VOL_MIN_REG,
++		RK817_DDAC_VOL_MAX_REG, 1, rk817_dac_vol_tlv),
+ 	SOC_DOUBLE_R_RANGE_TLV("Master Capture Volume", RK817_CODEC_DADC_VOLL,
+ 		RK817_CODEC_DADC_VOLR, 0, 0x00, 0xff, 1, rk817_vol_tlv),
+ 	SOC_DOUBLE_TLV("Mic Capture Gain", RK817_CODEC_DMIC_PGA_GAIN, 4, 0, 0xf, 0,
+@@ -155,13 +242,15 @@
+ 	SND_SOC_DAPM_SUPPLY("Disable Class D Mute Ramp", RK817_CODEC_ACLASSD_CFG1, 6, 1, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D Mute Rate 1", RK817_CODEC_ACLASSD_CFG1, 3, 0, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D Mute Rate 2", RK817_CODEC_ACLASSD_CFG1, 2, 1, NULL, 0),
++	SND_SOC_DAPM_SUPPLY("Class D Auto Restart", RK817_CODEC_ACLASSD_CFG2, 7, 0, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D OCPP 2", RK817_CODEC_ACLASSD_CFG2, 5, 0, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D OCPP 3", RK817_CODEC_ACLASSD_CFG2, 4, 0, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D OCPN 2", RK817_CODEC_ACLASSD_CFG2, 1, 0, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Class D OCPN 3", RK817_CODEC_ACLASSD_CFG2, 0, 0, NULL, 0),
+ 
+ 	/* playback path headphones */
+-	SND_SOC_DAPM_SUPPLY("Headphone Charge Pump", RK817_CODEC_AHP_CP, 4, 0, NULL, 0),
++	SND_SOC_DAPM_SUPPLY("Headphone Charge Pump", RK817_CODEC_AHP_CP, 4, 0,
++			    rk817_hp_cp_event, SND_SOC_DAPM_POST_PMU),
+ 	SND_SOC_DAPM_SUPPLY("Headphone CP Discharge LDO", RK817_CODEC_AHP_CP, 3, 1, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Headphone OStage", RK817_CODEC_AHP_CFG0, 6, 1, NULL, 0),
+ 	SND_SOC_DAPM_SUPPLY("Headphone Pre Amp", RK817_CODEC_AHP_CFG0, 5, 1, NULL, 0),
+@@ -236,6 +325,7 @@
+ 	{"SPK DAC", NULL, "Disable Class D Mute Ramp"},
+ 	{"SPK DAC", NULL, "Class D Mute Rate 1"},
+ 	{"SPK DAC", NULL, "Class D Mute Rate 2"},
++	{"SPK DAC", NULL, "Class D Auto Restart"},
+ 	{"SPK DAC", NULL, "Class D OCPP 2"},
+ 	{"SPK DAC", NULL, "Class D OCPP 3"},
+ 	{"SPK DAC", NULL, "Class D OCPN 2"},
+@@ -319,13 +409,84 @@
+ 
+ 	return 0;
+ }
++
++static void rk817_restart_active_dig_clk_and_apll(struct snd_soc_component *component,
++						  bool is_playback)
++{
++	unsigned int clke = snd_soc_component_read(component, RK817_CODEC_DTOP_DIGEN_CLKE);
++	unsigned int apll5 = snd_soc_component_read(component, RK817_CODEC_APLL_CFG5);
++	unsigned int mask = is_playback ? RK817_DAC_DIG_CLK_MASK : RK817_ADC_DIG_CLK_MASK;
++	bool bias_was_on = false;
++
++	if (!(clke & mask))
++		return;
+ 
++	if (is_playback) {
++		unsigned int adac = snd_soc_component_read(component, RK817_CODEC_ADAC_CFG1);
++
++		bias_was_on = !(adac & RK817_PWD_DACBIAS_MASK);
++		if (bias_was_on) {
++			snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
++						      RK817_PWD_DACBIAS_MASK,
++						      RK817_PWD_DACBIAS_MASK);
++			usleep_range(500, 600);
++		}
++	}
++
++	snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE, mask, 0);
++	usleep_range(500, 600);
++	snd_soc_component_update_bits(component, RK817_CODEC_DTOP_DIGEN_CLKE, mask, clke & mask);
++
++	if (!(apll5 & RK817_PLL_PW_DOWN)) {
++		snd_soc_component_update_bits(component, RK817_CODEC_APLL_CFG5,
++					      RK817_PLL_PW_DOWN, RK817_PLL_PW_DOWN);
++		usleep_range(50, 60);
++		snd_soc_component_update_bits(component, RK817_CODEC_APLL_CFG5,
++					      RK817_PLL_PW_DOWN, 0);
++		usleep_range(500, 600);
++	}
++
++	if (bias_was_on)
++		snd_soc_component_update_bits(component, RK817_CODEC_ADAC_CFG1,
++					      RK817_PWD_DACBIAS_MASK, 0);
++}
++
+ static int rk817_hw_params(struct snd_pcm_substream *substream,
+ 			   struct snd_pcm_hw_params *params,
+ 			    struct snd_soc_dai *dai)
+ {
+ 	struct snd_soc_component *component = dai->component;
++	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
++	unsigned int rate = params_rate(params);
++	u8 cfg0, cfg4, apll_cfg3, sr_val;
++	int ret;
+ 
++	ret = rk817_rate_cfg(rate, &apll_cfg3, &sr_val);
++	if (ret)
++		return ret;
++
++	rk817_apll_cfg_for_chip_ver(rk817->chip_ver, &cfg0, &cfg4);
++	snd_soc_component_write(component, RK817_CODEC_APLL_CFG0, cfg0);
++	snd_soc_component_write(component, RK817_CODEC_APLL_CFG4, cfg4);
++
++	if (rk817->rate != rate) {
++		if (rk817->stereo_sysclk) {
++			ret = clk_set_rate(rk817->mclk, rk817->stereo_sysclk);
++			if (ret)
++				dev_warn(component->dev,
++					 "clk_set_rate(%u) failed: %d\n",
++					 rk817->stereo_sysclk, ret);
++		}
++		snd_soc_component_write(component, RK817_CODEC_APLL_CFG3, apll_cfg3);
++		snd_soc_component_update_bits(component, RK817_CODEC_DDAC_SR_LMT0,
++					      RK817_DACSRT_MASK, sr_val);
++		snd_soc_component_update_bits(component, RK817_CODEC_DADC_SR_ACL0,
++					      RK817_ADCSRT_MASK, sr_val);
++		rk817_restart_active_dig_clk_and_apll(
++			component, substream->stream == SNDRV_PCM_STREAM_PLAYBACK);
++		rk817->rate = rate;
++	}
++
+ 	switch (params_format(params)) {
+ 	case SNDRV_PCM_FORMAT_S16_LE:
+ 		snd_soc_component_write(component, RK817_CODEC_DI2S_RXCR2,
+@@ -415,10 +576,16 @@
+ {
+ 	struct rk817_codec_priv *rk817 = snd_soc_component_get_drvdata(component);
+ 	struct rk808 *rk808 = dev_get_drvdata(component->dev->parent);
++	unsigned int id_lsb = 0x05;
+ 
+ 	snd_soc_component_init_regmap(component, rk808->regmap);
+ 	rk817->component = component;
+ 
++	if (regmap_read(rk808->regmap, RK817_ID_LSB, &id_lsb) == 0)
++		rk817->chip_ver = id_lsb & 0x0f;
++	else
++		rk817->chip_ver = 0x05;
++
+ 	snd_soc_component_write(component, RK817_CODEC_DTOP_LPT_SRST, 0x40);
+ 
+ 	rk817_init(component);

@@ -34,7 +34,7 @@ def check(dtb, fdt, check_device_tree):
         "Internal Speakers", "Speaker Amp OUTL",
         "Internal Speakers", "Speaker Amp OUTR",
     ]
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     board.volume_ladder()
     board.joypad(enable=12, sticks="2 3 1 0", inverted=["absx", "absy", "absrx", "absry"])
     board.gpios(

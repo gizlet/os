@@ -26,7 +26,7 @@ def check(dtb, fdt, check_device_tree):
     ], init="ee05de3b4a3a54ca2de91f5e0db02981af8dd4387aa2345e9b8a2df2566dd380")
     board.has([["/backlight", "default-brightness-level", "200"]])
     board.sound_card("R36S-V20", amplifier=False)
-    board.speaker(headroom=2)
+    board.speaker(headroom=4)
     board.volume_ladder()
     board.joypad(enable=12, sticks="2 3 1 0", inverted=["absx", "absy"])
     board.gpios(

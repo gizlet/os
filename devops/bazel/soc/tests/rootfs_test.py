@@ -1161,14 +1161,37 @@ def main():
         "etc/dbus-1/system.d/gizlet-pipewire-bluetooth.conf",
     ):
         assert (root / conf).is_file() and (root / conf).stat().st_size > 0, f"missing /{conf}"
+    pw_sys = (root / "etc/pipewire/pipewire.conf.d/10-gizlet-system.conf").read_text()
+    for setting in (
+        "default.clock.allowed-rates = [ 48000 ]",
+        "default.clock.quantum       = 1024",
+        "default.clock.min-quantum   = 512",
+        "default.clock.max-quantum   = 2048",
+    ):
+        assert setting in pw_sys, f"10-gizlet-system.conf lacks {setting}"
+    pw_boost = (root / "etc/pipewire/pipewire.conf.d/20-gizlet-boost.conf").read_text()
+    for setting in ('"gain_db" = 0.0', '"hpf_hz"  = 0.0'):
+        assert setting in pw_boost, f"20-gizlet-boost.conf lacks {setting}"
     wp_bluez = (root / "etc/wireplumber/wireplumber.conf.d/20-gizlet-bluez.conf").read_text()
     for setting in (
         "a2dp_source",
         "bap_source",
         "bluez5.telephony-dbus-service = false",
         'bluez5.hfphsp-backend         = "none"',
+        "session.suspend-timeout-seconds = 15",
     ):
         assert setting in wp_bluez, f"20-gizlet-bluez.conf lacks {setting}"
+    assert "bluez5.enable-hw-volume = true" not in wp_bluez, (
+        "20-gizlet-bluez.conf must not override bluez-hardware.conf quirks with forced hw-volume"
+    )
+    wp_prio = (root / "etc/wireplumber/wireplumber.conf.d/30-gizlet-priority.conf").read_text()
+    for setting in (
+        "api.alsa.headroom               = 512",
+        "api.alsa.period-size            = 1024",
+        "api.alsa.period-num             = 4",
+        "session.suspend-timeout-seconds = 15",
+    ):
+        assert setting in wp_prio, f"30-gizlet-priority.conf lacks {setting}"
     # Rootfs ships the matched forky PipeWire client overlay for retained pre-PipeWire
     # Runtime 1 images preserved across `flash.sh --update`.
     pw_compat = root / "usr/lib/gizlet/runtime-1-pw"

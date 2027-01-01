@@ -1,39 +1,224 @@
-diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] ASoC: sun4i-codec: add A100/A133 support with HMIC jack detect, clock hold, and PA anti-pop
+
+Supports the Allwinner A100/A133 (sun50iw10) audio codec verified against
+sun50iw10-codec.h/c and leow149/trimui-a133-mainline-port:
+- Uses silicon-accurate 0x310/0x324 bitfields (preserves CPLDO_VOLTAGE and HP
+  calibration bits; models mono LINEOUTL and stereo HPOUT accurately).
+- Enforces 30 ms HPPA_EN settle delay, keeps clk_module running across DAPM
+  pmdown_time, settles outputs before raising PH6 speaker PA, and wires
+  snd_soc_pm_ops + platform shutdown to prevent sleep/poweroff pops.
+- Enables built-in A100 HMIC headphone jack detection on the codec IRQ
+  (reporting "Headphone Jack" and muting the Speaker PA pin while plugged).
+
 --- a/sound/soc/sunxi/sun4i-codec.c
 +++ b/sound/soc/sunxi/sun4i-codec.c
-@@ -265,6 +265,28 @@
+@@ -16,7 +16,9 @@
+ #include <linux/platform_device.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
++#include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/interrupt.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/gpio/consumer.h>
+@@ -265,6 +267,32 @@
  #define SUN50I_H616_RAMP_STEP			(4)
  #define SUN50I_H616_RDEN			(0)
  
-+/* A100 / A133 specific registers (direct MMIO inside 0x05096000) */
++/* A100 / A133 (sun50iw10) codec registers (verified against sun50iw10-codec.h) */
 +#define SUN50I_A100_CODEC_DAC_VOL_CTRL		(0x04)
 +#define SUN50I_A100_DAC_VOL_SEL			(16)
 +#define SUN50I_A100_DAC_REG			(0x310)
 +#define SUN50I_A100_HP_GAIN			(28)
-+#define SUN50I_A100_OPDRV_CUR_MASK		GENMASK(25, 24)
-+#define SUN50I_A100_OPDRV_CUR_DEFAULT		BIT(24)
 +#define SUN50I_A100_DAC_LEN			(15)
 +#define SUN50I_A100_DAC_REN			(14)
 +#define SUN50I_A100_LINEOUTL_EN			(13)
 +#define SUN50I_A100_DAC_LMUTE			(12)
-+#define SUN50I_A100_LINEOUTR_EN			(11)
 +#define SUN50I_A100_LINEOUTL_DIFFEN		(6)
-+#define SUN50I_A100_LINEOUTR_DIFFEN		(5)
 +#define SUN50I_A100_LINEOUT_VOL			(0)
++#define SUN50I_A100_MICBIAS_REG			(0x318)
++#define SUN50I_A100_JACKDETEN			BIT(23)
 +#define SUN50I_A100_HEADPHONE_REG		(0x324)
 +#define SUN50I_A100_HP_DRVEN			(15)
 +#define SUN50I_A100_HP_INPUT_EN			(11)
 +#define SUN50I_A100_HP_OUTPUT_EN		(10)
-+#define SUN50I_A100_HP_CALI_INIT		(BIT(9) | BIT(8) | BIT(7) | BIT(6) | BIT(3))
-+#define SUN50I_A100_CODEC_MAX_REG		(0x32c)
++#define SUN50I_A100_HMIC_CTRL_REG		(0x328)
++#define SUN50I_A100_HMIC_N			GENMASK(9, 6)
++#define SUN50I_A100_JACK_OUT_IRQ_EN		BIT(2)
++#define SUN50I_A100_JACK_IN_IRQ_EN		BIT(1)
++#define SUN50I_A100_HMIC_STS_REG		(0x32c)
++#define SUN50I_A100_MDATA_DISCARD		GENMASK(14, 13)
++#define SUN50I_A100_JACK_DET_OIRQ		BIT(4)
++#define SUN50I_A100_JACK_DET_IIRQ		BIT(3)
 +
  /* TODO H3 DAP (Digital Audio Processing) bits */
  
  #define SUN4I_DMA_MAX_BURST			(8)
-@@ -2031,6 +2053,196 @@
- 	return card;
- };
+@@ -333,6 +361,8 @@ struct sun4i_codec {
+ 	struct reset_control *rst;
+ 	struct gpio_desc *gpio_pa;
+ 	struct gpio_desc *gpio_hp;
++	int jack_irq;			/* codec HMIC jack detection, if > 0 */
++	bool jack_irq_enabled;
  
+ 	/* ADC_FIFOC register is at different offset on different SoCs */
+ 	struct regmap_field *reg_adc_fifoc;
+@@ -1590,7 +1620,82 @@ static struct snd_soc_jack_pin sun4i_headphone_jack_pi
+ static struct snd_soc_jack_pin sun4i_headphone_jack_pins[] = {
+ 	{ .pin = "Headphone", .mask = SND_JACK_HEADPHONE },
+ };
++
++/* Speaker and headphones share HPOUT: plugging headphones mutes Speaker PA. */
++static struct snd_soc_jack_pin sun50i_a100_headphone_jack_pins[] = {
++	{ .pin = "Headphone", .mask = SND_JACK_HEADPHONE },
++	{ .pin = "Speaker", .mask = SND_JACK_HEADPHONE, .invert = 1 },
++};
++
++static irqreturn_t sun50i_a100_codec_jack_irq(int irq, void *dev_id)
++{
++	struct sun4i_codec *scodec = dev_id;
++	unsigned int sts = 0;
++
++	regmap_read(scodec->regmap, SUN50I_A100_HMIC_STS_REG, &sts);
++	regmap_write(scodec->regmap, SUN50I_A100_HMIC_STS_REG,
++		     sts & (SUN50I_A100_MDATA_DISCARD |
++			    SUN50I_A100_JACK_DET_OIRQ |
++			    SUN50I_A100_JACK_DET_IIRQ));
++
++	/* A100 HMIC exposes plug-in and removal events without a state bit. */
++	if (sts & SUN50I_A100_JACK_DET_IIRQ)
++		snd_soc_jack_report(&sun4i_headphone_jack, SND_JACK_HEADPHONE,
++				    SND_JACK_HEADPHONE);
++	if (sts & SUN50I_A100_JACK_DET_OIRQ)
++		snd_soc_jack_report(&sun4i_headphone_jack, 0,
++				    SND_JACK_HEADPHONE);
+ 
++	return IRQ_HANDLED;
++}
++
++static int sun50i_a100_codec_jack_init(struct snd_soc_card *card,
++				       struct sun4i_codec *scodec)
++{
++	int ret;
++
++	ret = snd_soc_card_jack_new_pins(card, "Headphone Jack",
++					 SND_JACK_HEADPHONE,
++					 &sun4i_headphone_jack,
++					 sun50i_a100_headphone_jack_pins,
++					 ARRAY_SIZE(sun50i_a100_headphone_jack_pins));
++	if (ret)
++		return ret;
++
++	/* 375 ms plug debounce; enable plug-in and removal IRQs. */
++	regmap_update_bits(scodec->regmap, SUN50I_A100_HMIC_CTRL_REG,
++			   SUN50I_A100_HMIC_N | SUN50I_A100_JACK_OUT_IRQ_EN |
++			   SUN50I_A100_JACK_IN_IRQ_EN,
++			   FIELD_PREP(SUN50I_A100_HMIC_N, 2) |
++			   SUN50I_A100_JACK_OUT_IRQ_EN |
++			   SUN50I_A100_JACK_IN_IRQ_EN);
++	regmap_write(scodec->regmap, SUN50I_A100_HMIC_STS_REG,
++		     SUN50I_A100_MDATA_DISCARD | SUN50I_A100_JACK_DET_OIRQ |
++		     SUN50I_A100_JACK_DET_IIRQ);
++	/* Start unplugged (Speaker on); an already-inserted jack fires IIRQ
++	 * immediately when JACKDETEN is set.
++	 */
++	regmap_set_bits(scodec->regmap, SUN50I_A100_MICBIAS_REG,
++			SUN50I_A100_JACKDETEN);
++
++	if (!scodec->jack_irq_enabled) {
++		enable_irq(scodec->jack_irq);
++		scodec->jack_irq_enabled = true;
++	}
++
++	return 0;
++}
++
++static void sun50i_a100_codec_jack_exit(struct sun4i_codec *scodec)
++{
++	if (scodec->jack_irq_enabled) {
++		disable_irq(scodec->jack_irq);
++		scodec->jack_irq_enabled = false;
++	}
++	regmap_clear_bits(scodec->regmap, SUN50I_A100_MICBIAS_REG,
++			  SUN50I_A100_JACKDETEN);
++}
++
+ static struct snd_soc_jack_gpio sun4i_headphone_jack_gpio = {
+ 	.name = "hp-det",
+ 	.report = SND_JACK_HEADPHONE,
+@@ -1603,6 +1708,14 @@ static int sun4i_codec_machine_init(struct snd_soc_pcm
+ 	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(card);
+ 	int ret;
+ 
++	if (scodec->jack_irq > 0) {
++		ret = sun50i_a100_codec_jack_init(card, scodec);
++		if (ret) {
++			dev_err(rtd->dev, "Jack detection setup failed: %d\n", ret);
++			return ret;
++		}
++	}
++
+ 	if (scodec->gpio_hp) {
+ 		ret = snd_soc_card_jack_new_pins(card, "Headphone Jack",
+ 						 SND_JACK_HEADPHONE,
+@@ -1626,6 +1739,14 @@ static int sun4i_codec_machine_init(struct snd_soc_pcm
+ 	}
+ 
+ 	return 0;
++}
++
++static void sun4i_codec_machine_exit(struct snd_soc_pcm_runtime *rtd)
++{
++	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(rtd->card);
++
++	if (scodec->jack_irq > 0)
++		sun50i_a100_codec_jack_exit(scodec);
+ }
+ 
+ static struct snd_soc_dai_link *sun4i_codec_create_link(struct device *dev,
+@@ -1654,6 +1775,7 @@ static struct snd_soc_dai_link *sun4i_codec_create_lin
+ 	link->platforms->name	= dev_name(dev);
+ 	link->dai_fmt		= SND_SOC_DAIFMT_I2S;
+ 	link->init		= sun4i_codec_machine_init;
++	link->exit		= sun4i_codec_machine_exit;
+ 
+ 	*num_links = 1;
+ 
+@@ -1666,16 +1788,17 @@ static int sun4i_codec_spk_event(struct snd_soc_dapm_w
+ 	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
+ 	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(card);
+ 
+-	gpiod_set_value_cansleep(scodec->gpio_pa,
+-				 !!SND_SOC_DAPM_EVENT_ON(event));
+-
+ 	if (SND_SOC_DAPM_EVENT_ON(event)) {
+-		/*
+-		 * Need a delay to wait for DAC to push the data. 700ms seems
+-		 * to be the best compromise not to feel this delay while
+-		 * playing a sound.
++		/* Wait for DAC and headphone amp outputs to settle before
++		 * raising the speaker PA GPIO so power-up transients do not pop.
+ 		 */
+-		msleep(700);
++		msleep(100);
++		gpiod_set_value_cansleep(scodec->gpio_pa, 1);
++		msleep(50);
++	} else {
++		gpiod_set_value_cansleep(scodec->gpio_pa, 0);
++		/* Keep DAC/HP amp alive until the external PA finishes muting. */
++		msleep(20);
+ 	}
+ 
+ 	return 0;
+@@ -2029,8 +2152,194 @@ static struct snd_soc_card *sun50i_h616_codec_create_c
+ 		dev_warn(dev, "failed to parse audio-routing: %d\n", ret);
+ 
+ 	return card;
++};
++
++/* Headphone analog gain: 0 dB down to -42 dB in 6 dB steps (inverted). */
 +static const DECLARE_TLV_DB_SCALE(sun50i_a100_hp_vol_scale, -4200, 600, 0);
 +
 +static const struct snd_kcontrol_new sun50i_a100_codec_codec_controls[] = {
@@ -44,26 +229,34 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +		       SUN50I_A100_DAC_REG,
 +		       SUN50I_A100_LINEOUT_VOL, 0x1f, 0,
 +		       sun6i_codec_lineout_vol_scale),
-+	SOC_DOUBLE("Line Out Playback Switch",
++	SOC_SINGLE("Line Out Playback Switch",
 +		   SUN50I_A100_DAC_REG,
-+		   SUN50I_A100_LINEOUTL_EN,
-+		   SUN50I_A100_LINEOUTR_EN, 1, 0),
++		   SUN50I_A100_DAC_LMUTE, 1, 0),
++	SOC_SINGLE("Line Out Differential Switch",
++		   SUN50I_A100_DAC_REG,
++		   SUN50I_A100_LINEOUTL_DIFFEN, 1, 0),
 +	SOC_SINGLE_TLV("Headphone Playback Volume",
 +		       SUN50I_A100_DAC_REG,
 +		       SUN50I_A100_HP_GAIN, 0x7, 1,
 +		       sun50i_a100_hp_vol_scale),
-+};
-+
+ };
+ 
++/* Keep clk_module running for the full DAPM pmdown_time so the DACs do not pop
++ * when a PCM stream closes while the speaker PA is still powered on.
++ */
 +static int sun50i_a100_codec_dac_event(struct snd_soc_dapm_widget *w,
 +				       struct snd_kcontrol *k, int event)
 +{
++	struct snd_soc_card *card = snd_soc_dapm_to_card(w->dapm);
++	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(card);
 +	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
++	int ret;
 +
 +	switch (event) {
 +	case SND_SOC_DAPM_PRE_PMU:
-+		snd_soc_component_update_bits(comp, SUN50I_A100_DAC_REG,
-+					      BIT(SUN50I_A100_DAC_LMUTE),
-+					      BIT(SUN50I_A100_DAC_LMUTE));
++		ret = clk_prepare_enable(scodec->clk_module);
++		if (ret)
++			return ret;
 +		snd_soc_component_update_bits(comp, SUN4I_CODEC_DAC_DPC,
 +					      BIT(SUN4I_CODEC_DAC_DPC_EN_DA),
 +					      BIT(SUN4I_CODEC_DAC_DPC_EN_DA));
@@ -72,8 +265,7 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	case SND_SOC_DAPM_POST_PMD:
 +		snd_soc_component_update_bits(comp, SUN4I_CODEC_DAC_DPC,
 +					      BIT(SUN4I_CODEC_DAC_DPC_EN_DA), 0);
-+		snd_soc_component_update_bits(comp, SUN50I_A100_DAC_REG,
-+					      BIT(SUN50I_A100_DAC_LMUTE), 0);
++		clk_disable_unprepare(scodec->clk_module);
 +		break;
 +	default:
 +		break;
@@ -90,22 +282,23 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	switch (event) {
 +	case SND_SOC_DAPM_POST_PMU:
 +		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
-+					      BIT(SUN50I_A100_HP_INPUT_EN),
-+					      BIT(SUN50I_A100_HP_INPUT_EN));
-+		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
++					      BIT(SUN50I_A100_HP_INPUT_EN) |
 +					      BIT(SUN50I_A100_HP_OUTPUT_EN),
++					      BIT(SUN50I_A100_HP_INPUT_EN) |
 +					      BIT(SUN50I_A100_HP_OUTPUT_EN));
 +		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
 +					      BIT(SUN50I_A100_HP_DRVEN),
 +					      BIT(SUN50I_A100_HP_DRVEN));
++		/* Per Allwinner sun50iw10-codec.c, HPPA_EN needs >= 30 ms settle. */
++		msleep(30);
 +		break;
 +	case SND_SOC_DAPM_PRE_PMD:
 +		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
 +					      BIT(SUN50I_A100_HP_DRVEN), 0);
 +		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
++					      BIT(SUN50I_A100_HP_INPUT_EN) |
 +					      BIT(SUN50I_A100_HP_OUTPUT_EN), 0);
-+		snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
-+					      BIT(SUN50I_A100_HP_INPUT_EN), 0);
++		msleep(30);
 +		break;
 +	default:
 +		break;
@@ -116,27 +309,11 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +
 +static int sun50i_a100_codec_component_probe(struct snd_soc_component *comp)
 +{
-+	/* Route digital attenuation through DAC_DPC so DAC Playback Volume works. */
++	/* Route digital attenuation through DAC_DPC so DAC Playback Volume works.
++	 * Leave CPLDO_EN/CPLDO_VOLTAGE and HP calibration bits at silicon defaults.
++	 */
 +	snd_soc_component_update_bits(comp, SUN50I_A100_CODEC_DAC_VOL_CTRL,
 +				      BIT(SUN50I_A100_DAC_VOL_SEL), 0);
-+
-+	/* Default analog drive current, line-out gain, and output enables. */
-+	snd_soc_component_update_bits(comp, SUN50I_A100_DAC_REG,
-+				      SUN50I_A100_OPDRV_CUR_MASK |
-+				      BIT(SUN50I_A100_LINEOUTL_EN) |
-+				      BIT(SUN50I_A100_LINEOUTR_EN) |
-+				      BIT(SUN50I_A100_LINEOUTL_DIFFEN) |
-+				      BIT(SUN50I_A100_LINEOUTR_DIFFEN) |
-+				      0x1f,
-+				      SUN50I_A100_OPDRV_CUR_DEFAULT |
-+				      BIT(SUN50I_A100_LINEOUTL_EN) |
-+				      BIT(SUN50I_A100_LINEOUTR_EN) |
-+				      0x1f);
-+
-+	/* Enable headphone charge pump / calibration defaults from stock init. */
-+	snd_soc_component_update_bits(comp, SUN50I_A100_HEADPHONE_REG,
-+				      SUN50I_A100_HP_CALI_INIT,
-+				      SUN50I_A100_HP_CALI_INIT);
 +
 +	return 0;
 +}
@@ -149,11 +326,24 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +			 SUN50I_A100_DAC_REG, SUN50I_A100_DAC_LEN, 0),
 +	SND_SOC_DAPM_DAC("Right DAC", "Codec Playback",
 +			 SUN50I_A100_DAC_REG, SUN50I_A100_DAC_REN, 0),
++	/* A100/A133 silicon has a single mono LINEOUTL output. */
++	SND_SOC_DAPM_OUT_DRV("Line Out Amp", SUN50I_A100_DAC_REG,
++			     SUN50I_A100_LINEOUTL_EN, 0, NULL, 0),
 +	SND_SOC_DAPM_OUT_DRV_E("Headphone Amp", SND_SOC_NOPM, 0, 0, NULL, 0,
 +			       sun50i_a100_codec_hp_event,
 +			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
 +	SND_SOC_DAPM_OUTPUT("LINEOUT"),
 +	SND_SOC_DAPM_OUTPUT("HPOUT"),
++};
++
++static const struct snd_soc_dapm_route sun50i_a100_codec_codec_routes[] = {
++	{ "Left DAC", NULL, "DAC Enable" },
++	{ "Right DAC", NULL, "DAC Enable" },
++	{ "Line Out Amp", NULL, "Left DAC" },
++	{ "LINEOUT", NULL, "Line Out Amp" },
++	{ "Headphone Amp", NULL, "Left DAC" },
++	{ "Headphone Amp", NULL, "Right DAC" },
++	{ "HPOUT", NULL, "Headphone Amp" },
 +};
 +
 +static const struct snd_soc_component_driver sun50i_a100_codec_codec = {
@@ -162,6 +352,8 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	.num_controls		= ARRAY_SIZE(sun50i_a100_codec_codec_controls),
 +	.dapm_widgets		= sun50i_a100_codec_codec_widgets,
 +	.num_dapm_widgets	= ARRAY_SIZE(sun50i_a100_codec_codec_widgets),
++	.dapm_routes		= sun50i_a100_codec_codec_routes,
++	.num_dapm_routes	= ARRAY_SIZE(sun50i_a100_codec_codec_routes),
 +	.idle_bias_on		= 1,
 +	.use_pmdown_time	= 1,
 +	.endianness		= 1,
@@ -176,16 +368,6 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	SND_SOC_DAPM_HP("Headphone", NULL),
 +	SND_SOC_DAPM_LINE("Line Out", NULL),
 +	SND_SOC_DAPM_SPK("Speaker", sun4i_codec_spk_event),
-+};
-+
-+static const struct snd_soc_dapm_route sun50i_a100_codec_card_routes[] = {
-+	{ "Left DAC", NULL, "DAC Enable" },
-+	{ "Right DAC", NULL, "DAC Enable" },
-+	{ "LINEOUT", NULL, "Left DAC" },
-+	{ "LINEOUT", NULL, "Right DAC" },
-+	{ "Headphone Amp", NULL, "Left DAC" },
-+	{ "Headphone Amp", NULL, "Right DAC" },
-+	{ "HPOUT", NULL, "Headphone Amp" },
 +};
 +
 +static struct snd_soc_card *sun50i_a100_codec_create_card(struct device *dev)
@@ -213,8 +395,6 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	card->num_controls	= ARRAY_SIZE(sun50i_a100_card_controls);
 +	card->dapm_widgets	= sun50i_a100_codec_card_dapm_widgets;
 +	card->num_dapm_widgets	= ARRAY_SIZE(sun50i_a100_codec_card_dapm_widgets);
-+	card->dapm_routes	= sun50i_a100_codec_card_routes;
-+	card->num_dapm_routes	= ARRAY_SIZE(sun50i_a100_codec_card_routes);
 +	card->fully_routed	= true;
 +
 +	ret = snd_soc_of_parse_audio_routing(card, "allwinner,audio-routing");
@@ -227,7 +407,7 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
  static const struct snd_soc_dapm_widget suniv_codec_card_dapm_widgets[] = {
  	SND_SOC_DAPM_HP("Headphone", NULL),
  	SND_SOC_DAPM_LINE("Line In", NULL),
-@@ -2131,6 +2343,14 @@
+@@ -2131,6 +2440,14 @@ static const struct regmap_config sun50i_h616_codec_re
  	.cache_type	= REGCACHE_NONE,
  };
  
@@ -235,14 +415,22 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	.reg_bits	= 32,
 +	.reg_stride	= 4,
 +	.val_bits	= 32,
-+	.max_register	= SUN50I_A100_CODEC_MAX_REG,
++	.max_register	= SUN50I_A100_HMIC_STS_REG,
 +	.cache_type	= REGCACHE_NONE,
 +};
 +
  static const struct regmap_config suniv_codec_regmap_config = {
  	.reg_bits	= 32,
  	.reg_stride	= 4,
-@@ -2240,6 +2460,17 @@
+@@ -2148,6 +2465,7 @@ struct sun4i_codec_quirks {
+ 	unsigned int reg_adc_rxdata;	/* RX FIFO offset for DMA config */
+ 	bool has_reset;
+ 	bool playback_only;
++	bool has_jack_detect;
+ 	u32 dma_max_burst;
+ };
+ 
+@@ -2240,6 +2558,18 @@ static const struct sun4i_codec_quirks sun50i_h616_cod
  	.dma_max_burst	= SUN4I_DMA_MAX_BURST,
  };
  
@@ -254,20 +442,67 @@ diff -ruN a/sound/soc/sunxi/sun4i-codec.c b/sound/soc/sunxi/sun4i-codec.c
 +	.reg_dac_txdata	= SUN8I_H3_CODEC_DAC_TXDATA,
 +	.has_reset	= true,
 +	.playback_only	= true,
++	.has_jack_detect = true,
 +	.dma_max_burst	= SUN4I_DMA_MAX_BURST,
 +};
 +
  static const struct sun4i_codec_quirks suniv_f1c100s_codec_quirks = {
  	.regmap_config	= &suniv_codec_regmap_config,
  	.codec		= &suniv_codec_codec,
-@@ -2280,6 +2511,10 @@
- 	{
- 		.compatible = "allwinner,sun50i-h616-codec",
+@@ -2282,6 +2612,10 @@ static const struct of_device_id sun4i_codec_of_match[
  		.data = &sun50i_h616_codec_quirks,
-+	},
-+	{
-+		.compatible = "allwinner,sun50i-a100-codec",
-+		.data = &sun50i_a100_codec_quirks,
  	},
  	{
++		.compatible = "allwinner,sun50i-a100-codec",
++		.data = &sun50i_a100_codec_quirks,
++	},
++	{
  		.compatible = "allwinner,suniv-f1c100s-codec",
+ 		.data = &suniv_f1c100s_codec_quirks,
+ 	},
+@@ -2355,6 +2689,24 @@ static int sun4i_codec_probe(struct platform_device *p
+ 		ret = PTR_ERR(scodec->gpio_hp);
+ 		dev_err_probe(&pdev->dev, ret, "Failed to get hp-det gpio\n");
+ 		return ret;
++	}
++
++	/* A board hp-det GPIO, if present, takes precedence over HMIC IRQ. */
++	if (quirks->has_jack_detect && !scodec->gpio_hp) {
++		ret = platform_get_irq_optional(pdev, 0);
++		if (ret > 0) {
++			scodec->jack_irq = ret;
++			ret = devm_request_threaded_irq(&pdev->dev,
++							scodec->jack_irq, NULL,
++							sun50i_a100_codec_jack_irq,
++							IRQF_ONESHOT | IRQF_NO_AUTOEN,
++							"sun4i-codec-jack", scodec);
++			if (ret)
++				return dev_err_probe(&pdev->dev, ret,
++						     "Failed to request jack IRQ\n");
++		} else if (ret != -ENXIO) {
++			return ret;
++		}
+ 	}
+ 
+ 	/* reg_field setup */
+@@ -2437,13 +2789,20 @@ static void sun4i_codec_remove(struct platform_device 
+ 	snd_soc_unregister_card(card);
+ }
+ 
++static void sun4i_codec_platform_shutdown(struct platform_device *pdev)
++{
++	snd_soc_poweroff(&pdev->dev);
++}
++
+ static struct platform_driver sun4i_codec_driver = {
+ 	.driver = {
+ 		.name = "sun4i-codec",
+ 		.of_match_table = sun4i_codec_of_match,
++		.pm = pm_sleep_ptr(&snd_soc_pm_ops),
+ 	},
+ 	.probe = sun4i_codec_probe,
+ 	.remove = sun4i_codec_remove,
++	.shutdown = sun4i_codec_platform_shutdown,
+ };
+ module_platform_driver(sun4i_codec_driver);
+ 

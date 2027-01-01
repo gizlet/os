@@ -240,15 +240,22 @@ fn default_version() -> u32 {
     STORE_VERSION
 }
 
-/// Persisted output volumes for onboard ALSA and USB Audio devices.
+/// Persisted output volumes for onboard ALSA (speaker & 3.5 mm headphones
+/// independently) and USB Audio devices.
 /// Bluetooth A2DP speaker volumes are persisted by WirePlumber in
 /// `/var/lib/wireplumber` (bind-mounted from `/data/device/settings/wireplumber`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioVolumeStore {
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Legacy pre-split onboard volume (migrated into `speaker` & `headphone`
+    /// when reading older files, and kept mirrored with `speaker` on write).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onboard: Option<SavedVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<SavedVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headphone: Option<SavedVolume>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usb: BTreeMap<String, SavedVolume>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -260,6 +267,8 @@ impl Default for AudioVolumeStore {
         Self {
             version: STORE_VERSION,
             onboard: None,
+            speaker: None,
+            headphone: None,
             usb: BTreeMap::new(),
             usb_recent: Vec::new(),
         }
@@ -278,9 +287,23 @@ impl AudioVolumeStore {
         let Ok(raw) = serde_json::from_slice::<Self>(bytes) else {
             return Self::default();
         };
+        let legacy_onboard = raw.onboard.map(SavedVolume::sanitized);
+        let (speaker, headphone) = if raw.speaker.is_none() && raw.headphone.is_none() {
+            // Migrate pre-split `audio-volumes.json` once so both speaker and
+            // headphones inherit the user's prior single onboard level until
+            // adjusted independently.
+            (legacy_onboard, legacy_onboard)
+        } else {
+            (
+                raw.speaker.map(SavedVolume::sanitized),
+                raw.headphone.map(SavedVolume::sanitized),
+            )
+        };
         let mut store = Self {
             version: STORE_VERSION,
-            onboard: raw.onboard.map(SavedVolume::sanitized),
+            onboard: legacy_onboard,
+            speaker,
+            headphone,
             usb: BTreeMap::new(),
             usb_recent: Vec::new(),
         };
@@ -310,8 +333,36 @@ impl AudioVolumeStore {
         self.usb.get(&key).copied()
     }
 
+    /// Returns the remembered onboard volume for the requested analog output
+    /// (`true` = 3.5 mm headphones, `false` = internal speaker).
+    pub fn onboard_for(&self, headphones: bool) -> Option<SavedVolume> {
+        if headphones {
+            self.headphone
+        } else {
+            self.speaker
+        }
+    }
+
+    pub fn set_speaker(&mut self, vol: SavedVolume) {
+        let s = vol.sanitized();
+        self.speaker = Some(s);
+        self.onboard = Some(s);
+    }
+
+    pub fn set_headphone(&mut self, vol: SavedVolume) {
+        self.headphone = Some(vol.sanitized());
+    }
+
+    pub fn set_onboard_for(&mut self, headphones: bool, vol: SavedVolume) {
+        if headphones {
+            self.set_headphone(vol);
+        } else {
+            self.set_speaker(vol);
+        }
+    }
+
     pub fn set_onboard(&mut self, vol: SavedVolume) {
-        self.onboard = Some(vol.sanitized());
+        self.set_speaker(vol);
     }
 
     pub fn set_usb(&mut self, usbid: &str, vol: SavedVolume) -> bool {
@@ -354,23 +405,37 @@ pub fn saved_usb_volume_in_device_dir(device_dir: &Path, usbid: &str) -> Option<
     AudioVolumeStore::parse(&bytes).usb(usbid)
 }
 
-/// Applies the saved onboard volume once per boot when `stamp` is absent.
+/// Applies the saved onboard volume for the active jack state (`headphones`)
+/// once per boot when `stamp` is absent.
 /// Returns `Some(saved)` when applied so `gizlet-system-ui` can hydrate its
 /// mute memory; failures leave `stamp` absent for a later retry.
-pub fn restore_onboard_volume_once<F>(prefix: &Path, stamp: &Path, apply: F) -> Option<SavedVolume>
+pub fn restore_onboard_volume_for_once<F>(
+    prefix: &Path,
+    stamp: &Path,
+    headphones: bool,
+    apply: F,
+) -> Option<SavedVolume>
 where
     F: FnOnce(f32) -> Result<(), String>,
 {
     if stamp.exists() {
         return None;
     }
-    let saved = AudioVolumeStore::load(prefix).onboard?;
+    let saved = AudioVolumeStore::load(prefix).onboard_for(headphones)?;
     if apply(saved.effective_level()).is_ok() {
         mark_restored(stamp);
         Some(saved)
     } else {
         None
     }
+}
+
+/// Applies the saved speaker onboard volume once per boot when `stamp` is absent.
+pub fn restore_onboard_volume_once<F>(prefix: &Path, stamp: &Path, apply: F) -> Option<SavedVolume>
+where
+    F: FnOnce(f32) -> Result<(), String>,
+{
+    restore_onboard_volume_for_once(prefix, stamp, false, apply)
 }
 
 fn volume_lock_path(prefix: &Path) -> PathBuf {
@@ -416,21 +481,25 @@ impl VolumeLock {
     }
 }
 
-/// Atomically merges `onboard` and/or `usb` entries into `audio-volumes.json`
-/// under a cross-process `flock`, preserving unrelated keys written by another
-/// process (`gizlet-launcher` vs `gizlet-system-ui`).
-pub fn update_volumes_locked(
+/// Atomically merges `speaker`, `headphone`, and/or `usb` entries into
+/// `audio-volumes.json` under a cross-process `flock`, preserving unrelated keys
+/// written by another process (`gizlet-launcher` vs `gizlet-system-ui`).
+pub fn update_volumes_locked_split(
     prefix: &Path,
-    onboard: Option<SavedVolume>,
+    speaker: Option<SavedVolume>,
+    headphone: Option<SavedVolume>,
     usb: &BTreeMap<String, SavedVolume>,
 ) -> io::Result<()> {
-    if onboard.is_none() && usb.is_empty() {
+    if speaker.is_none() && headphone.is_none() && usb.is_empty() {
         return Ok(());
     }
     let _lock = VolumeLock::acquire(prefix)?;
     let mut store = AudioVolumeStore::load(prefix);
-    if let Some(v) = onboard {
-        store.set_onboard(v);
+    if let Some(v) = speaker {
+        store.set_speaker(v);
+    }
+    if let Some(v) = headphone {
+        store.set_headphone(v);
     }
     for (id, v) in usb {
         store.set_usb(id, *v);
@@ -439,9 +508,19 @@ pub fn update_volumes_locked(
     gizlet_base::write_atomic(&audio_volumes_path(prefix), &bytes)
 }
 
+/// Atomically merges `onboard` (speaker) and/or `usb` entries into `audio-volumes.json`.
+pub fn update_volumes_locked(
+    prefix: &Path,
+    onboard: Option<SavedVolume>,
+    usb: &BTreeMap<String, SavedVolume>,
+) -> io::Result<()> {
+    update_volumes_locked_split(prefix, onboard, None, usb)
+}
+
 #[derive(Default)]
 struct PendingVolumes {
-    onboard: Option<SavedVolume>,
+    speaker: Option<SavedVolume>,
+    headphone: Option<SavedVolume>,
     usb: BTreeMap<String, SavedVolume>,
     scheduled: bool,
 }
@@ -494,11 +573,11 @@ impl LevelPersister {
             .write_atomic(brightness_path(&self.prefix), format_brightness(percent));
     }
 
-    pub fn save_onboard_volume(&self, vol: SavedVolume) {
+    pub fn save_speaker_volume(&self, vol: SavedVolume) {
         mark_restored(&self.volume_stamp);
         let should_schedule = {
             let mut pending = self.pending_volumes.lock().unwrap_or_else(|e| e.into_inner());
-            pending.onboard = Some(vol.sanitized());
+            pending.speaker = Some(vol.sanitized());
             if pending.scheduled {
                 false
             } else {
@@ -509,6 +588,35 @@ impl LevelPersister {
         if should_schedule {
             self.schedule_volume_flush();
         }
+    }
+
+    pub fn save_headphone_volume(&self, vol: SavedVolume) {
+        mark_restored(&self.volume_stamp);
+        let should_schedule = {
+            let mut pending = self.pending_volumes.lock().unwrap_or_else(|e| e.into_inner());
+            pending.headphone = Some(vol.sanitized());
+            if pending.scheduled {
+                false
+            } else {
+                pending.scheduled = true;
+                true
+            }
+        };
+        if should_schedule {
+            self.schedule_volume_flush();
+        }
+    }
+
+    pub fn save_onboard_volume_for(&self, headphones: bool, vol: SavedVolume) {
+        if headphones {
+            self.save_headphone_volume(vol);
+        } else {
+            self.save_speaker_volume(vol);
+        }
+    }
+
+    pub fn save_onboard_volume(&self, vol: SavedVolume) {
+        self.save_speaker_volume(vol);
     }
 
     pub fn save_usb_volume(&self, usbid: &str, vol: SavedVolume) {
@@ -535,15 +643,19 @@ impl LevelPersister {
         let pending = Arc::clone(&self.pending_volumes);
         self.writer.run_job(move || {
             loop {
-                let (onboard, usb) = {
+                let (speaker, headphone, usb) = {
                     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.onboard.is_none() && guard.usb.is_empty() {
+                    if guard.speaker.is_none() && guard.headphone.is_none() && guard.usb.is_empty() {
                         guard.scheduled = false;
                         return Ok(());
                     }
-                    (guard.onboard.take(), std::mem::take(&mut guard.usb))
+                    (
+                        guard.speaker.take(),
+                        guard.headphone.take(),
+                        std::mem::take(&mut guard.usb),
+                    )
                 };
-                if let Err(err) = update_volumes_locked(&prefix, onboard, &usb) {
+                if let Err(err) = update_volumes_locked_split(&prefix, speaker, headphone, &usb) {
                     let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
                     guard.scheduled = false;
                     return Err(err);
@@ -768,6 +880,52 @@ mod tests {
         // Non-/data prefixes keep per-boot stamps isolated under prefix/device/settings/.
         assert_eq!(brightness_stamp_path(&dir), dir.join("device/settings/.brightness.restored"));
         assert_eq!(volume_stamp_path(&dir), dir.join("device/settings/.volume.restored"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speaker_and_headphone_volumes_persist_independently_and_migrate_legacy_onboard() {
+        // Legacy pre-split file migrates into both speaker and headphone on load.
+        let legacy = AudioVolumeStore::parse(
+            br#"{"version":1,"onboard":{"level":60,"muted":false}}"#,
+        );
+        assert_eq!(legacy.speaker, Some(SavedVolume::new(60, false)));
+        assert_eq!(legacy.headphone, Some(SavedVolume::new(60, false)));
+        assert_eq!(legacy.onboard_for(false), Some(SavedVolume::new(60, false)));
+        assert_eq!(legacy.onboard_for(true), Some(SavedVolume::new(60, false)));
+
+        // Saving speaker alone on a fresh store must NOT leak into headphone.
+        let dir = temp_dir("vol-split");
+        let writer = Arc::new(BgWriter::start());
+        let persister = LevelPersister::with_stamps(
+            dir.clone(),
+            Arc::clone(&writer),
+            dir.join("b.restored"),
+            dir.join("v.restored"),
+        );
+        persister.save_speaker_volume(SavedVolume::new(85, false));
+        persister.flush();
+        let after_spk = AudioVolumeStore::load(&dir);
+        assert_eq!(after_spk.onboard_for(false), Some(SavedVolume::new(85, false)));
+        assert_eq!(after_spk.onboard_for(true), None);
+
+        // Saving headphone independently preserves speaker.
+        persister.save_headphone_volume(SavedVolume::new(30, false));
+        persister.flush();
+        let after_both = AudioVolumeStore::load(&dir);
+        assert_eq!(after_both.onboard_for(false), Some(SavedVolume::new(85, false)));
+        assert_eq!(after_both.onboard_for(true), Some(SavedVolume::new(30, false)));
+
+        // Boot restore selects the active jack's independent volume.
+        let stamp = dir.join("v-hp.restored");
+        let mut applied = None;
+        let restored = restore_onboard_volume_for_once(&dir, &stamp, true, |v| {
+            applied = Some(v);
+            Ok(())
+        });
+        assert_eq!(restored, Some(SavedVolume::new(30, false)));
+        assert!((applied.unwrap() - 0.30).abs() < 1e-6);
 
         let _ = fs::remove_dir_all(&dir);
     }
