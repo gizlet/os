@@ -1696,7 +1696,7 @@ async function captureShotNow() {
 function downloadAllShots() {
   const shown = filteredShots();
   if (!shown.length) return;
-  const href = '/api/zip?' + shown.map(x => 'p=' + enc(x.path)).join('&') + '&name=' + enc('screenshots');
+  const href = '/api/screenshots/zip?filter=' + enc(SH.filter);
   clickLink(href, 'screenshots.zip');
 }
 

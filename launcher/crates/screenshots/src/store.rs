@@ -16,13 +16,16 @@ use gizlet_base::image_size;
 use gizlet_packages::apps::Library;
 use gizlet_packages::files::{self, DATA_RESERVE};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const SYSTEM_DIR_NAME: &str = "Screenshots";
 pub const SYSTEM_APP_ID: &str = "system";
@@ -87,7 +90,7 @@ fn is_supported_image_name(name: &str) -> bool {
     )
 }
 
-fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
+pub(crate) fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(io::Error::last_os_error());
@@ -95,7 +98,7 @@ fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-fn open_dir_root(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir_root(path: &Path) -> io::Result<OwnedFd> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let fd = unsafe {
@@ -110,7 +113,7 @@ fn open_dir_root(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn open_dir_at_nofollow(parent: RawFd, name: &str, expected_dev: u64) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir_at_nofollow(parent: RawFd, name: &str, expected_dev: u64) -> io::Result<OwnedFd> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
     let fd = unsafe {
@@ -148,7 +151,7 @@ fn ensure_home_dir_at(parent: RawFd, name: &str, expected_dev: u64) -> io::Resul
     Ok(dir)
 }
 
-fn open_reg_at_nofollow(parent: RawFd, name: &str, expected_dev: u64) -> io::Result<(File, libc::stat)> {
+pub(crate) fn open_reg_at_nofollow(parent: RawFd, name: &str, expected_dev: u64) -> io::Result<(File, libc::stat)> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
     let fd = unsafe {
@@ -173,6 +176,95 @@ fn open_reg_at_nofollow(parent: RawFd, name: &str, expected_dev: u64) -> io::Res
         ));
     }
     Ok((file, st))
+}
+
+/// Atomically publishes `tmp_name` as `final_name` inside `dir_fd` without replacing an
+/// existing destination entry. Returns `ErrorKind::AlreadyExists` when `final_name` exists.
+pub(crate) fn publish_no_replace(
+    dir_fd: RawFd,
+    tmp_name: &CStr,
+    final_name: &CStr,
+    allow_fat_fallback: bool,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_NOREPLACE: libc::c_uint = 1;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir_fd,
+                tmp_name.as_ptr(),
+                dir_fd,
+                final_name.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+            return Err(err);
+        }
+    }
+
+    // Portable atomic no-replace publish via hard link + unlink temp.
+    let link_rc = unsafe { libc::linkat(dir_fd, tmp_name.as_ptr(), dir_fd, final_name.as_ptr(), 0) };
+    if link_rc == 0 {
+        let _ = unsafe { libc::unlinkat(dir_fd, tmp_name.as_ptr(), 0) };
+        return Ok(());
+    }
+    let link_err = io::Error::last_os_error();
+    if !allow_fat_fallback
+        || !matches!(link_err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::EMLINK))
+    {
+        return Err(link_err);
+    }
+
+    // FAT32/exFAT external cards do not support hard links: verify absence right before renameat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir_fd, final_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    if unsafe { libc::renameat(dir_fd, tmp_name.as_ptr(), dir_fd, final_name.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Creates a unique exclusive temporary file inside `dir_fd` (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+pub(crate) fn create_exclusive_temp(
+    dir_fd: RawFd,
+    prefix: &str,
+    mode: libc::mode_t,
+) -> io::Result<(File, CString)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".{prefix}.{pid}.{seq}.tmp");
+        let cname = CString::new(name.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temp name contains NUL"))?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                mode as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            return Ok((unsafe { File::from_raw_fd(fd) }, cname));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate unique temporary file",
+    ))
 }
 
 fn read_dir_names(dir_fd: RawFd) -> io::Result<Vec<String>> {
@@ -273,47 +365,8 @@ pub fn save_png_bytes_with_reserve(
     })?;
 
     let stem = local_timestamp_stem();
-    let pid = std::process::id();
-    let mut final_name = String::new();
-    let mut tmp_name = String::new();
-    let mut created_file: Option<File> = None;
-
-    for suffix in 0u32..1000 {
-        let candidate = if suffix == 0 {
-            format!("{stem}.png")
-        } else {
-            format!("{stem}-{suffix}.png")
-        };
-        let c_cand = CString::new(candidate.as_str()).unwrap();
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(app_fd.as_raw_fd(), c_cand.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
-            continue;
-        }
-        let tmp = format!(".{candidate}.{pid}.{suffix}.tmp");
-        let c_tmp = CString::new(tmp.as_str()).unwrap();
-        let fd = unsafe {
-            libc::openat(
-                app_fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-                0o640,
-            )
-        };
-        if fd >= 0 {
-            final_name = candidate;
-            tmp_name = tmp;
-            created_file = Some(unsafe { File::from_raw_fd(fd) });
-            break;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::AlreadyExists {
-            return Err(format!("cannot create screenshot temp file: {err}"));
-        }
-    }
-
-    let mut file = created_file.ok_or_else(|| "cannot allocate unique screenshot filename".to_string())?;
-    let c_tmp = CString::new(tmp_name.as_str()).unwrap();
-    let c_final = CString::new(final_name.as_str()).unwrap();
+    let (mut file, c_tmp) = create_exclusive_temp(app_fd.as_raw_fd(), "shot", 0o640)
+        .map_err(|e| format!("cannot create screenshot temp file: {e}"))?;
 
     let write_res = (|| -> io::Result<u64> {
         file.write_all(png_bytes)?;
@@ -333,14 +386,33 @@ pub fn save_png_bytes_with_reserve(
     };
     drop(file);
 
-    if unsafe { libc::renameat(app_fd.as_raw_fd(), c_tmp.as_ptr(), app_fd.as_raw_fd(), c_final.as_ptr()) } != 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::unlinkat(app_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
-        return Err(format!("failed committing screenshot: {err}"));
+    let mut final_name = None;
+    for suffix in 0u32..1000 {
+        let candidate = if suffix == 0 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-{suffix}.png")
+        };
+        let c_final = CString::new(candidate.as_str()).unwrap();
+        match publish_no_replace(app_fd.as_raw_fd(), &c_tmp, &c_final, false) {
+            Ok(()) => {
+                final_name = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                unsafe { libc::unlinkat(app_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
+                return Err(format!("failed committing screenshot: {e}"));
+            }
+        }
     }
+    let Some(final_name) = final_name else {
+        unsafe { libc::unlinkat(app_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err("cannot allocate unique screenshot filename".to_string());
+    };
 
+    let _ = unsafe { libc::fsync(app_fd.as_raw_fd()) };
     let dir_path = system_dir(profile_dir).join(&clean_app);
-    let _ = gizlet_base::sync_dir(&dir_path);
     let rel_id = format!("home/{SYSTEM_DIR_NAME}/{clean_app}/{final_name}");
     Ok(ScreenshotEntry {
         id: rel_id,
@@ -788,5 +860,24 @@ mod tests {
         let png = sample_png(8, 8);
         let err = save_png_bytes_with_reserve(&profile, Some("io.test"), 8, 8, &png, u64::MAX / 2).unwrap_err();
         assert!(err.contains("insufficient free space"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn publish_no_replace_refuses_to_overwrite_existing_file() {
+        let dir = gizlet_base::testing::temp("shots-noreplace");
+        std::fs::write(dir.join("existing.png"), b"first").unwrap();
+        let dir_fd = open_dir_root(&dir).unwrap();
+        let (mut tmp, c_tmp) = create_exclusive_temp(dir_fd.as_raw_fd(), "shot", 0o640).unwrap();
+        tmp.write_all(b"second").unwrap();
+        drop(tmp);
+
+        let c_existing = CString::new("existing.png").unwrap();
+        let err = publish_no_replace(dir_fd.as_raw_fd(), &c_tmp, &c_existing, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("existing.png")).unwrap(), b"first");
+
+        let c_fresh = CString::new("fresh.png").unwrap();
+        publish_no_replace(dir_fd.as_raw_fd(), &c_tmp, &c_fresh, false).unwrap();
+        assert_eq!(std::fs::read(dir.join("fresh.png")).unwrap(), b"second");
     }
 }
