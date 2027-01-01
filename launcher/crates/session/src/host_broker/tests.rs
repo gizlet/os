@@ -1930,6 +1930,33 @@ fn cross_volume_copy_and_move_handle_rw_ro_overwrite_and_failures() {
     );
     assert_eq!(fs::read(tf2.join("roms/nes/mario.nes")).unwrap(), b"MARIO");
 
+    // Cross-volume directory move refuses symlinks/special entries up front (zero destination changes),
+    // while same-volume move preserves symlinks and cross-volume copy omits them.
+    fs::write(home.join("keep-target"), b"KEEP").unwrap();
+    let err = call(
+        &files,
+        &backend,
+        "fs.external.move",
+        &json!({ "volume": "tf2", "to_volume": "home", "from": "roms", "to": "keep-target", "overwrite": true }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, code::INVALID_PARAMS);
+    assert!(err.message.contains("symbolic link"), "{err:?}");
+    assert_eq!(fs::read(home.join("keep-target")).unwrap(), b"KEEP", "destination stays untouched");
+    assert!(tf2.join("roms/nes/escape").symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(root.join("secret").exists());
+
+    // Same-volume move preserves symlinks inside the folder.
+    ok(call(
+        &files,
+        &backend,
+        "fs.external.move",
+        &json!({ "volume": "tf2", "from": "roms", "to": "roms-renamed" }),
+    ));
+    assert!(tf2.join("roms-renamed/nes/escape").symlink_metadata().unwrap().file_type().is_symlink());
+    // Remove the symlink so cross-volume directory move of plain files succeeds cleanly.
+    fs::remove_file(tf2.join("roms-renamed/nes/escape")).unwrap();
+
     // Cross-volume move of a file and a folder (verifies source removal only after publish).
     ok(call(
         &files,
@@ -1944,12 +1971,28 @@ fn cross_volume_copy_and_move_handle_rw_ro_overwrite_and_failures() {
         &files,
         &backend,
         "fs.external.move",
-        &json!({ "volume": "tf2", "to_volume": "home", "from": "roms", "to": "moved-roms" }),
+        &json!({ "volume": "tf2", "to_volume": "home", "from": "roms-renamed", "to": "moved-roms" }),
     ));
     assert_eq!(fs::read(home.join("moved-roms/nes/mario.nes")).unwrap(), b"MARIO");
-    assert!(!home.join("moved-roms/nes/escape").exists());
-    assert!(!tf2.join("roms").exists(), "cross-volume move removes source tree");
-    assert!(root.join("secret").exists(), "removing source link never touches its target");
+    assert!(!tf2.join("roms-renamed").exists(), "cross-volume move removes source tree");
+    assert!(root.join("secret").exists());
+
+    // FIFO inside a directory is also refused for cross-volume move.
+    fs::create_dir_all(tf2.join("with-fifo")).unwrap();
+    let fifo = std::ffi::CString::new(tf2.join("with-fifo/pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+    assert_eq!(
+        code_of(call(
+            &files,
+            &backend,
+            "fs.external.move",
+            &json!({ "volume": "tf2", "to_volume": "home", "from": "with-fifo", "to": "moved-fifo" }),
+        )),
+        code::INVALID_PARAMS
+    );
+    assert!(!home.join("moved-fifo").exists());
+    assert!(tf2.join("with-fifo/pipe").symlink_metadata().is_ok());
+    fs::remove_dir_all(tf2.join("with-fifo")).unwrap();
 
     // Overwrite a file with a directory across volumes.
     ok(call(
@@ -2046,6 +2089,86 @@ fn cross_volume_copy_and_move_handle_rw_ro_overwrite_and_failures() {
         .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("work-"))
         .count();
     assert_eq!(records, 0);
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cross_volume_move_retains_concurrently_replaced_or_mutated_sources() {
+    let root = temp("cross-volume-race");
+    let tf2 = root.join("tf2");
+    let home = root.join("home");
+    for dir in [&tf2, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let backend = Mock::new(
+        apps(),
+        vec![Volume::new("tf2", tf2.clone()), Volume::new("home", home.clone())],
+        home.clone(),
+        root.join("profile/apps"),
+    );
+    let files = ctx(&root, Mode::App, false, &[Permission::FsExternal]);
+
+    // 1. Source regular file atomically replaced before removal: replacement is kept, move reports busy.
+    fs::write(tf2.join("save.bin"), b"OLD-VERSION").unwrap();
+    let tf2_clone = tf2.clone();
+    super::files::on_before_move_remove(move || {
+        fs::write(tf2_clone.join("save.new"), b"NEW-REPLACEMENT").unwrap();
+        fs::rename(tf2_clone.join("save.new"), tf2_clone.join("save.bin")).unwrap();
+    });
+    assert_eq!(
+        code_of(call(
+            &files,
+            &backend,
+            "fs.external.move",
+            &json!({ "volume": "tf2", "to_volume": "home", "from": "save.bin", "to": "save.bin" }),
+        )),
+        code::BUSY
+    );
+    assert_eq!(fs::read(home.join("save.bin")).unwrap(), b"OLD-VERSION");
+    assert_eq!(fs::read(tf2.join("save.bin")).unwrap(), b"NEW-REPLACEMENT");
+
+    // 2. Source folder replaced by a different folder before removal: replacement tree is untouched.
+    fs::create_dir_all(tf2.join("pack")).unwrap();
+    fs::write(tf2.join("pack/a.rom"), b"OLD-ROM").unwrap();
+    let tf2_clone = tf2.clone();
+    super::files::on_before_move_remove(move || {
+        fs::rename(tf2_clone.join("pack"), tf2_clone.join("pack-old")).unwrap();
+        fs::create_dir_all(tf2_clone.join("pack")).unwrap();
+        fs::write(tf2_clone.join("pack/fresh.rom"), b"FRESH-ROM").unwrap();
+    });
+    assert_eq!(
+        code_of(call(
+            &files,
+            &backend,
+            "fs.external.move",
+            &json!({ "volume": "tf2", "to_volume": "home", "from": "pack", "to": "pack" }),
+        )),
+        code::BUSY
+    );
+    assert_eq!(fs::read(home.join("pack/a.rom")).unwrap(), b"OLD-ROM");
+    assert_eq!(fs::read(tf2.join("pack/fresh.rom")).unwrap(), b"FRESH-ROM");
+
+    // 3. New file added inside source folder before removal: copied file is pruned, uncopied new file is kept.
+    fs::create_dir_all(tf2.join("album/sub")).unwrap();
+    fs::write(tf2.join("album/sub/one.txt"), b"ONE").unwrap();
+    let tf2_clone = tf2.clone();
+    super::files::on_before_move_remove(move || {
+        fs::write(tf2_clone.join("album/sub/two.txt"), b"TWO-LATE").unwrap();
+    });
+    assert_eq!(
+        code_of(call(
+            &files,
+            &backend,
+            "fs.external.move",
+            &json!({ "volume": "tf2", "to_volume": "home", "from": "album", "to": "album" }),
+        )),
+        code::BUSY
+    );
+    assert_eq!(fs::read(home.join("album/sub/one.txt")).unwrap(), b"ONE");
+    assert!(!home.join("album/sub/two.txt").exists());
+    assert!(!tf2.join("album/sub/one.txt").exists(), "copied file was pruned");
+    assert_eq!(fs::read(tf2.join("album/sub/two.txt")).unwrap(), b"TWO-LATE", "uncopied file was retained");
 
     let _ = fs::remove_dir_all(root);
 }
