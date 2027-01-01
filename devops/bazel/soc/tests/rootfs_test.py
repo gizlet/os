@@ -10,6 +10,7 @@ directory: whatever only one SoC has is checked there.
 """
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from uuid import UUID
 
@@ -1379,6 +1381,7 @@ def main():
     assert "GIZLETDATA/shared/launcher/" in launcher_readme.read_text(), "launcher-audio-readme.md names shared/launcher"
     check_release_rules(root)
     check_ota_boot_commit_failure(root)
+    check_launcher_release_download(root)
     # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
     # runtime warmers it leaves in the background must not keep it.
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
@@ -1995,6 +1998,306 @@ esac
         assert not (os_store / "slot_a").exists()
         assert not (ota_store / "current").exists() and not (ota_store / "current").is_symlink()
     print("gizlet-ota-boot confirm preserves previous OS slot on p1 commit failure and recovers interrupted commits")
+
+
+def check_launcher_release_download(root):
+    """Verifies `gizlet update <HTTPS_URL>` in launcher-release follows the same
+    gizlet.cc -> dl.gizway.com 307 redirect contract as launcher/crates/packages/src/ota.rs:
+    sends X-Gizlet-Download-Redirect: 1 only on versioned gizlet.cc release URLs, never forwards
+    it to the CDN or third-party hosts, validates the pinned 307 target and optional signed
+    query, retries once on CDN HTTP 403 while redacting tokens from stderr, and leaves non-mirror
+    HTTPS URLs on the generic -L download path."""
+    src = (root / "usr/lib/gizlet/launcher-release").read_text()
+    rules = root / "usr/lib/gizlet/release-rules"
+
+    def make_bundle(version):
+        tar_buf = io.BytesIO()
+        files = (
+            ("manifest", f"gizlet-launcher-2 {version} aarch64-unknown-linux-gnu runtime-1\n".encode()),
+            ("start", b"#!/bin/sh\nexit 0\n"),
+            ("bin/gizlet-launcher", b"#!/bin/sh\nexit 0\n"),
+            ("bin/cli", b"#!/bin/sh\nexit 0\n"),
+        )
+        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            for name, data in files:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(data)
+                info.mode = 0o644 if name == "manifest" else 0o755
+                tf.addfile(info, io.BytesIO(data))
+        sig = b"mock-ssh-signature"
+        return f"{len(sig):08d}\n".encode() + sig + tar_buf.getvalue()
+
+    with tempfile.TemporaryDirectory(prefix="launcher-release-dl-") as tmp:
+        work = Path(tmp)
+        bin_dir = work / "bin"
+        bin_dir.mkdir()
+        var_gizlet = work / "var"
+        run_dir = work / "run"
+        factory_dir = work / "factory"
+        (var_gizlet / "device/settings").mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+        factory_dir.mkdir(parents=True)
+        (run_dir / "gizlet-data.ready").write_text("")
+        (factory_dir / "allowed_signers").write_text("launcher ssh-ed25519 AAAA\n")
+
+        def write_exec(path, content):
+            path.write_text(content)
+            path.chmod(0o755)
+
+        write_exec(bin_dir / "id", "#!/bin/sh\necho 0\n")
+        write_exec(bin_dir / "flock", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "sync", "#!/bin/sh\nexit 0\n")
+        write_exec(bin_dir / "ssh-keygen", "#!/bin/sh\nexit 0\n")
+
+        req_log = work / "curl.log"
+        resign_flag = work / "resign.flag"
+        write_exec(
+            bin_dir / "curl",
+            f"""#!/bin/sh
+set -eu
+out=
+write_out=
+opt_in=0
+follow=0
+globoff=0
+url=
+save_next=
+for arg do
+    case "$save_next" in
+        output) out=$arg; save_next=; continue ;;
+        write_out) write_out=$arg; save_next=; continue ;;
+        header)
+            [ "$arg" = "X-Gizlet-Download-Redirect: 1" ] && opt_in=1
+            save_next=
+            continue ;;
+        skip) save_next=; continue ;;
+    esac
+    case "$arg" in
+        -o|--output) save_next=output ;;
+        -w|--write-out) save_next=write_out ;;
+        -H) save_next=header ;;
+        --proto|--proto-redir|--max-redirs|--connect-timeout|--max-time|--max-filesize) save_next=skip ;;
+        -g|--globoff) globoff=1 ;;
+        -L) follow=1 ;;
+        -fsSL|-qfsSL) follow=1 ;;
+        --) ;;
+        http://*|https://*) url=$arg ;;
+    esac
+done
+printf '%s\\topt_in=%s\\tfollow=%s\\tgloboff=%s\\n' "$url" "$opt_in" "$follow" "$globoff" >> "{req_log}"
+
+emit_meta() {{
+    case "$write_out" in
+        *'location'*) printf '%s\\n%s\\n' "$1" "$2" ;;
+        *'response_code'*) printf '%s\\n' "$1" ;;
+    esac
+}}
+
+case "${{MOCK_MODE:-}}" in
+    redirect)
+        case "$url" in
+            https://gizlet.cc/assets/releases/*)
+                [ "$opt_in" = 1 ] && [ "$follow" = 0 ] && [ "$globoff" = 1 ] || exit 91
+                if [ -n "${{MOCK_REDIRECT_SECOND:-}}" ] && [ -f "{resign_flag}" ]; then
+                    emit_meta "${{MOCK_HOP1_CODE:-307}}" "$MOCK_REDIRECT_SECOND"
+                else
+                    emit_meta "${{MOCK_HOP1_CODE:-307}}" "${{MOCK_REDIRECT:-}}"
+                fi
+                exit 0 ;;
+            https://dl.gizway.com/assets/releases/*)
+                [ "$opt_in" = 0 ] && [ "$follow" = 0 ] && [ "$globoff" = 1 ] || exit 92
+                if [ "${{MOCK_CDN_STATUS:-200}}" = "403-then-200" ]; then
+                    if [ ! -f "{resign_flag}" ]; then
+                        : > "{resign_flag}"
+                        emit_meta 403 ""
+                        printf 'curl: (22) HTTP 403 for %s\\n' "$url" >&2
+                        exit 22
+                    fi
+                    cp "$MOCK_BUNDLE" "$out"
+                    emit_meta 200 ""
+                    exit 0
+                elif [ "${{MOCK_CDN_STATUS:-200}}" = "403" ]; then
+                    emit_meta 403 ""
+                    printf 'curl: (22) HTTP 403 for %s\\n' "$url" >&2
+                    exit 22
+                elif [ "${{MOCK_CDN_STATUS:-200}}" = "307" ]; then
+                    emit_meta 307 "$url"
+                    exit 0
+                fi
+                cp "$MOCK_BUNDLE" "$out"
+                emit_meta "${{MOCK_CDN_STATUS:-200}}" ""
+                exit 0 ;;
+            *) exit 93 ;;
+        esac ;;
+    direct200)
+        [ "$opt_in" = 1 ] && [ "$follow" = 0 ] && [ "$globoff" = 1 ] || exit 94
+        cp "$MOCK_BUNDLE" "$out"
+        emit_meta 200 ""
+        exit 0 ;;
+    generic)
+        [ "$opt_in" = 0 ] && [ "$follow" = 1 ] && [ "$globoff" = 1 ] || exit 95
+        cp "$MOCK_BUNDLE" "$out"
+        exit 0 ;;
+    *) exit 99 ;;
+esac
+""",
+        )
+
+        script = work / "launcher-release"
+        patched = (
+            src.replace(". /usr/lib/gizlet/release-rules", f'. "{rules}"')
+            .replace("/var/lib/gizlet", str(var_gizlet))
+            .replace("/run/", f"{run_dir}/")
+            .replace("factory=/usr/lib/gizlet/launcher\n", f"factory={factory_dir}\n")
+        )
+        write_exec(script, patched)
+        gizlet_bin = work / "gizlet"
+        gizlet_bin.symlink_to(script)
+
+        def run_update(url, bundle_path, extra_env):
+            if req_log.exists():
+                req_log.unlink()
+            if resign_flag.exists():
+                resign_flag.unlink()
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["MOCK_BUNDLE"] = str(bundle_path)
+            env.update(extra_env)
+            res = subprocess.run(["sh", str(gizlet_bin), "update", url], env=env, capture_output=True, text=True)
+            lines = req_log.read_text().splitlines() if req_log.exists() else []
+            return res, lines
+
+        b_stable = work / "0.43.0.gizlet"
+        b_stable.write_bytes(make_bundle("0.43.0"))
+        b_dev = work / "0.43.1-dev.2.gizlet"
+        b_dev.write_bytes(make_bundle("0.43.1-dev.2"))
+        b_direct = work / "0.43.2.gizlet"
+        b_direct.write_bytes(make_bundle("0.43.2"))
+        b_resign = work / "0.43.3.gizlet"
+        b_resign.write_bytes(make_bundle("0.43.3"))
+        b_generic = work / "1.10.0.gizlet"
+        b_generic.write_bytes(make_bundle("1.10.0"))
+
+        stable_url = "https://gizlet.cc/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet"
+        stable_cdn = "https://dl.gizway.com/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet"
+
+        # 1) Stable versioned gizlet.cc URL -> 307 -> dl.gizway.com without forwarding opt-in header.
+        r1, log1 = run_update(stable_url, b_stable, {"MOCK_MODE": "redirect", "MOCK_REDIRECT": stable_cdn})
+        assert r1.returncode == 0 and "Installed Launcher release 0.43.0" in r1.stdout, f"{r1.stdout}{r1.stderr}"
+        assert log1 == [
+            f"{stable_url}\topt_in=1\tfollow=0\tgloboff=1",
+            f"{stable_cdn}\topt_in=0\tfollow=0\tgloboff=1",
+        ], log1
+        assert (var_gizlet / "device/launcher-releases/0.43.0/manifest").is_file()
+
+        # 2) Dev tag + signed CDN query parameters (?t=...&sign=...%3D) succeed without forwarding header.
+        dev_url = "https://gizlet.cc/assets/releases/v0.43.1-dev.2/launcher/gizlet-launcher-0.43.1-dev.2.gizlet"
+        dev_cdn = "https://dl.gizway.com/assets/releases/v0.43.1-dev.2/launcher/gizlet-launcher-0.43.1-dev.2.gizlet?t=1797242700&sign=AbC_123+x/y%3D"
+        r2, log2 = run_update(dev_url, b_dev, {"MOCK_MODE": "redirect", "MOCK_REDIRECT": dev_cdn})
+        assert r2.returncode == 0 and "Installed Launcher release 0.43.1-dev.2" in r2.stdout, f"{r2.stdout}{r2.stderr}"
+        assert log2 == [
+            f"{dev_url}\topt_in=1\tfollow=0\tgloboff=1",
+            f"{dev_cdn}\topt_in=0\tfollow=0\tgloboff=1",
+        ], log2
+
+        # 3) Backward-compatible mirror returning HTTP 200 directly succeeds in 1 hop.
+        direct_url = "https://gizlet.cc/assets/releases/v0.43.2/launcher/gizlet-launcher-0.43.2.gizlet"
+        r3, log3 = run_update(direct_url, b_direct, {"MOCK_MODE": "direct200"})
+        assert r3.returncode == 0 and "Installed Launcher release 0.43.2" in r3.stdout, f"{r3.stdout}{r3.stderr}"
+        assert log3 == [f"{direct_url}\topt_in=1\tfollow=0\tgloboff=1"], log3
+
+        # 4) Expired signed CDN token (HTTP 403) retries once from gizlet.cc; persistent 403 stops & redacts.
+        resign_url = "https://gizlet.cc/assets/releases/v0.43.3/launcher/gizlet-launcher-0.43.3.gizlet"
+        resign_base = "https://dl.gizway.com/assets/releases/v0.43.3/launcher/gizlet-launcher-0.43.3.gizlet"
+        old_signed = f"{resign_base}?token=1797242700-expired-secret"
+        fresh_signed = f"{resign_base}?t=1797243300&sign=fresh_token"
+        r4_ok, log4_ok = run_update(
+            resign_url,
+            b_resign,
+            {
+                "MOCK_MODE": "redirect",
+                "MOCK_REDIRECT": old_signed,
+                "MOCK_REDIRECT_SECOND": fresh_signed,
+                "MOCK_CDN_STATUS": "403-then-200",
+            },
+        )
+        assert r4_ok.returncode == 0 and "Installed Launcher release 0.43.3" in r4_ok.stdout, f"{r4_ok.stdout}{r4_ok.stderr}"
+        assert log4_ok == [
+            f"{resign_url}\topt_in=1\tfollow=0\tgloboff=1",
+            f"{old_signed}\topt_in=0\tfollow=0\tgloboff=1",
+            f"{resign_url}\topt_in=1\tfollow=0\tgloboff=1",
+            f"{fresh_signed}\topt_in=0\tfollow=0\tgloboff=1",
+        ], log4_ok
+        assert "1797242700-expired-secret" not in r4_ok.stderr
+
+        r4_fail, log4_fail = run_update(
+            resign_url,
+            b_resign,
+            {"MOCK_MODE": "redirect", "MOCK_REDIRECT": old_signed, "MOCK_CDN_STATUS": "403"},
+        )
+        assert r4_fail.returncode != 0
+        assert len(log4_fail) == 4, log4_fail
+        assert "1797242700-expired-secret" not in r4_fail.stderr, r4_fail.stderr
+        assert "?<redacted>" in r4_fail.stderr, r4_fail.stderr
+
+        # 5) Invalid redirects and second-hop redirects are rejected without following bad targets.
+        r5_302, log5_302 = run_update(
+            stable_url,
+            b_stable,
+            {"MOCK_MODE": "redirect", "MOCK_HOP1_CODE": "302", "MOCK_REDIRECT": stable_cdn},
+        )
+        assert r5_302.returncode != 0 and len(log5_302) == 1, log5_302
+
+        r5_hop2, log5_hop2 = run_update(
+            stable_url,
+            b_stable,
+            {"MOCK_MODE": "redirect", "MOCK_REDIRECT": stable_cdn, "MOCK_CDN_STATUS": "307"},
+        )
+        assert r5_hop2.returncode != 0 and len(log5_hop2) == 2, log5_hop2
+
+        for bad_target in (
+            stable_cdn.replace("https:", "http:"),
+            stable_cdn.replace("v0.43.0", "v0.43.1"),
+            stable_cdn.replace("dl.", "user@dl."),
+            stable_cdn.replace("gizway.com", "gizway.com.invalid"),
+            f"{stable_cdn}.other?token=1",
+            f"{stable_cdn}?",
+            f"{stable_cdn}#fragment",
+            f"{stable_cdn}?token=a b",
+            f"{stable_cdn}?token=a\"b",
+            f"{stable_cdn}?token=a'b",
+            f"{stable_cdn}?token=a\\b",
+            f"{stable_cdn}?token=a\rb",
+            f"{stable_cdn}?token=%ZZ",
+            f"{stable_cdn}?token=%2",
+            f"{stable_cdn}?token=[1-2]",
+            f"{stable_cdn}?token={{a,b}}",
+            f"{stable_cdn}?token=a?extra",
+            f"{stable_cdn}?token=" + "a" * 2049,
+            f"{stable_cdn}\nhttps://evil.example/x",
+            f"{stable_cdn}\n",
+        ):
+            r_bad, log_bad = run_update(
+                stable_url,
+                b_stable,
+                {"MOCK_MODE": "redirect", "MOCK_REDIRECT": bad_target},
+            )
+            assert r_bad.returncode != 0 and len(log_bad) == 1, f"{bad_target!r}: {log_bad}"
+
+        # 6) Non-gizlet.cc or non-release URLs never send X-Gizlet-Download-Redirect and keep -L.
+        for generic_url in (
+            stable_cdn,
+            "https://gizlet.io/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet",
+            "https://localhost:8443/1.10.0.gizlet",
+            "https://gizlet.cc.example/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet",
+            "https://gizlet.cc:8443/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet",
+            "https://gizlet.cc/assets/releases/v0.43.0/../launcher/gizlet-launcher-0.43.0.gizlet",
+            "https://gizlet.cc/assets/releases/v0.43.0/launcher/gizlet-launcher-0.43.0.gizlet?x=1",
+        ):
+            r_gen, log_gen = run_update(generic_url, b_generic, {"MOCK_MODE": "generic"})
+            assert r_gen.returncode == 0, f"{generic_url}: {r_gen.stdout}{r_gen.stderr}"
+            assert log_gen == [f"{generic_url}\topt_in=0\tfollow=1\tgloboff=1"], f"{generic_url}: {log_gen}"
+    print("launcher-release download follows the gizlet.cc -> dl.gizway.com 307 redirect contract")
 
 
 if __name__ == "__main__":
