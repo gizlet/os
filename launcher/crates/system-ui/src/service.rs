@@ -1070,6 +1070,7 @@ impl Service {
                 if self.launch.as_ref().is_some_and(|l| l.detector.matches_app(&id, Some(pid))) {
                     self.dismiss_launch();
                 }
+                self.restore_rgb_leds_after_app();
             }
         }
         if matches!(&self.handoff, Some(Handoff::ToForeground { control, .. }) if *control == conn) {
@@ -1077,6 +1078,14 @@ impl Service {
             self.handoff = None;
         }
         self.dirty = true;
+    }
+
+    fn restore_rgb_leds_after_app(&self) {
+        if !self.screen_off {
+            if let Some(rgb) = self.rgb_leds.as_ref() {
+                rgb.apply(self.rgb_config);
+            }
+        }
     }
 
     fn send_control(&mut self, conn: u64, line: &str) {
@@ -1130,6 +1139,7 @@ impl Service {
                     if self.launch.as_ref().is_some_and(|l| l.detector.matches_app(&id, Some(pid))) {
                         self.dismiss_launch();
                     }
+                    self.restore_rgb_leds_after_app();
                 }
                 self.dirty = true;
             }

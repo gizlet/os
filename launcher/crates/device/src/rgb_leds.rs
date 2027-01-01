@@ -2,22 +2,23 @@
 //! (RG40XX H, RG40XX V, RG CubeXX).
 //!
 //! Hardware architecture:
-//! - A companion microcontroller (CH32V003) drives the 16 addressable RGB LEDs
-//!   (8 around the right stick + 8 around the left stick; RG40XX V mirrors the
-//!   single ring across the same 16-LED frame).
-//! - Mainline Linux exposes the MCU power-enable GPIO (`PI7`) as
-//!   `/sys/class/leds/rgb:kbd_backlight/brightness` and UART5 (`0x05001400`,
-//!   typically `/dev/ttyS2`) at 115200 8N1 raw.
-//! - Built-in MCU modes run entirely on the microcontroller with zero CPU
-//!   overhead:
-//!   - Mode `1` (51 bytes): `[0x01, brightness, (R, G, B) * 16, checksum]` solid
-//!   - Mode `3` (51 bytes): `[0x03, brightness, (R, G, B) * 16, checksum]` breathing
-//!   - Mode `5` (6 bytes):  `[0x05, brightness, 0x01, 0x01, speed, checksum]` color cycle
-//!   - Mode `6` (6 bytes):  `[0x06, brightness, 0x01, 0x01, speed, checksum]` rainbow chase
-//! - Checksum is the wrapping 8-bit sum of all preceding bytes in the frame.
+//! - The built-in `leds-anbernic-h700` kernel serdev driver owns UART5
+//!   (`0x05001400`, 115200 8N1) and the CH32V003 power-enable GPIO (`PI7`),
+//!   exposing standard Linux multicolor LED class devices:
+//!   - Dual-ring boards (RG40XX H, RG CubeXX):
+//!     `/sys/class/leds/rgb:gamepad-left` and `/sys/class/leds/rgb:gamepad-right`
+//!   - Single-ring boards (RG40XX V):
+//!     `/sys/class/leds/rgb:gamepad`
+//! - Non-root apps and `gizlet-device-input` (`LedBank`) drive `brightness` and
+//!   `multi_intensity` directly (granted to the `input` group by
+//!   `90-gizlet-gamepad-leds.rules`).
+//! - Autonomous zero-CPU MCU effects (`solid`, `breathing`, `cycle`, `rainbow`)
+//!   are exposed on the serdev device (`<led>/device/effect` and
+//!   `<led>/device/effect_speed`, root-only) and managed here by
+//!   `gizlet-system-ui`.
 //!
-//! Devices without `/sys/class/leds/rgb:kbd_backlight/brightness` + UART5
-//! (`5001400.serial`) detect as unavailable and hide all RGB settings.
+//! Devices without `/sys/class/leds/*:gamepad*` backed by `device/effect`
+//! detect as unavailable and hide the H700 autonomous RGB effect settings.
 
 use std::fs;
 use std::io;
@@ -252,247 +253,130 @@ impl RgbLedConfig {
         changed
     }
 
-    /// Scales percentage `10..=100` to MCU brightness byte `26..=255`.
+    /// Scales percentage `10..=100` to LED brightness byte `26..=255`.
     pub fn hw_brightness(self) -> u8 {
         let pct = u16::from(self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS));
         ((pct * 255 + 50) / 100).clamp(1, 255) as u8
     }
 }
 
-/// Wrapping 8-bit additive checksum appended to every Anbernic H700 RGB frame.
-pub fn checksum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
+/// Sysfs files for one multicolor gamepad LED zone (e.g. `rgb:gamepad-left`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedZonePaths {
+    pub brightness: PathBuf,
+    pub multi_intensity: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frame {
-    Long([u8; 51]),
-    Short([u8; 6]),
+/// Discovered `leds-anbernic-h700` sysfs interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hardware {
+    pub zones: Vec<LedZonePaths>,
+    pub effect_path: PathBuf,
+    pub effect_speed_path: Option<PathBuf>,
 }
 
-impl Frame {
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Long(buf) => buf,
-            Self::Short(buf) => buf,
-        }
-    }
+fn is_gamepad_led_name(name: &str) -> bool {
+    let Some((_, func)) = name.split_once(':') else {
+        return false;
+    };
+    func == "gamepad" || func.starts_with("gamepad-")
 }
 
-fn build_51(mode: u8, brightness: u8, rgb: [u8; 3]) -> Frame {
-    let mut buf = [0u8; 51];
-    buf[0] = mode;
-    buf[1] = brightness;
-    for i in 0..16 {
-        let off = 2 + i * 3;
-        buf[off] = rgb[0];
-        buf[off + 1] = rgb[1];
-        buf[off + 2] = rgb[2];
-    }
-    buf[50] = checksum(&buf[..50]);
-    Frame::Long(buf)
-}
-
-fn build_6(mode: u8, brightness: u8, speed: u8) -> Frame {
-    let mut buf = [mode, brightness, 1, 1, speed, 0];
-    buf[5] = checksum(&buf[..5]);
-    Frame::Short(buf)
-}
-
-pub fn off_frame() -> Frame {
-    build_51(1, 0, [0, 0, 0])
-}
-
-pub fn build_frame(cfg: RgbLedConfig) -> Frame {
-    let bri = cfg.hw_brightness();
-    let rgb = cfg.color.rgb();
-    match cfg.mode {
-        RgbLedMode::Off => off_frame(),
-        RgbLedMode::Solid => build_51(1, bri, rgb),
-        RgbLedMode::Breathing => build_51(3, bri, rgb),
-        RgbLedMode::Cycle => build_6(5, bri, DEFAULT_EFFECT_SPEED),
-        RgbLedMode::Rainbow => build_6(6, bri, DEFAULT_EFFECT_SPEED),
-    }
-}
-
-const UART5_DEVICE_NAME: &str = "5001400.serial";
-
-/// Checks whether a sysfs device path points to Allwinner H700 UART5
-/// (`5001400.serial` or Linux 7.x serial port `5001400.serial:0.0`).
-fn path_is_uart5(path: &Path) -> bool {
-    path.components().any(|c| {
-        let Some(name) = c.as_os_str().to_str() else { return false };
-        name == UART5_DEVICE_NAME
-            || name
-                .strip_prefix(UART5_DEVICE_NAME)
-                .is_some_and(|rest| rest.starts_with(':'))
-    })
-}
-
-/// Scans `tty_class_dir` (`/sys/class/tty`) for the `ttyS*` bound to H700
-/// UART5 (`5001400.serial`) and returns its device path under `dev_dir` (`/dev`).
-pub fn find_uart5_in(tty_class_dir: &Path, dev_dir: &Path) -> Option<PathBuf> {
-    let mut entries: Vec<String> = fs::read_dir(tty_class_dir)
+/// Discovers `leds-anbernic-h700` multicolor gamepad LEDs and their serdev
+/// `effect` attribute under `leds_dir` (`/sys/class/leds`).
+///
+/// Other boards that expose `/sys/class/leds/*:gamepad*` without an autonomous
+/// MCU effect controller (such as A133 `leds-sun50i-a100` or RK3326 GPIO LEDs)
+/// lack `device/effect` and cleanly return `None`.
+pub fn detect_in(leds_dir: &Path) -> Option<Hardware> {
+    let mut names: Vec<String> = fs::read_dir(leds_dir)
         .ok()?
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.starts_with("ttyS"))
+        .filter(|name| is_gamepad_led_name(name))
         .collect();
-    entries.sort();
-    for name in entries {
-        let dev_link = tty_class_dir.join(&name).join("device");
-        let matched = fs::canonicalize(&dev_link)
-            .ok()
-            .is_some_and(|p| path_is_uart5(&p))
-            || fs::read_link(&dev_link)
-                .ok()
-                .is_some_and(|p| path_is_uart5(&p));
-        if matched {
-            return Some(dev_dir.join(name));
+    names.sort();
+
+    let mut zones = Vec::new();
+    let mut effect_path: Option<PathBuf> = None;
+    let mut effect_speed_path: Option<PathBuf> = None;
+
+    for name in names {
+        let dir = leds_dir.join(&name);
+        let brightness = dir.join("brightness");
+        let multi_intensity = dir.join("multi_intensity");
+        let effect = dir.join("device/effect");
+        if !brightness.is_file() || !multi_intensity.is_file() || !effect.is_file() {
+            continue;
         }
+        if effect_path.is_none() {
+            let speed = dir.join("device/effect_speed");
+            effect_speed_path = speed.is_file().then_some(speed);
+            effect_path = Some(effect);
+        }
+        zones.push(LedZonePaths { brightness, multi_intensity });
     }
-    None
+
+    Some(Hardware {
+        zones,
+        effect_path: effect_path?,
+        effect_speed_path,
+    })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hardware {
-    pub power_path: PathBuf,
-    pub serial_path: PathBuf,
+/// Applies `cfg` through the kernel multicolor LED + `effect` sysfs contract.
+///
+/// Writing `multi_intensity` + `brightness` on each zone followed immediately
+/// by `device/effect` coalesces inside the kernel driver's 2 ms workqueue into
+/// a single UART5 frame without intermediate solid flashes.
+pub fn apply_to(hw: &Hardware, cfg: RgbLedConfig) -> io::Result<()> {
+    if !cfg.mode.is_lit() {
+        // Keep subled intensities non-zero (white) when turning off so plain
+        // brightness-only callers (such as Page::Diagnostics) can still toggle
+        // a ring on even right after ButtonTest::clear_leds().
+        for zone in &hw.zones {
+            fs::write(&zone.multi_intensity, b"255 255 255\n")?;
+            fs::write(&zone.brightness, b"0\n")?;
+        }
+        return Ok(());
+    }
+
+    let bri = cfg.hw_brightness();
+    let bri_text = format!("{bri}\n");
+    let rgb = if cfg.mode.uses_color() { cfg.color.rgb() } else { [255, 255, 255] };
+    let intensity_text = format!("{} {} {}\n", rgb[0], rgb[1], rgb[2]);
+
+    for zone in &hw.zones {
+        fs::write(&zone.multi_intensity, intensity_text.as_bytes())?;
+        fs::write(&zone.brightness, bri_text.as_bytes())?;
+    }
+
+    if matches!(cfg.mode, RgbLedMode::Cycle | RgbLedMode::Rainbow) {
+        if let Some(speed_path) = hw.effect_speed_path.as_ref() {
+            fs::write(speed_path, format!("{DEFAULT_EFFECT_SPEED}\n"))?;
+        }
+    }
+    fs::write(&hw.effect_path, format!("{}\n", cfg.mode.key()))?;
+    Ok(())
+}
+
+/// Turns off all zones (causing the kernel driver to send an off frame and cut
+/// PI7 power) while preserving existing channel intensities.
+pub fn power_off_hw(hw: &Hardware) -> io::Result<()> {
+    for zone in &hw.zones {
+        fs::write(&zone.brightness, b"0\n")?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-mod platform {
-    use super::*;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::time::Duration;
-
-    const POWER_PATH: &str = "/sys/class/leds/rgb:kbd_backlight/brightness";
-    const MULTI_INTENSITY_PATH: &str = "/sys/class/leds/rgb:kbd_backlight/multi_intensity";
-    /// CH32V003 boot/warm-up settle time after switching PI7 (`rgb:kbd_backlight`) from 0 to 1.
-    const MCU_POWER_UP_DELAY: Duration = Duration::from_millis(100);
-    /// Short gap before re-sending the first frame on cold power-up.
-    const MCU_COLD_RETRY_DELAY: Duration = Duration::from_millis(25);
-
-    pub fn detect() -> Option<Hardware> {
-        let power_path = PathBuf::from(POWER_PATH);
-        if !power_path.exists() || Path::new(MULTI_INTENSITY_PATH).exists() {
-            return None;
-        }
-        let serial_path = find_uart5_in(Path::new("/sys/class/tty"), Path::new("/dev"))?;
-        if !serial_path.exists() {
-            return None;
-        }
-        Some(Hardware { power_path, serial_path })
-    }
-
-    fn is_powered(power_path: &Path) -> bool {
-        fs::read_to_string(power_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .is_some_and(|v| v > 0)
-    }
-
-    fn set_power(power_path: &Path, on: bool) -> io::Result<()> {
-        fs::write(power_path, if on { b"1\n" } else { b"0\n" })
-    }
-
-    fn write_serial_frame(serial_path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let c_path = CString::new(serial_path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid serial path"))?;
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_NOCTTY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let res = (|| -> io::Result<()> {
-            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-            if unsafe { libc::tcgetattr(fd, &mut tio) } == 0 {
-                unsafe {
-                    libc::cfmakeraw(&mut tio);
-                    libc::cfsetospeed(&mut tio, libc::B115200);
-                    libc::cfsetispeed(&mut tio, libc::B115200);
-                }
-                tio.c_cflag &= !(libc::PARENB | libc::CSTOPB | libc::CSIZE | libc::CRTSCTS);
-                tio.c_cflag |= libc::CS8 | libc::CLOCAL;
-                tio.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
-                let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &tio) };
-            }
-            let mut written = 0;
-            while written < bytes.len() {
-                let n = unsafe {
-                    libc::write(
-                        fd,
-                        bytes[written..].as_ptr().cast(),
-                        bytes.len() - written,
-                    )
-                };
-                if n < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(err);
-                }
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short UART write"));
-                }
-                written += n as usize;
-            }
-            let _ = unsafe { libc::tcdrain(fd) };
-            Ok(())
-        })();
-        unsafe { libc::close(fd) };
-        res
-    }
-
-    pub fn apply(hw: &Hardware, cfg: RgbLedConfig) -> io::Result<()> {
-        if !cfg.mode.is_lit() {
-            if is_powered(&hw.power_path) {
-                let _ = write_serial_frame(&hw.serial_path, off_frame().as_slice());
-            }
-            return set_power(&hw.power_path, false);
-        }
-
-        let was_powered = is_powered(&hw.power_path);
-        if !was_powered {
-            set_power(&hw.power_path, true)?;
-            thread::sleep(MCU_POWER_UP_DELAY);
-        }
-
-        let frame = build_frame(cfg);
-        write_serial_frame(&hw.serial_path, frame.as_slice())?;
-        if !was_powered {
-            // Re-send once on cold power-up in case the MCU dropped bytes right after reset.
-            thread::sleep(MCU_COLD_RETRY_DELAY);
-            let _ = write_serial_frame(&hw.serial_path, frame.as_slice());
-        }
-        Ok(())
-    }
-
-    pub fn power_off(hw: &Hardware) -> io::Result<()> {
-        set_power(&hw.power_path, false)
-    }
+pub fn detect() -> Option<Hardware> {
+    detect_in(Path::new("/sys/class/leds"))
 }
 
 #[cfg(not(target_os = "linux"))]
-mod platform {
-    use super::*;
-
-    pub fn detect() -> Option<Hardware> {
-        None
-    }
-
-    pub fn apply(_hw: &Hardware, _cfg: RgbLedConfig) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn power_off(_hw: &Hardware) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub fn detect() -> Option<Hardware> {
-    platform::detect()
+    None
 }
 
 pub fn is_available() -> bool {
@@ -501,11 +385,11 @@ pub fn is_available() -> bool {
 
 impl Hardware {
     pub fn apply(&self, cfg: RgbLedConfig) -> io::Result<()> {
-        platform::apply(self, cfg)
+        apply_to(self, cfg)
     }
 
     pub fn power_off(&self) -> io::Result<()> {
-        platform::power_off(self)
+        power_off_hw(self)
     }
 }
 
@@ -536,8 +420,8 @@ enum WorkerAction {
     PowerOff,
 }
 
-/// Coalescing background worker that drives the RGB MCU without blocking the
-/// system UI loop during the 100 ms cold power-up settle or UART drain.
+/// Coalescing background worker that writes sysfs LED updates without blocking
+/// the system UI event loop.
 pub struct RgbLedWorker {
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -573,7 +457,7 @@ impl RgbLedWorker {
 
     /// Queues a new LED configuration (coalescing rapid slider adjustments).
     /// While the screen is off, the config is recorded for the next wake
-    /// without re-powering the MCU.
+    /// without re-lighting the rings.
     pub fn apply(&self, cfg: RgbLedConfig) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,7 +469,7 @@ impl RgbLedWorker {
     }
 
     /// Marks the screen off / suspending and schedules a worker power-down so
-    /// the MCU is still cut off even if a lit apply was already in flight.
+    /// the rings are still turned off even if a lit apply was already in flight.
     pub fn on_screen_off(&self) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -594,7 +478,7 @@ impl RgbLedWorker {
         cv.notify_one();
     }
 
-    /// Marks the screen awake and forces a full re-apply of `cfg` to the MCU.
+    /// Marks the screen awake and forces a full re-apply of `cfg`.
     pub fn on_screen_on(&self, cfg: RgbLedConfig) {
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -604,7 +488,7 @@ impl RgbLedWorker {
         cv.notify_one();
     }
 
-    /// Powers down the RGB MCU and joins the worker thread.
+    /// Turns off the RGB rings and joins the worker thread.
     pub fn shutdown(&mut self) {
         let (lock, cv) = &*self.shared;
         {
@@ -650,9 +534,7 @@ fn run_worker<B: RgbBackend>(backend: B, shared: Arc<(Mutex<WorkerState>, Condva
                 }
             }
             WorkerAction::PowerOff => {
-                if let Err(err) = backend.power_off() {
-                    eprintln!("rgb leds: power off failed: {err}");
-                }
+                let _ = backend.power_off();
             }
         }
     }
@@ -662,88 +544,136 @@ fn run_worker<B: RgbBackend>(backend: B, shared: Arc<(Mutex<WorkerState>, Condva
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn unique_temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("gizlet-rgb-test-{tag}-{}-{nanos}", std::process::id()));
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-rgb-leds-test-{}-{}-{id}",
+            std::process::id(),
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    #[test]
-    fn checksum_wraps_modulo_256() {
-        assert_eq!(checksum(&[1, 0]), 1);
-        assert_eq!(checksum(&[200, 100]), 44);
-        assert_eq!(checksum(&[0x06, 0x99, 0x01, 0x01, 0x40]), 0xE1);
-    }
-
-    #[test]
-    fn solid_and_breathing_frames_are_51_bytes_with_valid_checksum() {
-        let solid = build_frame(RgbLedConfig {
-            mode: RgbLedMode::Solid,
-            color: RgbLedColor::Cyan,
-            brightness: 100,
-        });
-        let bytes = solid.as_slice();
-        assert_eq!(bytes.len(), 51);
-        assert_eq!(bytes[0], 1);
-        assert_eq!(bytes[1], 255);
-        for i in 0..16 {
-            assert_eq!(&bytes[2 + i * 3..5 + i * 3], &[0, 216, 255]);
+    fn create_mock_led(root: &Path, name: &str, with_effect: bool) {
+        let led = root.join(name);
+        fs::create_dir_all(&led).unwrap();
+        fs::write(led.join("brightness"), b"0\n").unwrap();
+        fs::write(led.join("multi_intensity"), b"255 255 255\n").unwrap();
+        if with_effect {
+            let dev = led.join("device");
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("effect"), b"solid\n").unwrap();
+            fs::write(dev.join("effect_speed"), b"64\n").unwrap();
         }
-        assert_eq!(bytes[50], checksum(&bytes[..50]));
-
-        let breath = build_frame(RgbLedConfig {
-            mode: RgbLedMode::Breathing,
-            color: RgbLedColor::Red,
-            brightness: 50,
-        });
-        let bytes = breath.as_slice();
-        assert_eq!(bytes.len(), 51);
-        assert_eq!(bytes[0], 3);
-        assert_eq!(bytes[1], 128);
-        assert_eq!(&bytes[2..5], &[255, 36, 36]);
-        assert_eq!(bytes[50], checksum(&bytes[..50]));
     }
 
     #[test]
-    fn rainbow_cycle_and_off_frames_match_anbernic_h700_mcu_protocol() {
-        let rainbow = build_frame(RgbLedConfig {
-            mode: RgbLedMode::Rainbow,
-            color: RgbLedColor::Cyan,
-            brightness: 60,
-        });
-        let b = rainbow.as_slice();
-        assert_eq!(b.len(), 6);
-        assert_eq!(&b[..5], &[6, 153, 1, 1, DEFAULT_EFFECT_SPEED]);
-        assert_eq!(b[5], checksum(&b[..5]));
+    fn detect_finds_dual_and_single_h700_zones_and_ignores_plain_gamepad_leds() {
+        let dir = unique_temp_dir("detect");
+        // Non-H700 multicolor gamepad LED (e.g. A133 leds-sun50i-a100) has no device/effect.
+        create_mock_led(&dir, "rgb:gamepad-0", false);
+        // System LEDs must never be picked even if they somehow had attributes.
+        create_mock_led(&dir, "red:status", true);
+        assert_eq!(detect_in(&dir), None);
 
-        let cycle = build_frame(RgbLedConfig {
-            mode: RgbLedMode::Cycle,
-            color: RgbLedColor::White,
-            brightness: 80,
-        });
-        let b = cycle.as_slice();
-        assert_eq!(b.len(), 6);
-        assert_eq!(&b[..5], &[5, 204, 1, 1, DEFAULT_EFFECT_SPEED]);
-        assert_eq!(b[5], checksum(&b[..5]));
+        // Dual-zone H700 (RG40XX H / RG CubeXX).
+        create_mock_led(&dir, "rgb:gamepad-left", true);
+        create_mock_led(&dir, "rgb:gamepad-right", true);
+        let hw = detect_in(&dir).expect("should detect H700 dual zones");
+        assert_eq!(hw.zones.len(), 2);
+        assert!(hw.zones[0].brightness.ends_with("rgb:gamepad-left/brightness"));
+        assert!(hw.zones[1].brightness.ends_with("rgb:gamepad-right/brightness"));
+        assert!(hw.effect_path.ends_with("rgb:gamepad-left/device/effect"));
+        assert!(hw.effect_speed_path.as_ref().unwrap().ends_with("rgb:gamepad-left/device/effect_speed"));
 
-        let off = build_frame(RgbLedConfig {
-            mode: RgbLedMode::Off,
-            color: RgbLedColor::Green,
-            brightness: 100,
-        });
-        let b = off.as_slice();
-        assert_eq!(b.len(), 51);
-        assert_eq!(b[0], 1);
-        assert_eq!(b[1], 0);
-        assert!(b[2..50].iter().all(|&v| v == 0));
-        assert_eq!(b[50], 1);
+        // Single-zone H700 (RG40XX V).
+        let single_dir = unique_temp_dir("detect-single");
+        create_mock_led(&single_dir, "rgb:gamepad", true);
+        let single_hw = detect_in(&single_dir).expect("should detect RG40XX V single zone");
+        assert_eq!(single_hw.zones.len(), 1);
+        assert!(single_hw.zones[0].brightness.ends_with("rgb:gamepad/brightness"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&single_dir);
     }
 
     #[test]
-    fn config_round_trips_ini_and_control_args_and_clamps_values() {
+    fn apply_writes_standard_multicolor_sysfs_and_effect_for_all_modes() {
+        let dir = unique_temp_dir("apply");
+        create_mock_led(&dir, "rgb:gamepad-left", true);
+        create_mock_led(&dir, "rgb:gamepad-right", true);
+        let hw = detect_in(&dir).unwrap();
+
+        // Solid cyan @ 100%
+        apply_to(
+            &hw,
+            RgbLedConfig { mode: RgbLedMode::Solid, color: RgbLedColor::Cyan, brightness: 100 },
+        )
+        .unwrap();
+        for zone in &hw.zones {
+            assert_eq!(fs::read_to_string(&zone.multi_intensity).unwrap(), "0 216 255\n");
+            assert_eq!(fs::read_to_string(&zone.brightness).unwrap(), "255\n");
+        }
+        assert_eq!(fs::read_to_string(&hw.effect_path).unwrap(), "solid\n");
+
+        // Breathing red @ 50% -> hw_brightness = 128
+        apply_to(
+            &hw,
+            RgbLedConfig { mode: RgbLedMode::Breathing, color: RgbLedColor::Red, brightness: 50 },
+        )
+        .unwrap();
+        for zone in &hw.zones {
+            assert_eq!(fs::read_to_string(&zone.multi_intensity).unwrap(), "255 36 36\n");
+            assert_eq!(fs::read_to_string(&zone.brightness).unwrap(), "128\n");
+        }
+        assert_eq!(fs::read_to_string(&hw.effect_path).unwrap(), "breathing\n");
+
+        // Rainbow @ 60% -> hw_brightness = 153, white intensity + effect=rainbow + speed=64
+        apply_to(
+            &hw,
+            RgbLedConfig { mode: RgbLedMode::Rainbow, color: RgbLedColor::Cyan, brightness: 60 },
+        )
+        .unwrap();
+        for zone in &hw.zones {
+            assert_eq!(fs::read_to_string(&zone.multi_intensity).unwrap(), "255 255 255\n");
+            assert_eq!(fs::read_to_string(&zone.brightness).unwrap(), "153\n");
+        }
+        assert_eq!(fs::read_to_string(&hw.effect_path).unwrap(), "rainbow\n");
+        assert_eq!(fs::read_to_string(hw.effect_speed_path.as_ref().unwrap()).unwrap(), "64\n");
+
+        // Off clears brightness to 0 while keeping white intensity for Diagnostics toggles
+        apply_to(
+            &hw,
+            RgbLedConfig { mode: RgbLedMode::Off, color: RgbLedColor::Pink, brightness: 80 },
+        )
+        .unwrap();
+        for zone in &hw.zones {
+            assert_eq!(fs::read_to_string(&zone.multi_intensity).unwrap(), "255 255 255\n");
+            assert_eq!(fs::read_to_string(&zone.brightness).unwrap(), "0\n");
+        }
+
+        // power_off_hw zeroes brightness on every zone
+        apply_to(
+            &hw,
+            RgbLedConfig { mode: RgbLedMode::Cycle, color: RgbLedColor::Green, brightness: 40 },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&hw.effect_path).unwrap(), "cycle\n");
+        power_off_hw(&hw).unwrap();
+        for zone in &hw.zones {
+            assert_eq!(fs::read_to_string(&zone.brightness).unwrap(), "0\n");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_round_trips_ini_and_control_wire_format() {
         let cfg = RgbLedConfig {
             mode: RgbLedMode::Breathing,
             color: RgbLedColor::Purple,
@@ -788,39 +718,8 @@ mod tests {
         assert_eq!(cfg.brightness, MAX_BRIGHTNESS);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn find_uart5_matches_mainline_and_linux7_serial_port_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let dir = unique_temp_dir("uart5");
-        let tty = dir.join("tty");
-        let dev = dir.join("dev");
-        fs::create_dir_all(tty.join("ttyS0")).unwrap();
-        fs::create_dir_all(tty.join("ttyS1")).unwrap();
-        fs::create_dir_all(tty.join("ttyS2")).unwrap();
-
-        let uart0 = dir.join("soc/5000000.serial");
-        let uart1 = dir.join("soc/5000400.serial");
-        let uart5 = dir.join("soc/5001400.serial:0.0");
-        fs::create_dir_all(&uart0).unwrap();
-        fs::create_dir_all(&uart1).unwrap();
-        fs::create_dir_all(&uart5).unwrap();
-
-        symlink(&uart0, tty.join("ttyS0/device")).unwrap();
-        symlink(&uart1, tty.join("ttyS1/device")).unwrap();
-        symlink(&uart5, tty.join("ttyS2/device")).unwrap();
-
-        assert_eq!(find_uart5_in(&tty, &dev), Some(dev.join("ttyS2")));
-
-        // Removing ttyS2 yields None (never mis-picks uart0/uart1).
-        fs::remove_dir_all(tty.join("ttyS2")).unwrap();
-        assert_eq!(find_uart5_in(&tty, &dev), None);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn screen_off_during_in_flight_apply_powers_down_mcu_afterward() {
+    fn screen_off_during_in_flight_apply_powers_down_afterward() {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -868,12 +767,9 @@ mod tests {
         };
 
         let mut worker = RgbLedWorker::spawn_with_backend(backend, initial, false).unwrap();
-        // Wait until the worker has popped the initial lit apply and released its mutex.
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        // Screen turns off while the initial lit apply is still in flight.
         worker.on_screen_off();
-        // A settings update arriving while screen is off must NOT re-light the MCU.
         let deferred = RgbLedConfig {
             mode: RgbLedMode::Solid,
             color: RgbLedColor::Purple,
@@ -881,17 +777,14 @@ mod tests {
         };
         worker.apply(deferred);
 
-        // Allow the in-flight apply to finish; the worker must immediately power off the MCU.
         release_tx.send(()).unwrap();
         assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Apply(initial));
         assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
         assert!(ev_rx.recv_timeout(Duration::from_millis(50)).is_err());
 
-        // Waking the screen restores the active config.
         worker.on_screen_on(deferred);
         assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::Apply(deferred));
 
-        // Clean shutdown powers off the MCU.
         worker.shutdown();
         assert_eq!(ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PowerOff);
     }

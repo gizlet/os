@@ -679,6 +679,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             controls.stop_rumble();
             controls.clear_leds();
             app.button_test.leave();
+            app.restore_rgb_leds();
         }
         if in_button_test {
             if current_frame.is_multiple_of(30) || gamepads_changed {
@@ -1100,6 +1101,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         controls.stop_rumble();
         controls.clear_leds();
         app.button_test.leave();
+        app.restore_rgb_leds();
     }
     app.audio_test.close_and_restore();
     let _ = app.diagnostics.close_and_restore();

@@ -176,6 +176,10 @@ impl DiagnosticsState {
             .is_some_and(|ctrl| ctrl.snapshot_for(name).is_some())
     }
 
+    pub fn has_modified_leds(&self) -> bool {
+        self.leds.iter().any(|l| self.is_led_modified(&l.name))
+    }
+
     /// Initializes `LedController` and probes initial telemetry + LED states.
     pub fn open(&mut self, prefix: &Path, simulated: bool, now: f64) {
         if self.active {
@@ -485,8 +489,12 @@ impl App {
                 self.revision += 1;
             }
         } else if self.diagnostics.active {
+            let had_mod = self.diagnostics.has_modified_leds();
             if let Err(err) = self.diagnostics.close_and_restore() {
                 self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+            if had_mod {
+                self.restore_rgb_leds();
             }
         }
     }
@@ -495,7 +503,11 @@ impl App {
         &mut self,
         mode: gizlet_diagnostics::compatibility::Mode,
     ) -> Result<(), String> {
+        let had_mod = self.diagnostics.has_modified_leds();
         self.diagnostics.close_and_restore()?;
+        if had_mod {
+            self.restore_rgb_leds();
+        }
         gizlet_diagnostics::compatibility::request(mode)
             .map_err(|error| format!("cannot start compatibility test: {error}"))
     }
@@ -582,16 +594,24 @@ impl App {
                     }
                 }
                 Action::Y => {
+                    let had_mod = self.diagnostics.has_modified_leds();
                     if let Err(err) = self.diagnostics.restore_leds() {
                         self.toast(T::Failed.fmt(self.lang(), &[&err]));
                     } else {
+                        if had_mod {
+                            self.restore_rgb_leds();
+                        }
                         self.toast(self.t(T::DiagLedsRestored));
                         self.ui_sound(Sfx::Confirm);
                     }
                 }
                 Action::B => {
+                    let had_mod = self.diagnostics.has_modified_leds();
                     if let Err(err) = self.diagnostics.close_and_restore() {
                         self.toast(T::Failed.fmt(self.lang(), &[&err]));
+                    }
+                    if had_mod {
+                        self.restore_rgb_leds();
                     }
                     self.pages.pop();
                     return;
@@ -663,8 +683,12 @@ impl App {
 
     fn activate_diagnostics_jump(&mut self, jump: DiagQuickJump) {
         // Restore any modified system LEDs before entering another diagnostic page.
+        let had_mod = self.diagnostics.has_modified_leds();
         if let Err(err) = self.diagnostics.close_and_restore() {
             self.toast(T::Failed.fmt(self.lang(), &[&err]));
+        }
+        if had_mod {
+            self.restore_rgb_leds();
         }
         match jump {
             DiagQuickJump::GamepadRumbleLed => {

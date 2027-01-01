@@ -218,6 +218,7 @@ jobs:
           HAS_ALLWINNER_COMMON: ${{ hashFiles('soc/allwinner/common/BUILD.bazel') != '' }}
         run: |
           targets=(
+            //soc/allwinner/h700:leds_anbernic_h700_test
             //targets/sd_image/soc/allwinner/h700:image_test
             //targets/sd_image/soc/allwinner/h700:image_lpddr3_test
             //targets/sd_image/soc/allwinner/h700:rootfs_test
