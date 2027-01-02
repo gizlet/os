@@ -96,6 +96,10 @@ pub struct PhysicalDeviceInfo {
     pub has_right_stick: bool,
     pub has_dpad: bool,
     pub has_rumble: bool,
+    /// Whether any node in this physical controller group advertises a dedicated
+    /// physical FN / Home / Guide button (`BTN_MODE` or `KEY_HOMEPAGE`).
+    #[serde(default)]
+    pub has_mode: bool,
     pub has_f1: bool,
     pub has_f2: bool,
     pub has_fn_switch: bool,
@@ -900,16 +904,14 @@ impl SlotRouter {
         slots
     }
 
-    /// Computes active virtual slots while applying both the physical `FN` single/double-tap
-    /// screenshot gesture filter and the Hold-`SELECT` virtual-FN filter to Player 1 (`slot0`).
-    ///
-    /// Physical `BTN_MODE` goes through `fn_filter` first; synthetic `mode_out` from
-    /// Hold-`SELECT` (`select_filter`) is OR'd afterwards so no-FN devices pay zero extra delay.
-    pub fn compute_slots_with_filters(
+    #[allow(clippy::too_many_arguments)]
+    fn compute_slots_inner(
         &self,
         cfg: &InputdConfig,
+        dpad_as_left_stick: bool,
+        active_profile: Option<&AppInputProfile>,
         select_filter: &mut SelectHoldFilter,
-        fn_filter: &mut FnTapFilter,
+        mut fn_filter: Option<&mut FnTapFilter>,
         bypass: bool,
         now: Instant,
     ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync, FnTapOutput) {
@@ -927,15 +929,22 @@ impl SlotRouter {
             if slot >= MAX_SLOTS {
                 continue;
             }
-            let mut state = dev.resolve(&prof, cfg.dpad_as_left_stick);
+            let mut state = dev.resolve(&prof, dpad_as_left_stick);
             if slot == 0 {
                 slot0_ids.push(&dev.info.id);
                 // SelectHoldFilter sees raw state (including raw mode so SELECT+FN behaves cleanly).
-                let sel_out = select_filter.update(&dev.info.id, &state, bypass, now);
-                let fn_out = fn_filter.update(&dev.info.id, state.mode, bypass, now);
+                // Controllers advertising physical BTN_MODE or KEY_HOMEPAGE pass SELECT through at
+                // 0 ms latency; only no-FN devices arm Hold-SELECT virtual FN.
+                let sel_bypass = bypass || dev.info.has_mode;
+                let sel_out = select_filter.update(&dev.info.id, &state, sel_bypass, now);
                 state.select = sel_out.select_out;
-                state.mode = fn_out.mode_out || sel_out.mode_out;
-                fn_actions = fn_actions.merge(fn_out);
+                if let Some(ff) = fn_filter.as_deref_mut() {
+                    let fn_out = ff.update(&dev.info.id, state.mode, bypass, now);
+                    state.mode = fn_out.mode_out || sel_out.mode_out;
+                    fn_actions = fn_actions.merge(fn_out);
+                } else {
+                    state.mode |= sel_out.mode_out;
+                }
                 if sel_out.select_out && sel_out.pre_sync != SelectPreSync::ReleaseSelectFirst {
                     non_releasing_select = true;
                 }
@@ -944,7 +953,9 @@ impl SlotRouter {
             slots.entry(slot).or_default().merge(&state);
         }
         select_filter.retain_devices(&slot0_ids);
-        fn_filter.retain_devices(&slot0_ids);
+        if let Some(ff) = fn_filter {
+            ff.retain_devices(&slot0_ids);
+        }
         if let Some(remote) = self.remote_state {
             slots.entry(0).or_default().merge(&remote);
         }
@@ -953,13 +964,43 @@ impl SlotRouter {
         {
             pre_sync = SelectPreSync::None;
         }
+        if let Some(profile) = active_profile {
+            for state in slots.values_mut() {
+                *state = state.apply_app_profile(profile);
+            }
+        }
         (slots, pre_sync, fn_actions)
     }
 
-    /// Computes active virtual slots while applying the system-reserved Hold-`SELECT`
-    /// virtual-FN filter to Player 1 (`slot0`) physical controllers.
+    /// Computes active virtual slots while applying both the physical `FN` single/double-tap
+    /// screenshot gesture filter and the Hold-`SELECT` virtual-FN filter to Player 1 (`slot0`).
     ///
-    /// Slots `1..MAX_SLOTS` and BT remote inputs pass through untouched.
+    /// Controllers that advertise `BTN_MODE` or `KEY_HOMEPAGE` (`info.has_mode`) pass `SELECT`
+    /// straight through with zero delay; physical `BTN_MODE` still goes through `fn_filter`,
+    /// while synthetic `mode_out` from no-FN devices is OR'd afterwards with zero extra delay.
+    pub fn compute_slots_with_filters(
+        &self,
+        cfg: &InputdConfig,
+        select_filter: &mut SelectHoldFilter,
+        fn_filter: &mut FnTapFilter,
+        bypass: bool,
+        now: Instant,
+    ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync, FnTapOutput) {
+        self.compute_slots_inner(
+            cfg,
+            cfg.dpad_as_left_stick,
+            None,
+            select_filter,
+            Some(fn_filter),
+            bypass,
+            now,
+        )
+    }
+
+    /// Computes active virtual slots while applying the system-reserved Hold-`SELECT`
+    /// virtual-FN filter to no-FN Player 1 (`slot0`) physical controllers.
+    ///
+    /// Controllers with `info.has_mode`, slots `1..MAX_SLOTS`, and BT remote inputs pass through untouched.
     pub fn compute_slots_filtered(
         &self,
         cfg: &InputdConfig,
@@ -967,48 +1008,15 @@ impl SlotRouter {
         bypass: bool,
         now: Instant,
     ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync) {
-        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
-        let mut slot0_ids: Vec<&str> = Vec::new();
-        let mut pre_sync = SelectPreSync::None;
-        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
-
-        for dev in self.devices.values() {
-            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
-            let Some(slot) = prof.slot_mode.target_slot() else {
-                continue;
-            };
-            if slot >= MAX_SLOTS {
-                continue;
-            }
-            let mut state = dev.resolve(&prof, cfg.dpad_as_left_stick);
-            if slot == 0 {
-                slot0_ids.push(&dev.info.id);
-                let out = filter.update(&dev.info.id, &state, bypass, now);
-                state.select = out.select_out;
-                state.mode |= out.mode_out;
-                if out.select_out && out.pre_sync != SelectPreSync::ReleaseSelectFirst {
-                    non_releasing_select = true;
-                }
-                pre_sync = pre_sync.merge(out.pre_sync);
-            }
-            slots.entry(slot).or_default().merge(&state);
-        }
-        filter.retain_devices(&slot0_ids);
-        if let Some(remote) = self.remote_state {
-            slots.entry(0).or_default().merge(&remote);
-        }
-        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
-            && non_releasing_select
-        {
-            pre_sync = SelectPreSync::None;
-        }
+        let (slots, pre_sync, _) =
+            self.compute_slots_inner(cfg, cfg.dpad_as_left_stick, None, filter, None, bypass, now);
         (slots, pre_sync)
     }
 
     /// Computes active virtual slots with Layer 1 per-device hardware normalization,
-    /// both `SelectHoldFilter` (Hold-`SELECT` virtual FN) and `FnTapFilter` (physical `FN`
-    /// double-tap screenshot) on Player 1 (`slot0`) before remapping, and optional Layer 2
-    /// (`AppInputProfile`) stacked across all active slots (`0..MAX_SLOTS`) after merge.
+    /// both `SelectHoldFilter` (Hold-`SELECT` virtual FN on no-FN devices) and `FnTapFilter`
+    /// (physical `FN` double-tap screenshot) on Player 1 (`slot0`) before remapping, and
+    /// optional Layer 2 (`AppInputProfile`) stacked across all active slots (`0..MAX_SLOTS`) after merge.
     ///
     /// When `active_profile` is `None` (e.g. `OverrideSuspendMode::All` while recording
     /// keys), outputs pure Layer 1 normalized states with `dpad_as_left_stick = false`.
@@ -1021,57 +1029,13 @@ impl SlotRouter {
         bypass: bool,
         now: Instant,
     ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync, FnTapOutput) {
-        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
-        let mut slot0_ids: Vec<&str> = Vec::new();
-        let mut pre_sync = SelectPreSync::None;
-        let mut fn_actions = FnTapOutput::default();
-        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
-
-        for dev in self.devices.values() {
-            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
-            let Some(slot) = prof.slot_mode.target_slot() else {
-                continue;
-            };
-            if slot >= MAX_SLOTS {
-                continue;
-            }
-            // D-Pad -> Left Stick is handled post-remap inside `apply_app_profile`.
-            let mut state = dev.resolve(&prof, false);
-            if slot == 0 {
-                slot0_ids.push(&dev.info.id);
-                let sel_out = select_filter.update(&dev.info.id, &state, bypass, now);
-                let fn_out = fn_filter.update(&dev.info.id, state.mode, bypass, now);
-                state.select = sel_out.select_out;
-                state.mode = fn_out.mode_out || sel_out.mode_out;
-                fn_actions = fn_actions.merge(fn_out);
-                if sel_out.select_out && sel_out.pre_sync != SelectPreSync::ReleaseSelectFirst {
-                    non_releasing_select = true;
-                }
-                pre_sync = pre_sync.merge(sel_out.pre_sync);
-            }
-            slots.entry(slot).or_default().merge(&state);
-        }
-        select_filter.retain_devices(&slot0_ids);
-        fn_filter.retain_devices(&slot0_ids);
-        if let Some(remote) = self.remote_state {
-            slots.entry(0).or_default().merge(&remote);
-        }
-        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
-            && non_releasing_select
-        {
-            pre_sync = SelectPreSync::None;
-        }
-        if let Some(profile) = active_profile {
-            for state in slots.values_mut() {
-                *state = state.apply_app_profile(profile);
-            }
-        }
-        (slots, pre_sync, fn_actions)
+        // D-Pad -> Left Stick is handled post-remap inside `apply_app_profile`.
+        self.compute_slots_inner(cfg, false, active_profile, select_filter, Some(fn_filter), bypass, now)
     }
 
     /// Computes active virtual slots with Layer 1 per-device hardware normalization,
-    /// `SelectHoldFilter` on physical `Select` before remapping, and optional Layer 2
-    /// (`AppInputProfile`) stacked across all active slots (`0..MAX_SLOTS`) after merge.
+    /// `SelectHoldFilter` on physical `Select` (no-FN devices) before remapping, and optional
+    /// Layer 2 (`AppInputProfile`) stacked across all active slots (`0..MAX_SLOTS`) after merge.
     ///
     /// When `active_profile` is `None` (e.g. `OverrideSuspendMode::All` while recording
     /// keys), outputs pure Layer 1 normalized states with `dpad_as_left_stick = false`.
@@ -1083,47 +1047,9 @@ impl SlotRouter {
         bypass: bool,
         now: Instant,
     ) -> (BTreeMap<u8, CanonicalState>, SelectPreSync) {
-        let mut slots: BTreeMap<u8, CanonicalState> = BTreeMap::new();
-        let mut slot0_ids: Vec<&str> = Vec::new();
-        let mut pre_sync = SelectPreSync::None;
-        let mut non_releasing_select = self.remote_state.is_some_and(|r| r.select);
-
-        for dev in self.devices.values() {
-            let prof = cfg.effective_profile(&dev.info.id, &dev.info.name);
-            let Some(slot) = prof.slot_mode.target_slot() else {
-                continue;
-            };
-            if slot >= MAX_SLOTS {
-                continue;
-            }
-            // D-Pad -> Left Stick is handled post-remap inside `apply_app_profile`.
-            let mut state = dev.resolve(&prof, false);
-            if slot == 0 {
-                slot0_ids.push(&dev.info.id);
-                let out = filter.update(&dev.info.id, &state, bypass, now);
-                state.select = out.select_out;
-                state.mode |= out.mode_out;
-                if out.select_out && out.pre_sync != SelectPreSync::ReleaseSelectFirst {
-                    non_releasing_select = true;
-                }
-                pre_sync = pre_sync.merge(out.pre_sync);
-            }
-            slots.entry(slot).or_default().merge(&state);
-        }
-        filter.retain_devices(&slot0_ids);
-        if let Some(remote) = self.remote_state {
-            slots.entry(0).or_default().merge(&remote);
-        }
-        if matches!(pre_sync, SelectPreSync::ReleaseSelectFirst | SelectPreSync::TapSelectFirst)
-            && non_releasing_select
-        {
-            pre_sync = SelectPreSync::None;
-        }
-        if let Some(profile) = active_profile {
-            for state in slots.values_mut() {
-                *state = state.apply_app_profile(profile);
-            }
-        }
+        // D-Pad -> Left Stick is handled post-remap inside `apply_app_profile`.
+        let (slots, pre_sync, _) =
+            self.compute_slots_inner(cfg, false, active_profile, filter, None, bypass, now);
         (slots, pre_sync)
     }
 
@@ -1165,6 +1091,7 @@ mod tests {
             has_right_stick: true,
             has_dpad: true,
             has_rumble: true,
+            has_mode: true,
             has_f1: false,
             has_f2: false,
             has_fn_switch: false,
@@ -1335,6 +1262,7 @@ mod tests {
                 has_right_stick: true,
                 has_dpad: true,
                 has_rumble: false,
+                has_mode: true,
                 has_f1: true,
                 has_f2: false,
                 has_fn_switch: false,
@@ -1377,6 +1305,7 @@ mod tests {
                 has_right_stick: true,
                 has_dpad: true,
                 has_rumble: false,
+                has_mode: false,
                 has_f1: false,
                 has_f2: false,
                 has_fn_switch: false,

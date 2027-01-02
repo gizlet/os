@@ -3,9 +3,14 @@
 //! Pure Rust with zero OS syscalls so every timer, chord, rapid-tap, and resync
 //! edge case runs deterministically under `cargo test` on every host platform.
 //!
-//! Design contract (active across all Gizlet OS models for Player 1 / `slot0`):
-//! - Pressing and holding `SELECT` alone for [`HOLD_THRESHOLD`] (800 ms) drives
-//!   canonical `BTN_MODE` high until `SELECT` is released (with a
+//! Design contract (active on Player 1 / `slot0` physical controller groups that
+//! do NOT advertise a dedicated physical `BTN_MODE` or `KEY_HOMEPAGE` key, such as
+//! Anbernic RG351MP or retro external gamepads without a Guide button):
+//! - Physical controller groups advertising `BTN_MODE` or `KEY_HOMEPAGE` (including
+//!   sibling Consumer Control nodes) bypass this filter completely so `SELECT`
+//!   passes straight through with zero latency and never synthesizes `BTN_MODE`.
+//! - On no-FN controllers, pressing and holding `SELECT` alone for [`HOLD_THRESHOLD`]
+//!   (1500 ms) drives canonical `BTN_MODE` high until `SELECT` is released (with a
 //!   [`MIN_MODE_PULSE_DURATION`] 60 ms floor so `gizlet-system-ui`'s 40 ms
 //!   `EVIOCGKEY` probe under an app's `EVIOCGRAB` always catches it), without
 //!   ever leaking `BTN_SELECT` to the Launcher or foreground game.
@@ -25,8 +30,8 @@ use super::normalize::CanonicalState;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// How long `SELECT` must be held alone before virtual `BTN_MODE` engages.
-pub const HOLD_THRESHOLD: Duration = Duration::from_millis(800);
+/// How long `SELECT` must be held alone on a no-FN controller before virtual `BTN_MODE` engages.
+pub const HOLD_THRESHOLD: Duration = Duration::from_millis(1500);
 
 /// Guaranteed virtual `BTN_SELECT` hold duration for a short tap (3 frames @ 60 Hz).
 pub const TAP_PULSE_DURATION: Duration = Duration::from_millis(50);
@@ -331,6 +336,7 @@ impl SelectHoldFilter {
 mod tests {
     use super::*;
     use crate::inputd::config::{DeviceProfile, InputdConfig, SlotMode};
+    use crate::inputd::fn_tap::{FnTapFilter, DOUBLE_TAP_WINDOW};
     use crate::inputd::normalize::{
         AbsAxis, PhysicalDeviceInfo, PhysicalDeviceState, SlotRouter, Transport, ABS_X, ABS_Y,
         BTN_MODE, BTN_NORTH, BTN_SELECT, BTN_SOUTH, BTN_START, BTN_WEST, BUS_BLUETOOTH, BUS_HOST,
@@ -341,7 +347,7 @@ mod tests {
         CanonicalState { select: true, ..CanonicalState::default() }
     }
 
-    fn mk_pad(id: &str, transport: Transport, bus: u16) -> PhysicalDeviceState {
+    fn mk_pad_with_mode(id: &str, transport: Transport, bus: u16, has_mode: bool) -> PhysicalDeviceState {
         let mut abs = BTreeMap::new();
         abs.insert(ABS_X, AbsAxis { value: 0, min: -32768, max: 32767, flat: 128 });
         abs.insert(ABS_Y, AbsAxis { value: 0, min: -32768, max: 32767, flat: 128 });
@@ -358,6 +364,7 @@ mod tests {
                 has_right_stick: false,
                 has_dpad: true,
                 has_rumble: false,
+                has_mode,
                 has_f1: false,
                 has_f2: false,
                 has_fn_switch: false,
@@ -365,6 +372,10 @@ mod tests {
             },
             abs,
         )
+    }
+
+    fn mk_pad(id: &str, transport: Transport, bus: u16) -> PhysicalDeviceState {
+        mk_pad_with_mode(id, transport, bus, false)
     }
 
     #[test]
@@ -400,11 +411,11 @@ mod tests {
         let t0 = Instant::now();
 
         assert_eq!(f.update("builtin", &sel_only(), false, t0), DeviceFilterOutput::default());
-        // Not due yet at 799ms.
-        assert!(!f.has_due_deadline(t0 + Duration::from_millis(799)));
-        assert_eq!(f.update("builtin", &sel_only(), false, t0 + Duration::from_millis(799)), DeviceFilterOutput::default());
+        // Not due yet at 1499ms.
+        assert!(!f.has_due_deadline(t0 + Duration::from_millis(1499)));
+        assert_eq!(f.update("builtin", &sel_only(), false, t0 + Duration::from_millis(1499)), DeviceFilterOutput::default());
 
-        // Fires at 800ms with zero SELECT leak.
+        // Fires at 1500ms with zero SELECT leak.
         let t_fire = t0 + HOLD_THRESHOLD;
         assert!(f.has_due_deadline(t_fire));
         let fired = f.update("builtin", &sel_only(), false, t_fire);
@@ -457,7 +468,7 @@ mod tests {
         );
         assert_eq!(f.next_deadline(), None);
 
-        // Holding SELECT+START past 800ms never fires virtual FN.
+        // Holding SELECT+START past 1500ms never fires virtual FN.
         let start_chord = CanonicalState { select: true, start: true, ..CanonicalState::default() };
         let o2 = f.update("builtin", &start_chord, false, t0 + Duration::from_secs(2));
         assert_eq!(o2, DeviceFilterOutput { select_out: true, mode_out: false, pre_sync: SelectPreSync::None });
@@ -585,7 +596,7 @@ mod tests {
         assert!(slots[&1].select && !slots[&1].mode);
         assert_eq!(filter.next_deadline(), None);
 
-        // Holding P2 SELECT past 800ms never fires mode on slot 1 or slot 0.
+        // Holding P2 SELECT past 1500ms never fires mode on slot 1 or slot 0.
         let (slots_late, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(2));
         assert!(slots_late[&1].select && !slots_late[&1].mode);
     }
@@ -671,5 +682,149 @@ mod tests {
         let (s1, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(2));
         assert!(s1[&0].select && !s1[&0].mode, "seeded KEY_BACK must stay PassedThrough and never fire FN");
         assert_eq!(filter.next_deadline(), None);
+    }
+
+    #[test]
+    fn device_with_has_mode_passes_select_through_at_zero_latency_and_keeps_fn_tap_active() {
+        let mut router = SlotRouter::default();
+        let mut pad = mk_pad_with_mode("builtin", Transport::Builtin, BUS_HOST, true);
+        pad.apply_event(EV_KEY, BTN_SELECT, 1);
+        router.upsert_device(pad);
+
+        let cfg = InputdConfig::default();
+        let mut sel_filter = SelectHoldFilter::default();
+        let mut fn_filter = FnTapFilter::default();
+        let t0 = Instant::now();
+
+        // SELECT passes through at t=0 with zero timers and no pre-sync.
+        let (s0, pre0, fn0) =
+            router.compute_slots_with_filters_and_profile(&cfg, None, &mut sel_filter, &mut fn_filter, false, t0);
+        assert!(s0[&0].select && !s0[&0].mode);
+        assert_eq!(pre0, SelectPreSync::None);
+        assert!(!fn0.pre_capture && !fn0.commit_screenshot);
+        assert_eq!(sel_filter.next_deadline(), None);
+
+        // Holding SELECT past 2s never synthesizes BTN_MODE.
+        let (s1, _, _) = router.compute_slots_with_filters_and_profile(
+            &cfg,
+            None,
+            &mut sel_filter,
+            &mut fn_filter,
+            false,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(s1[&0].select && !s1[&0].mode);
+        assert_eq!(sel_filter.next_deadline(), None);
+
+        // Releasing SELECT drops immediately without a 50ms TapPulse.
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_SELECT, 0);
+        let (s2, _, _) = router.compute_slots_with_filters_and_profile(
+            &cfg,
+            None,
+            &mut sel_filter,
+            &mut fn_filter,
+            false,
+            t0 + Duration::from_secs(2) + Duration::from_millis(10),
+        );
+        assert!(!s2[&0].select && !s2[&0].mode);
+        assert_eq!(sel_filter.next_deadline(), None);
+
+        // Physical BTN_MODE still goes through FnTapFilter (pre-capture on Tap #1, mode pulse after window).
+        let t_fn = t0 + Duration::from_secs(3);
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_MODE, 1);
+        let (sf1, _, fn_act1) =
+            router.compute_slots_with_filters_and_profile(&cfg, None, &mut sel_filter, &mut fn_filter, false, t_fn);
+        assert!(fn_act1.pre_capture && !sf1[&0].mode);
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_MODE, 0);
+        let _ = router.compute_slots_with_filters_and_profile(
+            &cfg,
+            None,
+            &mut sel_filter,
+            &mut fn_filter,
+            false,
+            t_fn + Duration::from_millis(50),
+        );
+        let (sf2, _, _) = router.compute_slots_with_filters_and_profile(
+            &cfg,
+            None,
+            &mut sel_filter,
+            &mut fn_filter,
+            false,
+            t_fn + Duration::from_millis(50) + DOUBLE_TAP_WINDOW,
+        );
+        assert!(sf2[&0].mode, "single physical FN tap must still emit BTN_MODE");
+    }
+
+    #[test]
+    fn mixed_mirror_p1_builtin_with_fn_and_external_retro_without_fn_gate_independently() {
+        let mut router = SlotRouter::default();
+        let builtin = mk_pad_with_mode("builtin", Transport::Builtin, BUS_HOST, true);
+        let retro = mk_pad_with_mode("bt:00:11:22:33:44:55", Transport::Bluetooth, BUS_BLUETOOTH, false);
+        router.upsert_device(builtin);
+        router.upsert_device(retro);
+
+        let cfg = InputdConfig::default();
+        let mut filter = SelectHoldFilter::default();
+        let t0 = Instant::now();
+
+        // 1) Builtin SELECT passes through at 0ms and never fires virtual FN.
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_SELECT, 1);
+        let (s0, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0);
+        assert!(s0[&0].select && !s0[&0].mode);
+        let (s1, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(2));
+        assert!(s1[&0].select && !s1[&0].mode);
+        router.device_mut("builtin").unwrap().apply_event(EV_KEY, BTN_SELECT, 0);
+        let _ = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(2) + Duration::from_millis(20));
+
+        // 2) Retro external pad without BTN_MODE still arms 1500ms Hold-SELECT virtual FN.
+        let t1 = t0 + Duration::from_secs(3);
+        router.device_mut("bt:00:11:22:33:44:55").unwrap().apply_event(EV_KEY, BTN_SELECT, 1);
+        let (r0, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t1);
+        assert!(!r0[&0].select && !r0[&0].mode);
+        let (r_pre, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t1 + Duration::from_millis(1499));
+        assert!(!r_pre[&0].select && !r_pre[&0].mode);
+        let (r_fire, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t1 + HOLD_THRESHOLD);
+        assert!(!r_fire[&0].select && r_fire[&0].mode);
+    }
+
+    #[test]
+    fn sibling_hotplug_has_mode_flip_cancels_pending_and_preserves_held_passthrough() {
+        let mut router = SlotRouter::default();
+        let mut pad = mk_pad_with_mode("bt:AA:BB:CC:DD:EE:FF", Transport::Bluetooth, BUS_BLUETOOTH, false);
+        pad.apply_event(EV_KEY, BTN_SELECT, 1);
+        router.upsert_device(pad);
+
+        let cfg = InputdConfig::default();
+        let mut filter = SelectHoldFilter::default();
+        let t0 = Instant::now();
+
+        // Starts Pending before Consumer Control sibling arrives.
+        let (s0, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0);
+        assert!(!s0[&0].select && !s0[&0].mode);
+        assert_eq!(filter.next_deadline(), Some(t0 + HOLD_THRESHOLD));
+
+        // Sibling KEY_HOMEPAGE attaches -> has_mode flips true: cancels timer and passes SELECT through.
+        router.device_mut("bt:AA:BB:CC:DD:EE:FF").unwrap().info.has_mode = true;
+        let (s1, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_millis(200));
+        assert!(s1[&0].select && !s1[&0].mode);
+        assert_eq!(filter.next_deadline(), None);
+
+        // Sibling detaches while SELECT is STILL held -> stays PassedThrough, never fires mid-hold.
+        router.device_mut("bt:AA:BB:CC:DD:EE:FF").unwrap().info.has_mode = false;
+        let (s2, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t0 + Duration::from_secs(3));
+        assert!(s2[&0].select && !s2[&0].mode);
+        assert_eq!(filter.next_deadline(), None);
+
+        // Releasing and pressing again now arms the 1500ms virtual FN timer cleanly.
+        let t_rel = t0 + Duration::from_secs(4);
+        router.device_mut("bt:AA:BB:CC:DD:EE:FF").unwrap().apply_event(EV_KEY, BTN_SELECT, 0);
+        let _ = router.compute_slots_filtered(&cfg, &mut filter, false, t_rel);
+        let t_next = t_rel + Duration::from_millis(100);
+        router.device_mut("bt:AA:BB:CC:DD:EE:FF").unwrap().apply_event(EV_KEY, BTN_SELECT, 1);
+        let (s3, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t_next);
+        assert!(!s3[&0].select && !s3[&0].mode);
+        assert_eq!(filter.next_deadline(), Some(t_next + HOLD_THRESHOLD));
+        let (s4, _) = router.compute_slots_filtered(&cfg, &mut filter, false, t_next + HOLD_THRESHOLD);
+        assert!(!s4[&0].select && s4[&0].mode);
     }
 }

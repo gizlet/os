@@ -14,8 +14,9 @@ use super::normalize::{
     classify_physical_group, detect_right_stick_layout, AbsAxis, CanonicalState, ExtEvent,
     PhysicalDeviceInfo, PhysicalDeviceState, RawPhysicalEvent, RightStickLayout, SlotRouter,
     ABS_BRAKE, ABS_GAS, ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z,
-    BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2, BTN_TRIGGER_HAPPY1,
-    BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE, SW_KEYPAD_SLIDE,
+    BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_MODE, BTN_SOUTH, BTN_THUMBR, BTN_TL2, BTN_TR2,
+    BTN_TRIGGER_HAPPY1, BTN_TRIGGER_HAPPY2, BUS_BLUETOOTH, EV_ABS, EV_KEY, EV_SW, KEY_HOMEPAGE,
+    SW_KEYPAD_SLIDE,
 };
 use super::uinput::{RumbleAction, VirtualGamepad};
 use super::fn_tap::FnTapFilter;
@@ -203,6 +204,7 @@ struct OpenPhysicalNode {
     grabbed: bool,
     dropping: bool,
     has_rumble: bool,
+    has_mode: bool,
     ff_effect_id: Option<i16>,
 }
 
@@ -377,6 +379,7 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
         || (BTN_DPAD_UP..=BTN_DPAD_RIGHT).any(|b| bit(&key_bits, b as usize));
     let has_keyboard_alpha = bit(&key_bits, KEY_A);
     let has_homepage = bit(&key_bits, KEY_HOMEPAGE as usize);
+    let has_mode = bit(&key_bits, BTN_MODE as usize) || has_homepage;
     let has_fn_switch = bit(&sw_bits, SW_KEYPAD_SLIDE as usize) && name.contains("FN Switch");
 
     let usb_parent = sysfs_usb_parent(path);
@@ -461,6 +464,7 @@ fn probe_evdev_node(path: &Path, existing_groups: &HashSet<String>) -> Option<Pr
         has_right_stick,
         has_dpad,
         has_rumble,
+        has_mode,
         has_f1: bit(&key_bits, BTN_TRIGGER_HAPPY1 as usize),
         has_f2: bit(&key_bits, BTN_TRIGGER_HAPPY2 as usize),
         has_fn_switch,
@@ -689,6 +693,7 @@ impl Daemon {
                         dev.info.has_dpad |= probed.info.has_dpad;
                         dev.info.has_rumble |= probed.info.has_rumble;
                     }
+                    dev.info.has_mode |= probed.info.has_mode;
                     dev.info.has_f1 |= probed.info.has_f1;
                     dev.info.has_f2 |= probed.info.has_f2;
                     dev.info.has_fn_switch |= probed.info.has_fn_switch;
@@ -737,6 +742,7 @@ impl Daemon {
                         grabbed,
                         dropping: false,
                         has_rumble: probed.info.has_rumble,
+                        has_mode: probed.info.has_mode,
                         ff_effect_id: None,
                     },
                 );
@@ -765,6 +771,11 @@ impl Daemon {
             self.router.remove_device(&group_id);
             self.virtual_fn.remove_device(&group_id);
             self.fn_tap.remove_device(&group_id);
+        } else if let Some(dev) = self.router.device_mut(&group_id) {
+            dev.info.has_mode = self
+                .nodes
+                .values()
+                .any(|n| n.group_id == group_id && n.has_mode);
         }
     }
 
