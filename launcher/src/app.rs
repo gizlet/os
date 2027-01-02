@@ -11956,21 +11956,38 @@ impl App {
                     ItemValue::Toggle(def.effective_dpad_stick()),
                 ));
             }
-            if self.inputd_snapshot.has_extra_controls {
+            let has_f1 = self.inputd_snapshot.has_f1();
+            let has_f2 = self.inputd_snapshot.has_f2();
+            let has_fn_switch = self.inputd_snapshot.has_fn_switch();
+            if has_f1 || has_f2 || has_fn_switch {
                 items.push(Item::section(t(T::ExtraKeysSection)));
                 let eb = &self.inputd_snapshot.config.extra_bindings;
-                items.push(Item::new(ItemId::ExtraKeyF1, t(T::ExtraKeyF1), ItemValue::Choice(self.ext_action_label(eb.f1))));
-                items.push(Item::new(ItemId::ExtraKeyF2, t(T::ExtraKeyF2), ItemValue::Choice(self.ext_action_label(eb.f2))));
-                items.push(Item::new(
-                    ItemId::ExtraFnSwitchOn,
-                    t(T::ExtraFnSwitchOn),
-                    ItemValue::Choice(self.ext_action_label(eb.fn_switch_on)),
-                ));
-                items.push(Item::new(
-                    ItemId::ExtraFnSwitchOff,
-                    t(T::ExtraFnSwitchOff),
-                    ItemValue::Choice(self.ext_action_label(eb.fn_switch_off)),
-                ));
+                if has_f1 {
+                    items.push(Item::new(
+                        ItemId::ExtraKeyF1,
+                        t(T::ExtraKeyF1),
+                        ItemValue::Choice(self.ext_action_label(eb.f1)),
+                    ));
+                }
+                if has_f2 {
+                    items.push(Item::new(
+                        ItemId::ExtraKeyF2,
+                        t(T::ExtraKeyF2),
+                        ItemValue::Choice(self.ext_action_label(eb.f2)),
+                    ));
+                }
+                if has_fn_switch {
+                    items.push(Item::new(
+                        ItemId::ExtraFnSwitchOn,
+                        t(T::ExtraFnSwitchOn),
+                        ItemValue::Choice(self.ext_action_label(eb.fn_switch_on)),
+                    ));
+                    items.push(Item::new(
+                        ItemId::ExtraFnSwitchOff,
+                        t(T::ExtraFnSwitchOff),
+                        ItemValue::Choice(self.ext_action_label(eb.fn_switch_off)),
+                    ));
+                }
             }
             if self.rgb_leds_available {
                 items.push(Item::section(t(T::RgbLedsSection)));
@@ -23777,6 +23794,15 @@ mod tests {
         app.reset_gamepad_config();
         let after_reset = InputdConfig::load(&InputdConfig::config_path(&app.library.device_dir()));
         assert!(!after_reset.devices.contains_key("bt:AA:BB:CC:DD:EE:FF"));
+
+        // An F1-only built-in pad exposes F1 without phantom F2 or FN switch rows.
+        app.inputd_snapshot.devices[0].has_f2 = false;
+        app.inputd_snapshot.devices[0].has_fn_switch = false;
+        let f1_only_items = app.settings_items(Category::Controls);
+        assert!(f1_only_items.iter().any(|i| i.id == ItemId::ExtraKeyF1));
+        assert!(!f1_only_items.iter().any(|i| i.id == ItemId::ExtraKeyF2));
+        assert!(!f1_only_items.iter().any(|i| i.id == ItemId::ExtraFnSwitchOn));
+        assert!(!f1_only_items.iter().any(|i| i.id == ItemId::ExtraFnSwitchOff));
 
         let _ = std::fs::remove_dir_all(prefix);
     }
