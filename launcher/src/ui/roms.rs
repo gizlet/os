@@ -94,8 +94,12 @@ pub struct RomsUi {
     pub sidebar_scroll: f32,
     pub list_scroll: f32,
     pub list_target: f32,
+    pub tools_scroll: f32,
+    pub tools_target: f32,
     pub dense_list_y: f32,
     pub dense_list_target: f32,
+    pub picker_list_y: f32,
+    pub picker_list_target: f32,
     last_scope: RomsScope,
     last_platform_idx: usize,
     last_filter_tags: u32,
@@ -106,15 +110,19 @@ pub struct RomsUi {
 impl RomsUi {
     pub fn scrolling(&self) -> bool {
         (self.list_scroll - self.list_target).abs() > 2.0
+            || (self.tools_scroll - self.tools_target).abs() > 2.0
     }
 
     pub fn moving(&self, now: f64, app: &App) -> bool {
-        if app.in_roms_list() {
+        if app.in_rom_match_picker() {
+            (self.picker_list_y - self.picker_list_target).abs() > 0.25
+        } else if app.in_roms_list() {
             (self.dense_list_y - self.dense_list_target).abs() > 0.25
                 || app.roms.busy()
                 || app.roms.is_loading_disk()
         } else {
             (self.list_scroll - self.list_target).abs() > 0.25
+                || (self.tools_scroll - self.tools_target).abs() > 0.25
                 || now - app.roms.moved < 0.24
                 || app.roms.busy()
                 || app.roms.is_loading_disk()
@@ -154,7 +162,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
     }
-    for tok in [T::RomsAllCards, T::RomsGroupTools] {
+    for tok in [T::RomsAllCards, T::RomsManualTab, T::RomsGroupTools] {
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
     if app.roms.showing_tools_pane() {
@@ -162,6 +170,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsToolFastScan,
             T::RomsToolDeepScan,
             T::RomsToolSyncRules,
+            T::RomsToolImportSaves,
             T::RomsToolClearOffline,
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
@@ -176,6 +185,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsEmptyUnindexedTitle,
             T::RomsEmptyNoRulesTitle,
             T::RomsEmptyNoMatchesTitle,
+            T::RomsManualEmptyTitle,
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
         }
@@ -185,6 +195,8 @@ pub fn prewarm(p: &mut Painter, app: &App) {
             T::RomsEmptyRescanBtn,
             T::RomsEmptyClearFilterBtn,
             T::RomsEmptyRemoveOfflineBtn,
+            T::RomsManualAddTile,
+            T::RomsManualEmptyDesc,
             T::RomsAutoInitSyncing,
             T::RomsEmptyCancelHint,
             T::RomsWelcomeSubtitle,
@@ -349,13 +361,13 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
     let sidebar_items = app.roms.sidebar_items();
     let has_cards = !app.roms.cards.is_empty();
     let cards_start_idx = 1usize; // 0 = All ROMs, 1.. = individual storage cards
-    let tools_start_idx = 1 + app.roms.cards.len();
+    let manual_start_idx = 1 + app.roms.cards.len();
     let mut left_focus_y = 8.0f32;
     let mut left_total = 8.0f32;
     for (i, _) in sidebar_items.iter().enumerate() {
         if has_cards && i == cards_start_idx {
             left_total += 8.0 + LEFT_GROUP_H;
-        } else if i == tools_start_idx {
+        } else if i == manual_start_idx {
             left_total += 12.0;
         }
         if i == app.roms.sidebar_sel {
@@ -388,7 +400,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                 pal.faint,
             );
             y += LEFT_GROUP_H;
-        } else if i == tools_start_idx {
+        } else if i == manual_start_idx {
             p.rect(14.0, y + 6.0, LEFT_W - 28.0, 1.0, 0.0, alpha(pal.on_surface, 0.08));
             y += 12.0;
         }
@@ -403,6 +415,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                     .cards
                     .get(ci)
                     .is_some_and(|c| app.roms.active_card_volume() == Some(c.volume_key.as_str())),
+                RomsSidebarItem::Manual => app.roms.active_scope == RomsScope::Manual,
                 RomsSidebarItem::Tools => false,
             }
         };
@@ -498,6 +511,36 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                         p.text_right(&right_text, rx + rw - 8.0, cy, SMALL, Weight::Bold, right_col);
                     }
                 }
+                RomsSidebarItem::Manual => {
+                    let ic = if active_style { pal.primary } else { tone(p, rgb(BLUE)) };
+                    p.text_center("＋", rx + 18.0, cy - 0.5, CAPTION, Weight::Bold, ic);
+                    let count_str = app.roms.manual_games_count().to_string();
+                    let cw = p.measure(&count_str, SMALL, Weight::Bold);
+                    let wt = if active_style { Weight::Bold } else { Weight::Regular };
+                    let lbl = fit_line(
+                        p,
+                        T::RomsManualTab.get(l),
+                        (rw - 34.0 - cw - 12.0).max(32.0),
+                        CAPTION,
+                        wt,
+                    );
+                    p.text_mid(
+                        &lbl,
+                        rx + 32.0,
+                        cy,
+                        CAPTION,
+                        wt,
+                        if active_style { pal.primary } else { pal.on_surface },
+                    );
+                    p.text_right(
+                        &count_str,
+                        rx + rw - 8.0,
+                        cy,
+                        SMALL,
+                        Weight::Bold,
+                        if active_style { pal.primary } else { pal.faint },
+                    );
+                }
                 RomsSidebarItem::Tools => {
                     let spinning = app.roms.busy();
                     let ic = if active_style { pal.primary } else { tone(p, rgb(0x2f8fe0)) };
@@ -549,7 +592,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
     let pane_x = LEFT_W + 1.0;
     let pane_w = (w - pane_x).max(160.0);
     if showing_tools {
-        draw_tools_pane(p, app, pane_x, pane_w, panel_none, in_pane, pop);
+        draw_tools_pane(ui, p, app, dt, pane_x, pane_w, panel_none, in_pane, pop);
         p.opacity = prev_op;
         return;
     }
@@ -662,7 +705,9 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
     if app.roms.games.is_empty() {
         draw_empty_hero(p, app, pane_x, pane_w, list_top, list_h, panel_none, in_pane, pop);
     } else {
-        let count = app.roms.games.len();
+        let has_add_tile = app.roms.showing_manual_scope();
+        let tile_offset = usize::from(has_add_tile);
+        let count = app.roms.grid_tile_count();
         let cols = app.roms.cols_pref.clamp(3, 5);
         app.roms.grid_cols.set(cols);
         let tile = grid_tile_size(w, cols);
@@ -696,6 +741,16 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             dt,
         );
         let scroll = ui.roms_ui.list_scroll;
+
+        let draw_add_tile = |p: &mut Painter, x: f32, y: f32, s: f32, focused: bool| {
+            let accent = rgb(BLUE);
+            let bg = alpha(accent, if focused { 0.24 } else { 0.13 });
+            p.rect(x, y, s, s, TILE_R, bg);
+            p.outline(x, y, s, s, TILE_R, 1.8, alpha(accent, if focused { 0.9 } else { 0.55 }));
+            p.text_center("＋", x + s * 0.5, y + s * 0.42, init_sz * 0.85, Weight::Bold, tone(p, accent));
+            let lbl = fit_line(p, T::RomsManualAddTile.get(l), (s - 10.0).max(24.0), SMALL, Weight::Bold);
+            p.text_center(&lbl, x + s * 0.5, y + s * 0.74, SMALL, Weight::Bold, pal.on_surface);
+        };
 
         let local_icon_ref = |game: &RomGameRow| {
             game.installed.then(|| {
@@ -777,9 +832,16 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         let range_end = (pref_last_row * cols).min(count);
 
         for i in range_start..range_end {
-            let game = &app.roms.games[i];
             let x = x0 + (i % cols) as f32 * stride;
             let y = grid_top + (i / cols) as f32 * stride - scroll;
+            if has_add_tile && i == 0 {
+                if y < h && y + tile > list_top && !(show_ring && sel == 0) {
+                    draw_add_tile(p, x, y, tile, false);
+                }
+                continue;
+            }
+            let gi = i - tile_offset;
+            let game = &app.roms.games[gi];
             if y >= h || y + tile <= list_top {
                 if let Some((path, stamp)) = local_icon_ref(game) {
                     let _ = ui.art.request_icon(path, stamp, false, app.time);
@@ -801,7 +863,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                     batch_color.push((t, x, y));
                 }
             }
-            visible_unfocused.push((i, x, y, tex, unplayable));
+            visible_unfocused.push((gi, x, y, tex, unplayable));
         }
 
         if !batch_color.is_empty() {
@@ -810,8 +872,8 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         if !batch_gray.is_empty() {
             ui.art.draw_square_frames_batch_styled(p, tile, TILE_R, &batch_gray, 1.0, UNPLAYABLE_TINT);
         }
-        for (i, x, y, tex, unplayable) in visible_unfocused {
-            let game = &app.roms.games[i];
+        for (gi, x, y, tex, unplayable) in visible_unfocused {
+            let game = &app.roms.games[gi];
             if !tex.is_some_and(|t| t.id != 0) {
                 draw_placeholder(p, game, x, y, tile, unplayable);
             }
@@ -819,11 +881,16 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         }
 
         if show_ring {
-            if let Some(game) = app.roms.games.get(sel) {
-                let grow = 8.0f32;
-                let s = tile + grow;
-                let x = x0 + (sel % cols) as f32 * stride - grow * 0.5;
-                let y = grid_top + (sel / cols) as f32 * stride - grow * 0.5 - scroll;
+            let grow = 8.0f32;
+            let s = tile + grow;
+            let x = x0 + (sel % cols) as f32 * stride - grow * 0.5;
+            let y = grid_top + (sel / cols) as f32 * stride - grow * 0.5 - scroll;
+            if has_add_tile && sel == 0 {
+                if y <= h + 20.0 && y + s >= list_top - 20.0 {
+                    draw_add_tile(p, x, y, s, true);
+                    ring(p, x, y, s, s, TILE_R, pop);
+                }
+            } else if let Some(game) = app.roms.games.get(sel - tile_offset) {
                 if y <= h + 20.0 && y + s >= list_top - 20.0 {
                     let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
                         && app.store.job_for_id(&game.id).is_none();
@@ -1206,6 +1273,14 @@ fn draw_empty_hero(
                 rgb(0x7b61d9),
                 Some(T::RomsEmptyClearFilterBtn.get(l)),
             )
+        } else if app.roms.showing_manual_scope() {
+            (
+                T::RomsManualEmptyTitle.get(l).into(),
+                T::RomsManualEmptyDesc.get(l).into(),
+                Glyph::Gamepad,
+                rgb(BLUE),
+                Some(T::RomsManualAddTile.get(l)),
+            )
         } else if let Some(off) = offline_card {
             (
                 T::RomsEmptyOfflineTitle.get(l).into(),
@@ -1341,6 +1416,9 @@ fn draw_empty_hero(
                 RomsEmptyAction::AutoInit => {
                     draw_glyph(p, Glyph::Download, start_x + 7.5, btn_cy, 15.0, fg, bg);
                 }
+                RomsEmptyAction::AddManualGame => {
+                    p.text_center("＋", start_x + 7.5, btn_cy - 0.5, LABEL, Weight::Bold, fg);
+                }
                 RomsEmptyAction::RemoveOfflineCard => {
                     icons::cross_circle(p, start_x + 7.5, btn_cy, 16.0, fg);
                 }
@@ -1387,9 +1465,12 @@ fn draw_offline_card_banner(p: &mut Painter, app: &App, pane_x: f32, pane_w: f32
     top_y + BANNER_H
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tools_pane(
+    ui: &mut Ui,
     p: &mut Painter,
     app: &App,
+    dt: f32,
     pane_x: f32,
     pane_w: f32,
     panel_none: bool,
@@ -1435,23 +1516,36 @@ fn draw_tools_pane(
     // 2. Optional active background job progress banner.
     let content_top = draw_job_banner(p, app, pane_x, pane_w, sub_y + SUBBAR_H);
 
-    // 3. One-tap action cards (`快速扫描`, `深度扫描`, `同步规则`, plus `清理离线卡索引` when offline cards exist).
+    // 3. Scrollable one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`, `导入旧存档`, plus `清理离线卡索引`).
     let actions = app.roms.tool_actions();
     let offline_count = app.roms.offline_cards_count();
     let card_x = pane_x + LIST_PAD_X;
-    let card_w = (pane_w - LIST_PAD_X * 2.0).max(140.0);
-    let compact = actions.len() > 3;
-    let gap = if compact { 6.0 } else { TOOL_CARD_GAP };
-    let pad_top = if compact { 8.0 } else { LIST_PAD_Y + 4.0 };
-    let avail_h = (body_bot - content_top - pad_top - 8.0).max(160.0);
-    let card_h = if compact {
-        ((avail_h - gap * (actions.len().saturating_sub(1) as f32)) / actions.len() as f32)
-            .floor()
-            .clamp(56.0, TOOL_CARD_H)
-    } else {
-        TOOL_CARD_H
-    };
-    let mut ry = content_top + pad_top;
+    let card_w = (pane_w - LIST_PAD_X * 2.0 - 6.0).max(140.0);
+    let gap = 7.0f32;
+    let pad_top = 10.0f32;
+    let card_h = 64.0f32;
+    let stride = card_h + gap;
+    let view_h = (body_bot - content_top).max(1.0);
+    let total_h = pad_top + actions.len() as f32 * card_h + actions.len().saturating_sub(1) as f32 * gap + 12.0;
+    let max_scroll = (total_h - view_h).max(0.0);
+    let sel = app.roms.tool_sel.min(actions.len().saturating_sub(1));
+    if in_pane {
+        let fy = pad_top + sel as f32 * stride;
+        if fy < ui.roms_ui.tools_target + 6.0 {
+            ui.roms_ui.tools_target = (fy - 6.0).max(0.0);
+        }
+        if fy + card_h > ui.roms_ui.tools_target + view_h - 8.0 {
+            ui.roms_ui.tools_target = (fy + card_h - view_h + 8.0).max(0.0);
+        }
+    }
+    ui.roms_ui.tools_target = ui.roms_ui.tools_target.clamp(0.0, max_scroll);
+    ui.roms_ui.tools_scroll = approach(
+        ui.roms_ui.tools_scroll.min(max_scroll),
+        ui.roms_ui.tools_target,
+        15.0,
+        dt,
+    );
+    let scroll = ui.roms_ui.tools_scroll;
 
     let rules_desc = if app.roms.rules.entries.is_empty() {
         T::RomsToolSyncRulesEmptyDesc.get(l).to_string()
@@ -1466,7 +1560,8 @@ fn draw_tools_pane(
         )
     };
 
-    let sel = app.roms.tool_sel.min(actions.len().saturating_sub(1));
+    p.push_clip(Rect::new(pane_x, content_top, pane_w, view_h));
+    let mut ry = content_top + pad_top - scroll;
     for (idx, action) in actions.iter().copied().enumerate() {
         let is_focused = in_pane && panel_none && idx == sel;
         let rh = card_h;
@@ -1495,6 +1590,14 @@ fn draw_tools_pane(
                 app.roms.active_job == Some(RomsJobKind::SyncRules),
                 T::RomsRulesSyncingBtn.get(l),
             ),
+            RomsToolAction::ImportSaves => (
+                Some(Glyph::Storage),
+                TEAL,
+                T::RomsToolImportSaves.get(l),
+                T::RomsToolImportSavesDesc.get(l).to_string(),
+                app.roms.busy() && app.roms.active_job.is_none(),
+                T::RomsToolRunningBtn.get(l),
+            ),
             RomsToolAction::ClearOfflineCards => (
                 None,
                 RED,
@@ -1505,56 +1608,59 @@ fn draw_tools_pane(
             ),
         };
 
-        if is_focused {
-            card(p, card_x, ry, card_w, rh, 12.0);
-        } else {
-            p.rect(
-                card_x,
-                ry,
-                card_w,
-                rh,
-                12.0,
-                if pal.dark { alpha(pal.surface, 0.78) } else { alpha(pal.surface, 0.90) },
-            );
-        }
+        if ry + rh >= content_top && ry <= body_bot {
+            if is_focused {
+                card(p, card_x, ry, card_w, rh, 12.0);
+            } else {
+                p.rect(
+                    card_x,
+                    ry,
+                    card_w,
+                    rh,
+                    12.0,
+                    if pal.dark { alpha(pal.surface, 0.78) } else { alpha(pal.surface, 0.90) },
+                );
+            }
 
-        let accent = rgb(hue);
-        let icon_cx = card_x + 30.0;
-        let icon_cy = ry + rh * 0.5;
-        let icon_r = if compact { 17.0 } else { 19.0 };
-        p.circle(icon_cx, icon_cy, icon_r, alpha(accent, 0.16));
-        if running {
-            icons::spinner(p, icon_cx, icon_cy, 9.0, 2.2, tone(p, accent));
-        } else if let Some(g) = icon {
-            draw_glyph(p, g, icon_cx, icon_cy, 17.5, tone(p, accent), pal.surface);
-        } else {
-            icons::cross_circle(p, icon_cx, icon_cy, 19.0, tone(p, accent));
-        }
+            let accent = rgb(hue);
+            let icon_cx = card_x + 30.0;
+            let icon_cy = ry + rh * 0.5;
+            p.circle(icon_cx, icon_cy, 17.5, alpha(accent, 0.16));
+            if running {
+                icons::spinner(p, icon_cx, icon_cy, 9.0, 2.2, tone(p, accent));
+            } else if let Some(g) = icon {
+                draw_glyph(p, g, icon_cx, icon_cy, 17.0, tone(p, accent), pal.surface);
+            } else {
+                icons::cross_circle(p, icon_cx, icon_cy, 18.5, tone(p, accent));
+            }
 
-        let line1_y = ry + rh * 0.36;
-        let line2_y = ry + rh * 0.72;
-        let tx = card_x + 60.0;
-        let title_right = if running {
-            let btn_h = 26.0;
-            let btn_w = p.measure(busy_btn, SMALL, Weight::Bold) + 18.0;
-            let btn_x = card_x + card_w - 12.0 - btn_w;
-            p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, alpha(accent, 0.22));
-            p.text_center(busy_btn, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, tone(p, accent));
-            btn_x - 10.0
-        } else {
-            card_x + card_w - 12.0
-        };
-        let title_fit = fit_line(p, title, (title_right - tx).max(40.0), LABEL, Weight::Bold);
-        p.text_mid(&title_fit, tx, line1_y, LABEL, Weight::Bold, pal.on_surface);
+            let line1_y = ry + rh * 0.36;
+            let line2_y = ry + rh * 0.72;
+            let tx = card_x + 60.0;
+            let title_right = if running {
+                let btn_h = 24.0;
+                let btn_w = p.measure(busy_btn, SMALL, Weight::Bold) + 18.0;
+                let btn_x = card_x + card_w - 12.0 - btn_w;
+                p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, alpha(accent, 0.22));
+                p.text_center(busy_btn, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, tone(p, accent));
+                btn_x - 10.0
+            } else {
+                card_x + card_w - 12.0
+            };
+            let title_fit = fit_line(p, title, (title_right - tx).max(40.0), LABEL, Weight::Bold);
+            p.text_mid(&title_fit, tx, line1_y, LABEL, Weight::Bold, pal.on_surface);
 
-        let desc_fit = fit_line(p, &desc, (card_x + card_w - 12.0 - tx).max(40.0), SMALL, Weight::Regular);
-        p.text_mid(&desc_fit, tx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
+            let desc_fit = fit_line(p, &desc, (card_x + card_w - 12.0 - tx).max(40.0), SMALL, Weight::Regular);
+            p.text_mid(&desc_fit, tx, line2_y, SMALL, Weight::Regular, pal.on_surface_variant);
 
-        if is_focused {
-            tight_ring(p, card_x, ry, card_w, rh, 12.0, pop);
+            if is_focused {
+                tight_ring(p, card_x, ry, card_w, rh, 12.0, pop);
+            }
         }
         ry += rh + gap;
     }
+    p.pop_clip();
+    draw_scrollbar(p, pane_x + pane_w - 6.0, content_top + 6.0, (view_h - 12.0).max(20.0), scroll, total_h);
 }
 
 #[cfg(test)]
@@ -1593,6 +1699,7 @@ mod tests {
                 enabled: true,
                 system: false,
                 preserves_rom_stem: None,
+                save_import: Default::default(),
             }],
             Some("W/\"test\"".into()),
         );

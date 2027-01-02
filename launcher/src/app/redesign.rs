@@ -245,7 +245,7 @@ impl NavModule {
     pub fn from_page(page: Page) -> Self {
         match page {
             Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
-            Page::Roms => Self::Roms,
+            Page::Roms | Page::RomMatchPicker => Self::Roms,
             Page::NowPlaying => Self::NowPlaying,
             Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch => Self::Store,
             Page::Services
@@ -2412,6 +2412,15 @@ impl App {
             Page::Kids => T::NavHome.get(l).into(),
             Page::Library => T::NavHomeAll.get(l).into(),
             Page::Roms => T::NavRoms.get(l).into(),
+            Page::RomMatchPicker => {
+                let plat = self
+                    .roms
+                    .picker
+                    .as_ref()
+                    .and_then(|p| self.rom_platform_label(Some(&p.platform)))
+                    .unwrap_or_else(|| "ROM".into());
+                T::RomsMatchPickerTitle.fmt(l, &[&plat])
+            }
             Page::NowPlaying => T::NowPlaying.get(l).into(),
             Page::Services => T::Services.get(l).into(),
             Page::Power => T::Power.get(l).into(),
@@ -2448,7 +2457,7 @@ impl App {
             }
             Page::AppDetails => self
                 .selected_app()
-                .map(|a| a.manifest.name_for(self.lang_code()).to_string())
+                .map(|a| self.app_display_name(a))
                 .or_else(|| {
                     self.selected_pending_rom()
                         .map(|g| g.name_for(self.lang_code()).to_string())
@@ -4512,6 +4521,7 @@ mod home_download_visibility_tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,

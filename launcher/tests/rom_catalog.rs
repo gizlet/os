@@ -431,6 +431,7 @@ fn legacy_rom_rules_migrates_and_404_summary_falls_back_cleanly() {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -604,6 +605,7 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
         color: Some("#d9484d".into()),
         device_icon_url: None,
         runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: vec!["--core".into(), "fceumm".into()],
         entry: Some("rom/game.nes".into()),
@@ -637,6 +639,7 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
         color: None,
         device_icon_url: None,
         runner: Some("github.com/other/missing-emu".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: Vec::new(),
         entry: Some("rom/game.nes".into()),
@@ -664,6 +667,7 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
         color: Some("#d9484d".into()),
         device_icon_url: None,
         runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: vec!["--core".into(), "nestopia".into()],
         entry: Some("rom/game.nes".into()),
@@ -702,8 +706,12 @@ fn generic_discovery_precedence_exclusions_headers_and_isolated_per_rom_shell() 
         .unwrap()
         .expect("match cache");
     assert_eq!(mc.results.len(), 1, "only exact Contra should be in exact results");
-    assert_eq!(mc.generic_matches.len(), 1, "only My_Homebrew_Game.nes should match generic rule");
-    let gm = &mc.generic_matches[0];
+    assert!(mc.generic_complete, "new caches retain all generic matches for zero-IO collision spillover");
+    let gm = mc
+        .generic_matches
+        .iter()
+        .find(|m| m.display_path.ends_with("My_Homebrew_Game.nes"))
+        .expect("My_Homebrew_Game.nes must be present in generic_matches");
     assert_eq!(gm.title, "My Homebrew Game");
     assert_eq!(gm.descriptor_repo, "gizlet.io/idy/platform-nes", "installed runner descriptor must win");
     assert!(gm.synthetic_id.starts_with("io.gizlet.rom.nes."));
@@ -813,6 +821,7 @@ fn codex_regressions_dir_ports_stable_ids_can_direct_launch_and_partial_404_fall
         color: None,
         device_icon_url: None,
         runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: Vec::new(),
         entry: Some("rom/game.nes".into()),
@@ -841,6 +850,7 @@ fn codex_regressions_dir_ports_stable_ids_can_direct_launch_and_partial_404_fall
         color: None,
         device_icon_url: None,
         runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: Vec::new(),
         entry: Some("rom/game.nes".into()),
@@ -1201,6 +1211,7 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
         color: Some("#d9484d".into()),
         device_icon_url: Some("https://gizlet.io/assets/gizlet.io/community/nes-alt/v0.1.0/~device/icon.png".into()),
         runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: vec!["--core".into(), "fceumm".into()],
         entry: Some("rom/game.nes".into()),
@@ -1228,6 +1239,7 @@ fn builtin_generic_seed_discovers_roms_offline_and_yields_to_cloud_descriptors()
         color: None,
         device_icon_url: None,
         runner: Some("github.com/gizlet/runtime-ppsspp".into()),
+        runner_id: None,
         runtimes: Vec::new(),
         args: Vec::new(),
         entry: Some("rom/game.iso".into()),
@@ -1706,6 +1718,7 @@ fn generic_single_rom_zip_prefers_outer_title_decodes_gbk_sjis_and_preserves_b64
         rules_rev: 0,
         rules_hash: 0,
         offline_preview: false,
+        generic_complete: false,
         results: Vec::new(),
         generic_matches: vec![
             rom_catalog::GenericRomMatch {
@@ -1851,6 +1864,7 @@ fn rescanning_installed_gbk_and_sjis_zip_preserves_synthetic_id_and_saves() {
         rules_rev: 0,
         rules_hash: 0,
         offline_preview: false,
+        generic_complete: false,
         results: Vec::new(),
         generic_matches: vec![
             rom_catalog::GenericRomMatch {
@@ -2095,6 +2109,388 @@ fn generic_platform_descriptor_cannot_be_launched_or_auto_bound() {
     }))
     .unwrap();
     assert!(store_pkg.is_generic_rom_descriptor());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t329_one_to_one_collision_spillover_isolates_hacks_and_saves() {
+    use gizlet_packages::rom_overrides::RomOverridesFile;
+
+    let base = temp_dir("t329-collision-spillover");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/gba")).unwrap();
+
+    // Three GBA ROMs all sharing GBA Header Code `BPRE` at offset 172:
+    // 1. Original FireRed
+    // 2. AshGray hack
+    // 3. Radical Red hack
+    let make_gba = |tag: &[u8]| {
+        let mut buf = vec![0u8; 256];
+        buf[172..176].copy_from_slice(b"BPRE");
+        buf[200..200 + tag.len()].copy_from_slice(tag);
+        buf
+    };
+    fs::write(card.join("roms/gba/口袋妖怪-火红.gba"), make_gba(b"ORIG")).unwrap();
+    fs::write(card.join("roms/gba/圣灰改版.gba"), make_gba(b"ASHG")).unwrap();
+    fs::write(card.join("roms/gba/激进红4.1汉化.gba"), make_gba(b"RADR")).unwrap();
+
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:T329-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let mut firered_names = BTreeMap::new();
+    firered_names.insert("zh-CN".into(), "口袋妖怪 火红".into());
+    let firered_rule = RomRuleEntry {
+        repo: "gizlet.io/idy/gba-pokemon-firered".into(),
+        id: "io.gizlet.gba.pokemon-firered".into(),
+        name: "Pokemon FireRed".into(),
+        names: firered_names,
+        platform: Some("gba".into()),
+        tags: vec!["rpg".into()],
+        color: Some("#d9484d".into()),
+        device_icon_url: None,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.gba".into(),
+        required: true,
+        download: false,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: Some("io.gizlet.runtime-rag".into()),
+        runtimes: vec!["github.com/gizlet/runtime-rag".into()],
+        args: vec!["--core".into(), "mgba".into()],
+        entry: Some("rom/game.gba".into()),
+        can_direct_launch: true,
+        generic: false,
+        downloads: 1000,
+        fame: 500,
+        detect: vec![DetectRule {
+            extensions: vec![".gba".into()],
+            checks: vec![DetectCheck {
+                offset: Some(172),
+                equals: Some(StringOrVec(vec!["BPRE".into()])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let rules = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 100,
+        updated_at: "2027-01-01T00:00:00Z".into(),
+        entries: vec![firered_rule],
+        shard_revs: BTreeMap::from([("gba".into(), 100)]),
+    };
+
+    let mc = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("match cache");
+    assert!(mc.generic_complete);
+
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let runtime_specs = HashSet::from([
+        "io.gizlet.runtime-rag".to_string(),
+        "github.com/gizlet/runtime-rag".to_string(),
+    ]);
+    let built = rom_catalog::build_rom_games_full(
+        &rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &runtime_specs,
+        &HashSet::new(),
+        &local_assets::AssetBindings::default(),
+        &RomOverridesFile::default(),
+        "zh-CN",
+    );
+    // ALL THREE ROMs must be visible — ZERO vanished hacks!
+    assert_eq!(built.games.len(), 3, "FireRed + 2 hacks must all appear: {:?}", built.games);
+
+    let exact_fr = built
+        .games
+        .iter()
+        .find(|g| g.id == "io.gizlet.gba.pokemon-firered")
+        .expect("original FireRed wins exact shell");
+    assert!(exact_fr.primary_path.contains("火红"));
+    assert!(exact_fr.exact_source.is_some());
+
+    let spilled: Vec<_> = built
+        .games
+        .iter()
+        .filter(|g| g.id.starts_with("io.gizlet.rom.gba."))
+        .collect();
+    assert_eq!(spilled.len(), 2, "both hacks must spill to independent synthetic IDs");
+    assert_ne!(spilled[0].id, spilled[1].id, "each hack gets its own isolated app_id & saves dir");
+
+    // Provisioning the exact winner and one spilled hack binds each strictly to its own file!
+    let fr_id = provision_direct_launch_shell(&base, &lib, &store, exact_fr, None, &mounted).unwrap();
+    let hack_id = provision_direct_launch_shell(&base, &lib, &store, spilled[0], None, &mounted).unwrap();
+    assert_ne!(fr_id, hack_id);
+    let bindings = local_assets::load_bindings(&base);
+    assert!(bindings.apps[&fr_id]["rom"].path.contains("火红"));
+    assert!(!bindings.apps[&hack_id]["rom"].path.contains("火红"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t329_additional_binding_and_orthogonal_manual_tab_and_t337_saves() {
+    use gizlet_packages::rom_overrides::{self, AdditionalBinding, ManualRomEntry};
+    use gizlet_packages::rom_saves::{
+        self, SaveImportAction, SaveImportMode, SaveImportState,
+    };
+
+    let base = temp_dir("t329-t337-e2e");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/gba")).unwrap();
+    fs::create_dir_all(card.join("roms/nds")).unwrap();
+    fs::create_dir_all(card.join("roms/n64")).unwrap();
+
+    // Unmatched GBA ROM + legacy .sav + .rtc next to it.
+    fs::write(card.join("roms/gba/0042_晓月汉化.gba"), b"GBA_UNMATCHED_CN_HACK").unwrap();
+    fs::write(card.join("roms/gba/0042_晓月汉化.sav"), b"LEGACY_ARIA_SAVE_V1").unwrap();
+    fs::write(card.join("roms/gba/0042_晓月汉化.rtc"), b"LEGACY_ARIA_RTC_V1").unwrap();
+    // Rejected legacy formats: DraStic .dsv and raw N64 .sav must NEVER be discovered.
+    fs::write(card.join("roms/nds/dq9.nds"), b"NDS_ROM").unwrap();
+    fs::write(card.join("roms/nds/dq9.dsv"), b"DRASTIC_SAVE").unwrap();
+    fs::write(card.join("roms/n64/mario64.z64"), b"N64_ROM").unwrap();
+    fs::write(card.join("roms/n64/mario64.sav"), b"RAW_N64_EEPROM").unwrap();
+
+    install_mock_runtime(&base, "io.gizlet.runtime-rag", "github.com/gizlet/runtime-rag");
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:E2E-TF2".into(),
+        label: "TF2".into(),
+        mount_root: card_canon,
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+
+    let mut aria_names = BTreeMap::new();
+    aria_names.insert("zh-CN".into(), "恶魔城：晓月圆舞曲".into());
+    let aria_rule = RomRuleEntry {
+        repo: "gizlet.io/idy/gba-castlevania-aria".into(),
+        id: "io.gizlet.gba.castlevania-aria".into(),
+        name: "Castlevania: Aria of Sorrow".into(),
+        names: aria_names,
+        platform: Some("gba".into()),
+        tags: vec!["act".into()],
+        color: Some("#6f63e6".into()),
+        device_icon_url: None,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/aria.gba".into(),
+        required: true,
+        download: false,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: Some("io.gizlet.runtime-rag".into()),
+        runtimes: vec!["github.com/gizlet/runtime-rag".into()],
+        args: vec!["--core".into(), "mgba".into()],
+        entry: Some("rom/aria.gba".into()),
+        can_direct_launch: true,
+        generic: false,
+        downloads: 500,
+        fame: 200,
+        detect: vec![DetectRule {
+            extensions: vec![".gba".into()],
+            sha256: vec!["0000000000000000000000000000000000000000000000000000000000000000".into()],
+            ..Default::default()
+        }],
+    };
+    let rules = RomRulesCache {
+        schema: ROM_RULES_SCHEMA,
+        epoch: 1,
+        rev: 101,
+        updated_at: "2027-01-01T00:00:00Z".into(),
+        entries: vec![aria_rule],
+        shard_revs: BTreeMap::from([("gba".into(), 101)]),
+    };
+
+    match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel).unwrap();
+    let (cards, caches) = list_rom_cards(&base, &mounted);
+    let runtime_specs = HashSet::from([
+        "io.gizlet.runtime-rag".to_string(),
+        "github.com/gizlet/runtime-rag".to_string(),
+    ]);
+
+    // 1. Initially unmatched -> appears as generic ROM with `io.gizlet.rom.gba.*`.
+    let built0 = rom_catalog::build_rom_games_full(
+        &rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &runtime_specs,
+        &HashSet::new(),
+        &local_assets::AssetBindings::default(),
+        &rom_overrides::RomOverridesFile::default(),
+        "zh-CN",
+    );
+    let gba_gen = built0
+        .games
+        .iter()
+        .find(|g| g.id.starts_with("io.gizlet.rom.gba."))
+        .expect("unmatched gba generic row");
+    assert!(!built0.auto_occupied_game_ids.contains("io.gizlet.gba.castlevania-aria"));
+
+    // 2. Pure positive Additional Binding attaches `0042_晓月汉化.gba` to unclaimed `castlevania-aria`.
+    let fk = rom_overrides::rom_file_key("uuid:E2E-TF2", "roms/gba/0042_晓月汉化.gba", None, None);
+    let (ov, _) = rom_overrides::update(&base, |ov| {
+        ov.set_additional_binding(
+            fk.clone(),
+            AdditionalBinding {
+                repo: "gizlet.io/idy/gba-castlevania-aria".into(),
+                id: "io.gizlet.gba.castlevania-aria".into(),
+                volume_key: Some("uuid:E2E-TF2".into()),
+                display_path: Some("roms/gba/0042_晓月汉化.gba".into()),
+                zip_entry: None,
+                zip_entry_b64: None,
+            },
+        );
+        // 3. Orthogonal Manual Tab entry for the EXACT same file coexists without interfering!
+        let mid = rom_overrides::manual_rom_synthetic_id(
+            "gba",
+            "github.com/gizlet/runtime-rag",
+            &["--core".into(), "mgba".into()],
+            "uuid:E2E-TF2",
+            "roms/gba/0042_晓月汉化.gba",
+            None,
+            None,
+        );
+        ov.upsert_manual_game(ManualRomEntry {
+            id: mid,
+            platform: "gba".into(),
+            runner: "github.com/gizlet/runtime-rag".into(),
+            runner_id: Some("io.gizlet.runtime-rag".into()),
+            args: vec!["--core".into(), "mgba".into()],
+            entry: Some("rom/game.gba".into()),
+            volume_key: "uuid:E2E-TF2".into(),
+            display_path: "roms/gba/0042_晓月汉化.gba".into(),
+            zip_entry: None,
+            zip_entry_b64: None,
+            title: Some("我的自建晓月".into()),
+        });
+    })
+    .unwrap();
+
+    let built1 = rom_catalog::build_rom_games_full(
+        &rules,
+        &cards,
+        &caches,
+        None,
+        &[],
+        &runtime_specs,
+        &HashSet::new(),
+        &local_assets::AssetBindings::default(),
+        &ov,
+        "zh-CN",
+    );
+    let bound_aria = built1
+        .games
+        .iter()
+        .find(|g| g.id == "io.gizlet.gba.castlevania-aria")
+        .expect("additional binding must surface Store shell");
+    assert!(bound_aria.exact_source.as_ref().is_some_and(|s| s.is_additional_binding));
+    assert!(!built1.games.iter().any(|g| g.id == gba_gen.id), "old generic row replaced cleanly");
+
+    let manual_rows = rom_catalog::build_manual_rom_games(
+        &ov,
+        &cards,
+        &[],
+        &runtime_specs,
+        &HashSet::new(),
+        "zh-CN",
+    );
+    assert_eq!(manual_rows.len(), 1);
+    assert_eq!(manual_rows[0].name, "我的自建晓月");
+    assert_eq!(manual_rows[0].runner_id.as_deref(), Some("io.gizlet.runtime-rag"));
+    assert_eq!(manual_rows[0].state, RomGameState::ReadyDirectLaunch);
+
+    // 4. T#337 Legacy battery save discovery & safe import (with exact entry stem `aria.srm`!).
+    let lib = Library::new(base.clone());
+    let mut all_games = built1.games.clone();
+    all_games.extend(manual_rows.clone());
+    let discovered = rom_saves::discover_saves_for_games(
+        &base,
+        lib.profile(),
+        &mounted,
+        &all_games,
+        "zh-CN",
+    );
+    // Only GBA games (`castlevania-aria` + manual game) have valid `.sav`; NDS `.dsv` & N64 `.sav` are rejected!
+    assert_eq!(discovered.len(), 2, "discovered: {discovered:?}");
+    let aria_save = discovered
+        .iter()
+        .find(|c| c.app_id == "io.gizlet.gba.castlevania-aria")
+        .expect("aria save candidate");
+    assert_eq!(aria_save.state, SaveImportState::New);
+    assert!(
+        aria_save.target_path.ends_with("apps/io.gizlet.gba.castlevania-aria/saves/aria.srm"),
+        "target stem must match Store entry `rom/aria.gba`, got {:?}",
+        aria_save.target_path
+    );
+    assert_eq!(aria_save.companion_targets.len(), 1);
+
+    let act1 = rom_saves::import_one_for_profile(&lib, lib.profile(), aria_save, SaveImportMode::NewOnly).unwrap();
+    assert_eq!(act1, SaveImportAction::ImportedNew);
+    assert_eq!(fs::read(&aria_save.target_path).unwrap(), b"LEGACY_ARIA_SAVE_V1");
+    assert_eq!(fs::read(&aria_save.companion_targets[0].1).unwrap(), b"LEGACY_ARIA_RTC_V1");
+
+    // Re-discovering sees AlreadySynced; modifying target sees Conflict -> AllWithBackup creates `.bak.*`.
+    let mut dcache = rom_saves::DirCache::default();
+    let again = rom_saves::discover_save_for_game(&base, lib.profile(), &mounted, bound_aria, "zh-CN", &mut dcache).unwrap();
+    assert_eq!(again.state, SaveImportState::AlreadySynced);
+
+    fs::write(&aria_save.target_path, b"NEWER_IN_GAME_SAVE").unwrap();
+    let mut dcache2 = rom_saves::DirCache::default();
+    let conflict = rom_saves::discover_save_for_game(&base, lib.profile(), &mounted, bound_aria, "zh-CN", &mut dcache2).unwrap();
+    assert_eq!(conflict.state, SaveImportState::Conflict);
+    assert_eq!(
+        rom_saves::import_one_for_profile(&lib, lib.profile(), &conflict, SaveImportMode::NewOnly).unwrap(),
+        SaveImportAction::SkippedConflict
+    );
+    assert_eq!(
+        rom_saves::import_one_for_profile(&lib, lib.profile(), &conflict, SaveImportMode::AllWithBackup).unwrap(),
+        SaveImportAction::ImportedWithBackup
+    );
+    let saves_dir = aria_save.target_path.parent().unwrap();
+    let has_bak = fs::read_dir(saves_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("aria.srm.bak."));
+    assert!(has_bak, "conflict import must create .bak backup");
 
     let _ = fs::remove_dir_all(&base);
 }

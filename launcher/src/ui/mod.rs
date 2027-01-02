@@ -844,6 +844,7 @@ impl Ui {
             Page::Home
                 | Page::Library
                 | Page::Roms
+            | Page::RomMatchPicker
                 | Page::AppDetails
                 | Page::Services
                 | Page::Store
@@ -1012,6 +1013,7 @@ impl Ui {
                 scene::draw_page(self, p, app, dt);
             }
             Page::Roms => roms::draw(self, p, app, dt),
+            Page::RomMatchPicker => dense_list::draw_rom_match_picker(self, p, app, dt),
             Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
             Page::ServiceDetails | Page::AppDetails | Page::ProfileDetails | Page::BtRemoteConfig | Page::GamepadConfig => {
                 settings::details(self, p, app, dt);
@@ -1308,7 +1310,7 @@ impl Ui {
             || self.scene.moving(app.time, app.page(), app)
             || dense_list::az_flash_active(app)
             || (matches!(app.page(), Page::Settings | Page::RuntimeDetails) && self.settings_ui.moving(app.time))
-            || (app.page() == Page::Roms && self.roms_ui.moving(app.time, app))
+            || (matches!(app.page(), Page::Roms | Page::RomMatchPicker) && self.roms_ui.moving(app.time, app))
             || (app.home_shows_welcome_cover()
                 && app.redesign.home_welcome_entered_at.is_some_and(|at| app.time - at < 0.50))
             || hero_moving
@@ -1337,6 +1339,7 @@ fn uses_top_bar(page: Page) -> bool {
         Page::Home
             | Page::Library
             | Page::Roms
+            | Page::RomMatchPicker
             | Page::Services
             | Page::Power
             | Page::Store
@@ -1681,6 +1684,9 @@ fn prewarm_visible_text(
                     }
                 }
             }
+        }
+        Page::RomMatchPicker => {
+            dense_list::prewarm(p, app);
         }
         Page::Settings | Page::RuntimeDetails => {
             for group_tok in crate::app::redesign::SETTINGS_GROUPS {

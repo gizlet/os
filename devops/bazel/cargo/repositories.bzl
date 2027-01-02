@@ -25,6 +25,7 @@ _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # dependency; a dependency missing here, or locked to another commit, fails.
 _LAUNCHER_GIT = {
     "https://github.com/gizlet/device-input": ("f6adbbaacd71c1079348b961f3ed67b78bcf3ff8", "8e0014ac75ce72e129cf455fe8ae5573ef2001ce5a30ebfaf9a43371e7d06d5a"),
+    "https://github.com/gizlet/gizlet": ("d9c6d476125974c12d2c24dc9beb139509858777", "fd705968d1f5f25fa523d571de5ae6e4154ed2bc7dd79317bb7001034c08bc0b"),
     "https://github.com/gizlet/rayui": ("d82788be4e40bda11ff96460d872778ce479ddf6", "994ee2d6f63b8b229322668edc42eb1a9d070d52ffb0d8441cfcf2336d25d186"),
 }
 

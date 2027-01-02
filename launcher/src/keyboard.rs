@@ -148,6 +148,12 @@ pub enum Purpose {
         reply_to: Option<String>,
         quote: Option<String>,
     },
+    /// Custom display title for a local ROM (`rom-overrides.json`).
+    RomRename {
+        file_key: String,
+        app_id: String,
+        is_manual: bool,
+    },
 }
 
 pub enum Outcome {
@@ -239,7 +245,7 @@ impl Keyboard {
         !self.masked && matches!(self.purpose,
             Purpose::StoreSearch | Purpose::ProfileName(_) |
             Purpose::AssetBindPath { .. } | Purpose::AssetImportPath { .. } |
-            Purpose::StoreComment { .. })
+            Purpose::StoreComment { .. } | Purpose::RomRename { .. })
     }
 
     /// Whether X can toggle masking when no word is being edited.
@@ -254,7 +260,26 @@ impl Keyboard {
                 | Purpose::AssetBindPath { .. }
                 | Purpose::AssetImportPath { .. }
                 | Purpose::StoreComment { .. }
+                | Purpose::RomRename { .. }
         )
+    }
+
+    /// Renaming a local ROM's display title (64-char limit, IME enabled; empty resets to default).
+    pub fn rom_title(
+        title: String,
+        current: &str,
+        file_key: String,
+        app_id: String,
+        is_manual: bool,
+    ) -> Keyboard {
+        let mut kb = Keyboard::ssh_password(title, current);
+        kb.purpose = Purpose::RomRename {
+            file_key,
+            app_id,
+            is_manual,
+        };
+        kb.max_len = 64;
+        kb
     }
 
     /// Multi-line comment/reply editor (uses taller wrapped input box and "Send" action key).
