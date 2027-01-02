@@ -7,6 +7,7 @@
 //! posters while Gizlet OS devices decode curated MP4 previews natively with
 //! zero new runtime dependencies.
 
+use gizlet_packages::rom_media::LocalVideoContainer;
 use rayui::ffi;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,7 +98,8 @@ impl VideoPlayer {
         backend::available()
     }
 
-    /// Starts or switches background decoding to `path` if not already playing (or failed) for it.
+    /// Starts or switches background decoding to `path` (Store MP4 preview) if not already
+    /// playing (or failed) for it.
     pub fn ensure(&mut self, path: &Path) {
         if self.active_path.as_deref() == Some(path) || self.failed_path.as_deref() == Some(path) {
             return;
@@ -107,6 +109,24 @@ impl VideoPlayer {
             self.missing_path = Some(path.to_path_buf());
             return;
         }
+        self.spawn_worker(path, LocalVideoContainer::Mp4);
+    }
+
+    /// Starts or switches background decoding to a local TF-card ROM preview video strictly
+    /// contained beneath `vol_root` (`O_NOFOLLOW`, ≤ 64 MiB, `ftyp`/EBML container magic verified).
+    pub fn ensure_local(&mut self, vol_root: &Path, path: &Path) {
+        if self.active_path.as_deref() == Some(path) || self.failed_path.as_deref() == Some(path) {
+            return;
+        }
+        self.stop();
+        let Ok(container) = gizlet_packages::rom_media::validate_local_video(vol_root, path) else {
+            self.failed_path = Some(path.to_path_buf());
+            return;
+        };
+        self.spawn_worker(path, container);
+    }
+
+    fn spawn_worker(&mut self, path: &Path, container: LocalVideoContainer) {
         if !backend::available() {
             self.failed_path = Some(path.to_path_buf());
             return;
@@ -115,8 +135,8 @@ impl VideoPlayer {
         let worker_shared = Arc::clone(&shared);
         let file_path = path.to_path_buf();
         let spawned = std::thread::Builder::new()
-            .name("store-video-dec".into())
-            .spawn(move || backend::decode_loop(&file_path, &worker_shared));
+            .name("preview-video-dec".into())
+            .spawn(move || backend::decode_loop(&file_path, container, &worker_shared));
         match spawned {
             Ok(thread) => {
                 self.active_path = Some(path.to_path_buf());
@@ -226,7 +246,7 @@ impl Drop for VideoPlayer {
 
 #[cfg(unix)]
 mod backend {
-    use super::{DecodedFrame, SharedState, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH};
+    use super::{DecodedFrame, LocalVideoContainer, SharedState, MAX_VIDEO_HEIGHT, MAX_VIDEO_WIDTH};
     use std::ffi::{c_char, c_int, c_uint, c_void, CString};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -239,8 +259,10 @@ mod backend {
     const GST_SEEK_FLAG_KEY_UNIT: c_int = 4;
     const GST_BUFFER_FLAG_CORRUPTED: c_uint = 1 << 8;
     const GST_BUFFER_FLAG_GAP: c_uint = 1 << 11;
-    const PULL_TIMEOUT_NS: u64 = 50_000_000; // 50 ms so stop responds immediately
-    const MAX_IDLE_TIMEOUTS: u32 = 160; // 8 s without frames before failing
+    const GST_MESSAGE_ERROR: c_int = 1 << 1;
+    const PULL_TIMEOUT_NS: u64 = 50_000_000; // 50 ms so stop and fallback respond immediately
+    const FIRST_FRAME_TIMEOUTS: u32 = 30; // 1.5 s max per codec candidate before trying next
+    const MAX_IDLE_TIMEOUTS: u32 = 160; // 8 s without frames after playback started
 
     struct GstApi {
         _hgst: *mut c_void,
@@ -251,6 +273,8 @@ mod backend {
         gst_util_set_object_arg: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
         gst_element_set_state: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
         gst_element_seek_simple: unsafe extern "C" fn(*mut c_void, c_int, c_int, i64) -> c_int,
+        gst_element_get_bus: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
+        gst_bus_pop_filtered: Option<unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void>,
         gst_sample_get_buffer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         gst_sample_get_caps: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         gst_caps_get_structure: unsafe extern "C" fn(*const c_void, c_uint) -> *const c_void,
@@ -319,11 +343,16 @@ mod backend {
                 }
                 Ok(std::mem::transmute_copy(&p))
             }
-            let g_error_free = {
-                let c = CString::new("g_error_free").unwrap();
-                let p = libc::dlsym(hgst, c.as_ptr());
-                if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
+            let opt_sym = |h: *mut c_void, name: &str| {
+                let c = CString::new(name).unwrap();
+                let p = libc::dlsym(h, c.as_ptr());
+                (!p.is_null()).then_some(p)
             };
+            let g_error_free = opt_sym(hgst, "g_error_free").map(|p| std::mem::transmute_copy(&p));
+            let gst_element_get_bus =
+                opt_sym(hgst, "gst_element_get_bus").map(|p| std::mem::transmute_copy(&p));
+            let gst_bus_pop_filtered =
+                opt_sym(hgst, "gst_bus_pop_filtered").map(|p| std::mem::transmute_copy(&p));
             let api = GstApi {
                 _hgst: hgst,
                 _happ: happ,
@@ -333,6 +362,8 @@ mod backend {
                 gst_util_set_object_arg: sym(hgst, "gst_util_set_object_arg")?,
                 gst_element_set_state: sym(hgst, "gst_element_set_state")?,
                 gst_element_seek_simple: sym(hgst, "gst_element_seek_simple")?,
+                gst_element_get_bus,
+                gst_bus_pop_filtered,
                 gst_sample_get_buffer: sym(hgst, "gst_sample_get_buffer")?,
                 gst_sample_get_caps: sym(hgst, "gst_sample_get_caps")?,
                 gst_caps_get_structure: sym(hgst, "gst_caps_get_structure")?,
@@ -362,164 +393,213 @@ mod backend {
         api().is_some()
     }
 
-    fn build_pipeline(api: &GstApi) -> Option<*mut c_void> {
-        for decoder in ["avdec_h264", "openh264dec"] {
-            let desc = format!(
-                "filesrc name=src ! qtdemux ! video/x-h264 ! \
-                 queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! \
-                 h264parse ! {decoder} ! videoconvert ! \
-                 video/x-raw,format=RGBA ! \
-                 appsink name=sink sync=true max-buffers=2 drop=true"
-            );
-            let Ok(c_desc) = CString::new(desc) else { continue };
-            let mut err: *mut c_void = std::ptr::null_mut();
-            let pipeline = unsafe { (api.gst_parse_launch)(c_desc.as_ptr(), &mut err) };
-            if !err.is_null() {
-                if let Some(free) = api.g_error_free {
-                    unsafe { free(err) };
-                }
-                if !pipeline.is_null() {
-                    unsafe { (api.gst_object_unref)(pipeline) };
-                }
-                continue;
-            }
-            if !pipeline.is_null() {
-                return Some(pipeline);
-            }
+    fn pipeline_candidates(container: LocalVideoContainer) -> &'static [&'static str] {
+        // Strictly video-only pipelines (ZERO audio sink -> never contends with launcher BGM).
+        match container {
+            LocalVideoContainer::Mp4 => &[
+                "filesrc name=src ! qtdemux ! video/x-h264 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! qtdemux ! video/x-h264 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h264parse ! openh264dec ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! qtdemux ! video/mpeg,mpegversion=4 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! mpeg4videoparse ! avdec_mpeg4 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! qtdemux ! video/x-h265 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h265parse ! avdec_h265 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+            ],
+            LocalVideoContainer::Matroska => &[
+                "filesrc name=src ! matroskademux ! video/x-vp9 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! avdec_vp9 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! matroskademux ! video/x-vp8 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! avdec_vp8 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! matroskademux ! video/x-h264 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! matroskademux ! video/x-h264 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h264parse ! openh264dec ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+                "filesrc name=src ! matroskademux ! video/x-h265 ! queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! h265parse ! avdec_h265 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=sink sync=true max-buffers=2 drop=true",
+            ],
         }
-        None
     }
 
-    pub fn decode_loop(path: &Path, shared: &SharedState) {
-        let Some(api) = api() else {
-            shared.failed.store(true, Ordering::Release);
-            return;
-        };
-        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
-            shared.failed.store(true, Ordering::Release);
-            return;
-        };
-        let Some(pipeline) = build_pipeline(api) else {
-            shared.failed.store(true, Ordering::Release);
-            return;
-        };
+    fn parse_pipeline(api: &GstApi, desc: &str) -> Option<*mut c_void> {
+        let c_desc = CString::new(desc).ok()?;
+        let mut err: *mut c_void = std::ptr::null_mut();
+        let pipeline = unsafe { (api.gst_parse_launch)(c_desc.as_ptr(), &mut err) };
+        if !err.is_null() {
+            if let Some(free) = api.g_error_free {
+                unsafe { free(err) };
+            }
+            if !pipeline.is_null() {
+                unsafe { (api.gst_object_unref)(pipeline) };
+            }
+            return None;
+        }
+        (!pipeline.is_null()).then_some(pipeline)
+    }
+
+    /// Runs one candidate pipeline; returns `true` if playback ran (or was cleanly stopped),
+    /// or `false` if this codec candidate failed before decoding any frame (caller tries next).
+    unsafe fn run_pipeline_candidate(
+        api: &GstApi,
+        pipeline: *mut c_void,
+        c_path: &CString,
+        shared: &SharedState,
+    ) -> bool {
         let c_src = CString::new("src").unwrap();
         let c_sink = CString::new("sink").unwrap();
         let c_loc = CString::new("location").unwrap();
         let c_width = CString::new("width").unwrap();
         let c_height = CString::new("height").unwrap();
 
-        unsafe {
-            let src = (api.gst_bin_get_by_name)(pipeline, c_src.as_ptr());
-            let sink = (api.gst_bin_get_by_name)(pipeline, c_sink.as_ptr());
-            if src.is_null() || sink.is_null() {
-                if !src.is_null() {
-                    (api.gst_object_unref)(src);
-                }
-                if !sink.is_null() {
-                    (api.gst_object_unref)(sink);
-                }
-                (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
-                (api.gst_object_unref)(pipeline);
-                shared.failed.store(true, Ordering::Release);
-                return;
+        let src = (api.gst_bin_get_by_name)(pipeline, c_src.as_ptr());
+        let sink = (api.gst_bin_get_by_name)(pipeline, c_sink.as_ptr());
+        let bus = api
+            .gst_element_get_bus
+            .map(|f| f(pipeline))
+            .unwrap_or(std::ptr::null_mut());
+        let cleanup = || {
+            (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
+            if !bus.is_null() {
+                (api.gst_object_unref)(bus);
             }
-
-            (api.gst_util_set_object_arg)(src, c_loc.as_ptr(), c_path.as_ptr());
-            if (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING) == 0 {
-                (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
+            if !src.is_null() {
                 (api.gst_object_unref)(src);
-                (api.gst_object_unref)(sink);
-                (api.gst_object_unref)(pipeline);
-                shared.failed.store(true, Ordering::Release);
-                return;
             }
+            if !sink.is_null() {
+                (api.gst_object_unref)(sink);
+            }
+            (api.gst_object_unref)(pipeline);
+        };
+        if src.is_null() || sink.is_null() {
+            cleanup();
+            return false;
+        }
 
-            let mut decoded_any = false;
-            let mut idle_timeouts = 0u32;
-            while !shared.stop.load(Ordering::Acquire) {
-                let sample = (api.gst_app_sink_try_pull_sample)(sink, PULL_TIMEOUT_NS);
-                if sample.is_null() {
-                    if shared.stop.load(Ordering::Acquire) {
+        (api.gst_util_set_object_arg)(src, c_loc.as_ptr(), c_path.as_ptr());
+        if (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING) == 0 {
+            cleanup();
+            return false;
+        }
+
+        let mut decoded_any = false;
+        let mut idle_timeouts = 0u32;
+        let mut failed_runtime = false;
+        while !shared.stop.load(Ordering::Acquire) {
+            // Fast `<50 ms` bus error detection so codec mismatches fall through immediately.
+            if !bus.is_null() {
+                if let Some(pop_fn) = api.gst_bus_pop_filtered {
+                    let msg = pop_fn(bus, GST_MESSAGE_ERROR);
+                    if !msg.is_null() {
+                        (api.gst_mini_object_unref)(msg);
+                        failed_runtime = true;
                         break;
                     }
-                    if (api.gst_app_sink_is_eos)(sink) != 0 {
-                        if !decoded_any {
-                            shared.failed.store(true, Ordering::Release);
-                            break;
-                        }
-                        let sought = (api.gst_element_seek_simple)(
-                            pipeline,
-                            GST_FORMAT_TIME,
-                            GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
-                            0,
-                        );
-                        if sought == 0 {
-                            shared.failed.store(true, Ordering::Release);
-                            break;
-                        }
-                        idle_timeouts = 0;
-                        continue;
-                    }
-                    idle_timeouts += 1;
-                    if idle_timeouts >= MAX_IDLE_TIMEOUTS {
-                        shared.failed.store(true, Ordering::Release);
+                }
+            }
+            let sample = (api.gst_app_sink_try_pull_sample)(sink, PULL_TIMEOUT_NS);
+            if sample.is_null() {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if (api.gst_app_sink_is_eos)(sink) != 0 {
+                    if !decoded_any {
+                        failed_runtime = true;
                         break;
                     }
+                    let sought = (api.gst_element_seek_simple)(
+                        pipeline,
+                        GST_FORMAT_TIME,
+                        GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
+                        0,
+                    );
+                    if sought == 0 {
+                        failed_runtime = true;
+                        break;
+                    }
+                    idle_timeouts = 0;
                     continue;
                 }
-
-                idle_timeouts = 0;
-                let buffer = (api.gst_sample_get_buffer)(sample);
-                let caps = (api.gst_sample_get_caps)(sample);
-                let structure = if caps.is_null() {
-                    std::ptr::null()
-                } else {
-                    (api.gst_caps_get_structure)(caps, 0)
-                };
-                let mut width: c_int = 0;
-                let mut height: c_int = 0;
-                let dims_ok = !structure.is_null()
-                    && (api.gst_structure_get_int)(structure, c_width.as_ptr(), &mut width) != 0
-                    && (api.gst_structure_get_int)(structure, c_height.as_ptr(), &mut height) != 0
-                    && width > 0
-                    && height > 0
-                    && width <= MAX_VIDEO_WIDTH
-                    && height <= MAX_VIDEO_HEIGHT;
-
-                if dims_ok && !buffer.is_null() {
-                    let flags = (api.gst_buffer_get_flags)(buffer);
-                    let corrupt = (flags & (GST_BUFFER_FLAG_CORRUPTED | GST_BUFFER_FLAG_GAP)) != 0;
-                    let expected = (width as usize) * (height as usize) * 4;
-                    let buf_size = (api.gst_buffer_get_size)(buffer);
-                    if !corrupt && buf_size >= expected {
-                        let mut pixels = vec![0u8; expected];
-                        let copied = (api.gst_buffer_extract)(
-                            buffer,
-                            0,
-                            pixels.as_mut_ptr().cast(),
-                            expected,
-                        );
-                        if copied == expected {
-                            decoded_any = true;
-                            shared.push_frame(DecodedFrame { width, height, pixels });
-                        }
-                    }
+                idle_timeouts += 1;
+                let limit = if decoded_any { MAX_IDLE_TIMEOUTS } else { FIRST_FRAME_TIMEOUTS };
+                if idle_timeouts >= limit {
+                    failed_runtime = true;
+                    break;
                 }
-                (api.gst_mini_object_unref)(sample);
+                continue;
             }
 
-            (api.gst_element_set_state)(pipeline, GST_STATE_NULL);
-            (api.gst_object_unref)(src);
-            (api.gst_object_unref)(sink);
-            (api.gst_object_unref)(pipeline);
+            idle_timeouts = 0;
+            let buffer = (api.gst_sample_get_buffer)(sample);
+            let caps = (api.gst_sample_get_caps)(sample);
+            let structure = if caps.is_null() {
+                std::ptr::null()
+            } else {
+                (api.gst_caps_get_structure)(caps, 0)
+            };
+            let mut width: c_int = 0;
+            let mut height: c_int = 0;
+            let dims_ok = !structure.is_null()
+                && (api.gst_structure_get_int)(structure, c_width.as_ptr(), &mut width) != 0
+                && (api.gst_structure_get_int)(structure, c_height.as_ptr(), &mut height) != 0
+                && width > 0
+                && height > 0
+                && width <= MAX_VIDEO_WIDTH
+                && height <= MAX_VIDEO_HEIGHT;
+
+            if dims_ok && !buffer.is_null() {
+                let flags = (api.gst_buffer_get_flags)(buffer);
+                let corrupt = (flags & (GST_BUFFER_FLAG_CORRUPTED | GST_BUFFER_FLAG_GAP)) != 0;
+                let expected = (width as usize) * (height as usize) * 4;
+                let buf_size = (api.gst_buffer_get_size)(buffer);
+                if !corrupt && buf_size >= expected {
+                    let mut pixels = vec![0u8; expected];
+                    let copied = (api.gst_buffer_extract)(
+                        buffer,
+                        0,
+                        pixels.as_mut_ptr().cast(),
+                        expected,
+                    );
+                    if copied == expected {
+                        decoded_any = true;
+                        shared.push_frame(DecodedFrame { width, height, pixels });
+                    }
+                }
+            }
+            (api.gst_mini_object_unref)(sample);
+        }
+
+        cleanup();
+        if shared.stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if decoded_any && failed_runtime {
+            shared.failed.store(true, Ordering::Release);
+            return true;
+        }
+        decoded_any
+    }
+
+    pub fn decode_loop(path: &Path, container: LocalVideoContainer, shared: &SharedState) {
+        let Some(api) = api() else {
+            shared.failed.store(true, Ordering::Release);
+            return;
+        };
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            shared.failed.store(true, Ordering::Release);
+            return;
+        };
+        for &desc in pipeline_candidates(container) {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(pipeline) = parse_pipeline(api, desc) else {
+                continue;
+            };
+            if unsafe { run_pipeline_candidate(api, pipeline, &c_path, shared) } {
+                return;
+            }
+        }
+        if !shared.stop.load(Ordering::Acquire) {
+            shared.failed.store(true, Ordering::Release);
         }
     }
 }
 
 #[cfg(not(unix))]
 mod backend {
-    use super::SharedState;
+    use super::{LocalVideoContainer, SharedState};
     use std::path::Path;
     use std::sync::atomic::Ordering;
 
@@ -527,7 +607,7 @@ mod backend {
         false
     }
 
-    pub fn decode_loop(_path: &Path, shared: &SharedState) {
+    pub fn decode_loop(_path: &Path, _container: LocalVideoContainer, shared: &SharedState) {
         shared.failed.store(true, Ordering::Release);
     }
 }

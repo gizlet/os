@@ -432,7 +432,8 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::ExportScreenshots { .. }
             | DialogAction::RomManualPickRuntime { .. }
             | DialogAction::RomManualPickCard { .. }
-            | DialogAction::RomManualBrowse { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            | DialogAction::RomManualBrowse { .. }
+            | DialogAction::RomCoverBrowse { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) | DialogAction::ConfirmStorageMigrateV2 => {
                 icons::restart(p, icon_x, cy, 26.0, ic)
             }
@@ -442,6 +443,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             DialogAction::PrinterDefault(_)
             | DialogAction::AssetBindPath { .. }
             | DialogAction::RomManualSelectFile { .. }
+            | DialogAction::RomCoverSelect { .. }
             | DialogAction::RomImportSaveSingleConfirm { .. }
             | DialogAction::RomImportSavesBatch { .. }
             | DialogAction::PerfSaveAndLeave => {

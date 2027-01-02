@@ -7,7 +7,7 @@
 //!     `Start` = play, zero redundant button-prompt text clutter).
 //!   - `工具` menu: 3 big one-tap action cards (`快速扫描`, `深度扫描`, `同步规则`).
 
-use super::art::{FrameDraw, Shape};
+use super::art::FrameDraw;
 use super::chrome::{self, BAND_H, TOP_H};
 use super::glyphs::{
     badge, card, draw_download_overlay, draw_scrollbar, draw_unplayable_overlay, ease_out,
@@ -17,15 +17,16 @@ use super::glyphs::{
 };
 use super::{approach, fit_line, initial_font_size, Ui};
 use crate::app::roms::{
-    RomsEmptyAction, RomsJobKind, RomsScope, RomsSidebarItem, RomsToolAction,
+    RomsEmptyAction, RomsJobKind, RomsJobStage, RomsScope, RomsSidebarItem, RomsToolAction,
     ROMS_CELEBRATE_HOLD, ROMS_REVEAL_DUR,
 };
-use crate::app::{App, Drawer};
+use crate::app::{App, Drawer, ResolvedRomArt};
 use crate::assets::platform;
 use crate::i18n::T;
-use gizlet_base::settings::Language;
+use gizlet_base::settings::{Language, RomCoverSource};
 use gizlet_packages::local_assets::{ScanPhase, ScanProgress};
 use gizlet_packages::rom_catalog::{RomGameRow, RomGameState};
+use gizlet_packages::rom_index::RomIndexSource;
 use rayui::ffi::{Color, Texture2D};
 use rayui::geom::Rect;
 use rayui::icons;
@@ -60,16 +61,61 @@ pub(crate) fn format_scan_progress(prog: &ScanProgress, welcome: bool, l: Langua
     }
 }
 
-/// Formats the active ROM job's status string consistently across the empty-state
-/// hero, top job banner, and bottom scene caption (never mislabeling Fast/Deep scan
-/// as rule syncing before the first progress event arrives).
+/// Formats the active ROM job's 4-stage status string consistently across the welcome cover,
+/// empty-state hero, top job banner, and bottom scene caption.
 pub(crate) fn format_active_job_status(app: &App, l: Language) -> String {
+    format_active_job_status_for(app, false, l)
+}
+
+pub(crate) fn format_active_job_status_for(app: &App, welcome: bool, l: Language) -> String {
+    if let Some(stage) = &app.roms.job_stage {
+        return match stage {
+            RomsJobStage::SyncIndex => {
+                if welcome {
+                    T::RomsStageSyncIndex.get(l).to_string()
+                } else {
+                    T::RomsBannerSyncIndex.get(l).to_string()
+                }
+            }
+            RomsJobStage::ScanCard { files_visited } => {
+                let f = files_visited.to_string();
+                if welcome {
+                    T::RomsStageScanCard.fmt(l, &[&f])
+                } else {
+                    T::RomsBannerScanning.fmt(l, &[&f])
+                }
+            }
+            RomsJobStage::MatchRoms {
+                checked,
+                total,
+                found,
+            } => {
+                let c = (*checked).min(*total).to_string();
+                let t = total.to_string();
+                let f = found.to_string();
+                if welcome {
+                    T::RomsStageMatchRoms.fmt(l, &[&c, &t, &f])
+                } else {
+                    T::RomsBannerMatching.fmt(l, &[&c, &t, &f])
+                }
+            }
+            RomsJobStage::MaterializeShells { done, total } => {
+                let d = (*done).min(*total).to_string();
+                let t = total.to_string();
+                if welcome {
+                    T::RomsStageMaterialize.fmt(l, &[&d, &t])
+                } else {
+                    T::RomsBannerMaterialize.fmt(l, &[&d, &t])
+                }
+            }
+        };
+    }
     if let Some(prog) = &app.roms.job_progress {
-        return format_scan_progress(prog, false, l);
+        return format_scan_progress(prog, welcome, l);
     }
     match app.roms.active_job {
-        Some(RomsJobKind::AutoInit) => T::RomsAutoInitSyncing.get(l).to_string(),
-        Some(RomsJobKind::SyncRules) => T::RomsBannerSyncing.get(l).to_string(),
+        Some(RomsJobKind::AutoInit) => T::RomsStageSyncIndex.get(l).to_string(),
+        Some(RomsJobKind::UpdateIndex) => T::RomsBannerSyncIndex.get(l).to_string(),
         Some(RomsJobKind::DeepScan) => T::RomsDeepScanStarted.get(l).to_string(),
         Some(RomsJobKind::FastScan) => T::RomsFastScanStarted.get(l).to_string(),
         None => T::RomsToolRunningBtn.get(l).to_string(),
@@ -86,8 +132,9 @@ const LIST_PAD_Y: f32 = 12.0;
 const GRID_GAP: f32 = 6.0;
 const TILE_R: f32 = 4.0;
 const UNPLAYABLE_TINT: Color = rgb(0xb8b8b8);
-const TOOL_CARD_H: f32 = 74.0;
-const TOOL_CARD_GAP: f32 = 8.0;
+
+/// Dwell duration (seconds) before starting muted local preview video on the focused ROM tile.
+const VIDEO_DWELL_SECONDS: f64 = 0.55;
 
 #[derive(Default)]
 pub struct RomsUi {
@@ -105,6 +152,8 @@ pub struct RomsUi {
     last_filter_tags: u32,
     last_showing_tools: bool,
     last_moved: f64,
+    focus_dwell_id: Option<String>,
+    focus_dwell_since: f64,
 }
 
 impl RomsUi {
@@ -121,9 +170,21 @@ impl RomsUi {
                 || app.roms.busy()
                 || app.roms.is_loading_disk()
         } else {
+            let waiting_video_dwell = app.settings.rom_local_videos
+                && app.roms.in_content
+                && !app.roms.showing_tools_pane()
+                && app.redesign.drawer == Drawer::None
+                && app.dialog.is_none()
+                && self.focus_dwell_id.is_some()
+                && (now - self.focus_dwell_since) < (VIDEO_DWELL_SECONDS + 0.05)
+                && app
+                    .roms
+                    .focused_game()
+                    .is_some_and(|g| app.resolve_rom_video(g).is_some());
             (self.list_scroll - self.list_target).abs() > 0.25
                 || (self.tools_scroll - self.tools_target).abs() > 0.25
                 || now - app.roms.moved < 0.24
+                || waiting_video_dwell
                 || app.roms.busy()
                 || app.roms.is_loading_disk()
                 || app.roms_welcome_animating()
@@ -167,10 +228,12 @@ pub fn prewarm(p: &mut Painter, app: &App) {
     }
     if app.roms.showing_tools_pane() {
         for tok in [
+            T::RomsToolUpdateIndex,
             T::RomsToolFastScan,
             T::RomsToolDeepScan,
-            T::RomsToolSyncRules,
             T::RomsToolImportSaves,
+            T::RomsToolCoverSource,
+            T::RomsToolLocalVideos,
             T::RomsToolClearOffline,
         ] {
             p.prewarm_text(tok.get(l), LABEL, Weight::Bold);
@@ -227,15 +290,7 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         let start = focus_row.saturating_sub(1) * cols;
         let end = ((focus_row + 4) * cols).min(len);
         for g in &app.roms.games[start..end] {
-            let has_local_icon = g.installed
-                && app
-                    .apps
-                    .iter()
-                    .any(|pkg| pkg.id() == g.id && pkg.icon_ref().is_some());
-            if !has_local_icon
-                && (g.device_icon_url.is_none()
-                    || app.store.art_path(g.device_icon_url.as_deref()).is_none())
-            {
+            if app.resolve_rom_art(g).is_none() {
                 p.prewarm_text(&initial_char(g.name_for(lc)), init_sz, Weight::Bold);
             }
         }
@@ -549,7 +604,8 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                     } else {
                         draw_glyph(p, Glyph::Gear, rx + 18.0, cy, 14.5, ic, pal.surface);
                     }
-                    let right_tag = (app.roms.rules.rev > 0).then(|| format!("r{}", app.roms.rules.rev));
+                    let right_tag = (!app.roms.index_version.is_empty())
+                        .then(|| format!("v{}", app.roms.index_version));
                     let right_w = right_tag
                         .as_deref()
                         .map_or(0.0, |t| p.measure(t, SMALL, Weight::Regular) + 8.0);
@@ -592,6 +648,8 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
     let pane_x = LEFT_W + 1.0;
     let pane_w = (w - pane_x).max(160.0);
     if showing_tools {
+        ui.video.stop();
+        ui.roms_ui.focus_dwell_id = None;
         draw_tools_pane(ui, p, app, dt, pane_x, pane_w, panel_none, in_pane, pop);
         p.opacity = prev_op;
         return;
@@ -703,6 +761,8 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
     let list_h = (list_bot - list_top).max(1.0);
 
     if app.roms.games.is_empty() {
+        ui.video.stop();
+        ui.roms_ui.focus_dwell_id = None;
         draw_empty_hero(p, app, pane_x, pane_w, list_top, list_h, panel_none, in_pane, pop);
     } else {
         let has_add_tile = app.roms.showing_manual_scope();
@@ -752,23 +812,18 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             p.text_center(&lbl, x + s * 0.5, y + s * 0.74, SMALL, Weight::Bold, pal.on_surface);
         };
 
-        let local_icon_ref = |game: &RomGameRow| {
-            game.installed.then(|| {
-                app.apps
-                    .iter()
-                    .find(|pkg| pkg.id() == game.id)
-                    .and_then(|pkg| pkg.icon_ref())
-            })
-            .flatten()
-        };
-        let tile_tex = |ui: &mut Ui, game: &RomGameRow| -> Option<Texture2D> {
-            local_icon_ref(game)
-                .and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time))
-                .or_else(|| {
-                    app.store
-                        .art_path(game.device_icon_url.as_deref())
-                        .and_then(|path| ui.art.get(path, Shape::Icon, app.time).map(|(t, _)| t))
-                })
+        // Local-only artwork resolution: zero remote Store icon downloads in the ROM grid.
+        let tile_art = |ui: &mut Ui, game: &RomGameRow, visible: bool| -> Option<(Texture2D, bool)> {
+            match app.resolve_rom_art(game)? {
+                ResolvedRomArt::LocalBoxArt { vol_root, path } => ui
+                    .art
+                    .request_rom_boxart(&vol_root, &path, visible, app.time)
+                    .map(|t| (t, true)),
+                ResolvedRomArt::AppIcon { path, stamp } => ui
+                    .art
+                    .request_icon(&path, stamp, visible, app.time)
+                    .map(|t| (t, false)),
+            }
         };
 
         let draw_placeholder = |p: &mut Painter, game: &RomGameRow, x: f32, y: f32, s: f32, gray: bool| {
@@ -815,9 +870,16 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             }
         };
 
+        struct VisibleRomTile {
+            gi: usize,
+            x: f32,
+            y: f32,
+            art: Option<(Texture2D, bool)>,
+            unplayable: bool,
+        }
         let mut batch_color: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
         let mut batch_gray: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(8);
-        let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>, bool)> = Vec::with_capacity(24);
+        let mut visible_unfocused: Vec<VisibleRomTile> = Vec::with_capacity(24);
 
         p.push_clip(Rect::new(pane_x, list_top, pane_w, (h - list_top).max(1.0)));
 
@@ -843,11 +905,7 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             let gi = i - tile_offset;
             let game = &app.roms.games[gi];
             if y >= h || y + tile <= list_top {
-                if let Some((path, stamp)) = local_icon_ref(game) {
-                    let _ = ui.art.request_icon(path, stamp, false, app.time);
-                } else if let Some(path) = app.store.art_path(game.device_icon_url.as_deref()) {
-                    ui.art.prefetch(path, Shape::Icon, app.time);
-                }
+                let _ = tile_art(ui, game, false);
                 continue;
             }
             if show_ring && i == sel {
@@ -855,15 +913,15 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
             }
             let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
                 && app.store.job_for_id(&game.id).is_none();
-            let tex = tile_tex(ui, game);
-            if let Some(t) = tex.filter(|t| t.id != 0) {
+            let art = tile_art(ui, game, true);
+            if let Some((t, false)) = art.filter(|(t, _)| t.id != 0) {
                 if unplayable {
                     batch_gray.push((t, x, y));
                 } else {
                     batch_color.push((t, x, y));
                 }
             }
-            visible_unfocused.push((gi, x, y, tex, unplayable));
+            visible_unfocused.push(VisibleRomTile { gi, x, y, art, unplayable });
         }
 
         if !batch_color.is_empty() {
@@ -872,34 +930,102 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
         if !batch_gray.is_empty() {
             ui.art.draw_square_frames_batch_styled(p, tile, TILE_R, &batch_gray, 1.0, UNPLAYABLE_TINT);
         }
-        for (gi, x, y, tex, unplayable) in visible_unfocused {
+        for VisibleRomTile { gi, x, y, art, unplayable } in visible_unfocused {
             let game = &app.roms.games[gi];
-            if !tex.is_some_and(|t| t.id != 0) {
-                draw_placeholder(p, game, x, y, tile, unplayable);
+            match art {
+                Some((t, true)) if t.id != 0 => {
+                    ui.art.draw_box_art_tile(
+                        p,
+                        t,
+                        x,
+                        y,
+                        tile,
+                        TILE_R,
+                        game_accent(game),
+                        if unplayable { 1.0 } else { 0.0 },
+                        if unplayable { UNPLAYABLE_TINT } else { WHITE },
+                    );
+                }
+                Some((t, false)) if t.id != 0 => {}
+                _ => {
+                    draw_placeholder(p, game, x, y, tile, unplayable);
+                }
             }
             draw_overlays(p, game, x, y, tile);
         }
 
+        let mut video_active_this_frame = false;
         if show_ring {
             let grow = 8.0f32;
             let s = tile + grow;
             let x = x0 + (sel % cols) as f32 * stride - grow * 0.5;
             let y = grid_top + (sel / cols) as f32 * stride - grow * 0.5 - scroll;
             if has_add_tile && sel == 0 {
+                ui.roms_ui.focus_dwell_id = None;
                 if y <= h + 20.0 && y + s >= list_top - 20.0 {
                     draw_add_tile(p, x, y, s, true);
                     ring(p, x, y, s, s, TILE_R, pop);
                 }
             } else if let Some(game) = app.roms.games.get(sel - tile_offset) {
+                if ui.roms_ui.focus_dwell_id.as_deref() != Some(game.id.as_str()) {
+                    ui.roms_ui.focus_dwell_id = Some(game.id.clone());
+                    ui.roms_ui.focus_dwell_since = app.time;
+                    ui.video.stop();
+                }
+                let dwell_video_tex = if app.settings.rom_local_videos
+                    && !ui.roms_ui.scrolling()
+                    && app.dialog.is_none()
+                    && app.keyboard.is_none()
+                    && (app.time - ui.roms_ui.focus_dwell_since) >= VIDEO_DWELL_SECONDS
+                {
+                    if let Some((vol_root, vpath)) = app.resolve_rom_video(game) {
+                        video_active_this_frame = true;
+                        ui.video.ensure_local(&vol_root, &vpath);
+                        ui.video.texture_for(&vpath)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
                 if y <= h + 20.0 && y + s >= list_top - 20.0 {
                     let unplayable = matches!(game.state, RomGameState::CardOffline | RomGameState::MissingSlots)
                         && app.store.job_for_id(&game.id).is_none();
-                    let tex = tile_tex(ui, game);
-                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    let art = tile_art(ui, game, true);
+                    let opaque = dwell_video_tex.is_some()
+                        || art.is_none_or(|(t, is_box)| is_box || t.id == 0 || ui.art.is_opaque(t.id));
                     if opaque {
                         p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
                     }
-                    if let Some(t) = tex.filter(|t| t.id != 0) {
+                    if let Some(vtex) = dwell_video_tex.filter(|t| t.id != 0) {
+                        ui.art.draw_box_art_tile(
+                            p,
+                            vtex,
+                            x,
+                            y,
+                            s,
+                            TILE_R,
+                            game_accent(game),
+                            0.0,
+                            WHITE,
+                        );
+                        // Subtle corner live-preview indicator dot.
+                        p.circle(x + 12.0, y + 12.0, 5.5, alpha(BLACK, 0.55));
+                        p.circle(x + 12.0, y + 12.0, 3.0, rgb(GREEN));
+                    } else if let Some((t, true)) = art.filter(|(t, _)| t.id != 0) {
+                        ui.art.draw_box_art_tile(
+                            p,
+                            t,
+                            x,
+                            y,
+                            s,
+                            TILE_R,
+                            game_accent(game),
+                            if unplayable { 1.0 } else { 0.0 },
+                            if unplayable { UNPLAYABLE_TINT } else { WHITE },
+                        );
+                    } else if let Some((t, false)) = art.filter(|(t, _)| t.id != 0) {
                         let border = if pal.dark { (0.09, 1.0) } else { (0.08, 0.0) };
                         ui.art.draw_frame_styled(
                             p,
@@ -926,6 +1052,11 @@ fn draw_split_library(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, reveal_t
                     ring(p, x, y, s, s, TILE_R, pop);
                 }
             }
+        } else {
+            ui.roms_ui.focus_dwell_id = None;
+        }
+        if !video_active_this_frame {
+            ui.video.stop();
         }
         p.pop_clip();
         draw_scrollbar(p, w - 6.0, list_top + 8.0, (list_h - 16.0).max(20.0), scroll, (total_end - list_top).max(1.0));
@@ -1154,30 +1285,31 @@ fn draw_welcome_cover(p: &mut Painter, app: &App, cover_alpha: f32, y_shift: f32
         p.text_mid(&fit, bx + 42.0, btn_cy, CAPTION, Weight::Bold, ink_on(rgb(GREEN)));
     } else if busy {
         let morph = ease_out(((now - app.roms.init_started_at).max(0.0) as f32) / 0.36);
-        let status_txt = if let Some(prog) = &app.roms.job_progress {
-            format_scan_progress(prog, true, l)
-        } else {
-            T::RomsWelcomeSyncStep.get(l).to_string()
-        };
+        let status_txt = format_active_job_status_for(app, true, l);
         let target_w = (p.measure(&status_txt, SMALL, Weight::Bold) + 58.0).clamp(260.0, p.w - 48.0);
         let bw = 208.0 + (target_w - 208.0) * morph;
         let bx = (cx - bw * 0.5).round();
         p.rect(bx, btn_y, bw, btn_h, btn_h * 0.5, alpha(pal.primary, if pal.dark { 0.16 } else { 0.11 }));
-        // Subtle animated sweep fill inside progress pill.
-        let fill_frac = if let Some(prog) = &app.roms.job_progress {
-            match prog.phase {
-                ScanPhase::IndexingFiles => {
-                    let f = prog.files_visited as f32;
-                    (0.18 + 0.27 * (f / (f + 420.0))).clamp(0.18, 0.45)
-                }
-                ScanPhase::Matching => {
-                    let total = prog.files_total.max(prog.files_visited).max(1) as f32;
-                    let ratio = (prog.files_checked as f32 / total).clamp(0.0, 1.0);
-                    0.45 + 0.50 * ratio
-                }
+        // 4-stage progress fill inside progress pill (Sync 0-15%, Scan 15-45%, Match 45-80%, Shells 80-98%).
+        let fill_frac = match &app.roms.job_stage {
+            Some(RomsJobStage::SyncIndex) => {
+                0.08 + 0.07 * (((now * 1.8).sin() as f32) * 0.5 + 0.5)
             }
-        } else {
-            0.14 + 0.12 * (((now * 1.8).sin() as f32) * 0.5 + 0.5)
+            Some(RomsJobStage::ScanCard { files_visited }) => {
+                let f = *files_visited as f32;
+                (0.16 + 0.29 * (f / (f + 420.0))).clamp(0.16, 0.45)
+            }
+            Some(RomsJobStage::MatchRoms { checked, total, .. }) => {
+                let t = (*total).max(1) as f32;
+                let ratio = (*checked as f32 / t).clamp(0.0, 1.0);
+                0.45 + 0.35 * ratio
+            }
+            Some(RomsJobStage::MaterializeShells { done, total }) => {
+                let t = (*total).max(1) as f32;
+                let ratio = (*done as f32 / t).clamp(0.0, 1.0);
+                0.80 + 0.18 * ratio
+            }
+            None => 0.14 + 0.10 * (((now * 1.8).sin() as f32) * 0.5 + 0.5),
         };
         p.rect(
             bx,
@@ -1501,10 +1633,10 @@ fn draw_tools_pane(
         Weight::Bold,
         pal.on_surface,
     );
-    if app.roms.rules.rev > 0 {
-        let rev_lbl = format!("r{}", app.roms.rules.rev);
+    if !app.roms.index_version.is_empty() {
+        let ver_lbl = format!("v{}", app.roms.index_version);
         p.text_right(
-            &rev_lbl,
+            &ver_lbl,
             pane_x + pane_w - LIST_PAD_X,
             sub_cy,
             SMALL,
@@ -1547,17 +1679,26 @@ fn draw_tools_pane(
     );
     let scroll = ui.roms_ui.tools_scroll;
 
-    let rules_desc = if app.roms.rules.entries.is_empty() {
-        T::RomsToolSyncRulesEmptyDesc.get(l).to_string()
+    let index_source_lbl = match app.roms.index_source {
+        RomIndexSource::ExternalSquashFs => T::RomsToolIndexSourceExternal.get(l),
+        RomIndexSource::Builtin => T::RomsToolIndexSourceBuiltin.get(l),
+    };
+    let index_desc = T::RomsToolUpdateIndexDesc.fmt(
+        l,
+        &[
+            &app.roms.index_version,
+            index_source_lbl,
+            &app.roms.rule_unique_games.to_string(),
+        ],
+    );
+    let cover_mode_lbl = match app.settings.rom_cover_source {
+        RomCoverSource::LocalFirst => T::RomsToolCoverSourceLocal.get(l),
+        RomCoverSource::StoreFirst => T::RomsToolCoverSourceStore.get(l),
+    };
+    let videos_lbl = if app.settings.rom_local_videos {
+        T::QuickOn.get(l)
     } else {
-        T::RomsToolSyncRulesDesc.fmt(
-            l,
-            &[
-                &app.roms.rules.entries.len().to_string(),
-                &app.roms.rule_unique_games.to_string(),
-                &app.roms.rules.rev.to_string(),
-            ],
-        )
+        T::QuickOff.get(l)
     };
 
     p.push_clip(Rect::new(pane_x, content_top, pane_w, view_h));
@@ -1565,14 +1706,31 @@ fn draw_tools_pane(
     for (idx, action) in actions.iter().copied().enumerate() {
         let is_focused = in_pane && panel_none && idx == sel;
         let rh = card_h;
-        let (icon, hue, title, desc, running, busy_btn) = match action {
+        let (icon, hue, title, desc, running, right_pill): (
+            Option<Glyph>,
+            u32,
+            &str,
+            String,
+            bool,
+            Option<&str>,
+        ) = match action {
+            RomsToolAction::UpdateIndex => (
+                Some(Glyph::Download),
+                0x2f8fe0,
+                T::RomsToolUpdateIndex.get(l),
+                index_desc.clone(),
+                app.roms.active_job == Some(RomsJobKind::UpdateIndex),
+                (app.roms.active_job == Some(RomsJobKind::UpdateIndex))
+                    .then_some(T::RomsRulesSyncingBtn.get(l)),
+            ),
             RomsToolAction::FastScan => (
                 Some(Glyph::Search),
                 0x2fae78,
                 T::RomsToolFastScan.get(l),
                 T::RomsToolFastScanDesc.get(l).to_string(),
                 app.roms.active_job == Some(RomsJobKind::FastScan),
-                T::RomsToolRunningBtn.get(l),
+                (app.roms.active_job == Some(RomsJobKind::FastScan))
+                    .then_some(T::RomsToolRunningBtn.get(l)),
             ),
             RomsToolAction::DeepScan => (
                 Some(Glyph::Chip),
@@ -1580,15 +1738,8 @@ fn draw_tools_pane(
                 T::RomsToolDeepScan.get(l),
                 T::RomsToolDeepScanDesc.get(l).to_string(),
                 app.roms.active_job == Some(RomsJobKind::DeepScan),
-                T::RomsToolRunningBtn.get(l),
-            ),
-            RomsToolAction::SyncRules => (
-                Some(Glyph::Download),
-                0x2f8fe0,
-                T::RomsToolSyncRules.get(l),
-                rules_desc.clone(),
-                app.roms.active_job == Some(RomsJobKind::SyncRules),
-                T::RomsRulesSyncingBtn.get(l),
+                (app.roms.active_job == Some(RomsJobKind::DeepScan))
+                    .then_some(T::RomsToolRunningBtn.get(l)),
             ),
             RomsToolAction::ImportSaves => (
                 Some(Glyph::Storage),
@@ -1596,7 +1747,24 @@ fn draw_tools_pane(
                 T::RomsToolImportSaves.get(l),
                 T::RomsToolImportSavesDesc.get(l).to_string(),
                 app.roms.busy() && app.roms.active_job.is_none(),
-                T::RomsToolRunningBtn.get(l),
+                (app.roms.busy() && app.roms.active_job.is_none())
+                    .then_some(T::RomsToolRunningBtn.get(l)),
+            ),
+            RomsToolAction::CoverSource => (
+                Some(Glyph::Layers),
+                0x3f88d8,
+                T::RomsToolCoverSource.get(l),
+                T::RomsToolCoverSourceDesc.get(l).to_string(),
+                false,
+                Some(cover_mode_lbl),
+            ),
+            RomsToolAction::LocalVideos => (
+                Some(Glyph::Spark),
+                if app.settings.rom_local_videos { GREEN } else { 0x6b7280 },
+                T::RomsToolLocalVideos.get(l),
+                T::RomsToolLocalVideosDesc.get(l).to_string(),
+                false,
+                Some(videos_lbl),
             ),
             RomsToolAction::ClearOfflineCards => (
                 None,
@@ -1604,7 +1772,7 @@ fn draw_tools_pane(
                 T::RomsToolClearOffline.get(l),
                 T::RomsToolClearOfflineDesc.fmt(l, &[&offline_count.to_string()]),
                 false,
-                "",
+                None,
             ),
         };
 
@@ -1637,12 +1805,12 @@ fn draw_tools_pane(
             let line1_y = ry + rh * 0.36;
             let line2_y = ry + rh * 0.72;
             let tx = card_x + 60.0;
-            let title_right = if running {
+            let title_right = if let Some(pill) = right_pill {
                 let btn_h = 24.0;
-                let btn_w = p.measure(busy_btn, SMALL, Weight::Bold) + 18.0;
+                let btn_w = p.measure(pill, SMALL, Weight::Bold) + 18.0;
                 let btn_x = card_x + card_w - 12.0 - btn_w;
                 p.rect(btn_x, line1_y - btn_h * 0.5, btn_w, btn_h, btn_h * 0.5, alpha(accent, 0.22));
-                p.text_center(busy_btn, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, tone(p, accent));
+                p.text_center(pill, btn_x + btn_w * 0.5, line1_y, SMALL, Weight::Bold, tone(p, accent));
                 btn_x - 10.0
             } else {
                 card_x + card_w - 12.0

@@ -4,6 +4,7 @@
 gizlet_base::same_target!();
 
 pub use gizlet_rom;
+pub use gizlet_rom_index;
 
 pub mod apps;
 #[cfg(unix)]
@@ -16,6 +17,8 @@ pub mod local_assets;
 pub mod ota;
 pub mod permissions;
 pub mod rom_catalog;
+pub mod rom_index;
+pub mod rom_media;
 pub mod rom_overrides;
 pub mod rom_saves;
 pub mod services;

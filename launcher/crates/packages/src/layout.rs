@@ -1008,6 +1008,22 @@ impl RunnerMounts {
         Ok(mounts)
     }
 
+    /// Acquires the shared running lock and mounts a single data-only `Kind::Runtime`
+    /// SquashFS package (e.g. `io.gizlet.runtime-rom-index`) read-only under `/run/gizlet/mnt/<id>`.
+    /// Automatically unmounts and releases the lock on drop.
+    pub fn mount_data_runtime(
+        library: &Library,
+        runtime_spec: &str,
+    ) -> Result<(apps::App, PathBuf, RunnerMounts), String> {
+        let (real_mount, base, locks_dir) = Self::prepare_base(library)?;
+        let mut mounts = RunnerMounts { runtimes: Vec::new(), payload: None, _locks: Vec::new() };
+        let (rt_lock, rt) = library.lock_and_load_runtime(runtime_spec)?;
+        mounts._locks.push(rt_lock);
+        mounts.mount_runtime_entry(&rt, real_mount, &base, &locks_dir)?;
+        let path = mounts.path_for(rt.id()).to_path_buf();
+        Ok((rt, path, mounts))
+    }
+
     pub fn path_for(&self, id: &str) -> &Path {
         self.runtimes
             .iter()

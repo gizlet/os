@@ -15,6 +15,7 @@ gizlet-base.workspace = true
 gizlet-device.workspace = true
 gizlet-account.workspace = true
 gizlet-rom.workspace = true
+gizlet-rom-index.workspace = true
 base64.workspace = true
 bytes.workspace = true
 encoding_rs.workspace = true

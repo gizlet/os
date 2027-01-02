@@ -693,6 +693,7 @@ dependencies = [
  "gizlet-base",
  "gizlet-device",
  "gizlet-rom",
+ "gizlet-rom-index",
  "libc",
  "reqwest",
  "serde",
@@ -742,14 +743,25 @@ dependencies = [
 
 [[package]]
 name = "gizlet-rom"
-version = "0.1.0"
-source = "git+https://github.com/gizlet/gizlet?tag=rom-v0.1.0#d9c6d476125974c12d2c24dc9beb139509858777"
+version = "0.2.0"
+source = "git+https://github.com/gizlet/gizlet?tag=rom-v0.2.0#e1c5faca49393494b32c71472295b4c81024ec2f"
 dependencies = [
  "base64",
  "libc",
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "gizlet-rom-index"
+version = "0.1.0"
+source = "git+https://github.com/gizlet/rom-index?tag=v0.1.0#242021da53ae22768878742983c40f2ecfa5ccd8"
+dependencies = [
+ "flate2",
+ "gizlet-rom",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -771,18 +771,30 @@ impl Ui {
         for path in app.drain_screenshot_evictions() {
             self.art.evict_path(&path);
         }
+        for path in app.drain_rom_cover_evictions() {
+            self.art.evict_path(&path);
+            self.art.clear_local_tombstone(&path);
+        }
         self.art.prepare_frame(app.time, defer_art);
-        if app.page() != Page::StoreDetail {
+        let allow_video = matches!(app.page(), Page::StoreDetail | Page::Roms | Page::AppDetails)
+            && (app.rom_video_fullscreen_open()
+                || app.page() == Page::StoreDetail
+                || (app.redesign.drawer == crate::app::Drawer::None
+                    && app.dialog.is_none()
+                    && app.keyboard.is_none()));
+        if !allow_video {
             self.video.stop();
         } else {
             self.video.prepare_frame();
-            if let Some(missing) = self.video.take_missing_path() {
-                app.store.evict_missing_video(&missing);
+            if app.page() == Page::StoreDetail {
+                if let Some(missing) = self.video.take_missing_path() {
+                    app.store.evict_missing_video(&missing);
+                }
             }
         }
         let missing = self.art.take_missing_paths();
-        if !missing.is_empty() && app.store.evict_missing(&missing) && app.page() == Page::Roms {
-            app.want_visible_rom_icons();
+        if !missing.is_empty() {
+            let _ = app.store.evict_missing(&missing);
         }
         if let Some(t) = timer.as_deref_mut() {
             t.mark_prepare_art();
@@ -812,6 +824,7 @@ impl Ui {
             && (uses_top_bar(app.page()) || drawer_covering)
             && !store::fullscreen_viewer_open(app)
             && !screenshots::fullscreen_viewer_open(app)
+            && !app.rom_video_fullscreen_open()
             && !app.remote.qr
             && !app.sign_in_qr_open()
             && app.keyboard.is_none();
@@ -1153,6 +1166,7 @@ impl Ui {
 
         let skip_bg = store::fullscreen_viewer_open(app)
             || screenshots::fullscreen_viewer_open(app)
+            || app.rom_video_fullscreen_open()
             || matches!(app.page(), Page::DisplayTest | Page::Welcome);
         let kb_clip = overlays::keyboard_opaque_top(p, app);
         if let Some(top) = kb_clip {
@@ -1188,6 +1202,7 @@ impl Ui {
         } else if uses_top_bar(app.page())
             && !store::fullscreen_viewer_open(app)
             && !screenshots::fullscreen_viewer_open(app)
+            && !app.rom_video_fullscreen_open()
             && !app.remote.qr
             && !app.sign_in_qr_open()
         {
@@ -1225,6 +1240,9 @@ impl Ui {
                 Page::AudioTest => audio_test::draw(self, p, app, dt),
                 Page::Diagnostics => diagnostics::draw(self, p, app, dt),
                 Page::StoreDetail => store::detail(self, p, app, dt),
+                Page::AppDetails if app.rom_video_fullscreen_open() => {
+                    settings::draw_rom_video_fullscreen(self, p, app);
+                }
                 Page::Home if screenshots::fullscreen_viewer_open(app) => screenshots::draw_fullscreen(self, p, app, dt),
                 _ => {}
             }

@@ -498,7 +498,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                 if k < recent_n {
                     match shelf_items[k] {
                         HomeItem::Installed(pkg) => {
-                            let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
+                            let (tex, is_boxart) = resolve_app_art_tex(&mut ui.art, app, pkg, now);
                             let unplayable = app
                                 .package_activity_status(pkg.id())
                                 .is_none()
@@ -506,7 +506,7 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 .flatten();
                             let tex_id = tex.map_or(0, |t| t.id);
                             let needs_update = app.needs_update(pkg).is_some();
-                            (pkg.id(), tex_id, needs_update, unplayable, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
+                            (pkg.id(), tex_id, is_boxart, needs_update, unplayable, if tex_id == 0 { font_gen } else { 0 }).hash(&mut h);
                             let sig = h.finish();
                             if p.has_cached_target(key, side, side, sig) {
                                 let _ = p.cached_target(key);
@@ -514,9 +514,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                                 bakes += 1;
                                 let name = pkg.manifest.name_for(lc);
                                 let color = pkg_color(pkg);
-                                let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                                let opaque = is_boxart || tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                                 p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                                    paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
+                                    paint_app_card_art(p, &mut ui.art, tex, is_boxart, opaque, name, color, unplayable.is_some());
                                     if let Some(kind) = unplayable {
                                         draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
                                     }
@@ -699,12 +699,12 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
             shown.reverse();
             for (k, _) in shown {
                 let pkg = kids[k];
-                let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, now));
+                let (tex, is_boxart) = resolve_app_art_tex(&mut ui.art, app, pkg, now);
                 let unplayable = unplayable_overlay_kind(app, pkg.id());
                 let tex_id = tex.map_or(0, |t| t.id);
                 let key = (OWNER_KIDS, k as u64);
                 let mut h = DefaultHasher::new();
-                (k, pkg.id(), side, px.to_bits(), dark, tex_id, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
+                (k, pkg.id(), side, px.to_bits(), dark, tex_id, is_boxart, if tex_id == 0 { font_gen } else { 0 }, unplayable).hash(&mut h);
                 let sig = h.finish();
                 if p.has_cached_target(key, side, side, sig) {
                     let _ = p.cached_target(key);
@@ -712,9 +712,9 @@ pub fn prepare_shelf_cards(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
                     bakes += 1;
                     let name = pkg.manifest.name_for(lc);
                     let color = pkg_color(pkg);
-                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    let opaque = is_boxart || tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                     p.paint_target_cached(key, side, side, Some(sig), (CARD_PAD, CARD_PAD), px, |p| {
-                        paint_app_card(p, &mut ui.art, tex, opaque, name, color, unplayable.is_some());
+                        paint_app_card_art(p, &mut ui.art, tex, is_boxart, opaque, name, color, unplayable.is_some());
                         if let Some(kind) = unplayable {
                             draw_unplayable_overlay(p, 0.0, 0.0, CARD, CARD * CARD_CORNER, kind);
                         }
@@ -1505,6 +1505,52 @@ fn paint_wide_store_card(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_app_art_tex(
+    art: &mut ArtCache,
+    app: &App,
+    pkg: &gizlet_packages::apps::App,
+    now: f64,
+) -> (Option<Texture2D>, bool) {
+    match app.resolve_app_art(pkg) {
+        Some(crate::app::ResolvedRomArt::LocalBoxArt { vol_root, path }) => {
+            (art.request_rom_boxart(&vol_root, &path, true, now), true)
+        }
+        Some(crate::app::ResolvedRomArt::AppIcon { path, stamp }) => {
+            (art.request_icon(&path, stamp, true, now), false)
+        }
+        None => (None, false),
+    }
+}
+
+fn paint_app_card_art(
+    p: &mut Painter,
+    art: &mut ArtCache,
+    tex: Option<Texture2D>,
+    is_boxart: bool,
+    opaque: bool,
+    name: &str,
+    color: Color,
+    grayscale: bool,
+) {
+    if is_boxart {
+        if let Some(t) = tex.filter(|t| t.id != 0) {
+            art.draw_box_art_tile(
+                p,
+                t,
+                0.0,
+                0.0,
+                CARD,
+                CARD * CARD_CORNER,
+                color,
+                if grayscale { 1.0 } else { 0.0 },
+                if grayscale { UNPLAYABLE_TINT } else { WHITE },
+            );
+            return;
+        }
+    }
+    paint_app_card(p, art, tex, opaque, name, color, grayscale);
+}
+
 fn paint_app_card(
     p: &mut Painter,
     art: &mut ArtCache,
@@ -1720,7 +1766,7 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
     // Let tiles extend softly beneath the frosted top bar and bottom caption band.
     // Batch all unfocused square icon frames under `FrameShader` (normal + desaturated),
     // then draw outlines, placeholders, download/unplayable/update overlays, and finally the focused tile on top.
-    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>)> = Vec::with_capacity(24);
+    let mut visible_unfocused: Vec<(usize, f32, f32, Option<Texture2D>, bool)> = Vec::with_capacity(24);
     let mut icon_batch: Vec<(Texture2D, f32, f32)> = Vec::with_capacity(24);
     let mut gray_icon_batch: Vec<(Texture2D, f32, f32)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -1732,28 +1778,30 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
         if y >= p.h - BAND_H || y + tile <= TOP_H {
             continue;
         }
-        let (tex, gray) = match *item {
-            HomeItem::Downloading(job, _) => (job_visual(ui, app, job, app.time).0, false),
-            HomeItem::Unpacking(item, _) => (inbox_visual(ui, app, item, app.time).0, false),
+        let (tex, is_boxart, gray) = match *item {
+            HomeItem::Downloading(job, _) => (job_visual(ui, app, job, app.time).0, false, false),
+            HomeItem::Unpacking(item, _) => (inbox_visual(ui, app, item, app.time).0, false, false),
             HomeItem::Installed(pkg) => {
-                let t = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
+                let (t, boxart) = resolve_app_art_tex(&mut ui.art, app, pkg, app.time);
                 let g = app.package_activity_status(pkg.id()).is_none()
                     && unplayable_overlay_kind(app, pkg.id()).is_some();
-                (t, g)
+                (t, boxart, g)
             }
         };
-        if let Some(t) = tex.filter(|t| t.id != 0) {
-            if gray {
-                gray_icon_batch.push((t, x, y));
-            } else {
-                icon_batch.push((t, x, y));
+        if !is_boxart {
+            if let Some(t) = tex.filter(|t| t.id != 0) {
+                if gray {
+                    gray_icon_batch.push((t, x, y));
+                } else {
+                    icon_batch.push((t, x, y));
+                }
             }
         }
-        visible_unfocused.push((i, x, y, tex));
+        visible_unfocused.push((i, x, y, tex, is_boxart));
     }
     ui.art.draw_square_frames_batch(p, tile, TILE_R, &icon_batch);
     ui.art.draw_square_frames_batch_styled(p, tile, TILE_R, &gray_icon_batch, 1.0, UNPLAYABLE_TINT);
-    for (i, x, y, tex) in visible_unfocused {
+    for (i, x, y, tex, is_boxart) in visible_unfocused {
         match items[i] {
             HomeItem::Downloading(job, status) => {
                 if !tex.is_some_and(|t| t.id != 0) {
@@ -1772,7 +1820,24 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
             HomeItem::Installed(pkg) => {
                 let act = app.package_activity_status(pkg.id());
                 let unplayable = act.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
-                if !tex.is_some_and(|t| t.id != 0) {
+                if is_boxart {
+                    if let Some(t) = tex.filter(|t| t.id != 0) {
+                        ui.art.draw_box_art_tile(
+                            p,
+                            t,
+                            x,
+                            y,
+                            tile,
+                            TILE_R,
+                            pkg_color(pkg),
+                            if unplayable.is_some() { 1.0 } else { 0.0 },
+                            if unplayable.is_some() { UNPLAYABLE_TINT } else { WHITE },
+                        );
+                    } else {
+                        let col = if unplayable.is_some() { grayscale_color(pkg_color(pkg)) } else { pkg_color(pkg) };
+                        draw_square_placeholder(p, pkg.manifest.name_for(lc), col, x, y, tile);
+                    }
+                } else if !tex.is_some_and(|t| t.id != 0) {
                     let col = if unplayable.is_some() { grayscale_color(pkg_color(pkg)) } else { pkg_color(pkg) };
                     draw_square_placeholder(p, pkg.manifest.name_for(lc), col, x, y, tile);
                 }
@@ -1817,24 +1882,42 @@ fn draw_home_grid(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32, show_ring: b
                     draw_download_overlay(p, x, y, s, TILE_R, status);
                 }
                 HomeItem::Installed(pkg) => {
-                    let tex = pkg.icon_ref().and_then(|(path, stamp)| ui.art.request_icon(path, stamp, true, app.time));
-                    let opaque = tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
+                    let (tex, is_boxart) = resolve_app_art_tex(&mut ui.art, app, pkg, app.time);
+                    let opaque = is_boxart || tex.is_none_or(|t| t.id == 0 || ui.art.is_opaque(t.id));
                     let act = app.package_activity_status(pkg.id());
                     let unplayable = act.is_none().then(|| unplayable_overlay_kind(app, pkg.id())).flatten();
                     if show_ring && opaque {
                         p.shadow(x, y, s, s, TILE_R, 12.0, 1.0);
                     }
-                    draw_square_tile_styled(
-                        p,
-                        &mut ui.art,
-                        tex,
-                        pkg.manifest.name_for(lc),
-                        pkg_color(pkg),
-                        x,
-                        y,
-                        s,
-                        unplayable.is_some(),
-                    );
+                    if is_boxart {
+                        if let Some(t) = tex.filter(|t| t.id != 0) {
+                            ui.art.draw_box_art_tile(
+                                p,
+                                t,
+                                x,
+                                y,
+                                s,
+                                TILE_R,
+                                pkg_color(pkg),
+                                if unplayable.is_some() { 1.0 } else { 0.0 },
+                                if unplayable.is_some() { UNPLAYABLE_TINT } else { WHITE },
+                            );
+                        } else {
+                            draw_square_placeholder(p, pkg.manifest.name_for(lc), pkg_color(pkg), x, y, s);
+                        }
+                    } else {
+                        draw_square_tile_styled(
+                            p,
+                            &mut ui.art,
+                            tex,
+                            pkg.manifest.name_for(lc),
+                            pkg_color(pkg),
+                            x,
+                            y,
+                            s,
+                            unplayable.is_some(),
+                        );
+                    }
                     if let Some(status) = act {
                         draw_download_overlay(p, x, y, s, TILE_R, status);
                     } else {
@@ -3396,19 +3479,24 @@ pub fn caption_for(app: &App) -> Option<Caption> {
                         })
                     }
                     RomsSidebarItem::Tools => {
-                        let st = (app.roms.rules.rev > 0).then(|| (format!("r{}", app.roms.rules.rev), BLUE));
-                        let meta = if app.roms.rules.entries.is_empty() {
-                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
-                        } else {
-                            T::RomsToolSyncRulesDesc.fmt(
-                                l,
-                                &[
-                                    &app.roms.rules.entries.len().to_string(),
-                                    &app.roms.rule_unique_games.to_string(),
-                                    &app.roms.rules.rev.to_string(),
-                                ],
-                            )
+                        let st = (!app.roms.index_version.is_empty())
+                            .then(|| (format!("v{}", app.roms.index_version), BLUE));
+                        let src_lbl = match app.roms.index_source {
+                            gizlet_packages::rom_index::RomIndexSource::ExternalSquashFs => {
+                                T::RomsToolIndexSourceExternal.get(l)
+                            }
+                            gizlet_packages::rom_index::RomIndexSource::Builtin => {
+                                T::RomsToolIndexSourceBuiltin.get(l)
+                            }
                         };
+                        let meta = T::RomsToolUpdateIndexDesc.fmt(
+                            l,
+                            &[
+                                &app.roms.index_version,
+                                src_lbl,
+                                &app.roms.rule_unique_games.to_string(),
+                            ],
+                        );
                         Some(Caption {
                             title: T::RomsGroupTools.get(l).into(),
                             kind: T::NavRoms.get(l).into(),
@@ -3423,38 +3511,74 @@ pub fn caption_for(app: &App) -> Option<Caption> {
             } else if app.roms.showing_tools_pane() {
                 let actions = app.roms.tool_actions();
                 let act = app.roms.focused_tool_action();
+                let src_lbl = match app.roms.index_source {
+                    gizlet_packages::rom_index::RomIndexSource::ExternalSquashFs => {
+                        T::RomsToolIndexSourceExternal.get(l)
+                    }
+                    gizlet_packages::rom_index::RomIndexSource::Builtin => {
+                        T::RomsToolIndexSourceBuiltin.get(l)
+                    }
+                };
                 let (title, meta) = match act {
+                    RomsToolAction::UpdateIndex => (
+                        T::RomsToolUpdateIndex.get(l),
+                        T::RomsToolUpdateIndexDesc.fmt(
+                            l,
+                            &[
+                                &app.roms.index_version,
+                                src_lbl,
+                                &app.roms.rule_unique_games.to_string(),
+                            ],
+                        ),
+                    ),
                     RomsToolAction::FastScan => (T::RomsToolFastScan.get(l), T::RomsToolFastScanDesc.get(l).into()),
                     RomsToolAction::DeepScan => (T::RomsToolDeepScan.get(l), T::RomsToolDeepScanDesc.get(l).into()),
-                    RomsToolAction::SyncRules => (
-                        T::RomsToolSyncRules.get(l),
-                        if app.roms.rules.entries.is_empty() {
-                            T::RomsToolSyncRulesEmptyDesc.get(l).into()
-                        } else {
-                            T::RomsToolSyncRulesDesc.fmt(
-                                l,
-                                &[
-                                    &app.roms.rules.entries.len().to_string(),
-                                    &app.roms.rule_unique_games.to_string(),
-                                    &app.roms.rules.rev.to_string(),
-                                ],
-                            )
-                        },
-                    ),
                     RomsToolAction::ImportSaves => (
                         T::RomsToolImportSaves.get(l),
                         T::RomsToolImportSavesDesc.get(l).into(),
+                    ),
+                    RomsToolAction::CoverSource => (
+                        T::RomsToolCoverSource.get(l),
+                        T::RomsToolCoverSourceDesc.get(l).into(),
+                    ),
+                    RomsToolAction::LocalVideos => (
+                        T::RomsToolLocalVideos.get(l),
+                        T::RomsToolLocalVideosDesc.get(l).into(),
                     ),
                     RomsToolAction::ClearOfflineCards => (
                         T::RomsToolClearOffline.get(l),
                         T::RomsToolClearOfflineDesc.fmt(l, &[&app.roms.offline_cards_count().to_string()]),
                     ),
                 };
+                let status = match act {
+                    RomsToolAction::UpdateIndex if !app.roms.index_version.is_empty() => {
+                        Some((format!("v{}", app.roms.index_version), BLUE))
+                    }
+                    RomsToolAction::CoverSource => Some((
+                        match app.settings.rom_cover_source {
+                            gizlet_base::settings::RomCoverSource::LocalFirst => {
+                                T::RomsToolCoverSourceLocal.get(l).into()
+                            }
+                            gizlet_base::settings::RomCoverSource::StoreFirst => {
+                                T::RomsToolCoverSourceStore.get(l).into()
+                            }
+                        },
+                        BLUE,
+                    )),
+                    RomsToolAction::LocalVideos => Some((
+                        if app.settings.rom_local_videos {
+                            T::QuickOn.get(l).into()
+                        } else {
+                            T::QuickOff.get(l).into()
+                        },
+                        if app.settings.rom_local_videos { GREEN } else { ORANGE },
+                    )),
+                    _ => None,
+                };
                 Some(Caption {
                     title: title.into(),
                     kind: T::RomsGroupTools.get(l).into(),
-                    status: (app.roms.rules.rev > 0 && act == RomsToolAction::SyncRules)
-                        .then(|| (format!("r{}", app.roms.rules.rev), BLUE)),
+                    status,
                     meta,
                     index: app.roms.tool_sel.min(actions.len().saturating_sub(1)),
                     count: actions.len(),

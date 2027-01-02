@@ -1389,6 +1389,10 @@ fn audio_gain_bar_style(
 // ---------------------------------------------------------------- Full-screen detail lists
 
 pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    if app.rom_video_fullscreen_open() {
+        draw_rom_video_fullscreen(ui, p, app);
+        return;
+    }
     let items = app.detail_items();
     let mut hints = vec![("B", app.t(T::Back))];
     if app.page() == crate::app::Page::AppDetails
@@ -1397,18 +1401,262 @@ pub fn details(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     {
         hints.push(("Start", app.t(T::HintLaunch)));
     }
+    let header_h = if app.page() == crate::app::Page::AppDetails {
+        draw_app_detail_media_header(ui, p, app)
+    } else {
+        ui.video.stop();
+        0.0
+    };
     let focused = items.get(app.focus.item).filter(|item| item.focusable());
-    detail_rows(&mut ui.settings_scroll, p, app, &items, focused.map(|_| app.focus.item), dt);
+    detail_rows(
+        &mut ui.settings_scroll,
+        p,
+        app,
+        &items,
+        focused.map(|_| app.focus.item),
+        header_h,
+        dt,
+    );
     if focused.is_some_and(|item| item.id != ItemId::None) {
         hints.push(("A", app.t(T::Select)));
     }
     chrome::hints(p, app, &hints);
 }
 
-fn detail_rows(scroll: &mut f32, p: &mut Painter, app: &App, items: &[Item], selected: Option<usize>, dt: f32) {
+/// Compact local-first media preview header on `Page::AppDetails`: renders the game's
+/// local boxart/icon card and (when available & enabled) muted looping local preview video.
+/// Returns the vertical height reserved above the scrollable detail list (`0.0` if nothing to show).
+fn draw_app_detail_media_header(ui: &mut Ui, p: &mut Painter, app: &App) -> f32 {
+    use crate::app::ResolvedRomArt;
+    use super::art::FrameDraw;
+
+    let rom_game = app.active_detail_rom_game();
+    let resolved_art = rom_game
+        .and_then(|g| app.resolve_rom_art(g))
+        .or_else(|| app.selected_app().and_then(|pkg| app.resolve_app_art(pkg)));
+    let resolved_video = rom_game.and_then(|g| app.resolve_rom_video(g));
+
+    if resolved_art.is_none() && resolved_video.is_none() {
+        ui.video.stop();
+        return 0.0;
+    }
+
+    let pal = p.colors();
     let left = MARGIN;
     let width = (p.w - MARGIN * 2.0).max(160.0);
-    let top = TOP_H + 10.0;
+    let top = TOP_H + 8.0;
+    let h = 104.0f32;
+    let r = 12.0f32;
+
+    p.rect(left, top, width, h, r, alpha(pal.surface, if pal.dark { 0.86 } else { 0.94 }));
+    p.outline(left, top, width, h, r, 1.0, hairline(p));
+
+    let pad = 8.0f32;
+    let art_s = h - pad * 2.0; // 88x88
+    let art_x = left + pad;
+    let art_y = top + pad;
+
+    let accent = rom_game
+        .and_then(|g| g.rgb().map(|[r, g, b]| Color { r, g, b, a: 255 }))
+        .or_else(|| {
+            rom_game
+                .and_then(|g| g.platform.as_deref())
+                .and_then(|pl| gizlet_base::platforms::current().color_hex(pl))
+                .map(rgb)
+        })
+        .unwrap_or(pal.primary);
+
+    match resolved_art {
+        Some(ResolvedRomArt::LocalBoxArt { vol_root, path }) => {
+            if let Some(tex) = ui.art.request_rom_boxart(&vol_root, &path, true, app.time) {
+                ui.art.draw_box_art_tile(p, tex, art_x, art_y, art_s, 8.0, accent, 0.0, WHITE);
+            } else {
+                p.rect(art_x, art_y, art_s, art_s, 8.0, alpha(accent, 0.22));
+            }
+        }
+        Some(ResolvedRomArt::AppIcon { path, stamp }) => {
+            if let Some(tex) = ui.art.request_icon(&path, stamp, true, app.time) {
+                let border = if pal.dark { (0.09, 1.0) } else { (0.08, 0.0) };
+                ui.art.draw_frame_styled(
+                    p,
+                    tex,
+                    FrameDraw {
+                        x: art_x,
+                        y: art_y,
+                        w: art_s,
+                        h: art_s,
+                        radius: 8.0,
+                        scrim: false,
+                        tint: WHITE,
+                        window: None,
+                        parallax_x: 0.0,
+                        zoom: 1.0,
+                        border: Some(border),
+                    },
+                    0.0,
+                );
+            } else {
+                p.rect(art_x, art_y, art_s, art_s, 8.0, alpha(accent, 0.22));
+            }
+        }
+        None => {
+            p.rect(art_x, art_y, art_s, art_s, 8.0, alpha(accent, 0.22));
+        }
+    }
+
+    // Right slot: live muted local preview video when present & enabled.
+    let mut text_right = left + width - 12.0;
+    let show_inline_video = app.settings.rom_local_videos
+        && app.redesign.drawer == crate::app::Drawer::None
+        && app.dialog.is_none()
+        && app.keyboard.is_none();
+    if let Some((vol_root, vpath)) = resolved_video.filter(|_| show_inline_video) {
+        let vw = 148.0f32.min((width - art_s - 120.0).max(0.0));
+        if vw >= 96.0 {
+            let vh = art_s;
+            let vx = left + width - pad - vw;
+            let vy = art_y;
+            text_right = vx - 12.0;
+            ui.video.ensure_local(&vol_root, &vpath);
+            p.rect(vx, vy, vw, vh, 8.0, alpha(rgb(0x0a0d14), 0.92));
+            if let Some(vtex) = ui.video.texture_for(&vpath).filter(|t| t.id != 0) {
+                let va = (vtex.width.max(1) as f32) / (vtex.height.max(1) as f32);
+                let (dw, dh) = if va >= vw / vh {
+                    (vw, (vw / va).min(vh))
+                } else {
+                    ((vh * va).min(vw), vh)
+                };
+                let dx = vx + (vw - dw) * 0.5;
+                let dy = vy + (vh - dh) * 0.5;
+                ui.art.draw_frame_styled(
+                    p,
+                    vtex,
+                    FrameDraw {
+                        x: dx,
+                        y: dy,
+                        w: dw,
+                        h: dh,
+                        radius: 6.0,
+                        scrim: false,
+                        tint: WHITE,
+                        window: None,
+                        parallax_x: 0.0,
+                        zoom: 1.0,
+                        border: None,
+                    },
+                    0.0,
+                );
+            } else if !ui.video.failed_for(&vpath) {
+                icons::spinner(p, vx + vw * 0.5, vy + vh * 0.5, 8.0, 2.0, pal.primary);
+            }
+            p.outline(vx, vy, vw, vh, 8.0, 1.0, alpha(pal.on_surface, 0.14));
+        } else {
+            ui.video.stop();
+        }
+    } else {
+        ui.video.stop();
+    }
+
+    // Middle metadata summary: game title, platform + card, offline readiness hint.
+    let tx = art_x + art_s + 14.0;
+    let tw = (text_right - tx).max(60.0);
+    let title = app
+        .selected_app()
+        .map(|pkg| app.app_display_name(pkg))
+        .or_else(|| rom_game.map(|g| g.name_for(app.lang_code()).to_owned()))
+        .unwrap_or_default();
+    let title_fit = super::fit_line(p, &title, tw, super::glyphs::LABEL, Weight::Bold);
+    p.text_mid(&title_fit, tx, top + 28.0, super::glyphs::LABEL, Weight::Bold, pal.on_surface);
+
+    let sub = if let Some(g) = rom_game {
+        let reg = gizlet_base::platforms::current();
+        let plat = g
+            .platform
+            .as_deref()
+            .and_then(|k| reg.resolve(k))
+            .map(|e| e.display_name(app.lang_code()).to_owned())
+            .or_else(|| g.platform.clone())
+            .unwrap_or_default();
+        if plat.is_empty() {
+            g.primary_card_name.clone()
+        } else if g.primary_card_name.is_empty() {
+            plat
+        } else {
+            format!("{plat} · {}", g.primary_card_name)
+        }
+    } else if let Some(pkg) = app.selected_app() {
+        format!("v{}", pkg.manifest.version)
+    } else {
+        String::new()
+    };
+    if !sub.is_empty() {
+        let sub_fit = super::fit_line(p, &sub, tw, SMALL, Weight::Bold);
+        p.text_mid(&sub_fit, tx, top + 56.0, SMALL, Weight::Bold, tone(p, accent));
+    }
+    if !app.has_network() && rom_game.is_some() {
+        let off = super::fit_line(p, app.t(T::RomsDetailOfflinePlayable), tw, SMALL, Weight::Regular);
+        p.text_mid(&off, tx, top + 82.0, SMALL, Weight::Regular, pal.faint);
+    }
+
+    h + 10.0
+}
+
+/// Full-screen local preview video lightbox opened from `Page::AppDetails`.
+pub fn draw_rom_video_fullscreen(ui: &mut Ui, p: &mut Painter, app: &App) {
+    use super::art::FrameDraw;
+
+    p.rect(0.0, 0.0, p.w, p.h, 0.0, rgb(0x05070c));
+    if let Some((vol_root, path)) = app.roms.video_fullscreen.as_ref() {
+        ui.video.ensure_local(vol_root, path);
+        let avail_w = (p.w - 32.0).max(160.0);
+        let avail_h = (p.h - BOTTOM_H - 36.0).max(120.0);
+        let cy = (p.h - BOTTOM_H) * 0.5;
+        if let Some(tex) = ui.video.texture_for(path).filter(|t| t.id != 0) {
+            let va = (tex.width.max(1) as f32) / (tex.height.max(1) as f32);
+            let (dw, dh) = if va >= avail_w / avail_h {
+                (avail_w, (avail_w / va).min(avail_h))
+            } else {
+                ((avail_h * va).min(avail_w), avail_h)
+            };
+            let dx = (p.w - dw) * 0.5;
+            let dy = cy - dh * 0.5;
+            ui.art.draw_frame_styled(
+                p,
+                tex,
+                FrameDraw {
+                    x: dx,
+                    y: dy,
+                    w: dw,
+                    h: dh,
+                    radius: 8.0,
+                    scrim: false,
+                    tint: WHITE,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                    border: None,
+                },
+                0.0,
+            );
+        } else if !ui.video.failed_for(path) {
+            icons::spinner(p, p.w * 0.5, cy, 14.0, 2.8, WHITE);
+        }
+    }
+    chrome::hints(p, app, &[("B", app.t(T::RomVideoFullscreenHint))]);
+}
+
+fn detail_rows(
+    scroll: &mut f32,
+    p: &mut Painter,
+    app: &App,
+    items: &[Item],
+    selected: Option<usize>,
+    top_extra: f32,
+    dt: f32,
+) {
+    let left = MARGIN;
+    let width = (p.w - MARGIN * 2.0).max(160.0);
+    let top = TOP_H + 10.0 + top_extra;
     let bottom = p.h - BOTTOM_H - 6.0;
     let view = (bottom - top).max(60.0);
 

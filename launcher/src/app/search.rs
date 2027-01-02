@@ -2572,6 +2572,7 @@ mod tests {
                 generic_source: None,
                 exact_source: None,
                 manual_source: None,
+                local_media: None,
             }
         };
 
@@ -2760,13 +2761,14 @@ mod tests {
         assert!(app.is_launching(), "Start on Page::Roms launches the focused game");
         app.launching = None;
 
-        // Uninstalled ROM game opens StoreDetail on A; Start inside StoreDetail triggers playable ROM activation.
+        // Uninstalled ROM game opens local-first offline-safe AppDetails on A (never blocks on StoreDetail).
         app.roms.game_sel = 1; // io.g.metalmax (not installed, ReadyDirectLaunch)
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::A], ..Default::default() },
             0.016,
         );
-        assert_eq!(app.page(), Page::StoreDetail);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert_eq!(app.selected_pending_rom().map(|g| g.id.as_str()), Some("io.g.metalmax"));
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::B], ..Default::default() },
             0.016,
@@ -2812,17 +2814,17 @@ mod tests {
             0.016,
         );
         assert!(app.roms.in_content);
+        assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::UpdateIndex);
+        app.handle_input(
+            &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
+            0.016,
+        );
         assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::FastScan);
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
             0.016,
         );
         assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::DeepScan);
-        app.handle_input(
-            &crate::input::Input { pressed: vec![Action::Down], ..Default::default() },
-            0.016,
-        );
-        assert_eq!(app.roms.focused_tool_action(), crate::app::roms::RomsToolAction::SyncRules);
         app.handle_input(
             &crate::input::Input { pressed: vec![Action::Left], ..Default::default() },
             0.016,

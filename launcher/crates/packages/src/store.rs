@@ -1071,6 +1071,15 @@ pub struct Origin {
     /// Whether this package requires user-supplied local assets (routes it to `我的 ROM` rather than Home).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_local_assets: bool,
+    /// True when this pure retro ROM shell under `apps/<id>/` is managed by `gizlet/rom-index`
+    /// rather than individual Store app updates. Skips `Store::updates()` while retaining `repo`
+    /// for on-demand Store browsing and manual icon fetching.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_by_rom_index: bool,
+    /// True when the user explicitly chose "Use Store icon as cover" for this ROM shell,
+    /// overriding the default local-first boxart preference for this individual game.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_store_icon: bool,
     /// Canonical tags from the Store (`origins.json`), used for offline Library/Services tag filtering.
     /// `None` means Store tag metadata is absent (pre-tags install or older mirror); `Some(vec![])`
     /// means the Store authoritatively reports no tags.
@@ -2426,6 +2435,8 @@ impl Store {
             category: source.category.map(str::to_owned),
             platform,
             requires_local_assets,
+            managed_by_rom_index: false,
+            prefer_store_icon: false,
             tags,
             repository_id: source.repository_id,
             version: source.version.into(),
@@ -2828,6 +2839,8 @@ impl Store {
                 category: None,
                 platform: None,
                 requires_local_assets: false,
+                managed_by_rom_index: false,
+                prefer_store_icon: false,
                 tags: None,
                 repository_id: rt.repository_id.or_else(|| previous.as_ref().and_then(|o| o.repository_id)),
                 version: rt.version.clone(),
@@ -3012,6 +3025,8 @@ impl Store {
                     category: previous.as_ref().and_then(|o| o.category.clone()),
                     platform: previous.as_ref().and_then(|o| o.platform.clone()),
                     requires_local_assets: manifest.requires_local_assets(),
+                    managed_by_rom_index: false,
+                    prefer_store_icon: false,
                     tags: previous.as_ref().and_then(|o| o.tags.clone()),
                     repository_id: Some(source.repository_id),
                     version: source.version.into(),
@@ -3647,6 +3662,8 @@ impl Store {
             category: origin.category.clone().or_else(|| previous.as_ref().and_then(|o| o.category.clone())),
             platform: origin.platform.clone().or_else(|| previous.as_ref().and_then(|o| o.platform.clone())),
             requires_local_assets: manifest.requires_local_assets(),
+            managed_by_rom_index: false,
+            prefer_store_icon: previous.as_ref().is_some_and(|o| o.prefer_store_icon),
             tags: origin
                 .tags
                 .clone()
@@ -3706,6 +3723,9 @@ impl Store {
             .chain(services)
             .filter_map(|app| {
                 let origin = origins.get(app.id())?;
+                if origin.managed_by_rom_index {
+                    return None;
+                }
                 // Each on its own channel: stable is named too, so a development release installed
                 // before switching back is offered the stable one, older or not.
                 Some(serde_json::json!({ "repo": origin.repo, "repository_id": origin.repository_id, "id": app.id(), "version": app.manifest.version, "channel": origin.channel }))
@@ -3834,6 +3854,130 @@ impl Store {
     ) -> Result<App, String> {
         let _lock = self.lock(library).map_err(|e| e.to_string())?;
         self.install_recorded_result(library, id, Kind::App, Some(origin), install, |e| e.to_string())
+    }
+
+    /// Acquires the Store mutation lock (`<prefix>/store/.lock`) and runs crash recovery.
+    /// Pair with [`Store::write_origins_locked`] to serialize package mutations, `origins.json`,
+    /// and `asset-bindings.json` under the canonical `Store::lock -> Library::lock_waiting` order.
+    pub(crate) fn lock_for_batch(&self, library: &Library) -> Result<gizlet_base::FileLock, String> {
+        self.lock(library).map_err(|e| e.to_string())
+    }
+
+    /// Writes `origins.json` atomically while the caller holds [`Store::lock_for_batch`].
+    pub(crate) fn write_origins_locked(&self, origins: &BTreeMap<String, Origin>) -> Result<(), String> {
+        self.write_origins(origins).map_err(|e| e.to_string())
+    }
+
+    /// Atomically updates multiple app origins in `origins.json` in a single Store-locked
+    /// write (used by `rom_index::materialize_rom_shells_batch` to avoid O(N²) disk rewrites).
+    pub fn batch_update_origins(
+        &self,
+        library: &Library,
+        upserts: &BTreeMap<String, Origin>,
+        removals: &[String],
+    ) -> Result<(), String> {
+        if upserts.is_empty() && removals.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock_for_batch(library)?;
+        let mut origins = self.origins();
+        let mut changed = false;
+        for id in removals {
+            if origins.remove(id).is_some() {
+                changed = true;
+            }
+        }
+        for (id, origin) in upserts {
+            if origins.get(id) != Some(origin) {
+                origins.insert(id.clone(), origin.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.write_origins_locked(&origins)?;
+        }
+        Ok(())
+    }
+
+    /// Fetches the Store icon for `repo` on demand and atomically installs it into
+    /// the app's writable directory (`apps/<id>/icon.png`, or its user-renamed folder on 4-partition TF1),
+    /// ensuring `manifest.json` declares `"icon": "icon.png"` and `origin.prefer_store_icon = true`.
+    pub fn fetch_store_icon_into_app(
+        &self,
+        library: &Library,
+        app_id: &str,
+        repo: &str,
+    ) -> Result<PathBuf, Error> {
+        if !gizlet_base::names::is_valid_id(app_id) {
+            return Err(Error::Other(format!("{app_id:?} is not a valid app ID")));
+        }
+        let detail = self.detail(repo)?;
+        let url = detail
+            .summary
+            .device_icon_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Error::Other("this Store gizlet has no device icon".into()))?;
+        let cached = self.image(url)?;
+        let bytes = fs::read(&cached).map_err(other)?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(Error::Other("downloaded Store icon is not a PNG".into()));
+        }
+
+        let _store_lock = self.lock(library)?;
+        let _lib_lock = library.lock_waiting().map_err(Error::Other)?;
+        let app_dir = library
+            .existing_writable_app_dir(app_id)
+            .map_err(Error::Other)?
+            .ok_or_else(|| Error::Other(format!("{app_id} is not installed locally")))?;
+        let manifest_path = app_dir.join("manifest.json");
+        if !manifest_path.is_file() {
+            return Err(Error::Other(format!("{app_id} is not installed locally")));
+        }
+        let icon_path = app_dir.join("icon.png");
+        write_atomic(&icon_path, &bytes).map_err(other)?;
+        let _ = gizlet_base::users::set_mode(&icon_path, 0o644);
+
+        let raw_manifest = fs::read_to_string(&manifest_path).map_err(other)?;
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw_manifest) {
+            if let Some(obj) = doc.as_object_mut() {
+                if obj.get("icon").and_then(|v| v.as_str()) != Some("icon.png") {
+                    obj.insert("icon".into(), serde_json::Value::String("icon.png".into()));
+                    if let Ok(updated) = serde_json::to_string_pretty(&doc) {
+                        if apps::Manifest::parse(&updated).is_ok() {
+                            write_atomic(&manifest_path, updated.as_bytes()).map_err(other)?;
+                            let _ = gizlet_base::users::set_mode(&manifest_path, 0o644);
+                        }
+                    }
+                }
+            }
+        }
+        let mut origins = self.origins();
+        if let Some(origin) = origins.get_mut(app_id) {
+            if !origin.prefer_store_icon {
+                origin.prefer_store_icon = true;
+                self.write_origins(&origins).map_err(other)?;
+            }
+        }
+        Ok(icon_path)
+    }
+
+    /// Sets or clears the per-game `prefer_store_icon` flag on an installed app's origin record.
+    pub fn set_prefer_store_icon(
+        &self,
+        library: &Library,
+        app_id: &str,
+        prefer: bool,
+    ) -> Result<(), Error> {
+        let _lock = self.lock(library)?;
+        let mut origins = self.origins();
+        if let Some(origin) = origins.get_mut(app_id) {
+            if origin.prefer_store_icon != prefer {
+                origin.prefer_store_icon = prefer;
+                self.write_origins(&origins).map_err(other)?;
+            }
+        }
+        Ok(())
     }
 
     fn set_origin(&self, id: &str, origin: Option<Origin>) -> std::io::Result<()> {
@@ -4924,6 +5068,8 @@ mod tests {
             category: Some("game".into()),
             platform: Some("native".into()),
             requires_local_assets: false,
+            managed_by_rom_index: false,
+            prefer_store_icon: false,
             tags: Some(vec!["action".into()]),
             repository_id: Some(42),
             version: "0.2.3-dev.41".into(),

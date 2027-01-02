@@ -265,10 +265,13 @@ MANIFEST
     ssh-keygen -Y sign -f test-key -n gizlet-launcher "$dir/manifest.json"
 }
 
-pack_ver 2.1.0 b1-22222222 rootfs-b.sqfs no
-pack_ver 2.1.1 b1-22222222 rootfs-b.sqfs no
-pack_ver 2.2.0 b1-33333333 rootfs-a.sqfs no
-pack_ver 2.3.0 b1-44444444 rootfs-fail.sqfs yes
+case "${1:-}" in
+    v2.1.0) pack_ver 2.1.0 b1-22222222 rootfs-b.sqfs no ;;
+    v2.1.1) pack_ver 2.1.1 b1-22222222 rootfs-b.sqfs no ;;
+    v2.2.0) pack_ver 2.2.0 b1-33333333 rootfs-a.sqfs no ;;
+    v2.3.0) pack_ver 2.3.0 b1-44444444 rootfs-fail.sqfs yes ;;
+    *) printf 'unexpected os-ota tag: %s\\n' "${1:-}" >&2; exit 1 ;;
+esac
 
 cat > serve.js <<'JS'
 const server = Bun.serve({
@@ -292,7 +295,7 @@ console.log(server.url.href);
 JS
 """
     send(console, setup_script.encode(), f"{srv}/setup.sh")
-    console.enter(f"sh {srv}/setup.sh && echo os-ota-srv-ready")
+    console.enter(f"sh {srv}/setup.sh {latest_tag} && echo os-ota-srv-ready")
     console.expect(b"\r\nos-ota-srv-ready\r\n", timeout=OTA_INSTALL_SECONDS)
     console.expect(PROMPT)
     console.command(f"cd {srv} && echo {latest_tag} > latest && (bun serve.js </dev/null >/tmp/os-ota-srv.log 2>&1 &)")

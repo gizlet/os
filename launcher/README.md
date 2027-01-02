@@ -85,6 +85,12 @@ The system mounts FAT32, exFAT, ext4 and NTFS filesystems read-only under `/medi
 
 Close apps using the drive and finish or cancel the scan. Use **Eject** in **Storage** or **USB** and wait for confirmation before unplugging or changing USB mode. Eject unmounts all managed partitions of one disk. A busy partition can keep the disk attached. Reconnect to mount it again. Physical removal preserves the cached index and offline bindings.
 
+### Offline ROM Index & Local Media
+
+**My ROMs** loads its offline ROM catalog from [`gizlet/rom-index`](https://github.com/gizlet/rom-index): a compiled-in `gizlet-rom-index` crate baseline paired with an optional hidden SquashFS data runtime (`io.gizlet.runtime-rom-index`, exempt from unused-runtime GC). Whenever the user initializes or updates the offline index, the launcher runs a visible 4-stage pipeline (**Update Index → Scan Card → Match ROMs → Write Shells**) that batch-materializes standard Schema 5 `apps/<id>/` shells for matched pure retro ROMs, tags their origins with `managed_by_rom_index = true` (so `Store::updates()` skips them and `rom-index` remains the single update authority), preserves any existing `apps/<id>/icon.png` and `<profile>/apps/<id>/saves/`, and never touches native apps or Ports.
+
+ROM grid browsing makes zero automatic Store icon requests: covers render directly from local SD-card boxart (Tianma G / Pegasus `metadata(.pegasus).txt`, EmulationStation `gamelist.xml`, and standard folder conventions, aspect-preserved on matte cards) or locally installed `icon.png`, with optional muted local preview video playback (0.55 s focus dwell, detail header, and fullscreen lightbox). Opening a game always lands on an offline-safe local detail page with manual single-game **Use Store Art as Icon**, **View in Store**, local cover picker, and in-page **Cover Art Source** / **Auto-Play Local Videos** toggles.
+
 ## Profiles
 
 A handheld can have several local profiles, one for each person who plays on it. They need no account or sign-in. The apps and services installed with `gizlet` are shared by every profile. Each profile keeps its own Launcher settings (theme, language, A/B, clock, battery percentage, interface sounds), the recently played order (`recent.ini`), each app's saves and settings, each service's state, the services it starts at boot, and its home folder. Wi-Fi, Bluetooth, ssh, brightness, volume, sleep, the time zone and the hostname belong to the device. [Profiles](crates/base/src/profiles.rs)

@@ -151,6 +151,40 @@ pub enum Theme {
     Light,
 }
 
+/// Cover artwork priority for `我的 ROM` and ROM detail pages (purely local, zero grid network fetches).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RomCoverSource {
+    /// Prefer local TF card boxart (Tianma G / Pegasus / ES / sibling), falling back to Store `icon.png`.
+    #[default]
+    LocalFirst,
+    /// Prefer Store `icon.png` (saved by existing shell or manual "Use Store art as icon"), falling back to local boxart.
+    StoreFirst,
+}
+
+impl RomCoverSource {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LocalFirst => "local_first",
+            Self::StoreFirst => "store_first",
+        }
+    }
+
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim() {
+            "local_first" => Some(Self::LocalFirst),
+            "store_first" => Some(Self::StoreFirst),
+            _ => None,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::LocalFirst => Self::StoreFirst,
+            Self::StoreFirst => Self::LocalFirst,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub language: Language,
@@ -163,6 +197,10 @@ pub struct Settings {
     pub ui_sounds: bool,
     /// Soft background music on the launcher home when no other audio is playing.
     pub bgm_on: bool,
+    /// Artwork source priority in `我的 ROM` (`local_first` default, or `store_first`).
+    pub rom_cover_source: RomCoverSource,
+    /// Auto-play muted local preview videos on `我的 ROM` focus dwell and ROM detail header.
+    pub rom_local_videos: bool,
     /// The app this profile starts as its launcher instead of the built-in home
     /// (`launcher = ID`); none, or an empty value, for the built-in one.
     pub launcher: Option<String>,
@@ -178,6 +216,8 @@ impl Default for Settings {
             battery_percent: true,
             ui_sounds: true,
             bgm_on: true,
+            rom_cover_source: RomCoverSource::LocalFirst,
+            rom_local_videos: true,
             launcher: None,
         }
     }
@@ -214,6 +254,14 @@ impl Settings {
                 "battery_percent" => s.battery_percent = parse_bool(v).unwrap_or(s.battery_percent),
                 "ui_sounds" => s.ui_sounds = parse_bool(v).unwrap_or(s.ui_sounds),
                 "bgm_on" => s.bgm_on = parse_bool(v).unwrap_or(s.bgm_on),
+                "rom_cover_source" => {
+                    if let Some(src) = RomCoverSource::parse(v) {
+                        s.rom_cover_source = src;
+                    }
+                }
+                "rom_local_videos" => {
+                    s.rom_local_videos = parse_bool(v).unwrap_or(s.rom_local_videos);
+                }
                 // Anything but an app ID means the built-in launcher.
                 "launcher" => s.launcher = Some(v).filter(|id| crate::names::is_valid_id(id)).map(str::to_string),
                 _ => {}
@@ -228,14 +276,16 @@ impl Settings {
             Theme::Light => "light",
         };
         let mut text = format!(
-            "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\nbgm_on = {}\n",
+            "language = {}\ntheme = {}\nswap_ab = {}\nclock_24h = {}\nbattery_percent = {}\nui_sounds = {}\nbgm_on = {}\nrom_cover_source = {}\nrom_local_videos = {}\n",
             self.language.key(),
             theme,
             self.swap_ab,
             self.clock_24h,
             self.battery_percent,
             self.ui_sounds,
-            self.bgm_on
+            self.bgm_on,
+            self.rom_cover_source.key(),
+            self.rom_local_videos
         );
         if let Some(launcher) = &self.launcher {
             text.push_str(&format!("launcher = {launcher}\n"));
@@ -421,14 +471,25 @@ mod tests {
 
     #[test]
     fn round_trip_and_defaults() {
-        let s = Settings { theme: Theme::Dark, swap_ab: true, language: Language::ZhCn, ui_sounds: false, bgm_on: false, ..Settings::default() };
+        let s = Settings {
+            theme: Theme::Dark,
+            swap_ab: true,
+            language: Language::ZhCn,
+            ui_sounds: false,
+            bgm_on: false,
+            rom_cover_source: RomCoverSource::StoreFirst,
+            rom_local_videos: false,
+            ..Settings::default()
+        };
         assert_eq!(Settings::parse(&s.render()), s);
-        let partial = Settings::parse("theme = dark\nswap_ab = maybe\nnoise\n");
+        let partial = Settings::parse("theme = dark\nswap_ab = maybe\nrom_cover_source = bogus\nnoise\n");
         assert_eq!(partial.theme, Theme::Dark);
         assert!(!partial.swap_ab);
         assert!(partial.clock_24h);
         assert!(partial.ui_sounds, "sounds are on by default");
         assert!(partial.bgm_on, "bgm is on by default");
+        assert_eq!(partial.rom_cover_source, RomCoverSource::LocalFirst);
+        assert!(partial.rom_local_videos, "local ROM preview videos are on by default");
         assert_eq!(Settings::default().theme, Theme::Light, "light theme is default");
     }
 

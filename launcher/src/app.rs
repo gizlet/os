@@ -185,6 +185,13 @@ impl Page {
     }
 }
 
+/// Local-only resolved cover art for a ROM game or installed app (zero remote URLs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedRomArt {
+    LocalBoxArt { vol_root: PathBuf, path: PathBuf },
+    AppIcon { path: PathBuf, stamp: Option<apps::FileId> },
+}
+
 /// One canonical genre/category tag matching `gizlet/gizlet/src/categories.ts`.
 #[derive(Clone, Copy, Debug)]
 pub struct TagDef {
@@ -882,6 +889,16 @@ pub enum ItemId {
     RomImportSaveSingle(String),
     /// Prompts to remove a manual-tab ROM entry (never deletes ROM or save files on card).
     RomRemoveManual(String),
+    /// Opens fullscreen local preview video lightbox for the current ROM in `Page::AppDetails`.
+    RomPreviewVideo,
+    /// Manually downloads a single game's Store icon into `apps/<id>/icon.png`.
+    RomUseStoreIcon { id: String, repo: String },
+    /// Opens the Store detail page for a ROM (offline-safe: toasts if offline).
+    RomOpenStorePage(String),
+    /// Opens the volume-contained local cover image picker for a ROM.
+    RomPickCover { file_key: String, app_id: String, volume_key: String, rom_rel: String },
+    /// Clears a custom local cover override, restoring automatic boxart discovery.
+    RomClearCover { file_key: String, app_id: String },
     /// Opens the Store's page of the repository an installed gizlet came from.
     PackageStorePage(String),
     /// Asks before uninstalling the app or service with this ID.
@@ -1179,6 +1196,21 @@ pub enum DialogAction {
     },
     /// Confirmed removing a manual-tab game entry (card files untouched).
     RomManualRemoveConfirm { app_id: String, title: String },
+    /// Browse a mounted volume directory to pick a custom local cover image for a ROM.
+    RomCoverBrowse {
+        file_key: String,
+        app_id: String,
+        volume_key: String,
+        dir: PathBuf,
+        page: usize,
+    },
+    /// Confirm selecting a local image file as custom cover for a ROM.
+    RomCoverSelect {
+        file_key: String,
+        app_id: String,
+        volume_key: String,
+        path: PathBuf,
+    },
     /// Confirmed single-game legacy save import.
     RomImportSaveSingleConfirm {
         app_id: String,
@@ -4313,6 +4345,9 @@ impl App {
             self.toast(T::HomeUnpackingWaitToast.fmt(l, &[&name]));
             return;
         }
+        if self.maybe_prepare_missing_rom_runtime_for_app(&app) {
+            return;
+        }
         if let Err(err) = gizlet_packages::local_assets::check_launch_readiness(
             &self.library,
             &app,
@@ -5614,6 +5649,7 @@ impl App {
             && !self.sign_in_qr_open()
             && !self.store_fullscreen_viewer_open()
             && !self.screenshots_fullscreen_viewer_open()
+            && !self.rom_video_fullscreen_open()
         {
             let mut actions: Vec<Action> = input.pressed.clone();
             if actions.contains(&Action::Home) {
@@ -8917,6 +8953,7 @@ impl App {
         if !self.pages.contains(&Page::AppDetails) {
             self.app_id = None;
             self.roms.detail_game = None;
+            self.roms.video_fullscreen = None;
         }
         self.package_size = None;
         self.size_work = None;
@@ -9027,6 +9064,14 @@ impl App {
 
     fn details_input(&mut self, input: &Input) {
         if input.pressed.is_empty() {
+            return;
+        }
+        if self.rom_video_fullscreen_open() {
+            if input.pressed(Action::B) || input.pressed(Action::A) || input.pressed(Action::Home) {
+                self.roms.video_fullscreen = None;
+                self.revision += 1;
+                self.ui_sound(Sfx::Back);
+            }
             return;
         }
         let items = self.detail_items();
@@ -10532,6 +10577,26 @@ impl App {
             ItemId::RomRemoveManual(app_id) => {
                 self.prompt_remove_manual_rom(app_id);
             }
+            ItemId::RomPreviewVideo => {
+                self.open_rom_video_fullscreen();
+            }
+            ItemId::RomUseStoreIcon { id, repo } => {
+                self.start_fetch_store_icon(id.clone(), repo.clone());
+            }
+            ItemId::RomOpenStorePage(repo) => {
+                self.open_rom_store_page_safe(repo);
+            }
+            ItemId::RomPickCover { file_key, app_id, volume_key, rom_rel } => {
+                self.open_rom_cover_picker_for_rom(
+                    file_key.clone(),
+                    app_id.clone(),
+                    volume_key.clone(),
+                    rom_rel.clone(),
+                );
+            }
+            ItemId::RomClearCover { file_key, app_id } => {
+                self.clear_rom_custom_cover(file_key, app_id);
+            }
             ItemId::PackageStorePage(repo) => {
                 self.store.enter(self.boot_time());
                 self.store.open(repo, None);
@@ -11307,6 +11372,23 @@ impl App {
                         }
                         DialogAction::RomManualRemoveConfirm { app_id, title } => {
                             self.remove_manual_rom(&app_id, &title);
+                        }
+                        DialogAction::RomCoverBrowse {
+                            file_key,
+                            app_id,
+                            volume_key,
+                            dir,
+                            page,
+                        } => {
+                            self.open_rom_cover_browser(file_key, app_id, volume_key, dir, page);
+                        }
+                        DialogAction::RomCoverSelect {
+                            file_key,
+                            app_id,
+                            volume_key,
+                            path,
+                        } => {
+                            self.apply_rom_custom_cover(&file_key, &app_id, &volume_key, &path);
                         }
                         DialogAction::RomImportSaveSingleConfirm { app_id, mode } => {
                             self.confirm_single_save_import(&app_id, mode);
@@ -13932,6 +14014,7 @@ impl App {
             .origins
             .get(id)
             .filter(|o| !o.repo.trim().is_empty());
+        let managed_by_rom_index = store_origin.is_some_and(|o| o.managed_by_rom_index);
         if let Some((_, status)) = self.store.job_for_id(id) {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
         } else if let Some(status) = self.inbox_unpack_status(id) {
@@ -13943,14 +14026,37 @@ impl App {
             {
                 self.package_asset_items(items, package);
             }
-            if let Some(rom_row) = self.roms.find_row_by_id(id) {
+            let rom_row = self.roms.find_row_by_id(id);
+            if let Some(rom_row) = rom_row {
                 self.append_rom_local_section(items, rom_row);
+            } else if managed_by_rom_index && !self.kids {
+                if let Some(origin) = store_origin {
+                    if self.roms.icon_fetching_id.as_deref() == Some(id) {
+                        items.push(Item::new(ItemId::None, t(T::RomUseStoreIconBusy), ItemValue::Busy));
+                    } else {
+                        items.push(Item::new(
+                            ItemId::RomUseStoreIcon { id: id.to_owned(), repo: origin.repo.clone() },
+                            t(T::RomUseStoreIcon),
+                            ItemValue::Button,
+                        ));
+                    }
+                    if !self.pages.contains(&Page::StoreDetail) {
+                        items.push(Item::new(
+                            ItemId::RomOpenStorePage(origin.repo.clone()),
+                            t(T::RomOpenStorePage),
+                            ItemValue::Button,
+                        ));
+                    }
+                }
             }
-            if let Some(origin) = store_origin.filter(|_| !self.kids) {
+            if let Some(origin) = store_origin.filter(|_| !self.kids && !managed_by_rom_index) {
                 self.channel_items(items, package, origin);
             }
             // Details opened from the Store go back to its page with B instead.
-            if let Some(origin) = store_origin.filter(|_| !self.pages.contains(&Page::StoreDetail)) {
+            // Managed ROM shells expose offline-safe `RomOpenStorePage` above instead.
+            if let Some(origin) = store_origin
+                .filter(|_| !managed_by_rom_index && rom_row.is_none() && !self.pages.contains(&Page::StoreDetail))
+            {
                 items.push(Item::new(ItemId::PackageStorePage(origin.repo.clone()), t(T::StorePage), ItemValue::Button));
             }
             items.push(Item::new(ItemId::PackageUninstall(id.into()), t(T::StoreUninstall), ItemValue::Button));
@@ -13960,6 +14066,7 @@ impl App {
         items.push(Item::info(t(T::PackageKind), t(kind)));
         // Its owner and name: a GitHub repository's, or a hosted gizlet's (gizlet.io/<owner>/<slug>).
         let source = match store_origin {
+            Some(origin) if origin.managed_by_rom_index => t(T::RomsDetailManagedIndex),
             Some(origin) => gizlet_packages::store::source_name(&origin.repo).to_string(),
             None if package.manifest.version == gizlet_packages::rom_catalog::DIRECT_LAUNCH_VERSION => {
                 t(T::RomsDetailLocalSource)
