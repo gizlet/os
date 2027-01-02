@@ -16,11 +16,6 @@ LEGACY_LOGS = (
 
 def check(rootfs):
     rockchip_rootfs.check(rootfs, drop_in="r36s.conf")
-    rootfs.has_programs(
-        "usr/lib/gizlet/r36-route-audio",
-        "usr/lib/gizlet/audio-jack.d/R36MAX2",
-        "usr/lib/gizlet/audio-jack.d/R36SV12",
-    )
     assert "rk915.ko" in rootfs.modprobe("sdio:c00v0296d5348")
     # The two firmware files must match the working DC35V module pair.
     for name, digest in (

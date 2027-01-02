@@ -17,6 +17,5 @@ BOARD = struct(
     panels = ["r36s-v12-panel8-st7703.dtsi", "r36s-v12-panel9-nv3051d.dtsi"],
     bases = ["rk3326-gameconsole-eeclone.dts"],
     patches = [],
-    executables = {"route-audio": "usr/lib/gizlet/audio-jack.d/R36SV12"},
     disk_rules = ["90-r36-v12-disks.rules"],
 )

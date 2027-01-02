@@ -8,11 +8,6 @@ FORCED_BOARD = "force-rg353p"
 
 def check(rootfs):
     rockchip_rootfs.check(rootfs, drop_in="rk3566.conf")
-    rootfs.has_programs(
-        "usr/lib/gizlet/rk3566-route-audio",
-        "usr/lib/gizlet/audio-jack.d/rk817_int",
-        "usr/lib/gizlet/audio-jack.d/rk817_ext",
-    )
     rootfs.has_builtin(
         "kernel/drivers/firmware/arm_scmi/scmi-core.ko",
         "kernel/drivers/firmware/arm_scmi/scmi-module.ko",

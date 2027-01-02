@@ -1248,9 +1248,29 @@ fn run_redacted_lines_timeout(
         .unwrap_or_default()
 }
 
+pub(super) fn select_mixer_card(proc_asound: &Path) -> Option<String> {
+    if let Some(card) = gizlet_device::usb_audio::onboard_card_from(proc_asound) {
+        return Some(card.to_string());
+    }
+    for entry in sorted_dir_entries(proc_asound) {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(idx) = name.strip_prefix("card") else {
+            continue;
+        };
+        if !idx.is_empty()
+            && idx.chars().all(|c| c.is_ascii_digit())
+            && read_optional_trimmed(&entry.join("id")).is_some()
+        {
+            return Some(idx.to_string());
+        }
+    }
+    None
+}
+
 pub(super) fn collect_peripherals(paths: &ReportPaths) -> PeripheralsSection {
     let mut audio_cards = Vec::new();
-    let mut first_card_idx = None;
     for entry in sorted_dir_entries(&paths.proc_asound) {
         let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -1263,9 +1283,6 @@ pub(super) fn collect_peripherals(paths: &ReportPaths) -> PeripheralsSection {
         }
         if let Some(cid) = read_optional_trimmed(&entry.join("id")) {
             audio_cards.push(format!("{name}: {cid}"));
-            if first_card_idx.is_none() {
-                first_card_idx = Some(idx.to_string());
-            }
         }
     }
     if let Some(pcm) = read_bounded(&paths.proc_asound.join("pcm"), 8192) {
@@ -1276,7 +1293,7 @@ pub(super) fn collect_peripherals(paths: &ReportPaths) -> PeripheralsSection {
 
     let mut audio_mixer = Vec::new();
     if paths.run_commands {
-        if let Some(card) = first_card_idx {
+        if let Some(card) = select_mixer_card(&paths.proc_asound) {
             if let Some(raw) = run_command_bounded("amixer", &["-c", &card, "scontents"], 32 * 1024) {
                 audio_mixer = summarize_amixer(&raw);
             }

@@ -28,11 +28,8 @@ exports_files([
     "boot/update-models",
     "boards/anbernic/rg353/90-rk3566-disks.rules",
     "boards/anbernic/rg353/verify.py",
-    "config/audio-jack-rk817-int",
-    "config/gizlet-audio-jack.conf",
     "config/gizlet-cpufreq.conf",
     "config/gizlet-rtl8821cs.conf",
-    "config/route-audio",
     "rootfs_checks.py",
 ])
 
