@@ -27,10 +27,14 @@ Concurrency, latch, and lifecycle invariants:
   keep OVL_PORT_SEL parked across normal show/hide cycles on the same
   active VP (avoiding 16.7 ms atomic spin-waits on every hide), and
   latch WIN_ENABLE=0 + cleared OVL_LAYER_SEL + restored OVL_PORT_SEL
-  together before VP standby or dual-VP handoff.
-- Preserve RK3568_OVL_CTRL.LAYERSEL_REGDONE_SEL on no-op commits and
+  together before VP standby or dual-VP handoff without stranding
+  unlatched OVL_LAYER_SEL writes across standby when no OSD is bound.
+- Preserve RK3568_OVL_CTRL.LAYERSEL_REGDONE_SEL on no-op commits,
+  evaluate mixer dirty state against both software cache and live
+  hardware registers whenever no other VP has a pending overlay commit,
   wait for any pending other-VP layer configuration using old_layer_sel
-  before switching LAYERSEL_REGDONE_SEL.
+  before switching LAYERSEL_REGDONE_SEL, and bound duplicate layer-slot
+  cleanup to vop2->data->win_size.
 - Use a per-VP generation handshake under event_lock + RK3568_REG_CFG_DONE
   inspection in vop2_isr() (matching upstream vp->event) so OSD commits
   wake on the exact latching vsync without synchronize_irq() frame drops.
@@ -41,7 +45,7 @@ Concurrency, latch, and lifecycle invariants:
 
 ---
 diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
-index 843c7ef..30c0ae7 100644
+index 843c7ef..e487325 100644
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c
 @@ -3,14 +3,20 @@
@@ -244,7 +248,7 @@ index 843c7ef..30c0ae7 100644
 +	return true;
 +}
 +
-+static void vop2_osd_unbind_locked(struct vop2 *vop2, bool clear_vp_slice)
++static void vop2_osd_unbind_locked(struct vop2 *vop2)
 +{
 +	int vp_id = vop2->osd_bound_vp_id;
 +	int win_idx = vop2->osd_win_idx;
@@ -263,7 +267,7 @@ index 843c7ef..30c0ae7 100644
 +	if (vp && active) {
 +		if (win)
 +			vop2_win_disable(win);
-+		vop2_osd_unbind_ovl_locked(vp, clear_vp_slice, win_idx);
++		vop2_osd_unbind_ovl_locked(vp, win_idx);
 +		vop2_cfg_done(vp);
 +	} else if (vp) {
 +		vp->osd_layer_enabled = false;
@@ -299,7 +303,7 @@ index 843c7ef..30c0ae7 100644
 +		return;
 +
 +	if (vop2->osd_bound_vp_id >= 0 || vop2->osd_win_idx >= 0)
-+		vop2_osd_unbind_locked(vop2, false);
++		vop2_osd_unbind_locked(vop2);
 +
 +	if (target_vp >= 0 && target_win >= 0 && vop2->osd_visible) {
 +		vop2->osd_bound_vp_id = target_vp;
@@ -738,7 +742,7 @@ index 843c7ef..30c0ae7 100644
 +		mutex_lock(&vop2->ovl_lock);
 +		vop2->osd_visible = false;
 +		if (vop2->osd_bound_vp_id >= 0 || vop2->osd_win_idx >= 0)
-+			vop2_osd_unbind_locked(vop2, false);
++			vop2_osd_unbind_locked(vop2);
 +		vop2->active_vp_mask = 0;
 +		for (i = 0; i < vop2->data->nr_vps; i++) {
 +			WRITE_ONCE(vop2->vps[i].active, false);
@@ -818,7 +822,18 @@ index 843c7ef..30c0ae7 100644
  	}
  
  	/*
-@@ -846,6 +1537,17 @@ static void vop2_enable(struct vop2 *vop2)
+@@ -825,8 +1516,10 @@ static void vop2_enable(struct vop2 *vop2)
+ 		rk3588_vop2_power_domain_enable_all(vop2);
+ 
+ 	if (vop2->version <= VOP_VERSION_RK3588) {
++		mutex_lock(&vop2->ovl_lock);
+ 		vop2->old_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
+ 		vop2->old_port_sel = vop2_readl(vop2, RK3568_OVL_PORT_SEL);
++		mutex_unlock(&vop2->ovl_lock);
+ 	}
+ 
+ 	vop2_writel(vop2, RK3568_REG_CFG_DONE, RK3568_REG_CFG_DONE__GLB_CFG_DONE_EN);
+@@ -846,6 +1539,17 @@ static void vop2_enable(struct vop2 *vop2)
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
  	vop2_writel(vop2, RK3568_SYS1_INT_EN,
  		    VOP2_INT_BUS_ERRPR << 16 | VOP2_INT_BUS_ERRPR);
@@ -836,7 +851,7 @@ index 843c7ef..30c0ae7 100644
  }
  
  static void vop2_disable(struct vop2 *vop2)
-@@ -859,6 +1561,8 @@ static void vop2_disable(struct vop2 *vop2)
+@@ -859,6 +1563,8 @@ static void vop2_disable(struct vop2 *vop2)
  	clk_disable_unprepare(vop2->pclk);
  	clk_disable_unprepare(vop2->aclk);
  	clk_disable_unprepare(vop2->hclk);
@@ -845,7 +860,7 @@ index 843c7ef..30c0ae7 100644
  }
  
  static bool vop2_vp_dsp_lut_is_enabled(struct vop2_video_port *vp)
-@@ -933,10 +1637,48 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -933,10 +1639,47 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  	vop2_lock(vop2);
  
  	old_crtc_state = drm_atomic_get_old_crtc_state(state, crtc);
@@ -854,15 +869,14 @@ index 843c7ef..30c0ae7 100644
 +		mutex_lock(&vop2->ovl_lock);
 +		/*
 +		 * While this VP is still scanning, disable any borrowed OSD
-+		 * window, clear this VP's layer slice, and return the borrowed
-+		 * window's OVL_PORT_SEL to its home VP before entering standby.
++		 * window and latch its cleared layer entry and restored
++		 * OVL_PORT_SEL before entering standby. When this VP does not
++		 * hold a borrowed OSD window, leave OVL_LAYER_SEL untouched so
++		 * no unlatched shadow write is stranded across standby.
 +		 */
-+		if (vop2->osd_bound_vp_id == (int)vp->id) {
-+			vop2_osd_unbind_locked(vop2, true);
-+		} else {
-+			vop2_osd_unbind_ovl_locked(vp, true, -1);
-+			vop2_cfg_done(vp);
-+		}
++		if (vop2->osd_bound_vp_id == (int)vp->id)
++			vop2_osd_unbind_locked(vop2);
++		vp->osd_layer_enabled = false;
 +		vp->drm_plane_count = 0;
 +		vp->drm_win_mask = 0;
 +		vp->win_mask = 0;
@@ -894,7 +908,7 @@ index 843c7ef..30c0ae7 100644
  	/*
  	 * Vop standby will take effect at end of current frame,
  	 * if dsp hold valid irq happen, it means standby complete.
-@@ -962,6 +1704,33 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -962,6 +1705,33 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  
  	clk_disable_unprepare(vp->dclk);
  
@@ -928,7 +942,7 @@ index 843c7ef..30c0ae7 100644
  	vop2->enable_count--;
  
  	if (!vop2->enable_count)
-@@ -969,6 +1738,8 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -969,6 +1739,8 @@ static void vop2_crtc_atomic_disable(struct drm_crtc *crtc,
  
  	vop2_unlock(vop2);
  
@@ -937,7 +951,7 @@ index 843c7ef..30c0ae7 100644
  	if (crtc->state->event && !crtc->state->active) {
  		spin_lock_irq(&crtc->dev->event_lock);
  		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-@@ -1090,8 +1861,8 @@ static int vop2_plane_atomic_check(struct drm_plane *plane,
+@@ -1090,8 +1862,8 @@ static int vop2_plane_atomic_check(struct drm_plane *plane,
  	return 0;
  }
  
@@ -948,7 +962,7 @@ index 843c7ef..30c0ae7 100644
  {
  	struct drm_plane_state *old_pstate = NULL;
  	struct vop2_win *win = to_vop2_win(plane);
-@@ -1104,10 +1875,25 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane,
+@@ -1104,10 +1876,25 @@ static void vop2_plane_atomic_disable(struct drm_plane *plane,
  	if (old_pstate && !old_pstate->crtc)
  		return;
  
@@ -974,7 +988,7 @@ index 843c7ef..30c0ae7 100644
  /*
   * The color key is 10 bit, so all format should
   * convert to 10 bit here.
-@@ -1164,8 +1950,8 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1164,8 +1951,8 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	struct drm_plane_state *pstate = plane->state;
  	struct drm_crtc *crtc = pstate->crtc;
  	struct vop2_win *win = to_vop2_win(plane);
@@ -985,7 +999,7 @@ index 843c7ef..30c0ae7 100644
  	struct vop2 *vop2 = win->vop2;
  	struct drm_framebuffer *fb = pstate->fb;
  	u32 bpp = vop2_get_bpp(fb->format);
-@@ -1191,15 +1977,23 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1191,15 +1978,23 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	dma_addr_t yrgb_mst;
  	dma_addr_t uv_mst;
  
@@ -1012,7 +1026,7 @@ index 843c7ef..30c0ae7 100644
  	}
  
  	afbc_en = drm_is_afbc(fb->modifier);
-@@ -1245,11 +2039,11 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1245,11 +2040,11 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  	    WARN_ON(dest->y1 + dsp_h > adjusted_mode->vdisplay) ||
  	    WARN_ON(dsp_w < 4) || WARN_ON(dsp_h < 4) ||
  	    WARN_ON(src_w < 4) || WARN_ON(src_h < 4))
@@ -1026,7 +1040,7 @@ index 843c7ef..30c0ae7 100644
  
  	act_info = (src_h - 1) << 16 | ((src_w - 1) & 0xffff);
  	dsp_info = (dsp_h - 1) << 16 | ((dsp_w - 1) & 0xffff);
-@@ -1399,6 +2193,9 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
+@@ -1399,6 +2194,9 @@ static void vop2_plane_atomic_update(struct drm_plane *plane,
  		vop2_win_write(win, VOP2_WIN_CLUSTER_LB_MODE, lb_mode);
  		vop2_win_write(win, VOP2_WIN_CLUSTER_ENABLE, 1);
  	}
@@ -1036,7 +1050,7 @@ index 843c7ef..30c0ae7 100644
  }
  
  static const struct drm_plane_helper_funcs vop2_plane_helper_funcs = {
-@@ -1663,8 +2460,15 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1663,8 +2461,15 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  		return;
  	}
  
@@ -1054,7 +1068,7 @@ index 843c7ef..30c0ae7 100644
  
  	vop2->enable_count++;
  
-@@ -1692,6 +2496,12 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1692,6 +2497,12 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  	}
  
  	if (!clock) {
@@ -1067,7 +1081,7 @@ index 843c7ef..30c0ae7 100644
  		vop2_unlock(vop2);
  		return;
  	}
-@@ -1809,6 +2619,56 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
+@@ -1809,6 +2620,56 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc,
  
  	drm_crtc_vblank_on(crtc);
  
@@ -1124,7 +1138,7 @@ index 843c7ef..30c0ae7 100644
  	vop2_unlock(vop2);
  }
  
-@@ -1876,6 +2736,8 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1876,6 +2737,8 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
  	struct vop2_video_port *vp = to_vop2_video_port(crtc);
  	struct vop2 *vop2 = vp->vop2;
@@ -1133,7 +1147,7 @@ index 843c7ef..30c0ae7 100644
  
  	/* In case of modeset, gamma lut update already happened in atomic enable */
  	if (!drm_atomic_crtc_needs_modeset(crtc_state) && crtc_state->color_mgmt_changed)
-@@ -1883,10 +2745,22 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1883,10 +2746,22 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  
  	vop2_post_config(crtc);
  
@@ -1157,7 +1171,7 @@ index 843c7ef..30c0ae7 100644
  	if (crtc->state->event) {
  		WARN_ON(drm_crtc_vblank_get(crtc));
  		vp->event = crtc->state->event;
-@@ -1894,6 +2768,10 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1894,6 +2769,10 @@ static void vop2_crtc_atomic_flush(struct drm_crtc *crtc,
  	}
  
  	spin_unlock_irq(&crtc->dev->event_lock);
@@ -1168,7 +1182,7 @@ index 843c7ef..30c0ae7 100644
  }
  
  static const struct drm_crtc_helper_funcs vop2_crtc_helper_funcs = {
-@@ -2259,19 +3137,32 @@ static irqreturn_t vop2_isr(int irq, void *data)
+@@ -2259,19 +3138,32 @@ static irqreturn_t vop2_isr(int irq, void *data)
  			}
  
  			if (irqs & VP_INT_FS_FIELD) {
@@ -1205,7 +1219,7 @@ index 843c7ef..30c0ae7 100644
  				ret = IRQ_HANDLED;
  			}
  
-@@ -2455,6 +3346,17 @@ static int vop2_create_crtcs(struct vop2 *vop2)
+@@ -2455,6 +3347,17 @@ static int vop2_create_crtcs(struct vop2 *vop2)
  		if (vop2_is_mirror_win(win))
  			continue;
  
@@ -1223,7 +1237,7 @@ index 843c7ef..30c0ae7 100644
  		win->type = DRM_PLANE_TYPE_OVERLAY;
  
  		possible_crtcs = 0;
-@@ -2661,6 +3563,11 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
+@@ -2661,6 +3564,11 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
  	vop2->ops = vop2_data->ops;
  	vop2->version = vop2_data->version;
  	vop2->drm = drm;
@@ -1235,7 +1249,7 @@ index 843c7ef..30c0ae7 100644
  
  	dev_set_drvdata(dev, vop2);
  
-@@ -2802,6 +3709,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
+@@ -2802,6 +3710,8 @@ static int vop2_bind(struct device *dev, struct device *master, void *data)
  
  	rockchip_drm_dma_init_device(vop2->drm, vop2->dev);
  
@@ -1244,7 +1258,7 @@ index 843c7ef..30c0ae7 100644
  	pm_runtime_enable(&pdev->dev);
  
  	return 0;
-@@ -2816,6 +3725,8 @@ static void vop2_unbind(struct device *dev, struct device *master, void *data)
+@@ -2816,6 +3726,8 @@ static void vop2_unbind(struct device *dev, struct device *master, void *data)
  {
  	struct vop2 *vop2 = dev_get_drvdata(dev);
  
@@ -1254,7 +1268,7 @@ index 843c7ef..30c0ae7 100644
  
  	if (vop2->rgb)
 diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
-index 3772265..228867c 100644
+index 3772265..f452c82 100644
 --- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
 +++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h
 @@ -7,7 +7,12 @@
@@ -1357,7 +1371,7 @@ index 3772265..228867c 100644
  	/* must be put at the end of the struct */
  	struct vop2_win win[];
  };
-@@ -798,6 +869,305 @@ enum vop2_layer_phy_id {
+@@ -798,6 +869,336 @@ enum vop2_layer_phy_id {
  	ROCKCHIP_VOP2_PHY_ID_INVALID = -1,
  };
  
@@ -1535,12 +1549,14 @@ index 3772265..228867c 100644
 +	return true;
 +}
 +
-+static inline u32 vop2_osd_clear_dup_layer_sel(u32 layer_sel, u8 sel_id)
++static inline u32 vop2_osd_clear_dup_layer_sel(u32 layer_sel, u8 sel_id,
++					       unsigned int total_layers)
 +{
++	unsigned int limit = total_layers < 8U ? total_layers : 8U;
 +	unsigned int slot;
 +	u32 wanted = sel_id & 0xfU;
 +
-+	for (slot = 0; slot < 8U; slot++) {
++	for (slot = 0; slot < limit; slot++) {
 +		if (((layer_sel >> (slot * 4U)) & 0xfU) == wanted)
 +			layer_sel |= 0xfU << (slot * 4U);
 +	}
@@ -1552,6 +1568,7 @@ index 3772265..228867c 100644
 +					     unsigned int vp_id,
 +					     unsigned int ofs,
 +					     unsigned int nlayers,
++					     unsigned int total_layers,
 +					     const struct vop2_osd_slice_plane *drm_planes,
 +					     unsigned int drm_count,
 +					     bool osd_enabled,
@@ -1566,11 +1583,12 @@ index 3772265..228867c 100644
 +{
 +	u32 layer_sel = old_layer_sel;
 +	u32 port_sel = old_port_sel;
++	unsigned int limit = total_layers < 8U ? total_layers : 8U;
 +	unsigned int end = ofs + nlayers;
 +	unsigned int layer, i;
 +
-+	if (end > 8U)
-+		end = 8U;
++	if (end > limit)
++		end = limit;
 +
 +	for (layer = ofs; layer < end; layer++)
 +		layer_sel |= 0xfU << (layer * 4U);
@@ -1582,7 +1600,8 @@ index 3772265..228867c 100644
 +			continue;
 +
 +		layer_sel = vop2_osd_clear_dup_layer_sel(layer_sel,
-+							 drm_planes[i].layer_sel_id);
++							 drm_planes[i].layer_sel_id,
++							 limit);
 +		layer_sel &= ~(0xfU << (lid * 4U));
 +		layer_sel |= (u32)(drm_planes[i].layer_sel_id & 0xfU) << (lid * 4U);
 +		port_sel = vop2_osd_set_port_sel(port_sel,
@@ -1591,7 +1610,8 @@ index 3772265..228867c 100644
 +
 +	if (osd_enabled && osd_layer_id >= ofs && osd_layer_id < end) {
 +		layer_sel = vop2_osd_clear_dup_layer_sel(layer_sel,
-+							 osd_layer_sel_id);
++							 osd_layer_sel_id,
++							 limit);
 +		layer_sel &= ~(0xfU << ((unsigned int)osd_layer_id * 4U));
 +		layer_sel |= (u32)(osd_layer_sel_id & 0xfU) <<
 +			     ((unsigned int)osd_layer_id * 4U);
@@ -1603,6 +1623,31 @@ index 3772265..228867c 100644
 +
 +	*layer_sel_out = layer_sel;
 +	*port_sel_out = port_sel;
++}
++
++static inline void vop2_osd_eval_mixer_dirty(u32 layer_sel, u32 old_layer_sel,
++					     u32 atv_layer_sel,
++					     u32 port_sel, u32 old_port_sel,
++					     u32 atv_port_sel,
++					     u32 other_pending_mask,
++					     unsigned int vp_id,
++					     unsigned int nr_vps,
++					     bool *layer_dirty_out,
++					     bool *port_dirty_out)
++{
++	u32 other_mask = ((1U << nr_vps) - 1U) & ~(1U << vp_id);
++	bool other_pending = (other_pending_mask & other_mask) != 0;
++
++	/*
++	 * Compare against both the software cache and live hardware registers
++	 * whenever no other VP has an unlatched overlay commit pending. That
++	 * preserves LAYERSEL_REGDONE_SEL for concurrent multi-VP updates while
++	 * healing any hardware/cache divergence across modesets or PM cycles.
++	 */
++	*layer_dirty_out = (layer_sel != old_layer_sel) ||
++			   (!other_pending && layer_sel != atv_layer_sel);
++	*port_dirty_out = (port_sel != old_port_sel) ||
++			  (!other_pending && port_sel != atv_port_sel);
 +}
 +
 +static inline u32 vop2_osd_update_ovl_ctrl(u32 ovl_ctrl, unsigned int vp_id,
@@ -1653,7 +1698,7 @@ index 3772265..228867c 100644
 +/* Helpers provided by rockchip_vop2_reg.c; caller must hold vop2->ovl_lock. */
 +void vop2_osd_setup_overlay_locked(struct vop2_video_port *vp);
 +void vop2_osd_unbind_ovl_locked(struct vop2_video_port *vp,
-+				bool clear_vp_slice, int restore_win_idx);
++				int restore_win_idx);
 +
 +/* Provided by rockchip_drm_vop2.c; caller must hold vop2->ovl_lock. */
 +bool vop2_osd_apply_window_locked(struct vop2 *vop2,
@@ -1664,7 +1709,7 @@ index 3772265..228867c 100644
  
  static inline void vop2_writel(struct vop2 *vop2, u32 offset, u32 v)
 diff --git a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
-index 02a788a..10dd1e2 100644
+index 02a788a..7ce61cc 100644
 --- a/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
 +++ b/drivers/gpu/drm/rockchip/rockchip_vop2_reg.c
 @@ -1872,6 +1872,17 @@ static int vop2_find_start_mixer_id_for_vp(struct vop2_video_port *vp)
@@ -1939,33 +1984,68 @@ index 02a788a..10dd1e2 100644
  	else
  		port_sel |= FIELD_PREP(RK3568_OVL_PORT_SET__PORT2_MUX, 8);
  
-@@ -2187,131 +2251,157 @@ static void rk3568_vop2_setup_layer_mixer(struct vop2_video_port *vp)
+@@ -2187,131 +2251,173 @@ static void rk3568_vop2_setup_layer_mixer(struct vop2_video_port *vp)
  	if (vop2->version == VOP_VERSION_RK3588)
  		port_sel |= FIELD_PREP(RK3588_OVL_PORT_SET__PORT3_MUX, 7);
  
--	atv_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
--	old_layer_sel = vop2->old_layer_sel;
--	layer_sel = old_layer_sel;
 +	return port_sel;
 +}
- 
--	ofs = 0;
--	for (i = 0; i < vp->id; i++)
--		ofs += vop2->vps[i].nlayers;
++
 +static int rk3568_vop2_find_home_vp(struct vop2 *vop2,
 +				    const struct vop2_win *win)
 +{
 +	unsigned int i;
- 
--	drm_atomic_crtc_for_each_plane(plane, &vp->crtc) {
--		struct vop2_win *win = to_vop2_win(plane);
--		struct vop2_win *old_win;
++
 +	for (i = 0; i < vop2->data->nr_vps; i++) {
 +		if (vop2->vps[i].primary_plane == win)
 +			return (int)vop2->vps[i].id;
 +	}
 +	return -1;
 +}
++
++static void rk3568_vop2_commit_layer_mixer_locked(struct vop2_video_port *vp,
++						  u32 layer_sel, u32 port_sel,
++						  bool unbind_out)
++{
++	struct vop2 *vop2 = vp->vop2;
++	u32 old_layer_sel = vop2->old_layer_sel;
++	u32 old_port_sel = vop2->old_port_sel;
++	u32 atv_layer_sel, atv_port_sel, reg_cfg_done, pending_mask;
++	u32 ovl_ctrl;
++	unsigned int i;
++	bool layer_dirty, port_dirty, changed;
++
+ 	atv_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
+-	old_layer_sel = vop2->old_layer_sel;
+-	layer_sel = old_layer_sel;
++	atv_port_sel = vop2_readl(vop2, RK3568_OVL_PORT_SEL);
++	reg_cfg_done = vop2_readl(vop2, RK3568_REG_CFG_DONE);
++	pending_mask = reg_cfg_done;
++	for (i = 0; i < vop2->data->nr_vps; i++) {
++		if (READ_ONCE(vop2->vps[i].drm_commit_in_flight))
++			pending_mask |= BIT(i);
++	}
+ 
+-	ofs = 0;
+-	for (i = 0; i < vp->id; i++)
+-		ofs += vop2->vps[i].nlayers;
++	vop2_osd_eval_mixer_dirty(layer_sel, old_layer_sel, atv_layer_sel,
++				  port_sel, old_port_sel, atv_port_sel,
++				  pending_mask, vp->id, vop2->data->nr_vps,
++				  &layer_dirty, &port_dirty);
++	changed = layer_dirty || port_dirty;
+ 
+-	drm_atomic_crtc_for_each_plane(plane, &vp->crtc) {
+-		struct vop2_win *win = to_vop2_win(plane);
+-		struct vop2_win *old_win;
++	/*
++	 * Wait for any other VP's pending layer configuration to latch BEFORE
++	 * switching LAYERSEL_REGDONE_SEL to this VP, passing old_layer_sel as
++	 * the expected active value.
++	 */
++	if (vop2_osd_need_wait_other_vp(changed, atv_layer_sel, old_layer_sel,
++					reg_cfg_done, vp->id, vop2->data->nr_vps))
++		rk3568_vop2_wait_for_layer_cfg_done(vop2, old_layer_sel);
  
 -		layer_id = (u8)(plane->state->normalized_zpos + ofs);
 -		/*
@@ -1976,28 +2056,29 @@ index 02a788a..10dd1e2 100644
 -			if (layer_sel_id == win->data->layer_sel_id[vp->id])
 -				break;
 -		}
-+static void rk3568_vop2_commit_layer_mixer_locked(struct vop2_video_port *vp,
-+						  u32 layer_sel, u32 port_sel,
-+						  bool unbind_out)
-+{
-+	struct vop2 *vop2 = vp->vop2;
-+	u32 old_layer_sel = vop2->old_layer_sel;
-+	u32 old_port_sel = vop2->old_port_sel;
-+	u32 atv_layer_sel;
-+	u32 ovl_ctrl;
-+	bool changed = (layer_sel != old_layer_sel) || (port_sel != old_port_sel);
++	ovl_ctrl = vop2_readl(vop2, RK3568_OVL_CTRL);
++	ovl_ctrl = vop2_osd_update_ovl_ctrl(ovl_ctrl, vp->id,
++					    vp->yuv_overlay, changed);
++	vop2_writel(vop2, RK3568_OVL_CTRL, ovl_ctrl);
  
--		/*
++	if (unbind_out) {
+ 		/*
 -		 * Find the win bind to this layer in old state
--		 */
++		 * When unbinding a borrowed window from this VP, remove it from
++		 * OVL_LAYER_SEL first and then restore OVL_PORT_SEL so the
++		 * cleared layer entry, WIN_ENABLE=0, and port return latch
++		 * together on this VP's vsync before standby or dual-VP handoff.
+ 		 */
 -		for (i = 0; i < vop2->data->win_size; i++) {
 -			old_win = &vop2->win[i];
 -			layer_sel_id = (layer_sel >> (4 * layer_id)) & 0xf;
 -			if (layer_sel_id == old_win->data->layer_sel_id[vp->id])
 -				break;
--		}
-+	atv_layer_sel = vop2_readl(vop2, RK3568_OVL_LAYER_SEL);
- 
++		if (layer_dirty) {
++			vop2->old_layer_sel = layer_sel;
++			vop2_writel(vop2, RK3568_OVL_LAYER_SEL, layer_sel);
+ 		}
+-
 -		switch (win->data->phys_id) {
 -		case ROCKCHIP_VOP2_CLUSTER0:
 -			port_sel &= ~RK3568_OVL_PORT_SEL__CLUSTER0;
@@ -2039,45 +2120,26 @@ index 02a788a..10dd1e2 100644
 -			port_sel &= ~RK3568_OVL_PORT_SEL__SMART1;
 -			port_sel |= FIELD_PREP(RK3568_OVL_PORT_SEL__SMART1, vp->id);
 -			break;
--		}
-+	/*
-+	 * Wait for any other VP's pending layer configuration to latch BEFORE
-+	 * switching LAYERSEL_REGDONE_SEL to this VP, passing old_layer_sel as
-+	 * the expected active value.
-+	 */
-+	if (vop2_osd_need_wait_other_vp(changed, atv_layer_sel, old_layer_sel,
-+					vop2_readl(vop2, RK3568_REG_CFG_DONE),
-+					vp->id, vop2->data->nr_vps))
-+		rk3568_vop2_wait_for_layer_cfg_done(vop2, old_layer_sel);
-+
-+	ovl_ctrl = vop2_readl(vop2, RK3568_OVL_CTRL);
-+	ovl_ctrl = vop2_osd_update_ovl_ctrl(ovl_ctrl, vp->id,
-+					    vp->yuv_overlay, changed);
-+	vop2_writel(vop2, RK3568_OVL_CTRL, ovl_ctrl);
- 
++		if (port_dirty) {
++			vop2->old_port_sel = port_sel;
++			vop2_writel(vop2, RK3568_OVL_PORT_SEL, port_sel);
+ 		}
+-
 -		layer_sel &= ~RK3568_OVL_LAYER_SEL__LAYER(layer_id, 0x7);
 -		layer_sel |= RK3568_OVL_LAYER_SEL__LAYER(layer_id, win->data->layer_sel_id[vp->id]);
-+	if (unbind_out) {
- 		/*
+-		/*
 -		 * When we bind a window from layerM to layerN, we also need to move the old
 -		 * window on layerN to layerM to avoid one window selected by two or more layers.
-+		 * When unbinding a borrowed window from this VP, remove it from
-+		 * OVL_LAYER_SEL first and then restore OVL_PORT_SEL so both the
-+		 * cleared layer entry, WIN_ENABLE=0, and port return latch
-+		 * together on this VP's vsync.
- 		 */
+-		 */
 -		layer_sel &= ~RK3568_OVL_LAYER_SEL__LAYER(old_layer_id, 0x7);
 -		layer_sel |= RK3568_OVL_LAYER_SEL__LAYER(old_layer_id,
 -			     old_win->data->layer_sel_id[vp->id]);
-+		if (layer_sel != old_layer_sel) {
-+			vop2->old_layer_sel = layer_sel;
-+			vop2_writel(vop2, RK3568_OVL_LAYER_SEL, layer_sel);
-+		}
-+		if (port_sel != old_port_sel) {
-+			vop2->old_port_sel = port_sel;
-+			vop2_writel(vop2, RK3568_OVL_PORT_SEL, port_sel);
++		if (port_dirty || layer_dirty) {
 +			vop2_cfg_done(vp);
-+			rk3568_vop2_wait_for_port_mux_done(vop2);
++			if (port_dirty)
++				rk3568_vop2_wait_for_port_mux_done(vop2);
++			if (layer_dirty)
++				rk3568_vop2_wait_for_layer_cfg_done(vop2, layer_sel);
 +		}
 +		return;
  	}
@@ -2104,7 +2166,8 @@ index 02a788a..10dd1e2 100644
 -		ovl_ctrl |= FIELD_PREP(RK3568_OVL_CTRL__LAYERSEL_REGDONE_SEL, vp->id);
 -	vop2_writel(vop2, RK3568_OVL_CTRL, ovl_ctrl);
 -
- 	if (port_sel != old_port_sel) {
+-	if (port_sel != old_port_sel) {
++	if (port_dirty) {
 +		vop2->old_port_sel = port_sel;
  		vop2_writel(vop2, RK3568_OVL_PORT_SEL, port_sel);
  		vop2_cfg_done(vp);
@@ -2120,7 +2183,7 @@ index 02a788a..10dd1e2 100644
 -		 */
 -		if (cfg_done)
 -			rk3568_vop2_wait_for_layer_cfg_done(vop2, vop2->old_layer_sel);
-+	if (layer_sel != old_layer_sel) {
++	if (layer_dirty) {
 +		vop2->old_layer_sel = layer_sel;
 +		vop2_writel(vop2, RK3568_OVL_LAYER_SEL, layer_sel);
  	}
@@ -2129,7 +2192,6 @@ index 02a788a..10dd1e2 100644
 -	vop2_writel(vop2, RK3568_OVL_LAYER_SEL, layer_sel);
 -	mutex_unlock(&vop2->ovl_lock);
 +static void rk3568_vop2_setup_layer_mixer_locked(struct vop2_video_port *vp,
-+						 bool clear_vp_slice,
 +						 int restore_win_idx,
 +						 bool unbind_out)
 +{
@@ -2149,30 +2211,28 @@ index 02a788a..10dd1e2 100644
 +	for (i = 0; i < vp->id; i++)
 +		ofs += vop2->vps[i].nlayers;
 +
-+	if (!clear_vp_slice) {
-+		for (i = 0; i < vp->drm_plane_count; i++) {
-+			const struct vop2_osd_drm_plane *p = &vp->drm_planes[i];
-+			const struct vop2_win *win = &vop2->win[p->win_idx];
++	for (i = 0; i < vp->drm_plane_count; i++) {
++		const struct vop2_osd_drm_plane *p = &vp->drm_planes[i];
++		const struct vop2_win *win = &vop2->win[p->win_idx];
 +
-+			slice_planes[drm_count].phys_id = win->data->phys_id;
-+			slice_planes[drm_count].layer_sel_id =
-+				(u8)win->data->layer_sel_id[vp->id];
-+			slice_planes[drm_count].zpos = p->zpos;
-+			drm_count++;
-+		}
++		slice_planes[drm_count].phys_id = win->data->phys_id;
++		slice_planes[drm_count].layer_sel_id =
++			(u8)win->data->layer_sel_id[vp->id];
++		slice_planes[drm_count].zpos = p->zpos;
++		drm_count++;
++	}
 +
-+		if (vp->osd_layer_enabled &&
-+		    vop2->osd_bound_vp_id == (int)vp->id &&
-+		    vop2->osd_win_idx >= 0 &&
-+		    vop2->osd_win_idx < (int)vop2->data->win_size) {
-+			const struct vop2_win *osd_win =
-+				&vop2->win[vop2->osd_win_idx];
++	if (vp->osd_layer_enabled &&
++	    vop2->osd_bound_vp_id == (int)vp->id &&
++	    vop2->osd_win_idx >= 0 &&
++	    vop2->osd_win_idx < (int)vop2->data->win_size) {
++		const struct vop2_win *osd_win =
++			&vop2->win[vop2->osd_win_idx];
 +
-+			osd_enabled = true;
-+			osd_phys_id = osd_win->data->phys_id;
-+			osd_layer_sel_id =
-+				(u8)osd_win->data->layer_sel_id[vp->id];
-+		}
++		osd_enabled = true;
++		osd_phys_id = osd_win->data->phys_id;
++		osd_layer_sel_id =
++			(u8)osd_win->data->layer_sel_id[vp->id];
 +	}
 +
 +	if (!osd_enabled && restore_win_idx >= 0 &&
@@ -2190,6 +2250,7 @@ index 02a788a..10dd1e2 100644
 +	base_port_sel = rk3568_vop2_init_port_sel(vop2, vop2->old_port_sel);
 +	vop2_osd_build_slice_regs(vop2->old_layer_sel, base_port_sel,
 +				  vp->id, ofs, vp->nlayers,
++				  vop2->data->win_size,
 +				  slice_planes, drm_count,
 +				  osd_enabled, osd_phys_id, osd_layer_sel_id,
 +				  vp->osd_layer_id,
@@ -2202,7 +2263,7 @@ index 02a788a..10dd1e2 100644
  }
  
  static void rk3568_vop2_setup_dly_for_windows(struct vop2_video_port *vp)
-@@ -2357,33 +2447,105 @@ static void rk3568_vop2_setup_dly_for_windows(struct vop2_video_port *vp)
+@@ -2357,33 +2463,104 @@ static void rk3568_vop2_setup_dly_for_windows(struct vop2_video_port *vp)
  	vop2_writel(vop2, RK3568_SMART_DLY_NUM, sdly);
  }
  
@@ -2278,7 +2339,7 @@ index 02a788a..10dd1e2 100644
  
 -	if (!vp->win_mask)
 -		return;
-+	rk3568_vop2_setup_layer_mixer_locked(vp, false, -1, false);
++	rk3568_vop2_setup_layer_mixer_locked(vp, -1, false);
 +
 +	if (osd_win && vp->osd_layer_enabled)
 +		vop2_osd_apply_window_locked(vop2, vp, true);
@@ -2294,15 +2355,14 @@ index 02a788a..10dd1e2 100644
 +}
 +
 +void vop2_osd_unbind_ovl_locked(struct vop2_video_port *vp,
-+				bool clear_vp_slice, int restore_win_idx)
++				int restore_win_idx)
 +{
 +	vp->osd_layer_enabled = false;
-+	vp->win_mask = clear_vp_slice ? 0 : vp->drm_win_mask;
++	vp->win_mask = vp->drm_win_mask;
 +
-+	rk3568_vop2_setup_layer_mixer_locked(vp, clear_vp_slice,
-+					     restore_win_idx, true);
++	rk3568_vop2_setup_layer_mixer_locked(vp, restore_win_idx, true);
 +
-+	if (!clear_vp_slice && vp->drm_plane_count) {
++	if (vp->drm_plane_count) {
 +		vop2_setup_alpha(vp);
 +		rk3568_vop2_setup_dly_for_windows(vp);
 +	}
@@ -2322,7 +2382,7 @@ index 02a788a..10dd1e2 100644
  static void rk3576_vop2_setup_layer_mixer(struct vop2_video_port *vp)
  {
  	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(vp->crtc.state);
-@@ -2425,21 +2587,7 @@ static void rk3576_vop2_setup_dly_for_windows(struct vop2_video_port *vp)
+@@ -2425,21 +2602,7 @@ static void rk3576_vop2_setup_dly_for_windows(struct vop2_video_port *vp)
  
  static void rk3576_vop2_setup_overlay(struct vop2_video_port *vp)
  {
