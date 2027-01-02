@@ -254,6 +254,7 @@ impl NavModule {
             | Page::BtRemoteConfig
             | Page::GamepadConfig
             | Page::ButtonTest
+            | Page::AppButtonMap
             | Page::UsbGamepad
             | Page::DisplayTest
             | Page::AudioTest
@@ -2445,6 +2446,7 @@ impl App {
             Page::BtRemoteConfig => T::CatBluetooth.get(l).into(),
             Page::GamepadConfig => self.gamepad_config_title(),
             Page::ButtonTest => T::ButtonTestOpen.get(l).into(),
+            Page::AppButtonMap => T::ProfileButtonMap.get(l).into(),
             Page::UsbGamepad => T::UsbGamepadTitle.get(l).into(),
             Page::DisplayTest => T::DisplayTestOpen.get(l).into(),
             Page::AudioTest => T::AudioTestOpen.get(l).into(),

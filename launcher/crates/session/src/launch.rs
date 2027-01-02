@@ -186,7 +186,18 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     // Every launch, from the launcher's start script too, asks the parental controls.
     gizlet_base::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
-    let (lang, swap_ab) = (settings.language.app_code(), settings.swap_ab);
+    // When `gizlet-inputd` is managing canonical virtual gamepads on Gizlet OS,
+    // Layer 2 (`app-input.json`) already performs Profile-default and per-app
+    // button remapping in the virtual pad. Keep `GIZLET_SWAP_AB=0` so apps
+    // reading `GIZLET_SWAP_AB` (first-party & RetroArch/PPSSPP) never double-swap.
+    #[cfg(target_os = "linux")]
+    let inputd_active = gizlet_controllers::inputd::is_active();
+    #[cfg(not(target_os = "linux"))]
+    let inputd_active = false;
+    let (lang, swap_ab) = (
+        settings.language.app_code(),
+        if inputd_active { false } else { settings.swap_ab },
+    );
     // On Gizlet OS every app, and every service's settings program, runs as its own user.
     let enforced = gizlet_base::users::enforced();
     if enforced {

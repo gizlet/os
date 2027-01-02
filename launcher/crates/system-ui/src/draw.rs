@@ -26,7 +26,7 @@
 // Only the Gizlet OS service draws the menu; desktop builds compile it for its tests.
 #![cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
 
-use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, Update};
+use super::menu::{Button, Context, Menu, NowPlaying, Power, Row, SwapTile, Update};
 use gizlet_device::osd::{sd_round_rect, Canvas};
 use rayui::ffi;
 use rayui::theme::ColorScheme;
@@ -428,7 +428,7 @@ enum Group {
 
 fn group(row: Row) -> Group {
     match row {
-        Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::DpadStick | Row::Power => Group::Actions,
+        Row::Continue | Row::Home | Row::Exit | Row::ReturnHome | Row::AppSwap | Row::DpadStick | Row::Power => Group::Actions,
         Row::NowPlaying => Group::Session,
         Row::Download => Group::Download,
         Row::Volume | Row::Brightness | Row::MusicVolume => Group::Levels,
@@ -613,7 +613,7 @@ impl Renderer {
             if matches!(row, Row::NowPlaying | Row::Download) && !focused {
                 card(canvas, rect, radius, s, pal);
             }
-            if focused && row != Row::Power {
+            if focused && !matches!(row, Row::Power | Row::AppSwap) {
                 fill_rrect(canvas, rect, radius, pal.focus_fill);
                 focus_ring(canvas, rect, radius, s, pal);
             }
@@ -637,6 +637,7 @@ impl Renderer {
                     let label = if ctx.zh { "返回主页" } else { "Return to Home" };
                     self.action(canvas, s, rect, icon::HOUSE, (bg, fg), label, pal.text, focused);
                 }
+                Row::AppSwap => self.app_swap(canvas, s, rect, ctx, pal, focused.then(|| menu.swap_tile())),
                 Row::DpadStick => {
                     let on = ctx.dpad_as_left_stick;
                     let (bg, fg) = if on || focused { (pal.primary_soft, pal.primary) } else { (pal.well_strong, pal.dim) };
@@ -939,6 +940,41 @@ impl Renderer {
         }
     }
 
+    /// Single-row segmented per-app quick swap toggles: `[交换 A/B · 开/关] [交换 X/Y · 开/关]`.
+    fn app_swap(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, selected: Option<SwapTile>) {
+        let gap = POWER_GAP * s;
+        let tile_w = (rect.w() - gap) * 0.5;
+        let font = Font::bold(11.5 * s);
+        let tiles = [
+            (SwapTile::Ab, ctx.app_swap_ab, if ctx.zh { "交换 A/B" } else { "Swap A/B" }),
+            (SwapTile::Xy, ctx.app_swap_xy, if ctx.zh { "交换 X/Y" } else { "Swap X/Y" }),
+        ];
+        for (i, (tile_id, on, name)) in tiles.into_iter().enumerate() {
+            let x0 = (rect.x0 + i as f32 * (tile_w + gap)).round();
+            let x1 = if i == 1 { rect.x1 } else { (rect.x0 + tile_w).round() };
+            let tile = Rect { x0, x1, ..rect };
+            let is_sel = selected == Some(tile_id);
+            if is_sel {
+                fill_rrect(canvas, tile, POWER_R * s, if on { tint(pal.primary, 0x38) } else { pal.focus_fill });
+                focus_ring(canvas, tile, POWER_R * s, s, pal);
+            } else if on {
+                fill_rrect(canvas, tile, POWER_R * s, pal.primary_soft);
+                ring(canvas, tile, POWER_R * s, (1.0 * s).max(1.0), tint(pal.primary, 0x60));
+            } else {
+                card(canvas, tile, POWER_R * s, s, pal);
+            }
+            let state = match (ctx.zh, on) {
+                (true, true) => "开",
+                (true, false) => "关",
+                (false, true) => "On",
+                (false, false) => "Off",
+            };
+            let label = format!("{name} · {state}");
+            let color = if on { pal.accent } else { pal.text };
+            self.text(canvas, font, &label, At::center(tile.cx(), tile.cy(), tile.w() - 8.0 * s), color);
+        }
+    }
+
     /// The power row: an action each, the one SELECTED (with the focus on the row) in its colour.
     fn power(&mut self, canvas: &mut Canvas, s: f32, rect: Rect, ctx: &Context, pal: &Palette, selected: Option<Power>) {
         let n = ctx.power.len().max(1) as f32;
@@ -1094,6 +1130,7 @@ impl Renderer {
                     hints.push((b, t("关闭", "Close")));
                     hints
                 }
+                (Row::AppSwap, _) => vec![("◀ ▶", t("选择", "Choose")), (a, t("切换", "Toggle")), (b, t("关闭", "Close"))],
                 (Row::DpadStick, _) => vec![(a, t("切换", "Toggle")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))],
                 (Row::Volume | Row::Brightness | Row::MusicVolume, _) => {
                     vec![("◀ ▶", t("调节", "Adjust")), (b, t("关闭", "Close")), ("FN", t("关闭", "Close"))]
@@ -2607,5 +2644,36 @@ mod tests {
         let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: RGBA is W×H×4 bytes and outlives the call, which only reads it.
         assert!(unsafe { ffi::ExportImage(image, name.as_ptr()) }, "{}", path.display());
+    }
+
+    #[test]
+    fn full_row_stack_with_app_swap_fits_480p_and_320p_without_clipping() {
+        let mut ctx = crate::menu::tests::game_with_music();
+        ctx.can_home = true;
+        ctx.can_return_home = true;
+        ctx.can_app_swap = true;
+        ctx.app_swap_ab = true;
+        ctx.can_dpad_stick = true;
+        ctx.download = Some(crate::download::Download {
+            id: "job-1".into(),
+            app_id: "io.gizlet.demo".into(),
+            title: "Demo".into(),
+            detail: "50%".into(),
+            percent: Some(50),
+            installed: false,
+            cancelling: false,
+        });
+        let rows = ctx.rows();
+        assert!(rows.contains(&Row::AppSwap) && rows.contains(&Row::DpadStick));
+        for (w, h) in [(640, 480), (480, 320)] {
+            let layout = Layout::new(&rows, w, h);
+            let mut prev_y1 = layout.body.y0;
+            for &(row, rect) in &layout.rows {
+                assert!(rect.y0 >= prev_y1 - 1.0, "{w}x{h} overlap at {row:?}");
+                assert!(rect.y1 <= layout.body.y1 + 1.0, "{w}x{h} clipped {row:?}");
+                assert!(rect.h() > 10.0, "{w}x{h} collapsed {row:?}");
+                prev_y1 = rect.y1;
+            }
+        }
     }
 }

@@ -355,6 +355,14 @@ fn supervise(
         }
     }
     #[cfg(target_os = "linux")]
+    let is_service_settings = cmd
+        .get_envs()
+        .any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some());
+    #[cfg(target_os = "linux")]
+    let mut inputd_lease = id
+        .filter(|_| !launcher && !is_service_settings)
+        .map(gizlet_controllers::inputd::InputdForegroundLease::acquire);
+    #[cfg(target_os = "linux")]
     started(running.id(), Some(&foreground.path));
     #[cfg(not(target_os = "linux"))]
     started(running.id(), None);
@@ -429,6 +437,11 @@ fn supervise(
                 exit.defer(home);
                 continue;
             }
+            if !nested {
+                if let Some(lease) = &mut inputd_lease {
+                    lease.poll_reconnect();
+                }
+            }
         }
         let pressed = if owns_fn { false } else { exit.update(home) };
         match termed {
@@ -454,6 +467,8 @@ fn supervise(
             _ => {}
         }
     };
+    #[cfg(target_os = "linux")]
+    drop(inputd_lease);
     if let Some(c) = &mut control {
         c.done();
     }
