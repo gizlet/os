@@ -26,6 +26,7 @@ const DBUS_IFACE: &str = "org.freedesktop.DBus";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RESCAN_EVERY: Duration = Duration::from_secs(30);
 const INHIBIT_RETRY_EVERY: Duration = Duration::from_secs(5);
+const SESSION_REFRESH_EVERY: Duration = Duration::from_secs(5);
 
 /// Active `block`-mode sleep/idle inhibitor locks reported by `systemd-logind`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +194,7 @@ impl InhibitWatcher {
 enum SshPending {
     ListSessions,
     InspectSession(String),
+    CheckState(String),
     AcquireInhibit,
 }
 
@@ -212,6 +214,7 @@ pub struct SshInhibitor {
     synced: bool,
     rescan_at: Instant,
     inhibit_retry_at: Option<Instant>,
+    session_refresh_at: Option<Instant>,
 }
 
 impl SshInhibitor {
@@ -252,6 +255,7 @@ impl SshInhibitor {
             synced: false,
             rescan_at: Instant::now() + RESCAN_EVERY,
             inhibit_retry_at: None,
+            session_refresh_at: None,
         };
         inhibitor.list_sessions()?;
         Ok(inhibitor)
@@ -270,7 +274,10 @@ impl SshInhibitor {
     }
 
     /// Periodic maintenance: retries initial `ListSessions` or failed `Inhibit`
-    /// calls after transient `systemd-logind` errors.
+    /// calls after transient `systemd-logind` errors, and refreshes `State` for
+    /// active SSH sessions so silent `"closing"` transitions (e.g. lingering
+    /// `nohup` children, for which `systemd-logind` does not emit
+    /// `PropertiesChanged("State")`) release the lock promptly.
     pub fn tick(&mut self, now: Instant) -> io::Result<()> {
         if !self.synced
             && now >= self.rescan_at
@@ -282,6 +289,15 @@ impl SshInhibitor {
         if self.inhibit_retry_at.is_some_and(|at| now >= at) {
             self.inhibit_retry_at = None;
             self.reconcile_lock()?;
+        }
+        if self.active_ssh_sessions.is_empty() {
+            self.session_refresh_at = None;
+        } else if self.session_refresh_at.is_none_or(|at| now >= at) {
+            self.session_refresh_at = Some(now + SESSION_REFRESH_EVERY);
+            let paths: Vec<String> = self.active_ssh_sessions.iter().cloned().collect();
+            for path in paths {
+                self.check_session_state(&path)?;
+            }
         }
         Ok(())
     }
@@ -332,11 +348,41 @@ impl SshInhibitor {
         Ok(())
     }
 
+    fn check_session_state(&mut self, path: &str) -> io::Result<()> {
+        if self.pending.values().any(|p| {
+            matches!(
+                p,
+                SshPending::InspectSession(existing) | SshPending::CheckState(existing)
+                    if existing == path
+            )
+        }) {
+            return Ok(());
+        }
+        let serial = self.conn.send_call_with_flags(
+            NO_AUTO_START,
+            LOGIND_SERVICE,
+            path,
+            PROPERTIES_IFACE,
+            "Get",
+            vec![
+                Value::String(SESSION_IFACE.into()),
+                Value::String("State".into()),
+            ],
+        )?;
+        self.pending
+            .insert(serial, SshPending::CheckState(path.to_owned()));
+        Ok(())
+    }
+
     fn reconcile_lock(&mut self) -> io::Result<()> {
         if self.active_ssh_sessions.is_empty() {
             self.inhibit_fd = None;
             self.inhibit_retry_at = None;
+            self.session_refresh_at = None;
             return Ok(());
+        }
+        if self.session_refresh_at.is_none() {
+            self.session_refresh_at = Some(Instant::now() + SESSION_REFRESH_EVERY);
         }
         if self.inhibit_fd.is_some() || self.inhibit_in_flight || self.inhibit_retry_at.is_some() {
             return Ok(());
@@ -394,6 +440,20 @@ impl SshInhibitor {
                     } else {
                         self.active_ssh_sessions.remove(&path);
                     }
+                    self.reconcile_lock()?;
+                }
+            }
+            SshPending::CheckState(path) => {
+                if !self.known_sessions.contains(&path) {
+                    return Ok(());
+                }
+                let still_active = !failed
+                    && msg
+                        .body
+                        .first()
+                        .and_then(Value::as_str)
+                        .is_some_and(is_active_session_state);
+                if !still_active && self.active_ssh_sessions.remove(&path) {
                     self.reconcile_lock()?;
                 }
             }
@@ -488,6 +548,7 @@ impl SshInhibitor {
                 self.inhibit_fd = None;
                 self.inhibit_in_flight = false;
                 self.inhibit_retry_at = None;
+                self.session_refresh_at = None;
                 self.synced = false;
                 let new_owner = msg.body.get(2).and_then(Value::as_str).unwrap_or_default();
                 if !new_owner.is_empty() {
@@ -500,8 +561,14 @@ impl SshInhibitor {
     }
 }
 
+/// Whether a `systemd-logind` session state represents a live session.
+///
+/// `systemd-logind` emits `SessionNew` while `session-N.scope` is still
+/// starting (`State == "opening"`) and transitions to `"online"`/`"active"`
+/// without emitting `PropertiesChanged("State")`. Only `"closing"` means the
+/// SSH session itself has logged out.
 fn is_active_session_state(state: &str) -> bool {
-    matches!(state, "active" | "online")
+    matches!(state, "opening" | "active" | "online")
 }
 
 fn invalidated_contains(val: Option<&Value>, prop: &str) -> bool {
@@ -1132,6 +1199,96 @@ mod tests {
         assert!(!inhibitor.has_lock());
         assert!(!inhibitor.inhibit_in_flight);
         assert_eq!(inhibitor.active_sessions(), 0);
+        step_tx.send(()).unwrap();
+
+        let bus = bus_thread.join().unwrap();
+        drop(bus);
+    }
+
+    #[test]
+    fn ssh_inhibitor_accepts_opening_state_and_detects_silent_closing_on_tick() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (lock_peer_keep, lock_peer_send) = UnixStream::pair().unwrap();
+        let (step_tx, step_rx) = std::sync::mpsc::channel::<()>();
+
+        let bus_thread = std::thread::spawn(move || {
+            let mut bus = MockBus::new(server, true);
+            for _ in 0..4 {
+                let m = bus.read();
+                assert_eq!(m.member.as_deref(), Some("AddMatch"));
+                bus.reply(&m, &[]);
+            }
+            let list = bus.read();
+            assert_eq!(list.member.as_deref(), Some("ListSessions"));
+            bus.reply(&list, &[list_sessions_val(&[])]);
+
+            // SessionNew arrives while session-N.scope is still starting (State == "opening"),
+            // matching real systemd v257 behavior where no PropertiesChanged("State") follows.
+            bus.send(
+                MsgType::Signal,
+                Some(LOGIND_PATH),
+                Some(MANAGER_IFACE),
+                Some("SessionNew"),
+                None,
+                None,
+                &[
+                    Value::String("9".into()),
+                    Value::ObjectPath("/org/freedesktop/login1/session/_39".into()),
+                ],
+            );
+            let get_all = bus.read();
+            assert_eq!(get_all.member.as_deref(), Some("GetAll"));
+            bus.reply(&get_all, &[session_props("sshd", true, "opening")]);
+
+            let inh = bus.read();
+            assert_eq!(inh.member.as_deref(), Some("Inhibit"));
+            bus.reply_with_fd(&inh, lock_peer_send.as_raw_fd());
+            drop(lock_peer_send);
+            step_rx.recv().unwrap();
+
+            // Client ticks after SESSION_REFRESH_EVERY and queries Properties.Get("State");
+            // logind silently flipped State to "closing" (e.g. lingering nohup child).
+            let get_state = bus.read();
+            assert_eq!(get_state.member.as_deref(), Some("Get"));
+            assert_eq!(get_state.path.as_deref(), Some("/org/freedesktop/login1/session/_39"));
+            assert_eq!(get_state.body[1].as_str(), Some("State"));
+            bus.reply(
+                &get_state,
+                &[Value::Variant(Box::new(Value::String("closing".into())))],
+            );
+
+            let mut peer = lock_peer_keep;
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut b = [0u8; 1];
+            assert_eq!(
+                peer.read(&mut b).unwrap(),
+                0,
+                "inhibit lock fd must close after periodic State refresh observes closing"
+            );
+            step_rx.recv().unwrap();
+            bus
+        });
+
+        let conn = Connection::from_stream(client, true).unwrap();
+        let mut inhibitor = SshInhibitor::with_connection(conn).unwrap();
+        let wait_for = |inhibitor: &mut SshInhibitor, cond: &dyn Fn(&SshInhibitor) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond(inhibitor) {
+                assert!(Instant::now() < deadline, "timed out waiting for ssh inhibitor state");
+                if inhibitor.conn.poll_readable(50).unwrap() {
+                    inhibitor.read().unwrap();
+                }
+            }
+        };
+
+        wait_for(&mut inhibitor, &|i| i.has_lock() && i.active_sessions() == 1);
+        step_tx.send(()).unwrap();
+
+        // Advance past SESSION_REFRESH_EVERY so tick() refreshes State.
+        inhibitor
+            .tick(Instant::now() + SESSION_REFRESH_EVERY + Duration::from_secs(1))
+            .unwrap();
+        wait_for(&mut inhibitor, &|i| !i.has_lock() && i.active_sessions() == 0);
         step_tx.send(()).unwrap();
 
         let bus = bus_thread.join().unwrap();
