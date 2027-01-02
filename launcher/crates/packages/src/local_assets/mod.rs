@@ -2213,22 +2213,6 @@ pub fn bind_installed_app_from_cache(
             if existing.is_some_and(|b| b.mode.is_protected()) {
                 continue;
             }
-            // Sticky Auto affinity: keep an already-valid Auto binding so installing or
-            // re-indexing never switches an already-played game's ROM under its existing save.
-            if let Some(prev) = existing {
-                if prev.mode == BindingMode::Auto
-                    && mounted
-                        .resolve_bound_path(
-                            prev.volume.as_deref(),
-                            prev.volume_root.as_deref(),
-                            &prev.path,
-                        )
-                        .is_some_and(|p| matches_path_kind(&p, prev.kind))
-                {
-                    count += 1;
-                    continue;
-                }
-            }
             let chosen = projected_primary
                 .as_ref()
                 .filter(|(slot_name, _)| slot_name == &asset.name && asset.kind == AssetKind::File)
@@ -2245,15 +2229,49 @@ pub fn bind_installed_app_from_cache(
                     )
                 });
             if let Some(binding) = chosen {
-                if existing != Some(&binding) {
+                // Sticky Auto affinity: keep an already-valid Auto binding ONLY when it still
+                // satisfies the current index rules and exists on disk, so adding a ROM hack
+                // never switches an already-played game's ROM while rule updates still clear
+                // or replace bindings that no longer match.
+                let keep_existing_auto = existing.is_some_and(|prev| {
+                    prev.mode == BindingMode::Auto
+                        && prev.volume.as_deref().is_some_and(|vk| {
+                            index
+                                .volumes
+                                .get(vk)
+                                .and_then(|vi| vi.matches.get(id))
+                                .and_then(|s| s.get(&asset.name))
+                                .is_some_and(|ms| {
+                                    ms.iter().any(|m| {
+                                        m.effective_path() == prev.path
+                                            && m.zip_entry == prev.zip_entry
+                                            && m.zip_entry_b64 == prev.zip_entry_b64
+                                    })
+                                })
+                        })
+                        && mounted
+                            .resolve_bound_path(
+                                prev.volume.as_deref(),
+                                prev.volume_root.as_deref(),
+                                &prev.path,
+                            )
+                            .is_some_and(|p| matches_path_kind(&p, prev.kind))
+                });
+                let mounted_hit = if keep_existing_auto {
+                    existing
+                        .and_then(|b| b.volume.as_deref())
+                        .is_some_and(|vk| mounted.is_volume_mounted(vk))
+                } else {
+                    binding
+                        .volume
+                        .as_deref()
+                        .is_some_and(|vk| mounted.is_volume_mounted(vk))
+                };
+                if !keep_existing_auto && existing != Some(&binding) {
                     bindings.apps.entry(id.clone()).or_default().insert(asset.name.clone(), binding.clone());
                     changed = true;
                 }
                 count += 1;
-                let mounted_hit = binding
-                    .volume
-                    .as_deref()
-                    .is_some_and(|vk| mounted.is_volume_mounted(vk));
                 if !mounted_hit && !asset.detect.is_empty() {
                     needs_l1_fallback = true;
                 }
@@ -3159,10 +3177,13 @@ pub fn bind_single_app_from_file_index(
     }
 
     // Pure positive Additional Binding fallback: if a primary file slot had no automatic match,
-    // honor an explicit user `additional_bindings` entry targeting `manifest.id`.
+    // honor an explicit user `additional_bindings` entry targeting `manifest.id` (only when it
+    // resolves to an absolute path so an offline relative path is never persisted as Manual).
     let overrides = crate::rom_overrides::load(prefix);
     if let Some((_, add_binding)) = overrides.additional_binding_for_game(id) {
-        if let Some(slot_binding) = resolve_additional_slot_binding(prefix, add_binding, mounted) {
+        if let Some(slot_binding) = resolve_additional_slot_binding(prefix, add_binding, mounted)
+            .filter(|b| Path::new(&b.path).is_absolute())
+        {
             for asset in &candidate_slots {
                 if asset.kind == AssetKind::File
                     && !asset.name.eq_ignore_ascii_case("bios")
@@ -3540,7 +3561,21 @@ pub fn resolve_additional_slot_binding(
             zip_entry_b64: add.zip_entry_b64.clone(),
         });
     }
-    // Volume currently offline: keep metadata so Store readiness reports CardOffline instead of Missing.
+    if let Some(fi) = file_index::load_volume_file_index(prefix, vol_key) {
+        if !fi.root.is_empty() && Path::new(&fi.root).is_absolute() {
+            let full = PathBuf::from(&fi.root).join(rel_path);
+            return Some(SlotBinding {
+                mode: BindingMode::Manual,
+                kind: AssetKind::File,
+                volume: Some(vol_key.to_string()),
+                volume_root: Some(fi.root),
+                path: full.to_string_lossy().into_owned(),
+                zip_entry: add.zip_entry.clone(),
+                zip_entry_b64: add.zip_entry_b64.clone(),
+            });
+        }
+    }
+    // Volume currently offline without cached root: return non-persisted metadata for readiness checks.
     Some(SlotBinding {
         mode: BindingMode::Manual,
         kind: AssetKind::File,

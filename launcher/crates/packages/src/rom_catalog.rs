@@ -3327,10 +3327,19 @@ pub fn build_rom_games_full(
                         .as_deref()
                         .and_then(gizlet_rom::generic::runtime_id_for_runner)
                 });
-                let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs)
-                    || runner_id
-                        .as_deref()
-                        .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+                let runner_ok = desc.runner.as_deref().map_or(true, |r| {
+                    installed_runtime_specs.contains(&r.to_ascii_lowercase())
+                        || runner_id
+                            .as_deref()
+                            .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()))
+                });
+                let extra_runtimes_ok = desc
+                    .runtimes
+                    .iter()
+                    .all(|rt| installed_runtime_specs.contains(&rt.to_ascii_lowercase()));
+                let runtime_installed =
+                    descriptor_runtimes_installed(desc, installed_runtime_specs)
+                        || (runner_ok && extra_runtimes_ok && desc.runner.is_some());
                 let can_direct_launch = desc.can_direct_launch
                     && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
                     && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());

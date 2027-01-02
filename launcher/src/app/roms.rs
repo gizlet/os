@@ -3352,7 +3352,19 @@ impl App {
                 .rules
                 .entries
                 .iter()
-                .find(|r| !r.generic && r.id == chosen.id && r.entry.is_some())
+                .find(|r| {
+                    !r.generic
+                        && r.id == chosen.id
+                        && r.repo.eq_ignore_ascii_case(&chosen.repo)
+                        && r.entry.is_some()
+                })
+                .or_else(|| {
+                    self.roms
+                        .rules
+                        .entries
+                        .iter()
+                        .find(|r| !r.generic && r.id == chosen.id && r.entry.is_some())
+                })
                 .and_then(|r| r.entry.as_deref())
                 .and_then(|entry| {
                     let fname = entry.rsplit('/').next().unwrap_or(entry);
