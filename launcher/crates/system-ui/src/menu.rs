@@ -169,8 +169,12 @@ pub enum Button {
 
 impl Context {
     /// The rows the menu has now, top to bottom.
+    ///
+    /// A profile's default home launcher (`self.launcher`) stands in for Home at
+    /// the bottom of the session stack, so like the built-in Launcher it has no
+    /// `Continue` or `Exit` row (unified for adult and kids profiles).
     pub fn rows(&self) -> Vec<Row> {
-        let app = self.foreground.is_some();
+        let app = self.foreground.is_some() && !self.launcher;
         let session = self.now_playing.is_some();
         [
             (Row::Continue, app),
@@ -178,7 +182,7 @@ impl Context {
             (Row::Home, self.can_home),
             (Row::Exit, app),
             (Row::ReturnHome, app && self.can_return_home),
-            (Row::AppSwap, app && self.can_app_swap && !self.launcher && !self.kids),
+            (Row::AppSwap, app && self.can_app_swap && !self.kids),
             (Row::DpadStick, self.can_dpad_stick),
             (Row::NowPlaying, session),
             (Row::Download, self.download.is_some()),
@@ -208,9 +212,9 @@ impl Context {
         .collect()
     }
 
-    /// Start on Continue over an app, otherwise the first active row.
+    /// Start on Continue over an ordinary app, otherwise the first active row.
     fn first_row(&self) -> Row {
-        if self.foreground.is_some() {
+        if self.foreground.is_some() && !self.launcher {
             Row::Continue
         } else if self.now_playing.is_some() {
             Row::NowPlaying
@@ -676,11 +680,18 @@ pub(crate) mod tests {
         let over_game = Context { foreground: Some("Game".into()), ..launcher_with(background.clone()) };
         assert_eq!(over_game.buttons(), [PlayPause]);
         assert_eq!(launcher_with(session("a", "play")).buttons(), [PlayPause]);
-        // The profile's launcher stands in for the Launcher: 打开 shows over it too, and the
-        // player can still quit it to the built-in home.
+        // The profile's home launcher stands in for Home at the bottom of the stack:
+        // 打开 shows over it just like the built-in Launcher, while Continue and Exit stay hidden.
         let custom = Context { foreground: Some("Arcade Hall".into()), launcher: true, ..launcher_with(background) };
         assert_eq!(custom.buttons(), [PlayPause, Open]);
-        assert_eq!(custom.rows(), [Continue, Exit, Row::NowPlaying, Volume, Brightness, MusicVolume]);
+        assert_eq!(custom.rows(), [Row::NowPlaying, Volume, Brightness, MusicVolume]);
+        assert_eq!(Menu::open(&custom).row(), Row::NowPlaying);
+        let custom_empty = Context { foreground: Some("Arcade Hall".into()), launcher: true, can_screenshot: true, ..launcher_empty() };
+        assert_eq!(custom_empty.rows(), [Row::Screenshot, Volume, Brightness]);
+        assert_eq!(Menu::open(&custom_empty).row(), Volume);
+        let custom_kids = Context { foreground: Some("Kids World".into()), launcher: true, kids: true, power: vec![Power::Sleep], ..launcher_empty() };
+        assert_eq!(custom_kids.rows(), [Volume, Brightness, Row::Power]);
+        assert_eq!(Menu::open(&custom_kids).row(), Volume);
     }
 
     #[test]

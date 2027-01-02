@@ -149,6 +149,7 @@ mod linux {
     pub const DRM_IOCTL_SET_MASTER: libc::c_ulong = io_none(b'd', 0x1e);
     pub const DRM_IOCTL_DROP_MASTER: libc::c_ulong = io_none(b'd', 0x1f);
     pub const DRM_IOCTL_MODE_GETRESOURCES: libc::c_ulong = iowr::<DrmModeCardRes>(b'd', 0xA0);
+    pub const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = iowr::<DrmModeCrtc>(b'd', 0xA1);
     pub const DRM_IOCTL_MODE_GETPROPERTY: libc::c_ulong = iowr::<DrmModeGetProperty>(b'd', 0xAA);
     pub const DRM_IOCTL_MODE_GETPLANERESOURCES: libc::c_ulong = iowr::<DrmModeGetPlaneRes>(b'd', 0xB5);
     pub const DRM_IOCTL_MODE_GETPLANE: libc::c_ulong = iowr::<DrmModeGetPlane>(b'd', 0xB6);
@@ -243,9 +244,67 @@ mod linux {
         }
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DrmModeModeInfo {
+        pub clock: u32,
+        pub hdisplay: u16,
+        pub hsync_start: u16,
+        pub hsync_end: u16,
+        pub htotal: u16,
+        pub hskew: u16,
+        pub vdisplay: u16,
+        pub vsync_start: u16,
+        pub vsync_end: u16,
+        pub vtotal: u16,
+        pub vscan: u16,
+        pub vrefresh: u32,
+        pub flags: u32,
+        pub type_: u32,
+        pub name: [u8; 32],
+    }
+
+    impl Default for DrmModeModeInfo {
+        fn default() -> Self {
+            Self {
+                clock: 0,
+                hdisplay: 0,
+                hsync_start: 0,
+                hsync_end: 0,
+                htotal: 0,
+                hskew: 0,
+                vdisplay: 0,
+                vsync_start: 0,
+                vsync_end: 0,
+                vtotal: 0,
+                vscan: 0,
+                vrefresh: 0,
+                flags: 0,
+                type_: 0,
+                name: [0; 32],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct DrmModeCrtc {
+        pub set_connectors_ptr: u64,
+        pub count_connectors: u32,
+        pub crtc_id: u32,
+        pub fb_id: u32,
+        pub x: u32,
+        pub y: u32,
+        pub gamma_size: u32,
+        pub mode_valid: u32,
+        pub mode: DrmModeModeInfo,
+    }
+
     // Kernel UAPI ABI layout assertions matching <drm/drm.h> & <drm/drm_mode.h>.
     const _: () = assert!(std::mem::size_of::<DrmSetClientCap>() == 16);
     const _: () = assert!(std::mem::size_of::<DrmModeCardRes>() == 64);
+    const _: () = assert!(std::mem::size_of::<DrmModeModeInfo>() == 68);
+    const _: () = assert!(std::mem::size_of::<DrmModeCrtc>() == 104);
     const _: () = assert!(std::mem::size_of::<DrmModeGetPlaneRes>() == 16);
     const _: () = assert!(std::mem::size_of::<DrmModeGetPlane>() == 32);
     const _: () = assert!(std::mem::size_of::<DrmModeObjGetProperties>() == 32);
@@ -312,6 +371,54 @@ mod linux {
         }
         crtcs.truncate((fetch.count_crtcs as usize).min(count));
         crtcs
+    }
+
+    /// Queries a single CRTC by ID using `DRM_IOCTL_MODE_GETCRTC`.
+    pub fn query_crtc(fd: RawFd, crtc_id: u32) -> Option<DrmModeCrtc> {
+        let mut crtc = DrmModeCrtc { crtc_id, ..Default::default() };
+        unsafe { ioctl_ptr(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) }.ok()?;
+        Some(crtc)
+    }
+
+    /// Finds an active CRTC (`mode_valid != 0`) on `fd`, preferring one with a bound `fb_id != 0`.
+    pub fn find_active_crtc(fd: RawFd) -> Option<(u32, bool)> {
+        let mut fallback = None;
+        for crtc_id in list_crtcs(fd) {
+            if let Some(crtc) = query_crtc(fd, crtc_id) {
+                if crtc.mode_valid != 0 {
+                    if crtc.fb_id != 0 {
+                        return Some((crtc_id, true));
+                    }
+                    fallback.get_or_insert((crtc_id, false));
+                }
+            }
+        }
+        fallback
+    }
+
+    /// Reads the active CRTC's physical display dimensions `(width, height)` across
+    /// `/dev/dri/card*` without acquiring `DRM_MASTER`. Prefers a CRTC with a live
+    /// framebuffer, falling back to any CRTC carrying a valid mode.
+    pub fn active_crtc_mode_size(dri_dir: &Path) -> Option<(u32, u32)> {
+        let mut fallback: Option<(u32, u32)> = None;
+        for path in discover_cards(dri_dir) {
+            let Ok(fd) = open_non_master(&path) else {
+                continue;
+            };
+            for crtc_id in list_crtcs(fd.as_raw_fd()) {
+                let Some(crtc) = query_crtc(fd.as_raw_fd(), crtc_id) else {
+                    continue;
+                };
+                if crtc.mode_valid != 0 && crtc.mode.hdisplay > 0 && crtc.mode.vdisplay > 0 {
+                    let size = (u32::from(crtc.mode.hdisplay), u32::from(crtc.mode.vdisplay));
+                    if crtc.fb_id != 0 {
+                        return Some(size);
+                    }
+                    fallback.get_or_insert(size);
+                }
+            }
+        }
+        fallback
     }
 
     /// Enables universal planes (best-effort) and enumerates DRM plane IDs on `fd`.

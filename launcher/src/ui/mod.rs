@@ -1,6 +1,7 @@
 //! Draws the launcher's state. Only animation state lives here; every decision is in `app`.
 
 mod art;
+pub(crate) use art::{predecode_local_icons, PredecodedIcon};
 mod audio_test;
 mod carousel;
 mod chrome;
@@ -565,6 +566,8 @@ pub struct Ui {
     pub notice_visible: bool,
     /// Whether `prepare_frame` captured the underlying page into `Painter`'s backdrop FBO.
     backdrop_ready: bool,
+    /// Whether the deferred frosted-glass backdrop GLSL/FBO prewarm has already run.
+    backdrop_prewarmed: bool,
     /// Whether any underlying scroll or ambient aura moved during `prepare_frame`.
     underlying_moving: bool,
 }
@@ -679,16 +682,30 @@ impl Ui {
         Some((cx, cy, size))
     }
 
-    /// Pre-loads core seeded font buckets from `.r8` disk cache and compiles the
-    /// backdrop frosted-glass GLSL shaders once at startup so the first button
-    /// press into Settings or a frosted drawer never pays shader-compile or
-    /// cold-bucket stalls.
+    /// Uploads local icons decoded on CPU in parallel with `InitWindow()`.
+    pub fn install_predecoded_icons(&mut self, items: Vec<art::PredecodedIcon>, now: f64) {
+        self.art.install_predecoded_icons(items, now);
+    }
+
+    /// Pre-loads core seeded font buckets from `.r8` disk cache (no-op when already
+    /// installed from parallel CPU pre-init). Backdrop frosted-glass shader compilation
+    /// is deferred to [`Self::prewarm_backdrop_deferred`] after Frame 2 so cold starts
+    /// present Frame 0 without compiling 4 blur shaders up front.
     pub fn prewarm_startup(&mut self, p: &mut Painter) {
         for size in [glyphs::SMALL, glyphs::CAPTION] {
             for weight in [Weight::Regular, Weight::Bold] {
                 p.prewarm_text("0123456789:ABXY", size, weight);
             }
         }
+    }
+
+    /// Compiles frosted-glass `Backdrop` GLSL shaders and allocates blur FBOs once
+    /// after Frame 0 has already presented so the first drawer/overlay open stays instant.
+    pub fn prewarm_backdrop_deferred(&mut self, p: &mut Painter) {
+        if self.backdrop_prewarmed {
+            return;
+        }
+        self.backdrop_prewarmed = true;
         p.begin_frame();
         if p.begin_backdrop(None) {
             p.end_backdrop();
@@ -701,6 +718,7 @@ impl Ui {
     /// under `GIZLET_DEFER_CRTC=1`, eliminating the post-splash black gap.
     pub fn prewarm_for_boot(&mut self, p: &mut Painter, app: &mut App) {
         self.prewarm_startup(p);
+        self.prewarm_backdrop_deferred(p);
         self.prepare_frame(p, app, 0.0, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
         while self.has_pending() && std::time::Instant::now() < deadline {

@@ -2604,8 +2604,7 @@ impl App {
         let apps_stamp = library.stamp();
         let runtimes_stamp = library.runtimes_stamp();
         let apps = library.scan();
-        let _ = gizlet_packages::local_assets::try_sync_local_rules(&library);
-        let runtimes = library.scan_runtimes();
+        let runtimes = library.scan_runtimes_with_apps(&apps);
         let home_row = if apps.is_empty() {
             HomeRow::Buttons
         } else {
@@ -2872,6 +2871,14 @@ impl App {
 
     /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
+        let rules_prefix = self.prefix.clone();
+        let rules_apps = self.apps.clone();
+        let _ = std::thread::Builder::new()
+            .name("sync-local-rules".into())
+            .spawn(move || {
+                let library = Library::new(rules_prefix);
+                let _ = gizlet_packages::local_assets::try_sync_local_rules_with_apps(&library, &rules_apps);
+            });
         self.store.preload();
         self.start_roms_disk_load(false);
         if self.page() == Page::Store {
@@ -13187,7 +13194,12 @@ impl App {
     fn refresh_asset_state(&mut self) {
         use gizlet_packages::local_assets;
         let bindings = local_assets::load_bindings(&self.prefix);
-        let index = local_assets::load_index(&self.prefix);
+        let has_asset_apps = self.apps.iter().any(|pkg| !pkg.manifest.assets.is_empty());
+        let index = if has_asset_apps {
+            local_assets::load_index(&self.prefix)
+        } else {
+            local_assets::AssetIndex::default()
+        };
         self.apply_asset_state_loaded_inner(bindings, index, true);
     }
 

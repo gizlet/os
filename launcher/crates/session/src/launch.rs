@@ -183,6 +183,13 @@ pub fn run(library: &Library, id: &str, args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: bool, mode: gizlet_packages::permissions::Mode) -> Result<(), String> {
+    // When booting directly into the profile's default launcher, keep the boot
+    // splash animating through squashfs/runtime/broker setup and finish it right
+    // before spawning the launcher so the screen hands over directly.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    let mut boot_splash = (mode == gizlet_packages::permissions::Mode::Launcher)
+        .then(|| crate::splash::Splash::connect(Path::new(crate::splash::SOCKET)))
+        .flatten();
     // Every launch, from the launcher's start script too, asks the parental controls.
     gizlet_base::parental::check_launch(library.prefix(), id)?;
     let settings = settings::current();
@@ -245,7 +252,10 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     }
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
     let mut launch_splash = {
-        let eligible = std::env::var_os("GIZLET_SUPERVISOR_LOCK").is_none()
+        // The profile's own home launcher (`Mode::Launcher`) is Home itself, not a
+        // game/app being launched, so it never raises the app-launch loading screen.
+        let eligible = mode != gizlet_packages::permissions::Mode::Launcher
+            && std::env::var_os("GIZLET_SUPERVISOR_LOCK").is_none()
             && std::env::var_os("GIZLET_NO_LAUNCH_SPLASH").as_deref() != Some(std::ffi::OsStr::new("1"))
             && gizlet_diagnostics::compatibility::auto_launch_window(library.prefix(), id).is_none();
         let active = eligible
@@ -530,14 +540,24 @@ pub fn run_with_recovery(library: &Library, id: &str, args: &[String], recover: 
     {
         cmd.env("GIZLET_DEFER_CRTC", "1");
     }
+    // Finish the boot splash right before spawning the profile's default launcher
+    // so DRM master is released cleanly with no intermediate app-launch screen.
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    if let Some(splash) = boot_splash.take() {
+        if !splash.finish(crate::splash::FINISH_WAIT) {
+            eprintln!("gizlet: the boot splash did not finish in time");
+        }
+    }
     // Pressing Home ends the app, or opens the system menu, which can end it
     // or send it to the background; either way the launcher comes back.
+    // Only `Mode::Launcher` stands in for Home (stack bottom); `Mode::Preview`
+    // sits on top of the built-in Launcher so FN Quit returns to its detail page.
     let mut app_pid = None;
     let outcome = crate::supervise::run_app_with(
         id,
         &mut cmd,
         package.manifest.desktop_session,
-        mode.is_launcher(),
+        mode == gizlet_packages::permissions::Mode::Launcher,
         |pid, foreground| {
             #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
             launch_splash.disarm();

@@ -10,6 +10,7 @@ pub mod hold_select;
 #[cfg(unix)]
 pub mod host_broker;
 pub mod launch;
+pub mod splash;
 pub mod supervise;
 #[cfg(unix)]
 pub mod system_ui;

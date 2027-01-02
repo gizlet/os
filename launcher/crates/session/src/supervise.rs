@@ -443,7 +443,10 @@ fn supervise(
                 }
             }
         }
-        let pressed = if owns_fn { false } else { exit.update(home) };
+        // A profile's home launcher (`launcher == true`) is stack-bottom Home:
+        // even without `gizlet-system-ui` (e.g. boards without `/dev/gizlet-osd`),
+        // pressing physical FN never kills it back to the built-in Launcher.
+        let pressed = if owns_fn || launcher { false } else { exit.update(home) };
         match termed {
             None if pressed || asked || compat_stop => {
                 if compat_stop && !pressed && !asked {

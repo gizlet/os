@@ -39,7 +39,6 @@ mod qr;
 mod remote_ui;
 mod script;
 mod search_index;
-mod splash;
 mod storefront;
 mod system;
 mod theme;
@@ -51,11 +50,11 @@ mod zones;
 use gizlet_base::{clock, paths, settings, version};
 use gizlet_packages::apps;
 use gizlet_session::handoff::{self, BuiltinArgs, LauncherMode, Target};
+use gizlet_session::splash::{self, Splash};
 use rayui::ffi::{self, ConfigFlags as F};
 use rayui::paint::{Painter, MIN_LONG_SIDE, SHORT_SIDE};
 use rayui::platform::{fonts::Fonts, sound};
 use rayui::theme::Theme;
-use splash::Splash;
 use std::ffi::CString;
 
 gizlet_base::same_target!();
@@ -152,9 +151,10 @@ fn main() {
     let boot_splash = if KMS { Splash::connect(std::path::Path::new(splash::SOCKET)) } else { None };
     if KMS {
         // Set before spawning any worker threads so raylib silences noisy FONT/TEXTURE
-        // UART logs and (when a splash runs) defers drmModeSetCrtc until Frame 0 swap.
+        // UART logs and defers drmModeSetCrtc until Frame 0 swap (skipping the wasted
+        // blank modeset frame on both initial boot and app-exit cold starts).
         std::env::set_var("GIZLET_QUIET_LOGS", "1");
-        if boot_splash.is_some() {
+        if std::env::var_os("GIZLET_DEFER_CRTC").as_deref() != Some(std::ffi::OsStr::new("0")) {
             std::env::set_var("GIZLET_DEFER_CRTC", "1");
         }
     }
@@ -177,7 +177,7 @@ fn main() {
     let mut boot_splash = boot_splash;
     if let (Some(id), false, false) = (&auto, on_trial, inbox_holds) {
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        restore_device_levels_once();
+        gizlet_device::device_levels::restore_all_once(&paths::prefix());
         if let Some(splash) = boot_splash.take() {
             if !splash.finish(splash::FINISH_WAIT) {
                 println!("Gizlet launcher: the boot splash did not finish in time");
@@ -193,7 +193,7 @@ fn main() {
     }
     let pid_file = KMS.then(|| std::fs::write(apps::LAUNCHER_PID, format!("{}\n", std::process::id())).is_ok());
     #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-    restore_device_levels_once();
+    gizlet_device::device_levels::restore_all_once(&paths::prefix());
     if inbox_holds {
         println!("Gizlet launcher: the profile's launcher waits for the changes a computer left for it");
     }
@@ -204,43 +204,31 @@ fn main() {
     println!("Leaving the launcher.");
 }
 
-/// OTA fallback for once-per-boot backlight and onboard volume restoration on
-/// base images where `gizlet-data.service` or `gizlet-system-ui.service` has
-/// not already restored them. Skipped on `--probe`, `--version`, and fake
-/// devices, and runs before `App::new` so the initial snapshot and first UI
-/// sound observe the restored levels.
-#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-fn restore_device_levels_once() {
-    use crate::system::{Backlight, Level};
-    use gizlet_device::device_levels;
-
-    if std::env::var_os("GIZLET_FAKE_DEVICES").is_some_and(|v| v == "1") {
-        return;
-    }
-    let prefix = paths::prefix();
-    let brightness_stamp = device_levels::brightness_stamp_path(&prefix);
-    device_levels::restore_brightness_once(&prefix, &brightness_stamp, |v| {
-        let mut bl = Backlight::detect().map_err(|m| format!("{m:?}"))?;
-        bl.set(v)
-    });
-    let volume_stamp = device_levels::volume_stamp_path(&prefix);
-    let headphones = gizlet_device::audio_volume::JackSwitch::default().headphones_inserted();
-    device_levels::restore_onboard_volume_for_once(&prefix, &volume_stamp, headphones, |v| {
-        gizlet_device::audio_volume::set_onboard_volume(v)
-    });
-    gizlet_base::manual_time::restore_once(&prefix);
-}
-
 /// rayui gives a portrait window 720 units across. The Launcher's pages are
 /// laid out for at least 960, as on its landscape screens, so in a portrait
 /// window it draws smaller to keep that width: `zoom` adjusted so rayui's
 /// scale is (height / 720).min(width / 960) × `zoom` in every window.
-fn landscape_zoom(zoom: f32) -> f32 {
-    let (w, h) = unsafe { (ffi::GetScreenWidth().max(1) as f32, ffi::GetScreenHeight().max(1) as f32) };
+fn landscape_zoom_for(w: f32, h: f32, zoom: f32) -> f32 {
     let (short, long) = (w.min(h), w.max(h));
     let landscape = (h / SHORT_SIDE).min(w / MIN_LONG_SIDE);
     let rayui = (short / SHORT_SIDE).min(long / MIN_LONG_SIDE);
     zoom * landscape / rayui
+}
+
+fn landscape_zoom(zoom: f32) -> f32 {
+    let (w, h) = unsafe { (ffi::GetScreenWidth().max(1) as f32, ffi::GetScreenHeight().max(1) as f32) };
+    landscape_zoom_for(w, h, zoom)
+}
+
+fn zoom_for_page(page: app::Page) -> f32 {
+    if matches!(
+        page,
+        app::Page::ButtonTest | app::Page::AppButtonMap | app::Page::DisplayTest | app::Page::UsbGamepad
+    ) {
+        1.0
+    } else {
+        ZOOM
+    }
 }
 
 fn has_display() -> bool {
@@ -305,7 +293,6 @@ fn seed(app: &app::App) -> Vec<String> {
             out.extend(zones::ZONES.iter().map(|z| z.label(lang)));
             let code = lang.app_code();
             out.extend(app.apps.iter().map(|a| a.manifest.name_for(code).to_string()));
-            out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(code).to_string()));
         }
         out
     } else {
@@ -313,7 +300,6 @@ fn seed(app: &app::App) -> Vec<String> {
         out.extend(zones::ZONES.iter().map(|z| z.label(app.lang())));
         let lang = app.lang_code();
         out.extend(app.apps.iter().map(|a| a.manifest.name_for(lang).to_string()));
-        out.extend(app.installed_services().iter().map(|s| s.package.manifest.name_for(lang).to_string()));
         out
     };
     seed.push("0123456789:%+-·°×←→↑↓•[]()/.|,：一二三四五六日月星期简体中文abcdefABCDEFxXHzdBmVmAWmsIRQ".into());
@@ -346,13 +332,25 @@ unsafe fn load_render_batch(num_buffers: i32, buffer_elements: i32) -> ffi::rlRe
     batch
 }
 
-/// `builtin`: what the session asked for. `after_confirm`: the profile's launcher, which gets the
-/// screen once the system update on trial is confirmed. `after_inbox`: the profile's launcher,
-/// which gets it once a computer's changes to it are made. Either way, once the person is home.
-fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArgs, mut after_confirm: Option<String>, after_inbox: Option<String>) {
-    let mut frame_log = frame_log::FrameLog::from_env();
+/// Pure-CPU startup work prepared in parallel while `InitWindow()` initializes
+/// DRM/GBM/EGL/Mesa on the main thread.
+struct StartupPrep {
+    app: app::App,
+    restored_scroll: Option<ui::ReturnScroll>,
+    seed_strings: Vec<String>,
+    prepared_shapes: rayui::paint::PreparedShapeAtlas,
+    prepared_fonts: Vec<rayui::platform::fonts::PreparedAtlas>,
+    predecoded_icons: Vec<ui::PredecodedIcon>,
+}
+
+fn prepare_startup_cpu(
+    release: Option<String>,
+    builtin: BuiltinArgs,
+    after_inbox: Option<String>,
+    kms_mode_size: Option<(u32, u32)>,
+) -> StartupPrep {
     let mut app = app::App::new(release);
-    let mut ui = ui::Ui::default();
+    let mut restored_scroll = None;
     if KMS {
         if let Some(reason) = handoff::Paths::system().take_desktop_notice() {
             use handoff::DesktopNotice as N;
@@ -381,7 +379,7 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                     }
                 }
                 if app.restore_page(saved.page) {
-                    ui.restore_scroll(&app, saved.scroll);
+                    restored_scroll = Some(saved.scroll);
                 }
             }
         }
@@ -395,9 +393,91 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         app.await_launcher(id);
     }
     app.prewarm();
-    if let Some(log) = frame_log.as_mut() {
-        log.mark_app_new();
+
+    let seed_strings = seed(&app);
+    let prepared_shapes = rayui::paint::prepare_shape_atlas_cpu();
+
+    let mut prepared_fonts = Vec::new();
+    if let Some((pw, ph)) = kms_mode_size {
+        use rayui::platform::fonts::{bucket_px, Weight};
+        let eff_zoom = landscape_zoom_for(pw as f32, ph as f32, zoom_for_page(app.page()));
+        let (scale, _, _) = rayui::paint::zoomed_logical_size(pw as f32, ph as f32, eff_zoom);
+        let font_cache_dir = paths::prefix().join("device/cache/launcher/fonts-v1");
+        let mut tmp_fonts = Fonts::new(seed_strings.iter().map(String::as_str));
+        if tmp_fonts.has_phosphor() {
+            tmp_fonts.ensure(PHOSPHOR_SEED);
+            tmp_fonts.ensure(&ui::glyphs::phosphor_seed());
+        }
+        tmp_fonts.sync_body_bucket_for_scale(scale, 1.0);
+        let mut seen = Vec::new();
+        for size in [ui::glyphs::SMALL, ui::glyphs::CAPTION] {
+            let px = bucket_px((size * scale).round().max(1.0) as u32);
+            for weight in [Weight::Regular, Weight::Bold] {
+                if !seen.contains(&(weight, px)) {
+                    seen.push((weight, px));
+                    prepared_fonts.push(tmp_fonts.load_or_prepare_bucket_cpu(&font_cache_dir, weight, px, &[]));
+                }
+            }
+        }
     }
+
+    let icon_refs: Vec<(std::path::PathBuf, Option<apps::FileId>)> = match app.page() {
+        app::Page::Kids => app
+            .kids_apps()
+            .into_iter()
+            .filter_map(|p| p.icon_ref().map(|(path, stamp)| (path.to_path_buf(), stamp)))
+            .collect(),
+        app::Page::Library => app
+            .apps
+            .iter()
+            .filter_map(|p| p.icon_ref().map(|(path, stamp)| (path.to_path_buf(), stamp)))
+            .collect(),
+        _ => app
+            .home_shelf_items()
+            .into_iter()
+            .filter_map(|item| match item {
+                app::HomeItem::Installed(p) => p.icon_ref().map(|(path, stamp)| (path.to_path_buf(), stamp)),
+                _ => None,
+            })
+            .collect(),
+    };
+    let art_cache_dir = paths::prefix().join("device/cache/launcher/art-v1");
+    let predecoded_icons = ui::predecode_local_icons(&icon_refs, Some(&art_cache_dir));
+
+    StartupPrep {
+        app,
+        restored_scroll,
+        seed_strings,
+        prepared_shapes,
+        prepared_fonts,
+        predecoded_icons,
+    }
+}
+
+/// `builtin`: what the session asked for. `after_confirm`: the profile's launcher, which gets the
+/// screen once the system update on trial is confirmed. `after_inbox`: the profile's launcher,
+/// which gets it once a computer's changes to it are made. Either way, once the person is home.
+fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArgs, mut after_confirm: Option<String>, after_inbox: Option<String>) {
+    let mut frame_log = frame_log::FrameLog::from_env();
+    // Set raylib's trace log level before spawning the CPU startup worker so
+    // off-thread stb_image / font rasterization never races on logTypeLevel.
+    let log_level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
+    unsafe { ffi::SetTraceLogLevel(log_level as i32) };
+
+    #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+    let kms_mode_size = gizlet_device::drm::active_crtc_mode_size(std::path::Path::new("/dev/dri"));
+    #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+    let kms_mode_size: Option<(u32, u32)> = None;
+
+    // Run CPU startup (library scan, return-page restore, SDF ShapeAtlas, `.r8`
+    // font bucket loads, and visible icon decodes) in parallel with `InitWindow()`
+    // (DRM/GBM/EGL/Mesa init on the main thread).
+    let prep_builtin = builtin.clone();
+    let prep_handle = std::thread::Builder::new()
+        .name("startup-prep".into())
+        .spawn(move || prepare_startup_cpu(release, prep_builtin, after_inbox, kms_mode_size))
+        .expect("spawn startup-prep thread");
+
     let (w, h) = window_size();
     let mut flags = F::FLAG_VSYNC_HINT as u32;
     if !KMS {
@@ -416,11 +496,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             glfwInitHint(0x0005_1002, 0);
         }
     }
-    // With GIZLET_DEFER_CRTC=1 on KMS, InitWindow + EGL + fonts + ShapeAtlas +
-    // TileMasks + visible Home icons all initialize while gizlet-splash keeps
-    // animating on /dev/fb0; we signal finish only once GPU textures are ready.
-    let mut boot_fade = boot_splash.is_some();
-    let mut boot_fade_started = None;
     let mut g31_confirmed = !KMS
         || gizlet_device::gpu_driver::detect_active() != gizlet_device::gpu_driver::GpuDriver::G31
         || gizlet_device::gpu_driver::is_regular_file(std::path::Path::new(
@@ -436,8 +511,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         // On the card raylib's DISPLAY/DRM/EGL/ERROR logs go to the boot logs
         // (routine FONT/TEXTURE chatter is filtered by GIZLET_QUIET_LOGS=1); on
         // a computer only errors, as fonts warn about glyph sizes.
-        let level = if KMS { ffi::TraceLogLevel::LOG_INFO } else { ffi::TraceLogLevel::LOG_ERROR };
-        ffi::SetTraceLogLevel(level as i32);
         ffi::SetConfigFlags(flags);
         ffi::InitWindow(w, h, c"Gizlet".as_ptr());
         if !ffi::IsWindowReady() {
@@ -453,16 +526,6 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
             }
         }
     }
-    if let Some(log) = frame_log.as_mut() {
-        log.mark_init_win();
-    }
-
-    let mut fonts = Fonts::new(seed(&app).iter().map(String::as_str));
-    fonts.set_cache_dir(paths::prefix().join("device/cache/launcher/fonts-v1"));
-    if fonts.has_phosphor() {
-        fonts.ensure(PHOSPHOR_SEED);
-        fonts.ensure(&ui::glyphs::phosphor_seed());
-    }
     // Multi-buffer render batch prevents Panfrost mid-frame VBO sync stalls
     // whenever shader, FBO, or scissor switches flush a batch mid-frame.
     // Temporarily expose RL_SHADER_LOC_VERTEX_NORMAL on the default shader
@@ -473,17 +536,41 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     if let Some(batch) = &mut device_batch {
         unsafe { ffi::rlSetRenderBatchActive(batch.as_mut()) };
     }
-    let mut painter = Painter::new(fonts, Theme::with_colors(theme::colors(app.settings.theme, app.kids)));
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_init_win();
+    }
+
+    let prep = prep_handle.join().expect("startup-prep panicked");
+    let mut app = prep.app;
+    let mut ui = ui::Ui::default();
+    if let Some(scroll) = prep.restored_scroll {
+        ui.restore_scroll(&app, scroll);
+    }
+    if let Some(log) = frame_log.as_mut() {
+        log.mark_app_new();
+    }
+
+    let mut fonts = Fonts::new(prep.seed_strings.iter().map(String::as_str));
+    fonts.set_cache_dir(paths::prefix().join("device/cache/launcher/fonts-v1"));
+    if fonts.has_phosphor() {
+        fonts.ensure(PHOSPHOR_SEED);
+        fonts.ensure(&ui::glyphs::phosphor_seed());
+    }
+    for prepared in prep.prepared_fonts {
+        fonts.install_prepared(prepared);
+    }
+    let mut painter = Painter::with_shape_atlas(
+        fonts,
+        Theme::with_colors(theme::colors(app.settings.theme, app.kids)),
+        prep.prepared_shapes,
+    );
+    ui.install_predecoded_icons(prep.predecoded_icons, 0.0);
     if let Some(log) = frame_log.as_mut() {
         log.mark_fonts();
     }
     let mut boot_splash = boot_splash;
     let splash_finishing = boot_splash.as_mut().is_some_and(Splash::begin_finish);
-    let zoom = if matches!(app.page(), app::Page::ButtonTest | app::Page::AppButtonMap | app::Page::DisplayTest | app::Page::UsbGamepad) {
-        1.0
-    } else {
-        ZOOM
-    };
+    let zoom = zoom_for_page(app.page());
     painter.zoom = landscape_zoom(zoom);
     painter.resize();
     if boot_splash.is_some() {
@@ -551,6 +638,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
     let mut compatibility = compat_test::Runner::load(paths::prefix());
     compatibility.recover_with_app(&mut app);
     app.set_scripted(script.running());
+    // Smooth 120 ms fade-in from black on KMS (both after boot splash and after
+    // fast sub-second app-exit cold starts), bypassed during scripted/compat runs.
+    let mut boot_fade = KMS && !compatibility.active() && !script.running();
+    let mut boot_fade_started = None;
+    let mut drawn_frames: u64 = 0;
     let mut last_lang = app.lang();
     let mut frame: u64 = 0;
     let mut last = unsafe { ffi::GetTime() };
@@ -1050,6 +1142,10 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
                 log.mark_first_frame();
             }
         }
+        drawn_frames += 1;
+        if drawn_frames == 2 {
+            ui.prewarm_backdrop_deferred(&mut painter);
+        }
         if let Some(t) = timer {
             let sample = t.finish(current_frame, present_dt_us);
             compatibility.observe_frame(sample);
@@ -1155,9 +1251,11 @@ fn run(release: Option<String>, boot_splash: Option<Splash>, builtin: BuiltinArg
         }
     }
     // The session starts what this Launcher handed the screen to once it has quit.
+    // The profile's own home launcher (`LauncherMode::Launcher`) is Home itself and
+    // never shows an app-launch loading screen; Preview and ordinary apps do.
     let launch_splash_id = match handoff.as_ref() {
-        Some(handoff::Target::App { id, .. } | handoff::Target::Launcher { id, .. }) => Some(id.clone()),
-        Some(handoff::Target::System { .. }) => None,
+        Some(handoff::Target::App { id, .. } | handoff::Target::Launcher { id, mode: LauncherMode::Preview }) => Some(id.clone()),
+        Some(handoff::Target::Launcher { mode: LauncherMode::Launcher, .. } | handoff::Target::System { .. }) => None,
         None => std::fs::read_to_string(apps::LAUNCH_REQUEST)
             .ok()
             .map(|id| id.trim().to_string())

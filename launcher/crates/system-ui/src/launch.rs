@@ -2028,67 +2028,10 @@ impl ReadyDetector {
 
 #[cfg(target_os = "linux")]
 pub mod drm {
-    use gizlet_device::drm::{discover_cards, ioctl_ptr, iowr, list_crtcs, open_non_master};
-    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    pub(crate) use gizlet_device::drm::{DrmModeCrtc, DrmModeModeInfo};
+    use gizlet_device::drm::{discover_cards, find_active_crtc, open_non_master, query_crtc};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::Path;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub(crate) struct DrmModeModeInfo {
-        clock: u32,
-        hdisplay: u16,
-        hsync_start: u16,
-        hsync_end: u16,
-        htotal: u16,
-        hskew: u16,
-        vdisplay: u16,
-        vsync_start: u16,
-        vsync_end: u16,
-        vtotal: u16,
-        vscan: u16,
-        vrefresh: u32,
-        flags: u32,
-        type_: u32,
-        name: [u8; 32],
-    }
-
-    impl Default for DrmModeModeInfo {
-        fn default() -> Self {
-            Self {
-                clock: 0,
-                hdisplay: 0,
-                hsync_start: 0,
-                hsync_end: 0,
-                htotal: 0,
-                hskew: 0,
-                vdisplay: 0,
-                vsync_start: 0,
-                vsync_end: 0,
-                vtotal: 0,
-                vscan: 0,
-                vrefresh: 0,
-                flags: 0,
-                type_: 0,
-                name: [0; 32],
-            }
-        }
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    pub(crate) struct DrmModeCrtc {
-        set_connectors_ptr: u64,
-        count_connectors: u32,
-        crtc_id: u32,
-        fb_id: u32,
-        x: u32,
-        y: u32,
-        gamma_size: u32,
-        mode_valid: u32,
-        mode: DrmModeModeInfo,
-    }
-
-    const DRM_IOCTL_MODE_GETCRTC: libc::c_ulong = iowr::<DrmModeCrtc>(b'd', 0xA1);
 
     /// Non-master observer for reading the active DRM CRTC's current `fb_id`.
     /// Immediately invokes `DRM_IOCTL_DROP_MASTER` on open so it can never
@@ -2118,41 +2061,22 @@ pub mod drm {
 
         /// Reads the active CRTC's current primary framebuffer ID without touching DRM master.
         pub fn active_fb_id(&mut self) -> Option<u32> {
-            let mut crtc = DrmModeCrtc { crtc_id: self.crtc_id, ..Default::default() };
-            if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_GETCRTC, &mut crtc) }.is_ok()
-                && crtc.mode_valid != 0
-            {
-                return Some(crtc.fb_id);
+            if let Some(crtc) = query_crtc(self.fd.as_raw_fd(), self.crtc_id) {
+                if crtc.mode_valid != 0 {
+                    return Some(crtc.fb_id);
+                }
             }
             // Re-scan CRTCs once in case the active CRTC changed.
             if let Some((next_id, _)) = find_active_crtc(self.fd.as_raw_fd()) {
                 self.crtc_id = next_id;
-                let mut retry = DrmModeCrtc { crtc_id: next_id, ..Default::default() };
-                if unsafe { ioctl_ptr(self.fd.as_raw_fd(), DRM_IOCTL_MODE_GETCRTC, &mut retry) }.is_ok()
-                    && retry.mode_valid != 0
-                {
-                    return Some(retry.fb_id);
+                if let Some(retry) = query_crtc(self.fd.as_raw_fd(), next_id) {
+                    if retry.mode_valid != 0 {
+                        return Some(retry.fb_id);
+                    }
                 }
             }
             None
         }
-    }
-
-    fn find_active_crtc(fd: RawFd) -> Option<(u32, bool)> {
-        let crtcs = list_crtcs(fd);
-        let mut fallback = None;
-        for crtc_id in crtcs {
-            let mut crtc = DrmModeCrtc { crtc_id, ..Default::default() };
-            if unsafe { ioctl_ptr(fd, DRM_IOCTL_MODE_GETCRTC, &mut crtc) }.is_ok()
-                && crtc.mode_valid != 0
-            {
-                if crtc.fb_id != 0 {
-                    return Some((crtc_id, true));
-                }
-                fallback.get_or_insert((crtc_id, false));
-            }
-        }
-        fallback
     }
 }
 

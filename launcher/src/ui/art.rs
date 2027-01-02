@@ -366,6 +366,39 @@ struct Decoded {
     result: DecodeResult,
 }
 
+/// CPU-decoded local icon buffer prepared off the GL thread (e.g. overlapping
+/// `InitWindow()` at startup) and uploaded directly via [`ArtCache::install_predecoded_icons`].
+pub(crate) struct PredecodedIcon(Decoded);
+
+/// Decodes up to `MAX_STARTUP_PREDECODE_ICONS` local app icons purely on the CPU
+/// (zero GL calls), hitting the `art-v1` RGBA8 disk cache whenever warm.
+pub(crate) fn predecode_local_icons(
+    items: &[(PathBuf, Option<apps::FileId>)],
+    cache_dir: Option<&Path>,
+) -> Vec<PredecodedIcon> {
+    const MAX_STARTUP_PREDECODE_ICONS: usize = 12;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (path, stamp) in items {
+        if out.len() >= MAX_STARTUP_PREDECODE_ICONS {
+            break;
+        }
+        let key = ArtKey {
+            path: path.clone(),
+            stamp: *stamp,
+            shape: Shape::Icon,
+            max_dim: 256,
+            safe_profile_root: None,
+        };
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let result = Prepared::read(&key, cache_dir);
+        out.push(PredecodedIcon(Decoded { key, result }));
+    }
+    out
+}
+
 #[derive(Default)]
 struct QueueState {
     high: VecDeque<ArtKey>,
@@ -773,6 +806,35 @@ impl ArtCache {
     /// Monotonic counter bumped whenever a decoded texture finishes uploading to GPU.
     pub fn generation(&self) -> u64 {
         self.upload_gen
+    }
+
+    /// Uploads icons pre-decoded on CPU before `InitWindow()` directly into the
+    /// local icon cache with no fade-in delay so Frame 0 displays them immediately.
+    pub fn install_predecoded_icons(&mut self, items: Vec<PredecodedIcon>, now: f64) {
+        for PredecodedIcon(decoded) in items {
+            match decoded.result {
+                DecodeResult::Ready(prepared) => {
+                    let opaque = prepared.opaque;
+                    let texture = prepared.upload();
+                    if let Some(old) = self.loaded.insert(
+                        decoded.key,
+                        Entry { texture, fade_since: None, used: now, local: true, opaque },
+                    ) {
+                        if old.texture.id != 0 {
+                            self.opaque_by_id.remove(&old.texture.id);
+                            unsafe { ffi::UnloadTexture(old.texture) };
+                        }
+                    }
+                    if texture.id != 0 {
+                        self.opaque_by_id.insert(texture.id, opaque);
+                        self.upload_gen = self.upload_gen.wrapping_add(1);
+                    }
+                }
+                DecodeResult::Missing | DecodeResult::Invalid => {
+                    self.missing_local.insert((decoded.key.path, decoded.key.stamp));
+                }
+            }
+        }
     }
 
     /// Runs BEFORE `BeginDrawing()`: drains ready decoded buffers, uploads at most

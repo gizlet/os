@@ -2226,3 +2226,21 @@ fn cross_volume_move_retains_concurrently_replaced_or_mutated_sources() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn host_broker_drop_wakes_watcher_without_waiting_for_tick() {
+    let root = temp("fast-drop");
+    let run = root.join("run");
+    fs::create_dir_all(&run).unwrap();
+    let paths = Paths::under(&run);
+    let uid = unsafe { libc::getuid() };
+    let quiet = ctx(&root, Mode::App, false, &[]);
+    let broker = HostBroker::start_in(&root.join("host"), quiet, Arc::new(mock(&root)), uid, paths, Box::new(|| {})).unwrap();
+    // Let the watcher enter its Condvar wait cleanly before dropping.
+    std::thread::sleep(Duration::from_millis(15));
+    let started = Instant::now();
+    drop(broker);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_millis(100), "HostBroker::drop stalled for {elapsed:?} (TICK is {TICK:?})");
+    let _ = fs::remove_dir_all(root);
+}

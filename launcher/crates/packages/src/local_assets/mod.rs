@@ -969,6 +969,16 @@ fn sync_local_rules_impl(
 /// `apps/.lock` is currently held by a concurrent install/uninstall. Returns `true` when
 /// reconciliation ran, or `false` if deferred due to a busy lock.
 pub fn try_sync_local_rules(library: &Library) -> bool {
+    try_sync_local_rules_inner(library, None)
+}
+
+/// Like [`try_sync_local_rules`], reusing an already-scanned `apps` slice instead of
+/// scanning the apps directory a second time.
+pub fn try_sync_local_rules_with_apps(library: &Library, apps: &[App]) -> bool {
+    try_sync_local_rules_inner(library, Some(apps))
+}
+
+fn try_sync_local_rules_inner(library: &Library, apps: Option<&[App]>) -> bool {
     let dir = store_dir(library.prefix());
     let _store_lock = if dir.is_dir() {
         match gizlet_base::FileLock::try_lock(&dir.join(".lock")) {
@@ -981,7 +991,14 @@ pub fn try_sync_local_rules(library: &Library) -> bool {
     let Some(_lib_lock) = library.try_lock_exclusive() else {
         return false;
     };
-    let _ = sync_local_rules(library);
+    match apps {
+        Some(existing) => {
+            let _ = sync_local_rules_impl(library, existing, None);
+        }
+        None => {
+            let _ = sync_local_rules(library);
+        }
+    }
     true
 }
 

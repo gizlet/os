@@ -43,7 +43,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The socket's path, in the app's environment.
@@ -777,6 +777,7 @@ struct Shared {
     clients: Mutex<Vec<Arc<Client>>>,
     handoff_sent: AtomicBool,
     stop: AtomicBool,
+    stop_wait: (Mutex<bool>, Condvar),
 }
 
 impl Shared {
@@ -873,6 +874,7 @@ impl HostBroker {
             clients: Mutex::new(Vec::new()),
             handoff_sent: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            stop_wait: (Mutex::new(false), Condvar::new()),
         });
         let (path, listener, ino) = if let Some(path) = path {
             let listener = bind(dir, &path, uid)?;
@@ -898,6 +900,12 @@ impl HostBroker {
 impl Drop for HostBroker {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &self.shared.stop_wait;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let (Some(path), Some(_)) = (&self.path, self.ino) {
             if socket_ino(path) == self.ino {
                 let _ = fs::remove_file(path);
@@ -1085,7 +1093,9 @@ fn watch(shared: Arc<Shared>, paths: crate::handoff::Paths, ender: Ender) {
                 }
             }
         }
-        std::thread::sleep(TICK);
+        let (lock, cvar) = &shared.stop_wait;
+        let stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cvar.wait_timeout_while(stopped, TICK, |s| !*s);
     }
 }
 
