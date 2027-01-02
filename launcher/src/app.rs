@@ -2872,12 +2872,14 @@ impl App {
     /// `App::with_prefix` before `restore_page` / `open_for_launcher` run.
     pub fn prewarm(&mut self) {
         let rules_prefix = self.prefix.clone();
-        let rules_apps = self.apps.clone();
         let _ = std::thread::Builder::new()
             .name("sync-local-rules".into())
             .spawn(move || {
+                // Reconcile strictly under the exclusive store + library locks
+                // off the startup critical path so a concurrent install/update
+                // can never be overwritten by a stale pre-lock app snapshot.
                 let library = Library::new(rules_prefix);
-                let _ = gizlet_packages::local_assets::try_sync_local_rules_with_apps(&library, &rules_apps);
+                let _ = gizlet_packages::local_assets::try_sync_local_rules(&library);
             });
         self.store.preload();
         self.start_roms_disk_load(false);

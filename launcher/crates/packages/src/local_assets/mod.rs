@@ -969,16 +969,6 @@ fn sync_local_rules_impl(
 /// `apps/.lock` is currently held by a concurrent install/uninstall. Returns `true` when
 /// reconciliation ran, or `false` if deferred due to a busy lock.
 pub fn try_sync_local_rules(library: &Library) -> bool {
-    try_sync_local_rules_inner(library, None)
-}
-
-/// Like [`try_sync_local_rules`], reusing an already-scanned `apps` slice instead of
-/// scanning the apps directory a second time.
-pub fn try_sync_local_rules_with_apps(library: &Library, apps: &[App]) -> bool {
-    try_sync_local_rules_inner(library, Some(apps))
-}
-
-fn try_sync_local_rules_inner(library: &Library, apps: Option<&[App]>) -> bool {
     let dir = store_dir(library.prefix());
     let _store_lock = if dir.is_dir() {
         match gizlet_base::FileLock::try_lock(&dir.join(".lock")) {
@@ -991,14 +981,7 @@ fn try_sync_local_rules_inner(library: &Library, apps: Option<&[App]>) -> bool {
     let Some(_lib_lock) = library.try_lock_exclusive() else {
         return false;
     };
-    match apps {
-        Some(existing) => {
-            let _ = sync_local_rules_impl(library, existing, None);
-        }
-        None => {
-            let _ = sync_local_rules(library);
-        }
-    }
+    let _ = sync_local_rules(library);
     true
 }
 
@@ -7689,6 +7672,78 @@ mod rules_v2_tests {
             b2.path.ends_with("Pokemon FireRed.gba"),
             "bind_installed_app_from_cache must prefer title-affine ROM over 0001.gba, got {}",
             b2.path
+        );
+    }
+
+    #[test]
+    fn try_sync_local_rules_preserves_install_completed_after_earlier_scan() {
+        let tmp = TempPrefix::new("try-sync-after-install");
+        let library = Library::new(tmp.path().to_path_buf());
+        // Simulate App::new() scanning before a concurrent install finishes.
+        let earlier_scan = library.scan();
+        assert!(earlier_scan.is_empty());
+
+        // Now an install writes a new app with local assets, its rules, and a cached index match.
+        let app_id = "io.gizlet.gba.fresh-install";
+        let app_dir = library.apps_dir().join(app_id);
+        fs::create_dir_all(&app_dir).unwrap();
+        let target = crate::apps::device_target();
+        let manifest_json = format!(
+            r#"{{
+                "schema": 5,
+                "kind": "app",
+                "runtime": 1,
+                "id": "{app_id}",
+                "name": "Fresh Install",
+                "version": "1.0.0",
+                "tier": "lite",
+                "target": "{target}",
+                "entry": "rom/game.gba",
+                "assets": [{{
+                    "name": "rom",
+                    "kind": "file",
+                    "mount": "rom/game.gba",
+                    "download": false,
+                    "required": true,
+                    "detect": [{{ "extensions": [".gba"] }}]
+                }}]
+            }}"#
+        );
+        fs::write(app_dir.join(crate::apps::MANIFEST), &manifest_json).unwrap();
+        let manifest = Manifest::parse(&manifest_json).unwrap();
+        upsert_installed_rules_for_package(&library, &manifest, "gizlet.io/test/fresh").unwrap();
+        let _ = update_index_and_bindings(tmp.path(), |idx, _| {
+            let mut vol = VolumeIndex::default();
+            vol.matches.insert(
+                app_id.to_string(),
+                BTreeMap::from([(
+                    "rom".to_string(),
+                    vec![IndexMatch {
+                        path: "gba/fresh.gba".into(),
+                        root: String::new(),
+                        zip_entry: None,
+                        zip_entry_b64: None,
+                        rule_index: 0,
+                        hash_verified: false,
+                    }],
+                )]),
+            );
+            idx.volumes.insert("uuid:CARD".into(), vol);
+            Ok((true, false, ()))
+        });
+
+        // Background reconciliation rescans strictly under the locks so the fresh
+        // install's rules and cached asset matches are never overwritten or pruned.
+        assert!(try_sync_local_rules(&library));
+        let rules = load_rules(tmp.path());
+        assert!(
+            rules.entries.iter().any(|e| e.source == AssetRuleSource::Installed && e.id == app_id),
+            "freshly installed app rules must survive try_sync_local_rules"
+        );
+        let index = load_index(tmp.path());
+        assert!(
+            index.volumes.get("uuid:CARD").and_then(|v| v.matches.get(app_id)).is_some(),
+            "freshly installed app cached matches must not be pruned"
         );
     }
 }
