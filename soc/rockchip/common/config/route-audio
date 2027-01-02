@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+asound_dir="${GIZLET_ASOUND_DIR:-/proc/asound}"
+audio_jack="${GIZLET_AUDIO_JACK_BIN:-/usr/lib/gizlet/gizlet-audio-jack}"
+control="${GIZLET_AUDIO_CONTROL:-Playback Mux}"
+headphone="${GIZLET_AUDIO_HEADPHONE:-HP}"
+speaker="${GIZLET_AUDIO_SPEAKER:-SPK}"
+
+card_id=''
+for card in "$asound_dir"/card[0-9]*; do
+    [ -r "$card/id" ] || continue
+    [ -e "$card/usbid" ] && continue
+    id=''
+    read -r id < "$card/id" || [ -n "$id" ] || continue
+    [ -n "$id" ] || continue
+    case "$id" in
+        *[Hh][Dd][Mm][Ii]*|Loopback) continue ;;
+    esac
+    if amixer -c "$id" sget "$control" >/dev/null 2>&1; then
+        card_id="$id"
+        break
+    fi
+done
+if [ -z "$card_id" ]; then
+    echo "rockchip-route-audio: no onboard card with '$control' found" >&2
+    exit 1
+fi
+export ALSA_CARD="$card_id"
+if amixer -c "$ALSA_CARD" sget 'Internal Speakers' >/dev/null 2>&1; then
+    amixer -q -c "$ALSA_CARD" sset "$control" "$headphone"
+    exec "$audio_jack" 'Internal Speakers' off on
+fi
+exec "$audio_jack" "$control" "$headphone" "$speaker"

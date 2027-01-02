@@ -1406,6 +1406,7 @@ def main():
     check_ota_boot_commit_failure(root)
     check_launcher_release_download(root)
     check_boot_session_recovery(root)
+    check_save_boot_log_audio_selection(root)
     # restore runs under the Launcher release lock (fd 9 of `launcher-release select`); the
     # runtime warmers it leaves in the background must not keep it.
     warmers = [line for line in (root / "usr/lib/gizlet/gizlet-ota-boot").read_text().splitlines()
@@ -2533,6 +2534,104 @@ exit "$status"
         res, attempts, sleeps = run_case([])
         assert (attempts, sleeps) == (0, []) and "storage migration incomplete" in res.stdout
     print("boot-session rate-limits outer recovery, preserves previous log, and bypasses recovery cases cleanly")
+
+
+def check_save_boot_log_audio_selection(root):
+    """Verifies save-boot-log's diag_summary skips HDMI, USB, and Loopback cards
+    when querying audio_route while still listing every sound card under audio=,
+    and late_state captures gizlet-audio-jack logs."""
+    src = (root / "usr/lib/gizlet/save-boot-log").read_text()
+    assert "-u gizlet-audio-jack" in src, "save-boot-log late_state should collect gizlet-audio-jack logs"
+    start = src.index("redact_secrets() {")
+    end = src.index("\nboot_state() {")
+    funcs = src[start:end]
+
+    with tempfile.TemporaryDirectory(prefix="gizlet-save-boot-log-test-") as td:
+        work = Path(td)
+        asound = work / "asound"
+        bin_dir = work / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        harness = work / "diag_summary.sh"
+        harness.write_text("#!/bin/sh\n" + funcs.replace("/proc/asound", str(asound)) + "\ndiag_summary\n")
+        harness.chmod(0o755)
+
+        amixer = bin_dir / "amixer"
+        amixer.write_text(
+            """#!/bin/sh
+card=""
+if [ "${1:-}" = "-c" ]; then
+    card=$2
+    shift 2
+fi
+[ "${1:-}" = "scontents" ] || exit 2
+[ -f "$MOCK_AMIXER_DIR/$card" ] && cat "$MOCK_AMIXER_DIR/$card"
+exit 0
+"""
+        )
+        amixer.chmod(0o755)
+
+        amixer_dir = work / "amixer"
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["MOCK_AMIXER_DIR"] = str(amixer_dir)
+
+        def run_diag():
+            res = subprocess.run(["/bin/sh", str(harness)], env=env, capture_output=True, text=True, check=True)
+            fields = {}
+            for line in res.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    fields[k] = v
+            return fields
+
+        def reset_cards():
+            if asound.exists():
+                shutil.rmtree(asound)
+            if amixer_dir.exists():
+                shutil.rmtree(amixer_dir)
+            asound.mkdir(parents=True)
+            amixer_dir.mkdir(parents=True)
+
+        # 1) RK3566 horizontal (card0=HDMI, card1=rk817ext): audio= lists both, audio_route= reads card1.
+        reset_cards()
+        (asound / "card0").mkdir()
+        (asound / "card0/id").write_text("rockchiphdmi0\n")
+        (asound / "card1").mkdir()
+        (asound / "card1/id").write_text("rk817ext\n")
+        (amixer_dir / "0").write_text("")
+        (amixer_dir / "1").write_text(
+            "Simple mixer control 'Master',0\n"
+            "  Front Left: Playback 248 [97%] [-3.75dB]\n"
+            "Simple mixer control 'Playback Mux',0\n"
+            "  Item0: 'HP'\n"
+            "Simple mixer control 'Internal Speakers',0\n"
+            "  Mono: Playback [on]\n"
+        )
+        fields = run_diag()
+        assert fields["audio"] == "card0:rockchiphdmi0,card1:rk817ext", fields
+        assert fields["audio_route"] == "Master=97%,Playback Mux=HP,Internal Speakers=on", fields
+
+        # 2) USB DAC + Loopback + mixed-case HDMI ahead of onboard codec: skips all three.
+        reset_cards()
+        for idx, cid in ((0, "Audio"), (1, "Loopback"), (2, "AllwinnerHDMI"), (3, "H616AudioCodec")):
+            (asound / f"card{idx}").mkdir()
+            (asound / f"card{idx}/id").write_text(f"{cid}\n")
+        (asound / "card0/usbid").write_text("3302:29e3\n")
+        (amixer_dir / "0").write_text("Simple mixer control 'Master',0\n  Front Left: Playback 10 [10%]\n")
+        (amixer_dir / "3").write_text("Simple mixer control 'DAC',0\n  Front Left: Playback 192 [100%]\n")
+        fields = run_diag()
+        assert fields["audio"] == "card0:Audio,card1:Loopback,card2:AllwinnerHDMI,card3:H616AudioCodec", fields
+        assert fields["audio_route"] == "DAC=100%", fields
+
+        # 3) HDMI-only fallback stays non-fatal and reports audio_route=none.
+        reset_cards()
+        (asound / "card0").mkdir()
+        (asound / "card0/id").write_text("rockchiphdmi0\n")
+        (amixer_dir / "0").write_text("")
+        fields = run_diag()
+        assert fields["audio"] == "card0:rockchiphdmi0", fields
+        assert fields["audio_route"] == "none", fields
+    print("save-boot-log diag_summary selects onboard analog audio card ahead of HDMI, USB, and Loopback")
 
 
 if __name__ == "__main__":

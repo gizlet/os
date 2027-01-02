@@ -30,8 +30,6 @@ exports_files([
     "boards/common/board_checks.py",
     "boot/trust.sha256",
     "boot/update-models",
-    "config/gizlet-audio-jack.conf",
-    "config/route-audio",
     "config/gizlet-cpufreq.conf",
     "rootfs_checks.py",
 ] + [board_file(p, filename) for p in BOARDS for filename in p.disk_rules + ["verify.py"] + getattr(p, "files", {}).keys() + getattr(p, "executables", {}).keys()])

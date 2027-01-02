@@ -75,6 +75,7 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw16", "gpios", "u").split() == [gpio3_phandle, "12", "1"]
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw17", "gpios", "u").split() == [gpio3_phandle, "11", "1"]
         assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_ext"
+        assert fdt(dtb, "/sound", "simple-audio-card,pin-switches") == "Internal Speakers"
         vcc3v3_phandle = fdt(dtb, "/i2c@fdd40000/pmic@20/regulators/DCDC_REG4", "phandle", "u")
         assert fdt(dtb, "/audio-amplifier", "VCC-supply", "u") == vcc3v3_phandle
         assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "0"
@@ -83,6 +84,7 @@ def check(dtb, fdt, check_device_tree):
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw16", "gpios", "u").split() == [gpio3_phandle, "11", "1"]
         assert fdt(dtb, "/rocknix-singleadc-joypad/sw17", "gpios", "u").split() == [gpio3_phandle, "12", "1"]
         assert fdt(dtb, "/sound", "simple-audio-card,name") == "rk817_int"
+        tree.absent("/sound", "simple-audio-card,pin-switches")
         assert fdt(dtb, "/gizlet-audio", "speaker-headroom-default-db", "u") == "4"
         assert fdt(dtb, "/gizlet-audio", "speaker-headroom-stock-min-db", "u") == "4"
     assert fdt(dtb, "/gizlet-audio", "speaker-headroom-min-db", "u") == "0"

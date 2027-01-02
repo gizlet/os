@@ -264,3 +264,37 @@ fn command_timeout_kills_stalled_probe_and_returns_none() {
         start.elapsed()
     );
 }
+
+#[test]
+fn select_mixer_card_prefers_onboard_codec_over_hdmi_and_usb() {
+    let dir = std::env::temp_dir().join(format!("gizlet-mixer-card-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+
+    // Case 1: RK3566 layout (card0 HDMI, card1 rk817ext).
+    let rk3566 = dir.join("rk3566");
+    fs::create_dir_all(rk3566.join("card0/pcm0p")).unwrap();
+    fs::create_dir_all(rk3566.join("card1/pcm0p")).unwrap();
+    fs::write(rk3566.join("card0/id"), "rockchiphdmi0\n").unwrap();
+    fs::write(rk3566.join("card1/id"), "rk817ext\n").unwrap();
+    assert_eq!(super::probes::select_mixer_card(&rk3566).as_deref(), Some("1"));
+
+    // Case 2: USB DAC (card0) + HDMI (card1) + onboard codec (card2).
+    let usb_first = dir.join("usb_first");
+    fs::create_dir_all(usb_first.join("card0/pcm0p")).unwrap();
+    fs::create_dir_all(usb_first.join("card1/pcm0p")).unwrap();
+    fs::create_dir_all(usb_first.join("card2/pcm0p")).unwrap();
+    fs::write(usb_first.join("card0/id"), "Audio\n").unwrap();
+    fs::write(usb_first.join("card0/usbid"), "3302:29e3\n").unwrap();
+    fs::write(usb_first.join("card1/id"), "rockchiphdmi0\n").unwrap();
+    fs::write(usb_first.join("card2/id"), "rk817ext\n").unwrap();
+    assert_eq!(super::probes::select_mixer_card(&usb_first).as_deref(), Some("2"));
+
+    // Case 3: USB-only fallback still returns card0 instead of None.
+    let usb_only = dir.join("usb_only");
+    fs::create_dir_all(usb_only.join("card0")).unwrap();
+    fs::write(usb_only.join("card0/id"), "Audio\n").unwrap();
+    fs::write(usb_only.join("card0/usbid"), "3302:29e3\n").unwrap();
+    assert_eq!(super::probes::select_mixer_card(&usb_only).as_deref(), Some("0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

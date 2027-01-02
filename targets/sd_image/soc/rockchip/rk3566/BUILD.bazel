@@ -25,14 +25,12 @@ gizlet_soc_image(
     boot_kind = "rockchip_mainline",
     extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
-        _SOC + "config/route-audio": "usr/lib/gizlet/rk3566-route-audio",
-        _SOC + "config/audio-jack-rk817-int": "usr/lib/gizlet/audio-jack.d/rk817_int",
-        _COMMON + "config/audio-jack-rk817-ext": "usr/lib/gizlet/audio-jack.d/rk817_ext",
+        _COMMON + "config/route-audio": "usr/lib/gizlet/rockchip-route-audio",
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
     },
     extra_files = {
         _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
-        _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/rk3566.conf",
+        _COMMON + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/rk3566.conf",
         _COMMON + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/rk3566.conf",
         _COMMON + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/rk3566.conf",
         _COMMON + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",

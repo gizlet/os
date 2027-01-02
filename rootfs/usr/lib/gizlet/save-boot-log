@@ -143,18 +143,27 @@ diag_summary() {
     done
 
     audio_list=''
+    onboard_card=''
     first_card=''
     for card in /proc/asound/card[0-9]*; do
         [ -r "$card/id" ] || continue
         cid=$(tr -d '\r\n' < "$card/id" 2>/dev/null)
+        cnum=${card##*card}
         item="${card##*/}:${cid}"
         audio_list=${audio_list:+"$audio_list,"}$item
-        [ -z "$first_card" ] && first_card=${card##*card}
+        [ -z "$first_card" ] && first_card=$cnum
+        if [ -z "$onboard_card" ] && [ ! -e "$card/usbid" ]; then
+            case "$cid" in
+                *[Hh][Dd][Mm][Ii]*|Loopback) ;;
+                *) onboard_card=$cnum ;;
+            esac
+        fi
     done
 
     audio_route=''
-    if [ -n "$first_card" ] && command -v amixer >/dev/null 2>&1; then
-        audio_route=$(amixer -c "$first_card" scontents 2>/dev/null | awk '
+    route_card=${onboard_card:-$first_card}
+    if [ -n "$route_card" ] && command -v amixer >/dev/null 2>&1; then
+        audio_route=$(amixer -c "$route_card" scontents 2>/dev/null | awk '
             /^Simple mixer control / {
                 ctrl = $0
                 sub(/^Simple mixer control \047/, "", ctrl)
@@ -465,7 +474,7 @@ late_state() {
     journalctl -b --no-pager -o short-monotonic \
         -u gizlet-boot-guard -u gizlet-splash -u gizlet-session -u gizlet-switches -u gizlet-ssh -u ssh -u iwd \
         -u systemd-resolved -u systemd-networkd -u gizlet-remote -u gizlet-lan -u gizlet-power \
-        -u pipewire -u wireplumber \
+        -u gizlet-audio-jack -u pipewire -u wireplumber \
         2>&1 | redact_secrets | tail -n 120
     if mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || [ -d /sys/kernel/debug/regulator ] || [ -r /sys/kernel/debug/gpio ]; then
         if [ -r /sys/kernel/debug/regulator/regulator_summary ]; then

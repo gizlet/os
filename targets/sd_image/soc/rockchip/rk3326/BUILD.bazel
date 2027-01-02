@@ -26,13 +26,13 @@ gizlet_soc_image(
     ],
     extra_enable = ["gizlet-audio-jack.service"],
     extra_executables = {
-        _SOC + "config/route-audio": "usr/lib/gizlet/r36-route-audio",
+        _COMMON + "config/route-audio": "usr/lib/gizlet/rockchip-route-audio",
         "//services/audio-jack:audio-jack": "usr/lib/gizlet/gizlet-audio-jack",
     },
     extra_files = {
         "//services/audio-jack:gizlet-audio-jack.service": "usr/lib/systemd/system/gizlet-audio-jack.service",
         _COMMON + "config/80-gizlet-volume-keys.rules": "usr/lib/udev/rules.d/80-gizlet-volume-keys.rules",
-        _SOC + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
+        _COMMON + "config/gizlet-audio-jack.conf": "usr/lib/systemd/system/gizlet-audio-jack.service.d/r36s.conf",
         _COMMON + "config/gizlet-boot-guard.conf": "usr/lib/systemd/system/gizlet-boot-guard.service.d/r36s.conf",
         _SOC + "config/gizlet-cpufreq.conf": "usr/lib/tmpfiles.d/gizlet-cpufreq.conf",
         _COMMON + "config/gizlet-power.conf": "usr/lib/systemd/system/gizlet-power.service.d/r36s.conf",
@@ -131,6 +131,7 @@ test_suite(
         "//services/splash:render_test",
         "//services/splash:timeline_test",
         "//soc/allwinner/h700:leds_anbernic_h700_test",
+        "//soc/rockchip/common:route_audio_test",
         "//soc/rockchip/rk3326:wifi_power_test",
         "//third_party/linux:a100_codec_test",
         "//third_party/linux:adc_keys_test",
