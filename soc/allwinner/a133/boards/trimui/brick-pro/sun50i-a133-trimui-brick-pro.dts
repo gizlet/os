@@ -639,6 +639,7 @@
 				 <&display_clocks CLK_MIXER0>;
 			clock-names = "bus", "mod";
 			resets = <&display_clocks RST_MIXER0>;
+			iommus = <&iommu 0>;
 
 			ports {
 				#address-cells = <1>;
@@ -1355,14 +1356,6 @@
 				regulator-name = "vdd-cpus";
 			};
 		};
-	};
-};
-
-&sram_c {
-	de2_sram: sram-section@0 {
-		compatible = "allwinner,sun50i-a100-sram-c",
-			     "allwinner,sun50i-a64-sram-c";
-		reg = <0x0000 0x21000>;
 	};
 };
 

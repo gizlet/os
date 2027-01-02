@@ -35,6 +35,25 @@ def check(dtb, fdt, check_device_tree):
         fdt(dtb, sram_c, "phandle", "x"),
         "1",
     ], "DE33 bus must reference sram-section@0"
+    # Cedrus V4L2 video engine and shared DE33 IOMMU master 0 (planes@100000).
+    ve_sram = "/soc/syscon@3000000/sram@1a00000/sram-section@0"
+    assert fdt(dtb, ve_sram, "compatible", "s").split() == ["allwinner,sun50i-h616-ve-sram"]
+    iommu_phandle = fdt(dtb, "/soc/iommu@30f0000", "phandle", "u")
+    assert fdt(dtb, "/soc/bus@1000000/planes@100000", "iommus", "u").split() == [
+        iommu_phandle,
+        "0",
+    ], "DE33 planes must attach to IOMMU master 0"
+    ve_node = "/soc/video-codec@1c0e000"
+    assert fdt(dtb, ve_node, "compatible", "s").split() == ["allwinner,sun50i-h616-video-engine"]
+    assert fdt(dtb, ve_node, "interrupts", "u").split() == ["0", "93", "4"]
+    assert fdt(dtb, ve_node, "clock-names", "s").split() == ["ahb", "mod", "ram"]
+    assert fdt(dtb, ve_node, "iommus", "u").split() == [iommu_phandle, "3", iommu_phandle, "2"]
+    assert fdt(dtb, ve_node, "allwinner,sram", "x").split() == [
+        fdt(dtb, ve_sram, "phandle", "x"),
+        "1",
+        fdt(dtb, sram_c, "phandle", "x"),
+        "1",
+    ]
     # DCDC3 (vdd-dram) allows 1.1 V (LPDDR4) through 1.2 V (LPDDR3) so Linux preserves SPL's rail.
     dcdc3 = "/soc/i2c@7081400/pmic@34/regulators/dcdc3"
     assert fdt(dtb, dcdc3, "regulator-min-microvolt", "u") == "1100000"

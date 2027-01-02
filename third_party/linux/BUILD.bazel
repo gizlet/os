@@ -188,6 +188,9 @@ _H700_PATCHES = [
     _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
     "patches/allwinner/s2idle-freeze-tick-without-cpuidle.patch",
     "patches/allwinner/sun4i-usb-phy-role-switch.patch",
+    "patches/allwinner/sunxi-sram-multi-claim-and-h616-ve.patch",
+    "patches/allwinner/sun50i-iommu-a100-and-fixes.patch",
+    "patches/allwinner/sunxi-cedrus-h616-a100-and-fixes.patch",
     _ROCKNIX_H700 + "0161-drm-sun4i-gate-the-display-pipeline-across-system-suspend.patch",
     _ROCKNIX_H700 + "0162-pinctrl-sunxi-release-the-lcd0-pads-while-the-panel-is-off.patch",
     _ROCKNIX_H700 + "0163-asoc-sun4i-codec-suspend-the-codec-and-switch-the-amplifier-supply.patch",
@@ -198,6 +201,7 @@ _H700_PATCHES = [
     "patches/h700/h700-usb-role-switch-and-ports.patch",
     "patches/h700/h700-hardware-bringup.patch",
     "patches/h700/h700-sun50i-h616-uart.patch",
+    "patches/h700/h700-cedrus-and-de33-iommu.patch",
     "patches/h700/h700-sun4i-gizlet-osd.patch",
     "patches/h700/h700-sun4i-panel-rotation.patch",
 ]
@@ -221,6 +225,9 @@ _A133_PATCHES = [
     _ROCKNIX_H700 + "0160-phy-sun4i-usb-disable-the-clock-that-was-enabled.patch",
     "patches/allwinner/s2idle-freeze-tick-without-cpuidle.patch",
     "patches/allwinner/sun4i-usb-phy-role-switch.patch",
+    "patches/allwinner/sunxi-sram-multi-claim-and-h616-ve.patch",
+    "patches/allwinner/sun50i-iommu-a100-and-fixes.patch",
+    "patches/allwinner/sunxi-cedrus-h616-a100-and-fixes.patch",
     "patches/a133/0001-drm-imagination-allow-missing-power-domains.patch",
     "patches/a133/0002-drm-sun4i-add-a100-display-support.patch",
     "patches/a133/0004-input-joystick-add-trimui-i2c-joypad.patch",
@@ -237,6 +244,7 @@ _A133_PATCHES = [
     "patches/a133/0015-serial-8250-dw-configure-a100-uarts-while-busy.patch",
     "patches/a133/0016-arm64-dts-allwinner-a100-add-uart-compatible.patch",
     "patches/a133/0017-clk-sunxi-ng-a100-audio-set-rate-parent.patch",
+    "patches/a133/0018-arm64-dts-allwinner-a100-add-iommu-and-cedrus.patch",
 ]
 
 patched_archive(
@@ -327,4 +335,27 @@ sh_test(
     srcs = ["rockchip_vop2_osd_test.sh"],
     args = ["$(rootpath patches/rk3566/rockchip-vop2-gizlet-osd.patch)"],
     data = ["patches/rk3566/rockchip-vop2-gizlet-osd.patch"],
+)
+
+sh_test(
+    name = "sunxi_cedrus_test",
+    srcs = ["sunxi_cedrus_test.sh"],
+    args = [
+        "$(rootpath patches/allwinner/sunxi-sram-multi-claim-and-h616-ve.patch)",
+        "$(rootpath patches/allwinner/sun50i-iommu-a100-and-fixes.patch)",
+        "$(rootpath patches/allwinner/sunxi-cedrus-h616-a100-and-fixes.patch)",
+        "$(rootpath patches/h700/h700-cedrus-and-de33-iommu.patch)",
+        "$(rootpath patches/h700/h700-sun4i-gizlet-osd.patch)",
+        "$(rootpath patches/h700/h700-sun4i-panel-rotation.patch)",
+        "$(rootpath patches/a133/0018-arm64-dts-allwinner-a100-add-iommu-and-cedrus.patch)",
+    ],
+    data = [
+        "patches/allwinner/sunxi-sram-multi-claim-and-h616-ve.patch",
+        "patches/allwinner/sun50i-iommu-a100-and-fixes.patch",
+        "patches/allwinner/sunxi-cedrus-h616-a100-and-fixes.patch",
+        "patches/h700/h700-cedrus-and-de33-iommu.patch",
+        "patches/h700/h700-sun4i-gizlet-osd.patch",
+        "patches/h700/h700-sun4i-panel-rotation.patch",
+        "patches/a133/0018-arm64-dts-allwinner-a100-add-iommu-and-cedrus.patch",
+    ],
 )

@@ -1,0 +1,187 @@
+From: Gizlet OS <os@gizlet.io>
+Subject: [PATCH] iommu: sun50i: add A100 support, suspend/resume restore, and RD/WR fix
+
+1. Add per-compatible variant data (has_reset) for allwinner,sun50i-a100-iommu,
+   whose CCU exposes only CLK_BUS_IOMMU without a dedicated reset line, while
+   keeping the reset line mandatory on H6 and H616/H700.
+2. Factor out sun50i_iommu_setup() and restore IOMMU registers in resume_noirq
+   before masters (Display Engine, Video Engine) resume DMA after system sleep.
+3. Combine the IOMMU_DM_AUT_CTRL_REG(RD) and (WR) bits into a single write so
+   configuring the write-only domain does not clobber read-only write-protection
+   (Fixes: 4100b8c229b3).
+
+diff --git a/drivers/iommu/sun50i-iommu.c b/drivers/iommu/sun50i-iommu.c
+index be3f1ce..4214af2 100644
+--- a/drivers/iommu/sun50i-iommu.c
++++ b/drivers/iommu/sun50i-iommu.c
+@@ -97,6 +97,10 @@
+ 
+ #define SPAGE_SIZE			4096
+ 
++struct sun50i_iommu_variant {
++	bool has_reset;
++};
++
+ struct sun50i_iommu {
+ 	struct iommu_device iommu;
+ 
+@@ -423,26 +427,12 @@ static void sun50i_iommu_iotlb_sync(struct iommu_domain *domain,
+ 	sun50i_iommu_flush_iotlb_all(domain);
+ }
+ 
+-static int sun50i_iommu_enable(struct sun50i_iommu *iommu)
++static int sun50i_iommu_setup(struct sun50i_iommu *iommu)
+ {
+-	struct sun50i_iommu_domain *sun50i_domain;
+-	unsigned long flags;
++	struct sun50i_iommu_domain *sun50i_domain = to_sun50i_domain(iommu->domain);
+ 	int ret;
+ 
+-	if (!iommu->domain)
+-		return 0;
+-
+-	sun50i_domain = to_sun50i_domain(iommu->domain);
+-
+-	ret = reset_control_deassert(iommu->reset);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_prepare_enable(iommu->clk);
+-	if (ret)
+-		goto err_reset_assert;
+-
+-	spin_lock_irqsave(&iommu->iommu_lock, flags);
++	assert_spin_locked(&iommu->iommu_lock);
+ 
+ 	iommu_write(iommu, IOMMU_TTB_REG, sun50i_domain->dt_dma);
+ 	iommu_write(iommu, IOMMU_TLB_PREFETCH_REG,
+@@ -468,15 +458,14 @@ static int sun50i_iommu_enable(struct sun50i_iommu *iommu)
+ 		    IOMMU_DM_AUT_CTRL_RD_UNAVAIL(SUN50I_IOMMU_ACI_NONE, 5) |
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_NONE, 5));
+ 
++	/* The read-only and write-only domains share a register */
+ 	iommu_write(iommu, IOMMU_DM_AUT_CTRL_REG(SUN50I_IOMMU_ACI_RD),
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 0) |
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 1) |
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 2) |
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 3) |
+ 		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 4) |
+-		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 5));
+-
+-	iommu_write(iommu, IOMMU_DM_AUT_CTRL_REG(SUN50I_IOMMU_ACI_WR),
++		    IOMMU_DM_AUT_CTRL_WR_UNAVAIL(SUN50I_IOMMU_ACI_RD, 5) |
+ 		    IOMMU_DM_AUT_CTRL_RD_UNAVAIL(SUN50I_IOMMU_ACI_WR, 0) |
+ 		    IOMMU_DM_AUT_CTRL_RD_UNAVAIL(SUN50I_IOMMU_ACI_WR, 1) |
+ 		    IOMMU_DM_AUT_CTRL_RD_UNAVAIL(SUN50I_IOMMU_ACI_WR, 2) |
+@@ -485,15 +474,37 @@ static int sun50i_iommu_enable(struct sun50i_iommu *iommu)
+ 		    IOMMU_DM_AUT_CTRL_RD_UNAVAIL(SUN50I_IOMMU_ACI_WR, 5));
+ 
+ 	ret = sun50i_iommu_flush_all_tlb(iommu);
+-	if (ret) {
+-		spin_unlock_irqrestore(&iommu->iommu_lock, flags);
+-		goto err_clk_disable;
+-	}
++	if (ret)
++		return ret;
+ 
+ 	iommu_write(iommu, IOMMU_AUTO_GATING_REG, IOMMU_AUTO_GATING_ENABLE);
+ 	iommu_write(iommu, IOMMU_ENABLE_REG, IOMMU_ENABLE_ENABLE);
+ 
++	return 0;
++}
++
++static int sun50i_iommu_enable(struct sun50i_iommu *iommu)
++{
++	unsigned long flags;
++	int ret;
++
++	if (!iommu->domain)
++		return 0;
++
++	ret = reset_control_deassert(iommu->reset);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(iommu->clk);
++	if (ret)
++		goto err_reset_assert;
++
++	spin_lock_irqsave(&iommu->iommu_lock, flags);
++
++	ret = sun50i_iommu_setup(iommu);
+ 	spin_unlock_irqrestore(&iommu->iommu_lock, flags);
++	if (ret)
++		goto err_clk_disable;
+ 
+ 	return 0;
+ 
+@@ -998,6 +1009,7 @@ static irqreturn_t sun50i_iommu_irq(int irq, void *dev_id)
+ 
+ static int sun50i_iommu_probe(struct platform_device *pdev)
+ {
++	const struct sun50i_iommu_variant *variant;
+ 	struct sun50i_iommu *iommu;
+ 	int ret, irq;
+ 
+@@ -1035,7 +1047,11 @@ static int sun50i_iommu_probe(struct platform_device *pdev)
+ 		goto err_free_cache;
+ 	}
+ 
+-	iommu->reset = devm_reset_control_get(&pdev->dev, NULL);
++	variant = of_device_get_match_data(&pdev->dev);
++	if (variant && variant->has_reset)
++		iommu->reset = devm_reset_control_get_exclusive(&pdev->dev, NULL);
++	else
++		iommu->reset = NULL;	/* A100: only a bus clock gate */
+ 	if (IS_ERR(iommu->reset)) {
+ 		dev_err(&pdev->dev, "Couldn't get our reset line.\n");
+ 		ret = PTR_ERR(iommu->reset);
+@@ -1070,17 +1086,46 @@ err_free_cache:
+ 	return ret;
+ }
+ 
++static const struct sun50i_iommu_variant sun50i_a100_iommu = {
++	.has_reset = false,
++};
++
++static const struct sun50i_iommu_variant sun50i_h6_iommu = {
++	.has_reset = true,
++};
++
+ static const struct of_device_id sun50i_iommu_dt[] = {
+-	{ .compatible = "allwinner,sun50i-h6-iommu", },
+-	{ .compatible = "allwinner,sun50i-h616-iommu", },
++	{ .compatible = "allwinner,sun50i-a100-iommu", .data = &sun50i_a100_iommu },
++	{ .compatible = "allwinner,sun50i-h6-iommu", .data = &sun50i_h6_iommu },
++	{ .compatible = "allwinner,sun50i-h616-iommu", .data = &sun50i_h6_iommu },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, sun50i_iommu_dt);
+ 
++/* The registers may be lost in system suspend, write them again */
++static int sun50i_iommu_resume_noirq(struct device *dev)
++{
++	struct sun50i_iommu *iommu = dev_get_drvdata(dev);
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&iommu->iommu_lock, flags);
++	if (iommu->domain && iommu->domain != &sun50i_iommu_identity_domain)
++		ret = sun50i_iommu_setup(iommu);
++	spin_unlock_irqrestore(&iommu->iommu_lock, flags);
++
++	return ret;
++}
++
++static const struct dev_pm_ops sun50i_iommu_pm_ops = {
++	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, sun50i_iommu_resume_noirq)
++};
++
+ static struct platform_driver sun50i_iommu_driver = {
+ 	.driver		= {
+ 		.name			= "sun50i-iommu",
+ 		.of_match_table 	= sun50i_iommu_dt,
++		.pm			= pm_sleep_ptr(&sun50i_iommu_pm_ops),
+ 		.suppress_bind_attrs	= true,
+ 	}
+ };
