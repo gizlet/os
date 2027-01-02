@@ -222,7 +222,7 @@ int main(void)
 		u32 layer_sel = 0, port_sel = 0;
 
 		/* 5a. Borrow Smart0 onto VP1 (L4) -> deduplicates stale L1=3 to 0xf. */
-		vop2_osd_build_slice_regs(init_layer, init_port, 1, 3, 3,
+		vop2_osd_build_slice_regs(init_layer, init_port, 1, 3, 3, 6U,
 					  vp1_drm, 1,
 					  true, ROCKCHIP_VOP2_SMART0, 3, 4,
 					  false, 0, 0,
@@ -240,7 +240,7 @@ int main(void)
 
 		/* 5b. Normal hide on VP1: remove L4, keep Smart0 parked on VP1. */
 		u32 hide_layer = 0, hide_port = 0;
-		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3,
+		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3, 6U,
 					  vp1_drm, 1,
 					  false, 0, 0xf, 0,
 					  false, 0, 0,
@@ -251,7 +251,7 @@ int main(void)
 
 		/* 5c. True unbind on dual-VP enable: preserve VP1 DRM, restore Smart0->VP0. */
 		u32 unbind_layer = 0, unbind_port = 0;
-		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3,
+		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3, 6U,
 					  vp1_drm, 1,
 					  false, 0, 0xf, 0,
 					  true, ROCKCHIP_VOP2_SMART0, 0,
@@ -263,9 +263,9 @@ int main(void)
 		expect_int("dual-unbind-port-esmart0-vp1",
 			   vop2_osd_get_port_sel(unbind_port, ROCKCHIP_VOP2_ESMART0), 1);
 
-		/* 5d. VP disable clear: clear entire slice and restore Smart0->VP0. */
+		/* 5d. Empty slice build with port restore (0 DRM planes + unbind). */
 		u32 clr_layer = 0, clr_port = 0;
-		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3,
+		vop2_osd_build_slice_regs(layer_sel, port_sel, 1, 3, 3, 6U,
 					  NULL, 0,
 					  false, 0, 0xf, 0,
 					  true, ROCKCHIP_VOP2_SMART0, 0,
@@ -278,7 +278,7 @@ int main(void)
 
 		/* 5e. Zero DRM planes with OSD at L3 (app-launch transition). */
 		u32 zero_layer = 0, zero_port = 0;
-		vop2_osd_build_slice_regs(clr_layer, clr_port, 1, 3, 3,
+		vop2_osd_build_slice_regs(clr_layer, clr_port, 1, 3, 3, 6U,
 					  NULL, 0,
 					  true, ROCKCHIP_VOP2_SMART0, 3, 3,
 					  false, 0, 0,
@@ -287,6 +287,29 @@ int main(void)
 		expect_u32("zero-drm-L4-empty", get_layer_slot(zero_layer, 4), 0xf);
 		expect_int("zero-drm-port-smart0-vp1",
 			   vop2_osd_get_port_sel(zero_port, ROCKCHIP_VOP2_SMART0), 1);
+
+		/* 5f. Cluster0 (sel_id=0) dedup on 6-layer RK3566 preserves bits [31:24]. */
+		{
+			struct vop2_osd_slice_plane c0_drm[1] = {
+				{ .phys_id = ROCKCHIP_VOP2_CLUSTER0, .layer_sel_id = 0, .zpos = 0 },
+			};
+			u32 c0_layer = 0, c0_port = 0;
+
+			vop2_osd_build_slice_regs(0x00ff2f00U, init_port, 1, 3, 3, 6U,
+						  c0_drm, 1,
+						  false, 0, 0xf, 0,
+						  false, 0, 0,
+						  &c0_layer, &c0_port);
+			expect_u32("rk3566-c0-L3", get_layer_slot(c0_layer, 3), 0);
+			expect_u32("rk3566-c0-L0-dedup", get_layer_slot(c0_layer, 0), 0xf);
+			expect_u32("rk3566-c0-L1-dedup", get_layer_slot(c0_layer, 1), 0xf);
+			expect_u32("rk3566-c0-reserved-zero", c0_layer & 0xff000000U, 0U);
+
+			/* On 8-layer RK3588, slots 6 and 7 are real and get deduplicated. */
+			expect_u32("rk3588-c0-dedup-upper",
+				   vop2_osd_clear_dup_layer_sel(0x00ff2f10U, 0, 8U),
+				   0xffff2f1fU);
+		}
 	}
 
 	/* 6. LAYERSEL_REGDONE_SEL preservation on no-op & cross-VP wait guard. */
@@ -328,6 +351,54 @@ int main(void)
 	expect_u32("alpha-min", vop2_osd_glb_alpha(0x01), 0x0101U);
 	expect_u32("alpha-zero", vop2_osd_glb_alpha(0x00), 0x0000U);
 
+	/* 8. Mixer dirty detection against software cache + live hardware state. */
+	{
+		bool ld = false, pd = false;
+
+		/* 8a. Steady state: cache and hardware both match -> no writes. */
+		vop2_osd_eval_mixer_dirty(0x00ff2f10U, 0x00ff2f10U, 0x00ff2f10U,
+					  0x01000852U, 0x01000852U, 0x01000852U,
+					  0U, 1, 3, &ld, &pd);
+		expect_bool("dirty-steady-layer", ld, false);
+		expect_bool("dirty-steady-port", pd, false);
+
+		/* 8b. Hardware active OVL_LAYER_SEL drifted (RG353V modeset black screen). */
+		vop2_osd_eval_mixer_dirty(0x00ff2f10U, 0x00ff2f10U, 0x00ffff10U,
+					  0x01000852U, 0x01000852U, 0x01000852U,
+					  0U, 1, 3, &ld, &pd);
+		expect_bool("dirty-hw-layer-drift", ld, true);
+		expect_bool("dirty-hw-layer-drift-port", pd, false);
+
+		/* 8c. Hardware active OVL_PORT_SEL drifted (power-domain reset). */
+		vop2_osd_eval_mixer_dirty(0x00ff2f10U, 0x00ff2f10U, 0x00ff2f10U,
+					  0x01000852U, 0x01000852U, 0x00000000U,
+					  0U, 1, 3, &ld, &pd);
+		expect_bool("dirty-hw-port-drift-layer", ld, false);
+		expect_bool("dirty-hw-port-drift", pd, true);
+
+		/* 8d. Another VP has pending REG_CFG_DONE or in-flight commit:
+		 * preserve LAYERSEL_REGDONE_SEL on software no-op (T#110 guard). */
+		vop2_osd_eval_mixer_dirty(0x00ff2f10U, 0x00ff2f10U, 0x00ffff10U,
+					  0x01000852U, 0x01000852U, 0x00000852U,
+					  1U << 0, 1, 3, &ld, &pd);
+		expect_bool("dirty-other-vp-pending-layer", ld, false);
+		expect_bool("dirty-other-vp-pending-port", pd, false);
+
+		/* 8e. Only self VP pending: still heals active hardware mismatch. */
+		vop2_osd_eval_mixer_dirty(0x00ff2f10U, 0x00ff2f10U, 0x00ffff10U,
+					  0x01000852U, 0x01000852U, 0x01000852U,
+					  1U << 1, 1, 3, &ld, &pd);
+		expect_bool("dirty-self-vp-pending-layer", ld, true);
+		expect_bool("dirty-self-vp-pending-port", pd, false);
+
+		/* 8f. Real software change still marks dirty even when other VP pending. */
+		vop2_osd_eval_mixer_dirty(0x00f32f10U, 0x00ff2f10U, 0x00ff2f10U,
+					  0x11000852U, 0x01000852U, 0x01000852U,
+					  1U << 0, 1, 3, &ld, &pd);
+		expect_bool("dirty-sw-change-with-other-layer", ld, true);
+		expect_bool("dirty-sw-change-with-other-port", pd, true);
+	}
+
 	printf("rockchip_vop2_osd_test: all cases passed\n");
 	return 0;
 }
@@ -347,6 +418,22 @@ grep -q '^\+.*WRITE_ONCE(vp->osd_latched_gen,' "$osd_patch"
 grep -q '^\+.*nvps == 1' "$osd_patch"
 grep -q '^\+.*vop2_osd_glb_alpha(vop2->osd_alpha);' "$osd_patch"
 grep -q '^\+.*if (vop2_osd_is_dual_vp(vop2->active_vp_mask))' "$osd_patch"
+grep -q '^\+.*vop2_osd_eval_mixer_dirty(' "$osd_patch"
+grep -q '^\+.*rk3568_vop2_wait_for_layer_cfg_done(vop2, layer_sel);' "$osd_patch"
+awk '
+/^@@ .* static void vop2_enable\(/ { in_enable = 1; next }
+/^@@ / && in_enable { in_enable = 0 }
+in_enable && /^\+.*mutex_lock\(&vop2->ovl_lock\);/ { locked = 1 }
+in_enable && locked && /vop2->old_layer_sel = vop2_readl/ { saw_read = 1 }
+in_enable && saw_read && /^\+.*mutex_unlock\(&vop2->ovl_lock\);/ { ok = 1 }
+END { if (!ok) exit 1 }
+' "$osd_patch"
+
+# Guard against reintroducing unlatched OVL_LAYER_SEL clears across VP standby.
+if grep -q '^\+.*clear_vp_slice' "$osd_patch"; then
+    echo "FAIL: patch must not clear OVL_LAYER_SEL unlatched across VP standby" >&2
+    exit 1
+fi
 
 # Guard against reintroducing synchronize_irq() frame-drop waits.
 if grep -q '^\+.*synchronize_irq(' "$osd_patch"; then
