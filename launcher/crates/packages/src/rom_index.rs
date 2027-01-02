@@ -95,6 +95,28 @@ pub struct MaterializeSummary {
     pub cleaned: usize,
 }
 
+impl MaterializeSummary {
+    pub fn touched_shells(self) -> usize {
+        self.created + self.refreshed + self.cleaned
+    }
+}
+
+/// Error returned by [`materialize_rom_shells_batch`] that preserves partial mutation counts
+/// so callers still refresh in-memory app/origin caches while surfacing the failure to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializeBatchError {
+    pub partial: MaterializeSummary,
+    pub message: String,
+}
+
+impl std::fmt::Display for MaterializeBatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MaterializeBatchError {}
+
 /// Attempts to load `rom-index.json.gz` from an installed `io.gizlet.runtime-rom-index`
 /// SquashFS runtime package. Returns `None` if not installed or unreadable (caller falls
 /// back transparently to the compiled-in baseline).
@@ -286,6 +308,34 @@ fn resolve_primary_slot_binding(
     }
 }
 
+fn path_confirmed_missing(path: &Path) -> bool {
+    matches!(
+        fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Verifies that a removable storage volume is STILL live and mounted (preventing mid-indexing
+/// hot-unplug from being mistaken for deleted ROMs) before allowing stale-shell cleanup.
+fn volume_confirmed_live(
+    vk: &str,
+    vol_mount_root: &Path,
+    resolve_root: &Path,
+    live_mounted: Option<&MountedVolumes>,
+) -> bool {
+    // On Linux devices, re-verify the live mount table UUID for any real volume outside temp dirs
+    // so an ejected card whose empty mountpoint dir still exists under `/media/...` is never cleaned.
+    if let Some(live) = live_mounted {
+        if !vol_mount_root.starts_with(std::env::temp_dir())
+            && !live.volumes.iter().any(|v| v.key == vk)
+        {
+            return false;
+        }
+    }
+    // Confirm the storage root is currently readable (a yanked card or stale mount yields EIO/ENOENT).
+    fs::read_dir(resolve_root).is_ok()
+}
+
 /// Batch-materializes and refreshes standard Gizlet empty shells directly in `apps/<id>/`
 /// for all matched pure retro ROMs on mounted cards.
 ///
@@ -294,9 +344,12 @@ fn resolve_primary_slot_binding(
 ///   custom launchers; skips unchanged manifests to avoid flash wear.
 /// - Preserves any existing `apps/<id>/icon.png` and NEVER touches `<profile>/apps/<id>/saves/`.
 /// - NEVER touches native apps or Ports (`!app.is_pure_rom_shell()`).
-/// - Cleans stale auto-managed shells ONLY when their bound card is currently online and
-///   the ROM file no longer exists on disk (offline cards keep their shells intact).
-/// - Commits `origins.json` and `asset-bindings.json` ONCE atomically at the end of the batch.
+/// - Cleans stale auto-managed shells ONLY when their bound card is re-verified as live/online
+///   and EVERY bound ROM slot returns `ErrorKind::NotFound` (offline/ejected cards and I/O errors
+///   keep their shells intact).
+/// - Serializes package validation, in-place manifest writes, stale-shell cleanup, `origins.json`,
+///   and `asset-bindings.json` under the canonical `Store::lock -> Library::lock_waiting` locks
+///   using a single-pass O(1) directory index (`WritableAppsIndex`).
 #[allow(clippy::too_many_arguments)]
 pub fn materialize_rom_shells_batch<F>(
     prefix: &Path,
@@ -306,7 +359,7 @@ pub fn materialize_rom_shells_batch<F>(
     mounted: &MountedVolumes,
     cancel: &AtomicBool,
     on_progress: &mut F,
-) -> Result<MaterializeSummary, String>
+) -> Result<MaterializeSummary, MaterializeBatchError>
 where
     F: FnMut(&MaterializeProgress),
 {
@@ -381,361 +434,381 @@ where
     let total = candidates.len();
     let apps_lock_dir = library.apps_lock_dir();
 
-    // Phase 2 (locked): serialize package re-validation, in-place manifest writes, stale-shell
-    // deletions, and `origins.json` commits under the canonical `Store::lock -> Library::lock`
-    // order so concurrent Store, inbox, or Wi-Fi installs can never race with batch refreshes.
-    let (summary, binding_upserts, binding_removals) =
-        store.with_locked_mutation(library, |origins| {
-            let _lib_lock = library.lock_waiting()?;
-            let _ = fs::create_dir_all(&apps_lock_dir);
-            let live_installed_apps = library.scan_locked();
-            let live_installed_by_id: HashMap<&str, &apps::App> =
-                live_installed_apps.iter().map(|a| (a.id(), a)).collect();
-            let live_bindings = local_assets::load_bindings(prefix);
+    // Phase 2 (locked): hold BOTH `Store::lock` and `Library::lock_waiting` across the entire
+    // validation, in-place manifest write, stale-shell cleanup, `origins.json` commit, AND
+    // `asset-bindings.json` commit so concurrent Store/inbox/Wi-Fi installs can never race.
+    let _store_lock = store.lock_for_batch(library).map_err(|message| MaterializeBatchError {
+        partial: MaterializeSummary::default(),
+        message,
+    })?;
+    let _lib_lock = library.lock_waiting().map_err(|message| MaterializeBatchError {
+        partial: MaterializeSummary::default(),
+        message,
+    })?;
+    let _ = fs::create_dir_all(&apps_lock_dir);
 
-            let mut summary = MaterializeSummary::default();
-            let mut origins_changed = false;
-            let mut binding_upserts: BTreeMap<String, BTreeMap<String, SlotBinding>> =
-                BTreeMap::new();
-            let mut active_shell_ids: HashSet<String> = HashSet::new();
+    let live_installed_apps = library.scan_locked();
+    let live_installed_by_id: HashMap<&str, &apps::App> =
+        live_installed_apps.iter().map(|a| (a.id(), a)).collect();
+    let mut apps_index = library.snapshot_writable_apps_index();
+    let mut origins = store.origins();
+    let live_bindings = local_assets::load_bindings(prefix);
 
-            for (idx, game) in candidates.iter().enumerate() {
-                if cancel.load(Ordering::Acquire) {
-                    break;
-                }
-                on_progress(&MaterializeProgress {
-                    done: idx,
-                    total,
-                    current_id: game.id.clone(),
-                });
+    let mut summary = MaterializeSummary::default();
+    let mut origins_changed = false;
+    let mut binding_upserts: BTreeMap<String, BTreeMap<String, SlotBinding>> = BTreeMap::new();
+    let mut active_shell_ids: HashSet<String> = HashSet::new();
 
-                if library.check_app_kind_conflict(&game.id).is_err() {
-                    continue;
-                }
-                let existing_app = live_installed_by_id.get(game.id.as_str()).copied();
-                if let Some(existing) = existing_app {
-                    // Re-verified while locked: never clobber native apps, Ports, or pending `.gzl` files.
-                    if existing.is_pending_gzl() || !existing.is_pure_rom_shell() {
-                        continue;
-                    }
-                }
-                let Some(runner) = game.runner.as_deref().filter(|r| !r.trim().is_empty()) else {
-                    continue;
-                };
-                let Some(entry) = game.entry.as_deref().filter(|e| !e.trim().is_empty()) else {
-                    continue;
-                };
-                let Some((primary_slot, primary_binding)) =
-                    resolve_primary_slot_binding(mounted, &resolve_roots, game)
-                else {
-                    continue;
-                };
+    for (idx, game) in candidates.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        on_progress(&MaterializeProgress {
+            done: idx,
+            total,
+            current_id: game.id.clone(),
+        });
 
-                // Resolve writable directory IN PLACE: preserves user-renamed 4-partition TF1
-                // folders (e.g. `apps/Contra/`) and their `icon.png` without creating duplicates.
-                let Ok(app_dir) = library.resolve_writable_app_dir_for_write(&game.id) else {
-                    continue;
-                };
-                // Skip apps that are currently running so we never mutate active manifests.
-                let Ok(_not_running) = library.not_running(&apps_lock_dir, &game.id) else {
-                    active_shell_ids.insert(game.id.clone());
-                    continue;
-                };
-
-                let is_standalone = game.generic_source.is_some() || game.manual_source.is_some();
-                let preserve_stem = game
-                    .platform
-                    .as_deref()
-                    .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
-                let resolved_entry = if let Some(m) = &game.manual_source {
-                    let source_name = m.zip_entry.as_deref().unwrap_or(m.display_path.as_str());
-                    local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
-                } else if let Some(src) = &game.generic_source {
-                    let source_name = src.zip_entry.as_deref().unwrap_or(src.display_path.as_str());
-                    local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
-                } else {
-                    entry.to_string()
-                };
-
-                let assets_json: Vec<serde_json::Value> = if game.manual_source.is_some() {
-                    vec![serde_json::json!({
-                        "name": "rom",
-                        "kind": AssetKind::File,
-                        "mount": &resolved_entry,
-                        "download": false,
-                        "required": true,
-                    })]
-                } else if let Some(src) = &game.generic_source {
-                    vec![serde_json::json!({
-                        "name": src.asset,
-                        "kind": AssetKind::File,
-                        "mount": &resolved_entry,
-                        "download": false,
-                        "required": true,
-                    })]
-                } else {
-                    game.slots
-                        .iter()
-                        .map(|s| {
-                            serde_json::json!({
-                                "name": s.asset,
-                                "kind": s.kind,
-                                "mount": s.mount,
-                                "download": false,
-                                "required": s.required,
-                                "detect": s.detect,
-                            })
-                        })
-                        .collect()
-                };
-
-                let preserved_icon = existing_preserved_icon(&app_dir, existing_app);
-
-                let mut manifest_obj = serde_json::json!({
-                    "schema": 5,
-                    "kind": "app",
-                    "runtime": 1,
-                    "id": game.id,
-                    "name": if game.name.trim().is_empty() { &game.id } else { &game.name },
-                    "names": game.names,
-                    "category": "game",
-                    "version": DIRECT_LAUNCH_VERSION,
-                    "tier": "lite",
-                    "target": apps::device_target(),
-                    "entry": &resolved_entry,
-                    "runner": runner,
-                    "args": game.args,
-                    "assets": assets_json,
-                });
-                if let Some(obj) = manifest_obj.as_object_mut() {
-                    if !game.runtimes.is_empty() {
-                        obj.insert("runtimes".into(), serde_json::json!(game.runtimes));
-                    }
-                    if let Some(plat) = &game.platform {
-                        obj.insert("platform".into(), serde_json::json!(plat));
-                    }
-                    if let Some(color) = &game.color {
-                        obj.insert("color".into(), serde_json::json!(color));
-                    }
-                    if !game.tags.is_empty() {
-                        obj.insert("tags".into(), serde_json::json!(game.tags));
-                    }
-                    if let Some(icon) = &preserved_icon {
-                        obj.insert("icon".into(), serde_json::json!(icon));
-                    }
-                }
-
-                let Ok(manifest_text) = serde_json::to_string_pretty(&manifest_obj) else {
-                    continue;
-                };
-                let Ok(manifest) = Manifest::parse(&manifest_text) else {
-                    continue;
-                };
-
-                if fs::create_dir_all(&app_dir).is_err() {
-                    continue;
-                }
-                let _ = gizlet_base::users::set_mode(&app_dir, 0o755);
-
-                for asset in &manifest.assets {
-                    if !asset.mount.is_empty() {
-                        let target = app_dir.join(&asset.mount);
-                        if !target.exists() {
-                            let _ = local_assets::ensure_bind_target(&target, asset.kind);
-                        }
-                    }
-                }
-
-                let manifest_path = app_dir.join("manifest.json");
-                let existed = manifest_path.is_file();
-                let unchanged = existed
-                    && fs::read(&manifest_path)
-                        .ok()
-                        .is_some_and(|prev| prev == manifest_text.as_bytes());
-                if !unchanged {
-                    if gizlet_base::write_atomic(&manifest_path, manifest_text.as_bytes()).is_err()
-                    {
-                        continue;
-                    }
-                    let _ = gizlet_base::users::set_mode(&manifest_path, 0o644);
-                    if existed {
-                        summary.refreshed += 1;
-                    } else {
-                        summary.created += 1;
-                    }
-                } else {
-                    summary.unchanged += 1;
-                }
-
-                active_shell_ids.insert(game.id.clone());
-
-                let prev_origin = origins.get(&game.id);
-                let origin = Origin {
-                    repo: if is_standalone {
-                        String::new()
-                    } else {
-                        game.repo.clone()
-                    },
-                    category: Some("game".into()),
-                    platform: game.platform.clone(),
-                    requires_local_assets: true,
-                    managed_by_rom_index: true,
-                    prefer_store_icon: prev_origin.is_some_and(|o| o.prefer_store_icon),
-                    tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
-                    repository_id: prev_origin.and_then(|o| o.repository_id),
-                    version: DIRECT_LAUNCH_VERSION.into(),
-                    tag: DIRECT_LAUNCH_VERSION.into(),
-                    sha256: String::new(),
-                    channel: Channel::Stable,
-                    assets: None,
-                    other: prev_origin.map(|o| o.other.clone()).unwrap_or_default(),
-                };
-                if origins.get(&game.id) != Some(&origin) {
-                    origins.insert(game.id.clone(), origin);
-                    origins_changed = true;
-                }
-
-                let mut app_slots = BTreeMap::new();
-                app_slots.insert(primary_slot.clone(), primary_binding);
-                // Also bind any matched secondary slots (e.g., optional/required BIOS slots) from
-                // cached volume matches so BIOS-dependent consoles work right after materialization.
-                if !is_standalone {
-                    for slot in game.slots.iter().filter(|s| s.asset != primary_slot) {
-                        for card in cards.iter().filter(|c| c.online) {
-                            let Some(mc) = match_caches.get(&card.volume_key) else {
-                                continue;
-                            };
-                            let hit = mc.results.iter().find_map(|r| {
-                                if r.id == game.id && r.asset == slot.asset {
-                                    r.matches.first()
-                                } else {
-                                    None
-                                }
-                            });
-                            let Some(m) = hit else { continue };
-                            let Some(vol) = mounted.volumes.iter().find(|v| v.key == card.volume_key)
-                            else {
-                                continue;
-                            };
-                            let resolve_root = resolve_roots
-                                .get(&vol.key)
-                                .cloned()
-                                .unwrap_or_else(|| vol.mount_root.clone());
-                            let full_path = resolve_root.join(&m.display_path);
-                            let exists = if slot.kind == AssetKind::Dir {
-                                full_path.is_dir()
-                            } else {
-                                full_path.is_file()
-                            };
-                            if !exists {
-                                continue;
-                            }
-                            let vol_root =
-                                if !local_assets::is_forbidden_path(&vol.mount_root, true) {
-                                    vol.mount_root.to_string_lossy().into_owned()
-                                } else {
-                                    resolve_root.to_string_lossy().into_owned()
-                                };
-                            app_slots.insert(
-                                slot.asset.clone(),
-                                SlotBinding {
-                                    mode: BindingMode::Auto,
-                                    kind: slot.kind,
-                                    volume: Some(vol.key.clone()),
-                                    volume_root: Some(vol_root),
-                                    path: full_path.to_string_lossy().into_owned(),
-                                    zip_entry: m.zip_entry.clone(),
-                                    zip_entry_b64: m.zip_entry_b64.clone(),
-                                },
-                            );
-                            break;
-                        }
-                    }
-                }
-                binding_upserts.insert(game.id.clone(), app_slots);
+        if library.check_app_kind_conflict(&game.id).is_err() {
+            continue;
+        }
+        let existing_app = live_installed_by_id.get(game.id.as_str()).copied();
+        if let Some(existing) = existing_app {
+            // Re-verified while locked: never clobber native apps, Ports, or pending `.gzl` files.
+            if existing.is_pending_gzl() || !existing.is_pure_rom_shell() {
+                continue;
             }
+        }
+        let Some(runner) = game.runner.as_deref().filter(|r| !r.trim().is_empty()) else {
+            continue;
+        };
+        let Some(entry) = game.entry.as_deref().filter(|e| !e.trim().is_empty()) else {
+            continue;
+        };
+        let Some((primary_slot, primary_binding)) =
+            resolve_primary_slot_binding(mounted, &resolve_roots, game)
+        else {
+            continue;
+        };
 
-            // Cleanup stale auto-managed ROM shells whose card is ONLINE and whose ROM was deleted.
-            // Offline (unplugged) cards keep their shells untouched; saves under `<profile>/apps/<id>/`
-            // are NEVER touched. Resolved in place via `existing_writable_app_dir` so renamed folders
-            // (e.g. `apps/Contra/`) are cleaned without leaving orphans.
-            let mut binding_removals: Vec<String> = Vec::new();
-            if !cancel.load(Ordering::Acquire) {
-                let online_vol_keys: HashSet<&str> = cards
-                    .iter()
-                    .filter(|c| c.online)
-                    .map(|c| c.volume_key.as_str())
-                    .collect();
-                for app in &live_installed_apps {
-                    let id = app.id();
-                    if active_shell_ids.contains(id)
-                        || !app.is_pure_rom_shell()
-                        || app.is_pending_gzl()
-                    {
-                        continue;
-                    }
-                    if !origins.get(id).is_some_and(|o| o.managed_by_rom_index) {
-                        continue;
-                    }
-                    let Some(app_slots) = live_bindings.apps.get(id) else {
+        // O(1) in-place directory resolution via single-pass `WritableAppsIndex`: preserves
+        // user-renamed 4-partition TF1 folders (e.g. `apps/Contra/`) and their `icon.png`
+        // without creating duplicates or scanning the growing directory per ROM.
+        let Ok(app_dir) = apps_index.resolve_for_write(&game.id) else {
+            continue;
+        };
+        // Skip apps that are currently running so we never mutate active manifests.
+        let Ok(_not_running) = library.not_running(&apps_lock_dir, &game.id) else {
+            active_shell_ids.insert(game.id.clone());
+            continue;
+        };
+
+        let is_standalone = game.generic_source.is_some() || game.manual_source.is_some();
+        let preserve_stem = game
+            .platform
+            .as_deref()
+            .is_some_and(|p| gizlet_base::platforms::current().preserves_rom_stem(p));
+        let resolved_entry = if let Some(m) = &game.manual_source {
+            let source_name = m.zip_entry.as_deref().unwrap_or(m.display_path.as_str());
+            local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
+        } else if let Some(src) = &game.generic_source {
+            let source_name = src.zip_entry.as_deref().unwrap_or(src.display_path.as_str());
+            local_assets::resolve_file_mount_for_source(entry, source_name, preserve_stem)
+        } else {
+            entry.to_string()
+        };
+
+        let assets_json: Vec<serde_json::Value> = if game.manual_source.is_some() {
+            vec![serde_json::json!({
+                "name": "rom",
+                "kind": AssetKind::File,
+                "mount": &resolved_entry,
+                "download": false,
+                "required": true,
+            })]
+        } else if let Some(src) = &game.generic_source {
+            vec![serde_json::json!({
+                "name": src.asset,
+                "kind": AssetKind::File,
+                "mount": &resolved_entry,
+                "download": false,
+                "required": true,
+            })]
+        } else {
+            game.slots
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "name": s.asset,
+                        "kind": s.kind,
+                        "mount": s.mount,
+                        "download": false,
+                        "required": s.required,
+                        "detect": s.detect,
+                    })
+                })
+                .collect()
+        };
+
+        let preserved_icon = existing_preserved_icon(&app_dir, existing_app);
+
+        let mut manifest_obj = serde_json::json!({
+            "schema": 5,
+            "kind": "app",
+            "runtime": 1,
+            "id": game.id,
+            "name": if game.name.trim().is_empty() { &game.id } else { &game.name },
+            "names": game.names,
+            "category": "game",
+            "version": DIRECT_LAUNCH_VERSION,
+            "tier": "lite",
+            "target": apps::device_target(),
+            "entry": &resolved_entry,
+            "runner": runner,
+            "args": game.args,
+            "assets": assets_json,
+        });
+        if let Some(obj) = manifest_obj.as_object_mut() {
+            if !game.runtimes.is_empty() {
+                obj.insert("runtimes".into(), serde_json::json!(game.runtimes));
+            }
+            if let Some(plat) = &game.platform {
+                obj.insert("platform".into(), serde_json::json!(plat));
+            }
+            if let Some(color) = &game.color {
+                obj.insert("color".into(), serde_json::json!(color));
+            }
+            if !game.tags.is_empty() {
+                obj.insert("tags".into(), serde_json::json!(game.tags));
+            }
+            if let Some(icon) = &preserved_icon {
+                obj.insert("icon".into(), serde_json::json!(icon));
+            }
+        }
+
+        let Ok(manifest_text) = serde_json::to_string_pretty(&manifest_obj) else {
+            continue;
+        };
+        let Ok(manifest) = Manifest::parse(&manifest_text) else {
+            continue;
+        };
+
+        if fs::create_dir_all(&app_dir).is_err() {
+            continue;
+        }
+        let _ = gizlet_base::users::set_mode(&app_dir, 0o755);
+
+        for asset in &manifest.assets {
+            if !asset.mount.is_empty() {
+                let target = app_dir.join(&asset.mount);
+                if !target.exists() {
+                    let _ = local_assets::ensure_bind_target(&target, asset.kind);
+                }
+            }
+        }
+
+        let manifest_path = app_dir.join("manifest.json");
+        let existed = manifest_path.is_file();
+        let unchanged = existed
+            && fs::read(&manifest_path)
+                .ok()
+                .is_some_and(|prev| prev == manifest_text.as_bytes());
+        if !unchanged {
+            if gizlet_base::write_atomic(&manifest_path, manifest_text.as_bytes()).is_err() {
+                continue;
+            }
+            let _ = gizlet_base::users::set_mode(&manifest_path, 0o644);
+            if existed {
+                summary.refreshed += 1;
+            } else {
+                summary.created += 1;
+                apps_index.record_created(&game.id, app_dir.clone());
+            }
+        } else {
+            summary.unchanged += 1;
+        }
+
+        active_shell_ids.insert(game.id.clone());
+
+        let prev_origin = origins.get(&game.id);
+        let origin = Origin {
+            repo: if is_standalone {
+                String::new()
+            } else {
+                game.repo.clone()
+            },
+            category: Some("game".into()),
+            platform: game.platform.clone(),
+            requires_local_assets: true,
+            managed_by_rom_index: true,
+            prefer_store_icon: prev_origin.is_some_and(|o| o.prefer_store_icon),
+            tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
+            repository_id: prev_origin.and_then(|o| o.repository_id),
+            version: DIRECT_LAUNCH_VERSION.into(),
+            tag: DIRECT_LAUNCH_VERSION.into(),
+            sha256: String::new(),
+            channel: Channel::Stable,
+            assets: None,
+            other: prev_origin.map(|o| o.other.clone()).unwrap_or_default(),
+        };
+        if origins.get(&game.id) != Some(&origin) {
+            origins.insert(game.id.clone(), origin);
+            origins_changed = true;
+        }
+
+        let mut app_slots = BTreeMap::new();
+        app_slots.insert(primary_slot.clone(), primary_binding);
+        // Also bind any matched secondary slots (e.g., optional/required BIOS slots) from
+        // cached volume matches so BIOS-dependent consoles work right after materialization.
+        if !is_standalone {
+            for slot in game.slots.iter().filter(|s| s.asset != primary_slot) {
+                for card in cards.iter().filter(|c| c.online) {
+                    let Some(mc) = match_caches.get(&card.volume_key) else {
                         continue;
                     };
-                    // Only remove if EVERY bound slot points to a currently online & already-matched
-                    // volume AND the bound file is gone (both at its recorded path and after remount
-                    // relocation). Unpacked local copies, unscanned cards, and offline cards are untouched.
-                    let all_online_and_missing = !app_slots.is_empty()
-                        && app_slots.values().all(|slot| {
-                            if slot.mode == BindingMode::Unpacked {
-                                return false;
-                            }
-                            let Some(vk) = slot.volume.as_deref() else {
-                                return false;
-                            };
-                            if !online_vol_keys.contains(vk) || !match_caches.contains_key(vk) {
-                                return false;
-                            }
-                            if Path::new(&slot.path).exists() {
-                                return false;
-                            }
-                            if let (Some(old_root), Some(cur_root)) =
-                                (slot.volume_root.as_deref(), resolve_roots.get(vk))
-                            {
-                                if let Ok(rel) = Path::new(&slot.path).strip_prefix(old_root) {
-                                    if cur_root.join(rel).exists() {
-                                        return false;
-                                    }
-                                }
-                            }
-                            true
-                        });
-                    if all_online_and_missing {
-                        let Ok(_not_running) = library.not_running(&apps_lock_dir, id) else {
-                            continue;
-                        };
-                        let Ok(Some(app_dir)) = library.existing_writable_app_dir(id) else {
-                            continue;
-                        };
-                        if app_dir.is_dir() && fs::remove_dir_all(&app_dir).is_ok() {
-                            summary.cleaned += 1;
-                            if origins.remove(id).is_some() {
-                                origins_changed = true;
-                            }
-                            binding_removals.push(id.to_string());
+                    let hit = mc.results.iter().find_map(|r| {
+                        if r.id == game.id && r.asset == slot.asset {
+                            r.matches.first()
+                        } else {
+                            None
                         }
+                    });
+                    let Some(m) = hit else { continue };
+                    let Some(vol) = mounted.volumes.iter().find(|v| v.key == card.volume_key)
+                    else {
+                        continue;
+                    };
+                    let resolve_root = resolve_roots
+                        .get(&vol.key)
+                        .cloned()
+                        .unwrap_or_else(|| vol.mount_root.clone());
+                    let full_path = resolve_root.join(&m.display_path);
+                    let exists = if slot.kind == AssetKind::Dir {
+                        full_path.is_dir()
+                    } else {
+                        full_path.is_file()
+                    };
+                    if !exists {
+                        continue;
                     }
+                    let vol_root = if !local_assets::is_forbidden_path(&vol.mount_root, true) {
+                        vol.mount_root.to_string_lossy().into_owned()
+                    } else {
+                        resolve_root.to_string_lossy().into_owned()
+                    };
+                    app_slots.insert(
+                        slot.asset.clone(),
+                        SlotBinding {
+                            mode: BindingMode::Auto,
+                            kind: slot.kind,
+                            volume: Some(vol.key.clone()),
+                            volume_root: Some(vol_root),
+                            path: full_path.to_string_lossy().into_owned(),
+                            zip_entry: m.zip_entry.clone(),
+                            zip_entry_b64: m.zip_entry_b64.clone(),
+                        },
+                    );
+                    break;
                 }
             }
+        }
+        binding_upserts.insert(game.id.clone(), app_slots);
+    }
 
-            Ok((origins_changed, (summary, binding_upserts, binding_removals)))
-        })?;
+    // Cleanup stale auto-managed ROM shells whose card is STILL LIVE & ONLINE and whose ROM was
+    // confirmed deleted (`ErrorKind::NotFound`). Hot-unplugged cards, I/O errors, offline cards,
+    // and saves under `<profile>/apps/<id>/` are NEVER touched.
+    let mut binding_removals: Vec<String> = Vec::new();
+    if !cancel.load(Ordering::Acquire) {
+        let live_mounted = cfg!(target_os = "linux").then(MountedVolumes::detect);
+        let vol_by_key: HashMap<&str, &local_assets::VolumeInfo> = mounted
+            .volumes
+            .iter()
+            .map(|v| (v.key.as_str(), v))
+            .collect();
+        let mut live_vol_cache: HashMap<&str, bool> = HashMap::new();
 
-    on_progress(&MaterializeProgress {
-        done: total,
-        total,
-        current_id: String::new(),
-    });
+        for app in &live_installed_apps {
+            let id = app.id();
+            if active_shell_ids.contains(id)
+                || !app.is_pure_rom_shell()
+                || app.is_pending_gzl()
+            {
+                continue;
+            }
+            if !origins.get(id).is_some_and(|o| o.managed_by_rom_index) {
+                continue;
+            }
+            let Some(app_slots) = live_bindings.apps.get(id) else {
+                continue;
+            };
+            // Only remove if EVERY bound slot points to a re-verified LIVE & matched volume AND
+            // returns explicit `ErrorKind::NotFound` (never deleting on EIO/unplug/offline).
+            let all_online_and_missing = !app_slots.is_empty()
+                && app_slots.values().all(|slot| {
+                    if slot.mode == BindingMode::Unpacked {
+                        return false;
+                    }
+                    let Some(vk) = slot.volume.as_deref() else {
+                        return false;
+                    };
+                    if !match_caches.contains_key(vk) {
+                        return false;
+                    }
+                    let Some(&vol) = vol_by_key.get(vk) else {
+                        return false;
+                    };
+                    let cur_root = resolve_roots
+                        .get(vk)
+                        .map(PathBuf::as_path)
+                        .unwrap_or(vol.mount_root.as_path());
+                    let is_live = *live_vol_cache.entry(vk).or_insert_with(|| {
+                        volume_confirmed_live(vk, &vol.mount_root, cur_root, live_mounted.as_ref())
+                    });
+                    if !is_live {
+                        return false;
+                    }
+                    if !path_confirmed_missing(Path::new(&slot.path)) {
+                        return false;
+                    }
+                    if let Some(old_root) = slot.volume_root.as_deref() {
+                        if let Ok(rel) = Path::new(&slot.path).strip_prefix(old_root) {
+                            if !path_confirmed_missing(&cur_root.join(rel)) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+            if all_online_and_missing {
+                let Ok(_not_running) = library.not_running(&apps_lock_dir, id) else {
+                    continue;
+                };
+                let Some(app_dir) = apps_index.existing_dir(id).cloned() else {
+                    continue;
+                };
+                if app_dir.is_dir() && fs::remove_dir_all(&app_dir).is_ok() {
+                    apps_index.record_removed(id);
+                    summary.cleaned += 1;
+                    if origins.remove(id).is_some() {
+                        origins_changed = true;
+                    }
+                    binding_removals.push(id.to_string());
+                }
+            }
+        }
+    }
 
-    // Single batched atomic commit for `asset-bindings.json`.
+    // Commit `origins.json` and `asset-bindings.json` WHILE STILL HOLDING BOTH `_store_lock`
+    // and `_lib_lock` so no concurrent install can interleave between manifest/origin/binding writes.
+    if origins_changed {
+        store
+            .write_origins_locked(&origins)
+            .map_err(|message| MaterializeBatchError {
+                partial: summary,
+                message,
+            })?;
+    }
     if !binding_upserts.is_empty() || !binding_removals.is_empty() {
         local_assets::update_bindings(prefix, |bindings| {
             let mut changed = false;
@@ -760,8 +833,21 @@ where
                 }
             }
             Ok((changed, ()))
+        })
+        .map_err(|message| MaterializeBatchError {
+            partial: summary,
+            message,
         })?;
     }
+
+    drop(_lib_lock);
+    drop(_store_lock);
+
+    on_progress(&MaterializeProgress {
+        done: total,
+        total,
+        current_id: String::new(),
+    });
 
     Ok(summary)
 }

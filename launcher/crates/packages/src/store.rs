@@ -3856,22 +3856,16 @@ impl Store {
         self.install_recorded_result(library, id, Kind::App, Some(origin), install, |e| e.to_string())
     }
 
-    /// Runs a batch package mutation + origin update transaction under the Store lock
-    /// (`<prefix>/store/.lock`), committing `origins.json` atomically before releasing the lock.
-    /// Callers that mutate `apps_rw_dir()` must acquire `library.lock_waiting()` inside `f`
-    /// (preserving the canonical `Store::lock` -> `Library::lock_waiting` lock order).
-    pub(crate) fn with_locked_mutation<R>(
-        &self,
-        library: &Library,
-        f: impl FnOnce(&mut BTreeMap<String, Origin>) -> Result<(bool, R), String>,
-    ) -> Result<R, String> {
-        let _lock = self.lock(library).map_err(|e| e.to_string())?;
-        let mut origins = self.origins();
-        let (changed, result) = f(&mut origins)?;
-        if changed {
-            self.write_origins(&origins).map_err(|e| e.to_string())?;
-        }
-        Ok(result)
+    /// Acquires the Store mutation lock (`<prefix>/store/.lock`) and runs crash recovery.
+    /// Pair with [`Store::write_origins_locked`] to serialize package mutations, `origins.json`,
+    /// and `asset-bindings.json` under the canonical `Store::lock -> Library::lock_waiting` order.
+    pub(crate) fn lock_for_batch(&self, library: &Library) -> Result<gizlet_base::FileLock, String> {
+        self.lock(library).map_err(|e| e.to_string())
+    }
+
+    /// Writes `origins.json` atomically while the caller holds [`Store::lock_for_batch`].
+    pub(crate) fn write_origins_locked(&self, origins: &BTreeMap<String, Origin>) -> Result<(), String> {
+        self.write_origins(origins).map_err(|e| e.to_string())
     }
 
     /// Atomically updates multiple app origins in `origins.json` in a single Store-locked
@@ -3885,21 +3879,24 @@ impl Store {
         if upserts.is_empty() && removals.is_empty() {
             return Ok(());
         }
-        self.with_locked_mutation(library, |origins| {
-            let mut changed = false;
-            for id in removals {
-                if origins.remove(id).is_some() {
-                    changed = true;
-                }
+        let _lock = self.lock_for_batch(library)?;
+        let mut origins = self.origins();
+        let mut changed = false;
+        for id in removals {
+            if origins.remove(id).is_some() {
+                changed = true;
             }
-            for (id, origin) in upserts {
-                if origins.get(id) != Some(origin) {
-                    origins.insert(id.clone(), origin.clone());
-                    changed = true;
-                }
+        }
+        for (id, origin) in upserts {
+            if origins.get(id) != Some(origin) {
+                origins.insert(id.clone(), origin.clone());
+                changed = true;
             }
-            Ok((changed, ()))
-        })
+        }
+        if changed {
+            self.write_origins_locked(&origins)?;
+        }
+        Ok(())
     }
 
     /// Fetches the Store icon for `repo` on demand and atomically installs it into

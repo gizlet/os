@@ -273,8 +273,9 @@ where
     };
     let library = Library::new(prefix.to_path_buf());
     let store = Store::new(&library);
+    let mut error = error;
     let materialize = if error.is_none() && !cancel.load(Ordering::Acquire) {
-        rom_index::materialize_rom_shells_batch(
+        match rom_index::materialize_rom_shells_batch(
             prefix,
             &library,
             &store,
@@ -282,8 +283,13 @@ where
             &mounted,
             cancel,
             &mut |mp| on_materialize(mp.done, mp.total),
-        )
-        .unwrap_or_default()
+        ) {
+            Ok(summary) => summary,
+            Err(err) => {
+                error = Some(err.message);
+                err.partial
+            }
+        }
     } else {
         MaterializeSummary::default()
     };
@@ -1495,9 +1501,10 @@ impl App {
             );
 
             // Stage 4: materialize & refresh standard `apps/<id>/` ROM shells cleanly.
+            let mut materialize_err: Option<String> = None;
             let materialize = if !cancel_bg.load(Ordering::Acquire) {
                 let tx_mat = tx.clone();
-                rom_index::materialize_rom_shells_batch(
+                match rom_index::materialize_rom_shells_batch(
                     &prefix,
                     &library,
                     &store,
@@ -1510,8 +1517,13 @@ impl App {
                             total: mp.total,
                         }));
                     },
-                )
-                .unwrap_or_default()
+                ) {
+                    Ok(summary) => summary,
+                    Err(err) => {
+                        materialize_err = Some(err.message);
+                        err.partial
+                    }
+                }
             } else {
                 MaterializeSummary::default()
             };
@@ -1525,7 +1537,7 @@ impl App {
                 &installed_apps,
                 &mounted,
                 true,
-                true,
+                materialize_err.is_none(),
                 &cancel_bg,
             );
             let _ = tx.send(RomsWorkerMsg::Done {
@@ -1533,10 +1545,16 @@ impl App {
                 snapshot,
                 rules_changed,
                 materialize,
-                // Offline update is non-fatal when shells were refreshed using built-in/installed index.
-                error: (notify && materialize.created == 0 && materialize.refreshed == 0 && materialize.unchanged == 0)
-                    .then_some(sync_err)
-                    .flatten(),
+                // Always propagate local materialization errors; offline remote sync errors stay
+                // non-fatal when shells were refreshed cleanly using the built-in/installed index.
+                error: materialize_err.or_else(|| {
+                    (notify
+                        && materialize.created == 0
+                        && materialize.refreshed == 0
+                        && materialize.unchanged == 0)
+                        .then_some(sync_err)
+                        .flatten()
+                }),
             });
         });
     }
@@ -1645,9 +1663,10 @@ impl App {
                     Ok(_) => {
                         rebind = true;
                         // Stage 4: batch-materialize standard `apps/<id>/` shells.
+                        let mut mat_err = None;
                         if !cancel_bg.load(Ordering::Acquire) {
                             let tx_mat = tx.clone();
-                            materialize = rom_index::materialize_rom_shells_batch(
+                            match rom_index::materialize_rom_shells_batch(
                                 &prefix,
                                 &library,
                                 &store,
@@ -1662,10 +1681,15 @@ impl App {
                                         },
                                     ));
                                 },
-                            )
-                            .unwrap_or_default();
+                            ) {
+                                Ok(summary) => materialize = summary,
+                                Err(err) => {
+                                    materialize = err.partial;
+                                    mat_err = Some(err.message);
+                                }
+                            }
                         }
-                        None
+                        mat_err
                     }
                     Err(err) => Some(err.to_string()),
                 }
@@ -2053,7 +2077,7 @@ impl App {
                     self.roms.job_progress = None;
                     self.roms.job_stage = None;
                     self.apply_roms_disk_snapshot(snapshot);
-                    let touched_shells = materialize.created + materialize.refreshed + materialize.cleaned;
+                    let touched_shells = materialize.touched_shells();
                     if touched_shells > 0 {
                         self.store.refresh_origins_async();
                         self.force_apps_refresh();

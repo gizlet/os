@@ -20,7 +20,7 @@ pub mod home;
 use gizlet_base::names::is_valid_id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1222,6 +1222,58 @@ impl App {
     }
 }
 
+/// O(1) directory index over `apps_rw_dir()` built in a single `read_dir` pass while holding
+/// `Library::lock_waiting()`. Used by `rom_index::materialize_rom_shells_batch`.
+pub(crate) struct WritableAppsIndex {
+    apps_rw: PathBuf,
+    dir_by_id: HashMap<String, PathBuf>,
+    pending_gzl_ids: HashSet<String>,
+    occupied_names: HashSet<String>,
+}
+
+impl WritableAppsIndex {
+    pub(crate) fn existing_dir(&self, id: &str) -> Option<&PathBuf> {
+        if self.pending_gzl_ids.contains(id) {
+            return None;
+        }
+        self.dir_by_id.get(id)
+    }
+
+    pub(crate) fn resolve_for_write(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not a valid app ID"));
+        }
+        if self.pending_gzl_ids.contains(id) {
+            return Err(format!("{id} is a pending .gzl package"));
+        }
+        if let Some(existing) = self.dir_by_id.get(id) {
+            return Ok(existing.clone());
+        }
+        if self.occupied_names.contains(id) {
+            return Err(format!(
+                "cannot write {id}: {} is occupied by another entry",
+                self.apps_rw.join(id).display()
+            ));
+        }
+        Ok(self.apps_rw.join(id))
+    }
+
+    pub(crate) fn record_created(&mut self, id: &str, dir: PathBuf) {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            self.occupied_names.insert(name.to_owned());
+        }
+        self.dir_by_id.insert(id.to_owned(), dir);
+    }
+
+    pub(crate) fn record_removed(&mut self, id: &str) {
+        if let Some(dir) = self.dir_by_id.remove(id) {
+            if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+                self.occupied_names.remove(name);
+            }
+        }
+    }
+}
+
 /// The apps under `/media/tf1/apps` (4-partition TF1) or `<prefix>/device/packages/apps`
 /// (3-partition / desktop) and the services/runtimes under `<prefix>/device/packages/`,
 /// shared by every profile, with the current profile's data.
@@ -2359,6 +2411,67 @@ impl Library {
         }
         found.sort();
         found
+    }
+
+    /// Single-pass snapshot of `apps_rw_dir()` for O(1) batch ROM shell resolution
+    /// (eliminates O(N²) directory scans on 4-partition TF1 cards with thousands of ROMs).
+    /// Callers must hold `library.lock_waiting()`.
+    pub(crate) fn snapshot_writable_apps_index(&self) -> WritableAppsIndex {
+        let apps_rw = self.apps_rw_dir();
+        let allow_renamed = self.tf1.is_some();
+        let allow_gzl = self.tf1.is_some();
+        let mut dir_by_id: HashMap<String, PathBuf> = HashMap::new();
+        let mut pending_gzl_ids: HashSet<String> = HashSet::new();
+        let mut occupied_names: HashSet<String> = HashSet::new();
+
+        if let Ok(entries) = fs::read_dir(&apps_rw) {
+            let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+            let mut gzls: Vec<PathBuf> = Vec::new();
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                occupied_names.insert(name.clone());
+                let p = e.path();
+                if let Ok(ft) = e.file_type() {
+                    if ft.is_dir() {
+                        dirs.push((name, p));
+                    } else if allow_gzl
+                        && ft.is_file()
+                        && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gzl"))
+                    {
+                        gzls.push(p);
+                    }
+                }
+            }
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, dir) in dirs {
+                if let Some(mf_id) = Self::dir_manifest_id(&dir) {
+                    if !allow_renamed && mf_id != name {
+                        continue;
+                    }
+                    // Canonical `<id>/` takes precedence over any renamed duplicate.
+                    if mf_id == name || !dir_by_id.contains_key(&mf_id) {
+                        dir_by_id.insert(mf_id, dir);
+                    }
+                }
+            }
+            for gzl in gzls {
+                if let Ok(mf) = package_manifest(&gzl) {
+                    if mf.kind() == Kind::App {
+                        pending_gzl_ids.insert(mf.id);
+                    }
+                }
+            }
+        }
+
+        WritableAppsIndex {
+            apps_rw,
+            dir_by_id,
+            pending_gzl_ids,
+            occupied_names,
+        }
     }
 
     /// Resolves the writable directory under `apps_rw_dir()` for an existing installed app `id`

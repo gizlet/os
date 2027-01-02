@@ -2906,8 +2906,24 @@ fn rom_index_batch_refreshes_and_cleans_renamed_tf1_shell_in_place_without_dupli
     assert_eq!(refreshed.manifest.icon.as_deref(), Some("icon.png"));
     assert_eq!(fs::read(renamed_dir.join("icon.png")).unwrap(), tiny_png);
 
-    // 2. Deleting the ROM on the mounted card cleans `apps/Contra/` in place while keeping saves.
-    fs::remove_file(card_canon.join("roms/nes/Contra.nes")).unwrap();
+    // 2. If the storage card vanishes mid-indexing (hot-unplug), cleanup MUST NOT delete shells or icons!
+    fs::remove_dir_all(&card_canon).unwrap();
+    let ejected = materialize_rom_shells_batch(
+        &prefix,
+        &lib,
+        &store,
+        &rules,
+        &mounted,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(ejected.cleaned, 0, "unmounted/ejected card must never trigger stale shell cleanup");
+    assert!(renamed_dir.is_dir(), "renamed shell must survive card ejection");
+    assert_eq!(fs::read(renamed_dir.join("icon.png")).unwrap(), tiny_png);
+
+    // 3. Re-mounting the live card with the ROM actually deleted cleans `apps/Contra/` in place while keeping saves.
+    fs::create_dir_all(card_canon.join("roms/nes")).unwrap();
     local_assets::refresh_volume_file_index(
         &prefix,
         std::slice::from_ref(&vol),
