@@ -7,6 +7,7 @@ ConditionPathExistsGlob=/sys/class/backlight/*
 
 [Service]
 ExecStart=/usr/lib/gizlet/gizlet-power
+OOMScoreAdjust=-500
 Restart=on-failure
 RestartSec=5
 

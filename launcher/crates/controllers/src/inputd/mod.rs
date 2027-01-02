@@ -4,6 +4,7 @@
 //! RG351V, RG351MP) and external Bluetooth / USB gamepads into canonical Xbox 360
 //! virtual gamepads (`gizlet-vpad/slot0..3`) exposed via `/dev/uinput`.
 
+pub mod app_input;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod daemon;
@@ -12,6 +13,10 @@ pub mod normalize;
 pub mod uinput;
 pub mod virtual_fn;
 
+pub use app_input::{
+    AppInputConfig, AppInputProfile, ButtonBinding, ForegroundOverrideTracker, GameButton,
+    OverrideSuspendMode,
+};
 pub use config::{DeviceProfile, ExtAction, ExtraBindings, InputdConfig, SlotMode};
 pub use fn_tap::{FnTapFilter, FnTapOutput};
 pub use normalize::{CanonicalState, PhysicalDeviceInfo, RawPhysicalEvent, Transport};
@@ -23,16 +28,14 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
-use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const UNIT: &str = "gizlet-inputd.service";
 pub const SOCKET_PATH: &str = "/run/gizlet/inputd.sock";
@@ -47,6 +50,12 @@ pub struct InputdSnapshot {
     pub has_extra_controls: bool,
     pub fn_switch_state: Option<bool>,
     pub active_slots: Vec<u8>,
+    #[serde(default)]
+    pub app_input: AppInputConfig,
+    #[serde(default)]
+    pub foreground_app: Option<String>,
+    #[serde(default)]
+    pub suspend_mode: OverrideSuspendMode,
 }
 
 /// Compact Bluetooth TV remote button snapshot injected by `gizlet-bt-remote`.
@@ -108,6 +117,11 @@ pub enum InputdCommand {
     SetExtraBindings { bindings: ExtraBindings },
     SubscribeRaw { active: bool },
     InjectRemote { state: Option<RemoteGamepadInput> },
+    SetProfileDefaultInput { profile: AppInputProfile },
+    SetAppInputProfile { app_id: String, profile: AppInputProfile },
+    ResetAppInputProfile { app_id: String },
+    SetForegroundApp { app_id: Option<String> },
+    SetSuspendAppOverride { mode: OverrideSuspendMode },
 }
 
 /// JSON-lines events sent from `gizlet-inputd` to subscribed clients.
@@ -163,6 +177,19 @@ pub fn has_active_vpad() -> bool {
 
 #[cfg(not(target_os = "linux"))]
 pub fn has_active_vpad() -> bool {
+    false
+}
+
+/// Returns true when `gizlet-inputd` is live and managing virtual gamepads
+/// (used to avoid double-applying A/B swaps in Launcher, FN menu, confirm bar,
+/// and `GIZLET_SWAP_AB` app launches).
+#[cfg(target_os = "linux")]
+pub fn is_active() -> bool {
+    Path::new(SOCKET_PATH).exists() && has_active_vpad()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_active() -> bool {
     false
 }
 
@@ -224,6 +251,191 @@ pub fn send_command_oneshot(_cmd: &InputdCommand) -> bool {
     false
 }
 
+/// Connection-scoped RAII lease declaring that `app_id` is the active foreground
+/// application. `gizlet-inputd` automatically revokes the lease on socket EOF if
+/// the supervisor exits or crashes (`SIGKILL`).
+pub struct InputdForegroundLease {
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    app_id: String,
+    #[cfg(unix)]
+    stream: Option<UnixStream>,
+    #[cfg(unix)]
+    last_retry: Instant,
+}
+
+impl InputdForegroundLease {
+    pub fn acquire(app_id: &str) -> Self {
+        Self::acquire_at(Path::new(SOCKET_PATH), app_id)
+    }
+
+    pub fn acquire_at(socket_path: &Path, app_id: &str) -> Self {
+        #[cfg(unix)]
+        {
+            let mut lease = Self {
+                socket_path: socket_path.to_path_buf(),
+                app_id: app_id.to_string(),
+                stream: None,
+                last_retry: Instant::now() - Duration::from_secs(1),
+            };
+            lease.try_connect();
+            lease
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (socket_path, app_id);
+            Self {}
+        }
+    }
+
+    /// Re-establishes the lease (throttled to every 500 ms) if `gizlet-inputd`
+    /// restarted while the supervised app remained in the foreground.
+    pub fn poll_reconnect(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(stream) = self.stream.as_ref() {
+                if !socket_is_alive(stream) {
+                    self.stream = None;
+                }
+            }
+            if self.stream.is_none() && self.last_retry.elapsed() >= Duration::from_millis(500) {
+                self.try_connect();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_connect(&mut self) {
+        self.last_retry = Instant::now();
+        let Ok(mut stream) = UnixStream::connect(&self.socket_path) else {
+            return;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let cmd = InputdCommand::SetForegroundApp {
+            app_id: Some(self.app_id.clone()),
+        };
+        if send_line(&mut stream, &cmd).is_ok() {
+            self.stream = Some(stream);
+        }
+    }
+}
+
+impl Drop for InputdForegroundLease {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(mut stream) = self.stream.take() {
+            let _ = send_line(&mut stream, &InputdCommand::SetForegroundApp { app_id: None });
+        }
+    }
+}
+
+/// Connection-scoped RAII lease suspending Layer 2 overrides (`AppOnly` for FN
+/// menu / launch splash / OSD confirm bar, or `All` while recording keys on
+/// `Page::AppButtonMap`). Both `acquire` and `Drop` wait for a synchronous
+/// `InputdEvent::State` ACK so `gizlet-inputd` finishes reconciling vpads before
+/// the caller drains or ungrabs evdev devices.
+pub struct InputdSuspendLease {
+    #[cfg(unix)]
+    stream: Option<UnixStream>,
+}
+
+impl InputdSuspendLease {
+    pub fn acquire(mode: OverrideSuspendMode) -> Self {
+        Self::acquire_at(Path::new(SOCKET_PATH), mode)
+    }
+
+    pub fn acquire_at(socket_path: &Path, mode: OverrideSuspendMode) -> Self {
+        #[cfg(unix)]
+        {
+            if mode == OverrideSuspendMode::None {
+                return Self { stream: None };
+            }
+            let Ok(mut stream) = UnixStream::connect(socket_path) else {
+                return Self { stream: None };
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            if send_line(&mut stream, &InputdCommand::SetSuspendAppOverride { mode }).is_err() {
+                return Self { stream: None };
+            }
+            let _ = wait_for_state_ack(&stream);
+            Self { stream: Some(stream) }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (socket_path, mode);
+            Self {}
+        }
+    }
+}
+
+impl Drop for InputdSuspendLease {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(mut stream) = self.stream.take() {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+            if send_line(
+                &mut stream,
+                &InputdCommand::SetSuspendAppOverride {
+                    mode: OverrideSuspendMode::None,
+                },
+            )
+            .is_ok()
+            {
+                let _ = wait_for_state_ack(&stream);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_state_ack(stream: &UnixStream) -> bool {
+    let Ok(cloned) = stream.try_clone() else {
+        return false;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut buf = String::new();
+    match reader.read_line(&mut buf) {
+        Ok(n) if n > 0 => matches!(
+            serde_json::from_str::<InputdEvent>(buf.trim()),
+            Ok(InputdEvent::State(_))
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn socket_is_alive(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return true;
+    }
+    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return false;
+    }
+    if (pfd.revents & libc::POLLIN) != 0 {
+        let mut b = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                b.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        return n != 0;
+    }
+    true
+}
+
 /// Ensures `gizlet-inputd.service` is running under systemd (using the baked
 /// unit on newer card images, or a transient `systemd-run` unit on OTA-upgraded
 /// cards), waiting briefly for `/run/gizlet/inputd.sock` to become reachable.
@@ -278,6 +490,7 @@ fn ensure_running_linux(prefix: &Path) -> Result<(), String> {
             &format!("--unit={UNIT}"),
             "--description=Gizlet unified virtual gamepad input daemon",
             "--property=Type=simple",
+            "--property=OOMScoreAdjust=-500",
             "--property=Restart=always",
             "--property=RestartSec=200ms",
             "--collect",
@@ -489,5 +702,74 @@ mod tests {
         let ev = InputdEvent::State(snap.clone());
         let ej = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<InputdEvent>(&ej).unwrap(), ev);
+
+        let fg = InputdCommand::SetForegroundApp {
+            app_id: Some("io.gizlet.easyj2me".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<InputdCommand>(&serde_json::to_string(&fg).unwrap()).unwrap(),
+            fg
+        );
+        let sus = InputdCommand::SetSuspendAppOverride {
+            mode: OverrideSuspendMode::AppOnly,
+        };
+        assert_eq!(
+            serde_json::from_str::<InputdCommand>(&serde_json::to_string(&sus).unwrap()).unwrap(),
+            sus
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn suspend_and_foreground_leases_handshake_and_clean_up_over_unix_socket() {
+        use std::os::unix::net::UnixListener;
+        let sock = std::env::temp_dir().join(format!("gizlet-inputd-lease-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            // Connection 1: Suspend lease (acquire + drop -> 2 commands, 2 ACKs).
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            for _ in 0..2 {
+                let mut line = String::new();
+                assert!(r1.read_line(&mut line).unwrap() > 0);
+                let cmd: InputdCommand = serde_json::from_str(line.trim()).unwrap();
+                seen.push(cmd);
+                let ack = serde_json::to_string(&InputdEvent::State(InputdSnapshot::default())).unwrap();
+                s1.write_all(format!("{ack}\n").as_bytes()).unwrap();
+            }
+
+            // Connection 2: Foreground lease (acquire + drop -> 2 commands).
+            let (s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2);
+            for _ in 0..2 {
+                let mut line = String::new();
+                assert!(r2.read_line(&mut line).unwrap() > 0);
+                let cmd: InputdCommand = serde_json::from_str(line.trim()).unwrap();
+                seen.push(cmd);
+            }
+            seen
+        });
+
+        {
+            let _sus = InputdSuspendLease::acquire_at(&sock, OverrideSuspendMode::AppOnly);
+        }
+        {
+            let _fg = InputdForegroundLease::acquire_at(&sock, "io.gizlet.easyj2me");
+        }
+
+        let seen = server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        assert_eq!(
+            seen,
+            vec![
+                InputdCommand::SetSuspendAppOverride { mode: OverrideSuspendMode::AppOnly },
+                InputdCommand::SetSuspendAppOverride { mode: OverrideSuspendMode::None },
+                InputdCommand::SetForegroundApp { app_id: Some("io.gizlet.easyj2me".into()) },
+                InputdCommand::SetForegroundApp { app_id: None },
+            ]
+        );
     }
 }

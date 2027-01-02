@@ -355,6 +355,14 @@ fn supervise(
         }
     }
     #[cfg(target_os = "linux")]
+    let is_service_settings = cmd
+        .get_envs()
+        .any(|(k, v)| k == "GIZLET_SERVICE_ID" && v.is_some());
+    #[cfg(target_os = "linux")]
+    let mut inputd_lease = id
+        .filter(|_| !launcher && !is_service_settings)
+        .map(gizlet_controllers::inputd::InputdForegroundLease::acquire);
+    #[cfg(target_os = "linux")]
     started(running.id(), Some(&foreground.path));
     #[cfg(not(target_os = "linux"))]
     started(running.id(), None);
@@ -429,6 +437,11 @@ fn supervise(
                 exit.defer(home);
                 continue;
             }
+            if !nested {
+                if let Some(lease) = &mut inputd_lease {
+                    lease.poll_reconnect();
+                }
+            }
         }
         let pressed = if owns_fn { false } else { exit.update(home) };
         match termed {
@@ -454,6 +467,8 @@ fn supervise(
             _ => {}
         }
     };
+    #[cfg(target_os = "linux")]
+    drop(inputd_lease);
     if let Some(c) = &mut control {
         c.done();
     }
@@ -849,6 +864,21 @@ enum Signal {
     Kill,
 }
 
+/// Resets `oom_score_adj` to `0` for supervised child processes (apps, custom
+/// launchers, service settings, and desktop sessions) so they never inherit
+/// `gizlet-session.service`'s negative OOM protection across `systemd-run --scope`
+/// or direct `fork`/`exec`. Uses only async-signal-safe syscalls.
+#[cfg(target_os = "linux")]
+fn reset_oom_score_adj() {
+    unsafe {
+        let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let _ = libc::write(fd, b"0".as_ptr().cast(), 1);
+            libc::close(fd);
+        }
+    }
+}
+
 /// Starts `cmd` as the leader of a new process group.
 fn spawn(cmd: &mut Command) -> io::Result<Child> {
     // Note: do not set FD_CLOEXEC across all FDs >= 3 here — `launch::run` clears
@@ -869,6 +899,8 @@ fn spawn(cmd: &mut Command) -> io::Result<Child> {
                     libc::tcsetpgrp(0, libc::getpid());
                     libc::signal(libc::SIGTTOU, old);
                 }
+                #[cfg(target_os = "linux")]
+                reset_oom_score_adj();
                 Ok(())
             });
         }
@@ -1512,5 +1544,29 @@ mod tests {
 
         drop(listener);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_resets_child_oom_score_adj_to_zero() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat /proc/self/oom_score_adj"]);
+        cmd.stdout(std::process::Stdio::piped());
+        let child = spawn(&mut cmd).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let score: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let parent: i32 = fs::read_to_string("/proc/self/oom_score_adj")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Unprivileged processes cannot lower a positive score, whereas root
+        // (and any default-0 or negative-protected session) resets to 0.
+        if parent <= 0 || gizlet_base::users::is_root() {
+            assert_eq!(score, 0);
+        } else {
+            assert_eq!(score, parent);
+        }
     }
 }

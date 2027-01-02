@@ -469,11 +469,12 @@ fn inputd_command(prefix: &Path, device_dir: std::path::PathBuf, args: &[String]
         ["serve"] => {
             #[cfg(target_os = "linux")]
             {
-                gizlet_controllers::inputd::daemon::run(device_dir).map_err(|e| format!("inputd serve: {e}"))
+                gizlet_controllers::inputd::daemon::run(prefix.to_path_buf(), device_dir)
+                    .map_err(|e| format!("inputd serve: {e}"))
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = device_dir;
+                let _ = (prefix, device_dir);
                 Err("gizlet inputd serve is only supported on Linux".into())
             }
         }
@@ -496,10 +497,16 @@ fn inputd_command(prefix: &Path, device_dir: std::path::PathBuf, args: &[String]
                 );
             } else {
                 println!(
-                    "gizlet-inputd: {} physical device(s), active slots {:?}, dpad_as_left_stick={}, rumble={}",
+                    "gizlet-inputd: {} physical device(s), active slots {:?}, profile_default(ab={}, xy={}, custom={}, dpad_stick={}), fg={:?}, suspend={:?}, app_overrides={}, rumble={}",
                     snap.devices.len(),
                     snap.active_slots,
-                    snap.config.dpad_as_left_stick,
+                    snap.app_input.default.is_ab_swapped(),
+                    snap.app_input.default.is_xy_swapped(),
+                    snap.app_input.default.custom_button_count(),
+                    snap.app_input.default.effective_dpad_stick(),
+                    snap.foreground_app,
+                    snap.suspend_mode,
+                    snap.app_input.apps.len(),
                     snap.config.rumble_enabled
                 );
                 for dev in &snap.devices {

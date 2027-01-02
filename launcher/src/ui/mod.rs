@@ -777,7 +777,7 @@ impl Ui {
         if app.page() == Page::Welcome {
             self.welcome.prepare_frame(p, app, dt);
         }
-        if matches!(app.page(), Page::ButtonTest | Page::UsbGamepad) {
+        if matches!(app.page(), Page::ButtonTest | Page::UsbGamepad | Page::AppButtonMap) {
             test::prepare_frame(p);
         }
         if let Some(t) = timer.as_deref_mut() {
@@ -1199,6 +1199,7 @@ impl Ui {
                 Page::Welcome => self.welcome.draw(p, app),
                 Page::Settings | Page::RuntimeDetails => settings::draw(self, p, app, dt),
                 Page::ButtonTest => test::draw(p, app, pad),
+                Page::AppButtonMap => test::draw_app_button_map(p, app, pad),
                 Page::UsbGamepad => test::draw_usb_gamepad(p, app, pad),
                 Page::DisplayTest => display_test::draw(p, app, dt),
                 Page::AudioTest => audio_test::draw(self, p, app, dt),
@@ -1898,6 +1899,13 @@ fn prewarm_visible_text(
             for pat in crate::app::LedTestPattern::ALL {
                 p.prewarm_text(app.t(pat.label()), 15.0, Weight::Bold);
             }
+        }
+        Page::AppButtonMap => {
+            p.prewarm_text(app.t(T::ButtonMapTitleProfile), 34.0, Weight::Display);
+            p.prewarm_text(app.t(T::ButtonMapRecording), 16.0, Weight::Regular);
+            p.prewarm_text(app.t(T::ButtonMapUnbound), 32.0, Weight::Display);
+            p.prewarm_text(app.t(T::ButtonMapResetAllProfile), 20.0, Weight::Bold);
+            p.prewarm_text(app.t(T::ButtonMapResetAllApp), 20.0, Weight::Bold);
         }
         Page::DisplayTest => {
             for pat in crate::app::DisplayPattern::ALL {

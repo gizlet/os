@@ -66,9 +66,20 @@ pub const STATE: &str = "/run/gizlet-handoff.json";
 pub const STAY_HOME: &str = "/run/gizlet-stay-home";
 /// `ID PID` of the profile's launcher while it has the screen: `gizlet start` may ask it for an app.
 pub const ACTIVE: &str = "/run/gizlet-launcher-active";
+/// Written when the built-in Launcher exhausts its rapid-crash budget so `boot-session` enters
+/// the local `recovery#` shell directly instead of restarting the session again.
+pub const SESSION_RECOVERY: &str = "/run/gizlet/session-recovery";
 /// How long the session waits before it starts a launcher that failed again, so one that fails at
 /// once does not spin.
 pub const RESTART_PAUSE: Duration = Duration::from_secs(1);
+/// Minimum uptime for a built-in Launcher turn to count as healthy and reset the consecutive
+/// rapid-crash counter.
+pub const BUILTIN_HEALTHY_UPTIME: Duration = Duration::from_secs(15);
+/// Maximum consecutive rapid built-in Launcher crashes before handing off to local recovery
+/// (4 automatic restarts followed by recovery on the 5th consecutive rapid crash).
+pub const MAX_BUILTIN_CRASHES: u32 = 5;
+/// Backoff pauses (seconds) before each automatic built-in Launcher restart.
+const BUILTIN_RESTART_BACKOFF_SECS: [u64; 4] = [1, 1, 2, 2];
 /// How long a launcher asked to hand the screen over by someone else has to save and end.
 pub const HANDOFF_GRACE: Duration = Duration::from_millis(1500);
 /// Maximum `Target::App` frames kept on the return stack (a bottom `Target::Launcher` is never evicted).
@@ -192,6 +203,9 @@ pub struct Paths {
     /// `/run/gizlet-launcher-return.json`: the page the built-in Launcher was on as it last handed
     /// the screen over, which it opens again as it starts.
     pub return_page: PathBuf,
+    /// `/run/gizlet/session-recovery`: signals `boot-session` that built-in recovery exhausted its
+    /// retry budget and should open the local recovery shell directly.
+    pub session_recovery: PathBuf,
 }
 
 impl Paths {
@@ -204,6 +218,7 @@ impl Paths {
             // The system UI service's `BACKGROUND_FILE`.
             background: PathBuf::from("/run/gizlet/system-ui/background"),
             return_page: PathBuf::from(gizlet_packages::apps::LAUNCH_RETURN),
+            session_recovery: PathBuf::from(SESSION_RECOVERY),
         }
     }
 
@@ -216,6 +231,15 @@ impl Paths {
             request: dir.join("gizlet-launch"),
             background: dir.join("background"),
             return_page: dir.join("gizlet-launcher-return.json"),
+            session_recovery: dir.join("session-recovery"),
+        }
+    }
+
+    /// Records that the built-in Launcher exhausted its automatic recovery budget.
+    fn mark_session_recovery(&self, status: i32) {
+        let body = format!("builtin_crash_limit status={status}\n");
+        if let Err(error) = gizlet_packages::permissions::write_private(&self.session_recovery, body.as_bytes()) {
+            eprintln!("gizlet session: {}: {error}", self.session_recovery.display());
         }
     }
 
@@ -612,6 +636,36 @@ impl AppLoopGuard {
     }
 }
 
+/// Rate-limits automatic restarts of the built-in Launcher after unexpected non-zero exits.
+/// A healthy turn (`>= BUILTIN_HEALTHY_UPTIME`) resets the consecutive crash counter; hitting
+/// `MAX_BUILTIN_CRASHES` consecutive rapid crashes stops retrying and hands off to recovery.
+#[derive(Clone, Debug, Default)]
+struct BuiltinCrashGuard {
+    rapid_crashes: u32,
+}
+
+impl BuiltinCrashGuard {
+    fn reset(&mut self) {
+        self.rapid_crashes = 0;
+    }
+
+    fn on_crash(&mut self, elapsed: Duration) -> Option<(u32, Duration)> {
+        if elapsed >= BUILTIN_HEALTHY_UPTIME {
+            self.rapid_crashes = 0;
+        }
+        self.rapid_crashes += 1;
+        if self.rapid_crashes >= MAX_BUILTIN_CRASHES {
+            return None;
+        }
+        let idx = (self.rapid_crashes - 1) as usize;
+        let secs = BUILTIN_RESTART_BACKOFF_SECS
+            .get(idx)
+            .copied()
+            .unwrap_or(*BUILTIN_RESTART_BACKOFF_SECS.last().unwrap());
+        Some((self.rapid_crashes, Duration::from_secs(secs)))
+    }
+}
+
 /// What the session runs its programs with: the real ones on the device, stand-ins in tests.
 pub trait Runner {
     /// Runs the built-in Launcher with `args`; its exit status.
@@ -628,6 +682,14 @@ pub trait Runner {
     fn select_held(&mut self) -> bool {
         false
     }
+    /// Whether an unexpected non-zero exit of the built-in Launcher should be automatically
+    /// retried (true on Gizlet OS with a DRM display and no active unconfirmed OTA trial).
+    fn can_retry_builtin(&self) -> bool {
+        false
+    }
+    /// Cleans up stale PID, DRM planes, and launch overlay state before retrying the built-in
+    /// Launcher after a crash.
+    fn on_builtin_crash(&mut self) {}
     fn now(&mut self) -> Instant {
         Instant::now()
     }
@@ -684,8 +746,10 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
     // A request left by an earlier session is not this one's.
     let _ = remove(&paths.state);
     let _ = remove(&paths.active);
+    let _ = remove(&paths.session_recovery);
     let mut turn = Turn::Builtin(BuiltinArgs::default(), None, Vec::new());
     let mut guard = AppLoopGuard::default();
+    let mut builtin_guard = BuiltinCrashGuard::default();
     loop {
         turn = match turn {
             Turn::Builtin(args, return_to, mut return_stack) => {
@@ -705,6 +769,7 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                 let state = paths.take_state();
                 match state.next {
                     Some(next) if args.open.is_some() && return_to.as_ref() == Some(&next) => {
+                        builtin_guard.reset();
                         let outer = return_stack.pop();
                         if matches!(next, Target::App { .. }) && (guard.observe(elapsed) || runner.select_held()) {
                             println!("Gizlet launcher: unwinding app return stack to home");
@@ -714,19 +779,48 @@ pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
                             after_request(paths, next, outer, return_stack)
                         }
                     }
-                    Some(next) => after_request(paths, next, state.return_to, state.return_stack),
+                    Some(next) => {
+                        builtin_guard.reset();
+                        after_request(paths, next, state.return_to, state.return_stack)
+                    }
                     None => match take_request(paths) {
                         // An app the built-in Launcher started; a page opened for a launcher goes back to it after.
-                        Some(id) => Turn::App {
-                            id,
-                            args: Vec::new(),
-                            return_to: return_to.filter(|_| args.open.is_some()),
-                            return_stack: if args.open.is_some() { return_stack } else { Vec::new() },
-                            return_context: None,
-                        },
+                        Some(id) => {
+                            builtin_guard.reset();
+                            Turn::App {
+                                id,
+                                args: Vec::new(),
+                                return_to: return_to.filter(|_| args.open.is_some()),
+                                return_stack: if args.open.is_some() { return_stack } else { Vec::new() },
+                                return_context: None,
+                            }
+                        }
                         None => {
-                            println!("Gizlet launcher: the Launcher ended with status {status}");
-                            return status;
+                            if status != 0 && runner.can_retry_builtin() {
+                                if let Some((attempt, delay)) = builtin_guard.on_crash(elapsed) {
+                                    eprintln!(
+                                        "Gizlet launcher: the Launcher ended unexpectedly with status {status}; restarting ({attempt}/{})",
+                                        MAX_BUILTIN_CRASHES - 1
+                                    );
+                                    runner.on_builtin_crash();
+                                    paths.forget_return_page();
+                                    runner.pause(delay);
+                                    Turn::Builtin(
+                                        BuiltinArgs { open: None, stay_home: args.stay_home || args.open.is_some() },
+                                        None,
+                                        Vec::new(),
+                                    )
+                                } else {
+                                    eprintln!(
+                                        "Gizlet launcher: built-in Launcher crashed {MAX_BUILTIN_CRASHES} times consecutively (status {status}); handing off to recovery"
+                                    );
+                                    paths.mark_session_recovery(status);
+                                    return status;
+                                }
+                            } else {
+                                println!("Gizlet launcher: the Launcher ended with status {status}");
+                                return status;
+                            }
                         }
                     },
                 }
@@ -1124,6 +1218,23 @@ fn restart_system_ui_for_mesa() {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+fn stop_orphaned_app_scope(id: &str) {
+    if !gizlet_base::names::is_valid_id(id) {
+        return;
+    }
+    if Paths::system().backgrounded().as_deref() == Some(id) {
+        return;
+    }
+    let unit = format!("gizlet-app-{id}.scope");
+    if !Path::new(&format!("/sys/fs/cgroup/system.slice/{unit}")).exists() {
+        return;
+    }
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.args(["stop", &unit]);
+    let _ = gizlet_base::process::isolate_child(&mut cmd).status();
+}
+
 impl Runner for System {
     fn builtin(&mut self, args: &[String]) -> i32 {
         let runner = Self::runtime_runner();
@@ -1173,30 +1284,32 @@ impl Runner for System {
         let mut cmd = std::process::Command::new(&self.cli);
         cmd.args(args).env("GIZLET_RUNNING_RUNTIME", runtime);
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
-        {
-            let run_id = match args {
-                [run, flag, id, ..] if run == "run" && matches!(flag.as_str(), "--launcher-mode" | "--preview") => {
-                    Some(id.as_str())
-                }
-                [run, id, ..] if run == "run" => Some(id.as_str()),
-                _ => None,
-            };
-            if run_id.is_some_and(|id| self.desktop_session(id).is_some()) {
-                let status = status_of(cmd.spawn().and_then(|mut child| {
-                    let result = child.wait();
-                    if result.is_ok() {
-                        // A killed supervisor cannot run its Drop handlers.
-                        crate::supervise::desktop::recover(child.id());
-                    }
-                    result
-                }));
-                gizlet_device::drm_reset::clear_non_primary_planes();
-                return status;
+        let run_id = match args {
+            [run, flag, id, ..] if run == "run" && matches!(flag.as_str(), "--launcher-mode" | "--preview") => {
+                Some(id.as_str())
             }
+            [run, id, ..] if run == "run" => Some(id.as_str()),
+            _ => None,
+        };
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        if run_id.is_some_and(|id| self.desktop_session(id).is_some()) {
+            let status = status_of(cmd.spawn().and_then(|mut child| {
+                let result = child.wait();
+                if result.is_ok() {
+                    // A killed supervisor cannot run its Drop handlers.
+                    crate::supervise::desktop::recover(child.id());
+                }
+                result
+            }));
+            gizlet_device::drm_reset::clear_non_primary_planes();
+            return status;
         }
         let status = status_of(cmd.status());
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
         if status >= 128 {
+            if let Some(id) = run_id {
+                stop_orphaned_app_scope(id);
+            }
             // If `gizlet run` itself was killed by a signal, its own exit cleanup did not run.
             gizlet_device::drm_reset::clear_non_primary_planes();
         }
@@ -1217,6 +1330,32 @@ impl Runner for System {
 
     fn select_held(&mut self) -> bool {
         crate::hold_select::held()
+    }
+
+    fn can_retry_builtin(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        {
+            let has_display = !gizlet_device::drm::discover_cards(Path::new("/dev/dri")).is_empty();
+            let ota_trial = fs::symlink_metadata("/run/gizlet-ota-trial").is_ok()
+                || Path::new("/run/gizlet-os-trial").is_file();
+            has_display && !ota_trial
+        }
+        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+        {
+            false
+        }
+    }
+
+    fn on_builtin_crash(&mut self) {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        {
+            let _ = fs::remove_file(gizlet_packages::apps::LAUNCHER_PID);
+            gizlet_device::drm_reset::clear_non_primary_planes();
+            let _ = crate::system_ui::client::request(
+                &crate::system_ui::proto::ControlLine::LaunchStop,
+                Duration::from_millis(120),
+            );
+        }
     }
 }
 
@@ -1283,6 +1422,8 @@ mod tests {
         select_held_queue: VecDeque<bool>,
         /// What the session waited for, in turn.
         pauses: Vec<Duration>,
+        retry_builtin: bool,
+        builtin_crash_cleanups: u32,
     }
 
     impl Script {
@@ -1296,6 +1437,8 @@ mod tests {
                 desktop_sessions: std::collections::BTreeMap::new(),
                 select_held_queue: VecDeque::new(),
                 pauses: Vec::new(),
+                retry_builtin: false,
+                builtin_crash_cleanups: 0,
             }
         }
 
@@ -1342,6 +1485,14 @@ mod tests {
 
         fn select_held(&mut self) -> bool {
             self.select_held_queue.pop_front().unwrap_or(false)
+        }
+
+        fn can_retry_builtin(&self) -> bool {
+            self.retry_builtin
+        }
+
+        fn on_builtin_crash(&mut self) {
+            self.builtin_crash_cleanups += 1;
         }
 
         fn now(&mut self) -> Instant {
@@ -2435,5 +2586,96 @@ mod tests {
         assert_eq!(SystemTarget::Screenshots.as_string(), "screenshots");
         assert!(!SystemTarget::Screenshots.kids_allowed());
         assert!(SystemTarget::Screenshots.app_openable());
+    }
+
+    #[test]
+    fn builtin_launcher_crash_auto_restarts_and_resets_after_healthy_uptime() {
+        let p = paths("builtin-crash-recover");
+        let mut s = Script::new(p.clone())
+            // Crash 1 (OOM SIGKILL = 137) after 30s -> retry 1 (1s)
+            .step("", 30, 137, |p| save_page(p, "store"))
+            // Crash 2 (SIGSEGV = 139) after 1s -> retry 2 (1s); stale return_page must be cleared.
+            .step("", 1, 139, |p| assert_eq!(restored_page(p), None))
+            // Crash 3 after 20s (>= BUILTIN_HEALTHY_UPTIME) -> counter resets -> retry 1 (1s)
+            .step("", 20, 137, |_| {})
+            // Crash 4 after 1s -> retry 2 (1s)
+            .step("", 1, 101, |_| {})
+            // Clean exit 0 ends session immediately without retry.
+            .step("", 5, 0, |_| {});
+        s.retry_builtin = true;
+        assert_eq!(run(&p, &mut s), 0);
+        assert_eq!(
+            s.pauses,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            ]
+        );
+        assert_eq!(s.builtin_crash_cleanups, 4);
+        assert!(!p.session_recovery.exists());
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn builtin_launcher_rapid_crash_loop_breaks_and_marks_session_recovery() {
+        let p = paths("builtin-crash-limit");
+        let mut s = Script::new(p.clone())
+            .step("", 1, 137, |_| {})
+            .step("", 1, 137, |_| {})
+            .step("", 1, 137, |_| {})
+            .step("", 1, 137, |_| {})
+            .step("", 1, 139, |_| {});
+        s.retry_builtin = true;
+        assert_eq!(run(&p, &mut s), 139);
+        assert_eq!(
+            s.pauses,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            ]
+        );
+        assert_eq!(s.builtin_crash_cleanups, 4);
+        let marker = fs::read_to_string(&p.session_recovery).expect("session-recovery marker must exist");
+        assert!(marker.contains("status=139"), "{marker}");
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn builtin_launcher_open_page_crash_falls_back_to_stay_home_and_clean_handoff_resets_guard() {
+        let p = paths("builtin-open-crash");
+        let mut s = Script::new(p.clone())
+            .step("", 0, 0, |p| p.request(launcher(), None).unwrap())
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| {
+                p.request(Target::System { target: "settings/wifi".into() }, Some(launcher())).unwrap();
+            })
+            // --open settings/wifi crashes -> falls back to built-in home (--stay-home), dropping --open.
+            .step("--open settings/wifi", 1, 137, |_| {})
+            // On --stay-home, a clean handoff to GAME resets the crash guard.
+            .step("--stay-home", 1, 0, |p| fs::write(&p.request, format!("{GAME}\n")).unwrap())
+            .step(&format!("run {GAME}"), 10, 0, |_| {})
+            // Subsequent crash starts from attempt 1 (1s) rather than attempt 2.
+            .step("", 1, 137, |_| {})
+            .step("", 1, 0, |_| {});
+        s.retry_builtin = true;
+        assert_eq!(run(&p, &mut s), 0);
+        assert_eq!(s.pauses, vec![Duration::from_secs(1), Duration::from_secs(1)]);
+        assert_eq!(s.builtin_crash_cleanups, 2);
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn builtin_launcher_non_retryable_mode_exits_immediately_without_marker() {
+        let p = paths("builtin-no-retry");
+        let mut s = Script::new(p.clone()).step("", 0, 1, |_| {});
+        s.retry_builtin = false;
+        assert_eq!(run(&p, &mut s), 1);
+        assert!(s.pauses.is_empty());
+        assert_eq!(s.builtin_crash_cleanups, 0);
+        assert!(!p.session_recovery.exists());
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
     }
 }

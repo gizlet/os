@@ -71,9 +71,15 @@ pub struct Context {
     pub dark: bool,
     /// The confirm button is the right one, as the Launcher's hints say.
     pub swap_ab: bool,
+    /// Offer the per-app A/B & X/Y quick swap row (ordinary foreground app, non-kids, inputd live).
+    pub can_app_swap: bool,
+    /// Effective A/B swap state for the active foreground app.
+    pub app_swap_ab: bool,
+    /// Effective X/Y swap state for the active foreground app.
+    pub app_swap_xy: bool,
     /// Offer the D-Pad <-> Left Stick toggle (on stickless handhelds or when active).
     pub can_dpad_stick: bool,
-    /// Current D-Pad <-> Left Stick emulation state from `gizlet-inputd`.
+    /// Effective D-Pad <-> Left Stick emulation state (for active app or profile default).
     pub dpad_as_left_stick: bool,
     /// Offer the 「截屏」 row in the FN system menu (enabled on the handheld service).
     pub can_screenshot: bool,
@@ -82,6 +88,14 @@ pub struct Context {
     pub power: Vec<Power>,
     /// A system update that restarting or powering off would touch.
     pub update: Update,
+}
+
+/// Which tile is focused inside [`Row::AppSwap`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SwapTile {
+    #[default]
+    Ab,
+    Xy,
 }
 
 /// A power action of the menu's bottom row.
@@ -119,6 +133,8 @@ pub enum Row {
     Exit,
     /// 返回主页: unwind every app return layer and go straight back to home. When [`Context::can_return_home`].
     ReturnHome,
+    /// 按应用快捷互换 A/B 与 X/Y（双段开关）. When [`Context::can_app_swap`].
+    AppSwap,
     /// 十字键模拟左摇杆: toggle D-pad -> Left Stick emulation on stickless handhelds.
     DpadStick,
     /// 正在播放: the session's cover, title and [`Button`]s. With a session.
@@ -162,6 +178,7 @@ impl Context {
             (Row::Home, self.can_home),
             (Row::Exit, app),
             (Row::ReturnHome, app && self.can_return_home),
+            (Row::AppSwap, app && self.can_app_swap && !self.launcher && !self.kids),
             (Row::DpadStick, self.can_dpad_stick),
             (Row::NowPlaying, session),
             (Row::Download, self.download.is_some()),
@@ -246,6 +263,10 @@ pub enum Action {
     Volume(i8),
     /// Set the backlight, 0–100.
     Brightness(u8),
+    /// Toggle per-app A/B swap for the foreground app in `gizlet-inputd`.
+    ToggleAppSwapAb,
+    /// Toggle per-app X/Y swap for the foreground app in `gizlet-inputd`.
+    ToggleAppSwapXy,
     /// Toggle D-Pad as Left Stick mode in `gizlet-inputd`.
     ToggleDpadStick,
     /// Sleep now, or restart or power off once the person said yes.
@@ -277,6 +298,8 @@ pub struct Menu {
     /// The focused power action, an index into `powers`.
     power: usize,
     powers: Vec<Power>,
+    /// The focused quick-swap tile inside [`Row::AppSwap`].
+    swap_tile: SwapTile,
     /// Restart or power off waiting for the person's answer, and whether the
     /// focus is on doing it (it starts on Cancel).
     ask: Option<(Power, bool)>,
@@ -415,6 +438,11 @@ impl Menu {
         self.buttons.get(self.button).copied()
     }
 
+    /// The focused tile inside [`Row::AppSwap`].
+    pub fn swap_tile(&self) -> SwapTile {
+        self.swap_tile
+    }
+
     fn reset(&mut self, ctx: &Context) {
         self.rows = ctx.rows();
         self.row = ctx.first_row();
@@ -424,6 +452,7 @@ impl Menu {
         self.session = ctx.now_playing.as_ref().map(|np| np.id.clone());
         self.powers = ctx.power.clone();
         self.power = 0;
+        self.swap_tile = SwapTile::Ab;
         self.ask = None;
     }
 
@@ -473,6 +502,15 @@ impl Menu {
                 self.power = next;
                 Action::Redraw
             }
+            Row::AppSwap => {
+                let next = if d < 0 { SwapTile::Ab } else { SwapTile::Xy };
+                if next == self.swap_tile {
+                    Action::None
+                } else {
+                    self.swap_tile = next;
+                    Action::Redraw
+                }
+            }
             Row::DpadStick => Action::ToggleDpadStick,
             Row::Continue | Row::Screenshot | Row::Home | Row::Exit | Row::ReturnHome | Row::Download => Action::None,
         }
@@ -485,6 +523,10 @@ impl Menu {
             Row::Home => Action::Home,
             Row::Exit => Action::Exit,
             Row::ReturnHome => Action::ReturnHome,
+            Row::AppSwap => match self.swap_tile {
+                SwapTile::Ab => Action::ToggleAppSwapAb,
+                SwapTile::Xy => Action::ToggleAppSwapXy,
+            },
             Row::DpadStick => Action::ToggleDpadStick,
             Row::NowPlaying => {
                 let playing = ctx.now_playing.as_ref().is_some_and(|np| np.playing);
@@ -1064,5 +1106,29 @@ pub(crate) mod tests {
         let mut menu = at(&ctx, Row::Screenshot);
         assert_eq!(menu.input(&ctx, Input::A), Action::Screenshot);
         assert_eq!(menu.input(&ctx, Input::B), Action::Close);
+    }
+
+    #[test]
+    fn app_swap_row_navigates_tiles_and_hides_for_kids_or_custom_launcher() {
+        let mut ctx = game_with_music();
+        assert!(!ctx.rows().contains(&Row::AppSwap));
+
+        ctx.can_app_swap = true;
+        assert!(ctx.rows().contains(&Row::AppSwap));
+
+        let mut menu = at(&ctx, Row::AppSwap);
+        assert_eq!(menu.swap_tile(), SwapTile::Ab);
+        assert_eq!(menu.input(&ctx, Input::A), Action::ToggleAppSwapAb);
+        assert_eq!(menu.input(&ctx, Input::Left), Action::None);
+        assert_eq!(menu.input(&ctx, Input::Right), Action::Redraw);
+        assert_eq!(menu.swap_tile(), SwapTile::Xy);
+        assert_eq!(menu.input(&ctx, Input::A), Action::ToggleAppSwapXy);
+        assert_eq!(menu.input(&ctx, Input::Left), Action::Redraw);
+        assert_eq!(menu.swap_tile(), SwapTile::Ab);
+
+        // Hidden on kids profile, custom launcher, or home screen.
+        assert!(!Context { kids: true, ..ctx.clone() }.rows().contains(&Row::AppSwap));
+        assert!(!Context { launcher: true, ..ctx.clone() }.rows().contains(&Row::AppSwap));
+        assert!(!Context { foreground: None, ..ctx.clone() }.rows().contains(&Row::AppSwap));
     }
 }
