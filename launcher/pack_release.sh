@@ -31,9 +31,11 @@ install -m 0755 "$here/start.sh" "$work/start"
 install -m 0755 "$launcher" "$work/bin/gizlet-launcher"
 install -m 0755 "$cli" "$work/bin/cli"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$work/payload.tar" -C "$work" manifest start bin/gizlet-launcher bin/cli
+rm -rf -- "$work/bin" "$work/manifest" "$work/start"
 ssh-keygen -Y sign -f "$key" -n gizlet-launcher "$work/payload.tar"
 size=$(wc -c < "$work/payload.tar.sig" | tr -d ' ')
 printf '%08d\n' "$size" > "$work/bundle"
 cat "$work/payload.tar.sig" "$work/payload.tar" >> "$work/bundle"
+rm -f -- "$work/payload.tar" "$work/payload.tar.sig"
 [ "$(wc -c < "$work/bundle")" -le 67108864 ] || { printf 'update bundle is too large\n' >&2; exit 1; }
 cp "$work/bundle" "$out"

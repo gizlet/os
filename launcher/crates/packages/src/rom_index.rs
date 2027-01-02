@@ -666,13 +666,27 @@ where
                     let Some(mc) = match_caches.get(&card.volume_key) else {
                         continue;
                     };
-                    let hit = mc.results.iter().find_map(|r| {
-                        if r.id == game.id && r.asset == slot.asset {
-                            r.matches.first()
-                        } else {
-                            None
-                        }
-                    });
+                    let hit = mc
+                        .results
+                        .iter()
+                        .find_map(|r| {
+                            let repo_matches = game.repo.is_empty()
+                                || r.repo.eq_ignore_ascii_case(&game.repo);
+                            if r.id == game.id && r.asset == slot.asset && repo_matches {
+                                r.matches.first()
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            mc.results.iter().find_map(|r| {
+                                if r.id == game.id && r.asset == slot.asset && r.repo.is_empty() {
+                                    r.matches.first()
+                                } else {
+                                    None
+                                }
+                            })
+                        });
                     let Some(m) = hit else { continue };
                     let Some(vol) = mounted.volumes.iter().find(|v| v.key == card.volume_key)
                     else {
@@ -720,13 +734,12 @@ where
     // and saves under `<profile>/apps/<id>/` are NEVER touched.
     let mut binding_removals: Vec<String> = Vec::new();
     if !cancel.load(Ordering::Acquire) {
-        let live_mounted = cfg!(target_os = "linux").then(MountedVolumes::detect);
         let vol_by_key: HashMap<&str, &local_assets::VolumeInfo> = mounted
             .volumes
             .iter()
             .map(|v| (v.key.as_str(), v))
             .collect();
-        let mut live_vol_cache: HashMap<&str, bool> = HashMap::new();
+        let mut dead_vols: HashSet<String> = HashSet::new();
 
         for app in &live_installed_apps {
             let id = app.id();
@@ -742,8 +755,9 @@ where
             let Some(app_slots) = live_bindings.apps.get(id) else {
                 continue;
             };
-            // Only remove if EVERY bound slot points to a re-verified LIVE & matched volume AND
-            // returns explicit `ErrorKind::NotFound` (never deleting on EIO/unplug/offline).
+            // Re-verify live mount state before EACH deletion (never trusting a stale pre-loop
+            // liveness cache) so a card removed mid-cleanup immediately stops deletions for it.
+            let mut candidate_vols: Vec<&str> = Vec::new();
             let all_online_and_missing = !app_slots.is_empty()
                 && app_slots.values().all(|slot| {
                     if slot.mode == BindingMode::Unpacked {
@@ -752,7 +766,7 @@ where
                     let Some(vk) = slot.volume.as_deref() else {
                         return false;
                     };
-                    if !match_caches.contains_key(vk) {
+                    if dead_vols.contains(vk) || !match_caches.contains_key(vk) {
                         return false;
                     }
                     let Some(&vol) = vol_by_key.get(vk) else {
@@ -762,10 +776,9 @@ where
                         .get(vk)
                         .map(PathBuf::as_path)
                         .unwrap_or(vol.mount_root.as_path());
-                    let is_live = *live_vol_cache.entry(vk).or_insert_with(|| {
-                        volume_confirmed_live(vk, &vol.mount_root, cur_root, live_mounted.as_ref())
-                    });
-                    if !is_live {
+                    let live_now = cfg!(target_os = "linux").then(MountedVolumes::detect);
+                    if !volume_confirmed_live(vk, &vol.mount_root, cur_root, live_now.as_ref()) {
+                        dead_vols.insert(vk.to_owned());
                         return false;
                     }
                     if !path_confirmed_missing(Path::new(&slot.path)) {
@@ -778,12 +791,32 @@ where
                             }
                         }
                     }
+                    candidate_vols.push(vk);
                     true
                 });
             if all_online_and_missing {
                 let Ok(_not_running) = library.not_running(&apps_lock_dir, id) else {
                     continue;
                 };
+                // Final post-stat mount liveness check immediately before unlinking the shell dir.
+                let live_final = cfg!(target_os = "linux").then(MountedVolumes::detect);
+                let still_live = candidate_vols.iter().all(|&vk| {
+                    let Some(&vol) = vol_by_key.get(vk) else {
+                        return false;
+                    };
+                    let cur_root = resolve_roots
+                        .get(vk)
+                        .map(PathBuf::as_path)
+                        .unwrap_or(vol.mount_root.as_path());
+                    let ok = volume_confirmed_live(vk, &vol.mount_root, cur_root, live_final.as_ref());
+                    if !ok {
+                        dead_vols.insert(vk.to_owned());
+                    }
+                    ok
+                });
+                if !still_live {
+                    continue;
+                }
                 let Some(app_dir) = apps_index.existing_dir(id).cloned() else {
                     continue;
                 };

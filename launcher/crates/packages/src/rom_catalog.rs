@@ -4040,6 +4040,17 @@ pub fn provision_direct_launch_shell(
     let prev_prefer_store_icon = store
         .origin(&game.id)
         .is_some_and(|o| o.prefer_store_icon);
+    let is_pure_rom_plat = game
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| {
+            !p.is_empty()
+                && !matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "native" | "port" | "portmaster"
+                )
+        });
     let origin = Origin {
         repo: if is_standalone_shell {
             String::new()
@@ -4049,7 +4060,7 @@ pub fn provision_direct_launch_shell(
         category: Some("game".into()),
         platform: game.platform.clone(),
         requires_local_assets: true,
-        managed_by_rom_index: true,
+        managed_by_rom_index: is_pure_rom_plat,
         prefer_store_icon: prev_prefer_store_icon,
         tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
         repository_id: None,
