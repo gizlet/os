@@ -1561,12 +1561,18 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // Unprivileged processes cannot lower a positive score, whereas root
-        // (and any default-0 or negative-protected session) resets to 0.
+        // When `parent <= 0` or running as root, `pre_exec` must always reset
+        // the child to `0`. When `parent > 0` without root, Linux permits
+        // lowering down to `mm->oom_score_adj_min` (e.g. GitHub-hosted runners
+        // raised from 0 -> 500 still allow lowering back to `0`) or denies with
+        // `EACCES` (leaving `parent`), so either `0` or `parent` is valid.
         if parent <= 0 || gizlet_base::users::is_root() {
             assert_eq!(score, 0);
         } else {
-            assert_eq!(score, parent);
+            assert!(
+                score == 0 || score == parent,
+                "expected child oom_score_adj to be 0 or inherited {parent}, got {score}"
+            );
         }
     }
 }
