@@ -438,6 +438,32 @@ where
     restore_onboard_volume_for_once(prefix, stamp, false, apply)
 }
 
+/// Shared once-per-boot OTA fallback restoring backlight brightness, onboard
+/// ALSA volume, and persisted manual time. Skips `/dev/input` jack probing
+/// completely once the per-boot volume stamp is already present so app-exit
+/// restarts pay near-zero overhead.
+#[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+pub fn restore_all_once(prefix: &Path) {
+    if std::env::var_os("GIZLET_FAKE_DEVICES").is_some_and(|v| v == "1") {
+        return;
+    }
+    let brightness_stamp = brightness_stamp_path(prefix);
+    if !brightness_stamp.exists() {
+        restore_brightness_once(prefix, &brightness_stamp, |v| {
+            let mut bl = crate::backlight::Backlight::detect().map_err(|m| format!("{m:?}"))?;
+            bl.set(v)
+        });
+    }
+    let volume_stamp = volume_stamp_path(prefix);
+    if !volume_stamp.exists() {
+        let headphones = crate::audio_volume::JackSwitch::default().headphones_inserted();
+        restore_onboard_volume_for_once(prefix, &volume_stamp, headphones, |v| {
+            crate::audio_volume::set_onboard_volume(v)
+        });
+    }
+    gizlet_base::manual_time::restore_once(prefix);
+}
+
 fn volume_lock_path(prefix: &Path) -> PathBuf {
     if cfg!(feature = "gizlet-os") && gizlet_base::paths::is_system_data_root(prefix) {
         PathBuf::from("/run/gizlet/audio-volumes.lock")

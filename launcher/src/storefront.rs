@@ -1347,10 +1347,10 @@ impl Storefront {
         let jobs = Jobs::Remote(RemoteWorker::start(gizlet_packages::store_jobs::Remote::new(library), store.clone(), prefix.clone()));
         #[cfg(any(test, not(all(feature = "gizlet-os", target_os = "linux"))))]
         let jobs = Jobs::Local(Queue::new(prefix.clone(), Some(store.clone())));
-        Storefront::with_store(store, prefix, jobs)
+        Storefront::with_store(library, store, prefix, jobs)
     }
 
-    fn with_store(store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
+    fn with_store(library: &Library, store: Store, prefix: PathBuf, jobs: Jobs) -> Storefront {
         let (tx, work) = mpsc::channel();
         let work_ready = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (art_tx, art_rx) = mpsc::channel();
@@ -1362,7 +1362,7 @@ impl Storefront {
             art_ready: Arc::clone(&art_ready),
         };
         Storefront {
-            origins: store.all_origins(&Library::new(prefix.clone())),
+            origins: store.all_origins(library),
             account: store.device().account(),
             minimums: store.minimums(),
             store,
@@ -6277,8 +6277,9 @@ mod tests {
     fn front() -> Storefront {
         let dir = std::env::temp_dir().join(format!("gizlet-storefront-{}", std::process::id()));
         // Nothing listens there: the pages' requests fail without reaching gizlet.io.
-        let store = Store::with_api(&Library::new(dir.clone()), "http://127.0.0.1:9");
-        Storefront::with_store(store.clone(), dir.clone(), Jobs::Local(Queue::new(dir, Some(store))))
+        let library = Library::new(dir.clone());
+        let store = Store::with_api(&library, "http://127.0.0.1:9");
+        Storefront::with_store(&library, store.clone(), dir.clone(), Jobs::Local(Queue::new(dir, Some(store))))
     }
 
     #[test]

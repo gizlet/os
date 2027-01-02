@@ -1538,18 +1538,24 @@ impl Library {
 
     /// Installed runtimes together with size on disk, Store repo (if any), and referencing apps.
     pub fn scan_runtimes(&self) -> Vec<RuntimeUsage> {
+        let apps = self.scan();
+        self.scan_runtimes_with_apps(&apps)
+    }
+
+    /// Like [`Self::scan_runtimes`], reusing an already-scanned `apps` slice and reading
+    /// installed service manifests directly without spawning `systemctl show`.
+    pub fn scan_runtimes_with_apps(&self, apps: &[App]) -> Vec<RuntimeUsage> {
         let runtimes = self.runtimes();
         if runtimes.is_empty() {
             return Vec::new();
         }
         let repos: Vec<Option<String>> = runtimes.iter().map(|rt| self.runtime_origin_repo(rt.id())).collect();
-        let services: Vec<App> = self.services().unwrap_or_default().into_iter().map(|s| s.package).collect();
-        let packages: Vec<App> = self.scan().into_iter().chain(services).collect();
+        let services = self.service_packages();
         let mut out = Vec::with_capacity(runtimes.len());
         for (i, rt) in runtimes.into_iter().enumerate() {
             let repo = repos[i].clone();
             let mut dependents = Vec::new();
-            for pkg in &packages {
+            for pkg in apps.iter().chain(services.iter()) {
                 let hits = pkg.manifest.runner.iter().chain(&pkg.manifest.runtimes).any(|dep| {
                     dep == rt.id() || repo.as_ref().is_some_and(|r| r.eq_ignore_ascii_case(dep))
                 });
@@ -7230,5 +7236,41 @@ pub(crate) mod tests {
         .unwrap_err()
         .contains("cannot declare desktop_session"));
         assert!(Manifest::parse(&base(r#","kind":"app","desktop_session":"unknown""#)).is_err());
+    }
+
+    #[test]
+    fn scan_runtimes_with_apps_matches_scan_runtimes_for_apps_and_services() {
+        let dir = std::env::temp_dir().join(format!("gizlet-scan-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let rt_dir = lib.runtimes_dir().join("dev.example.rt");
+        let app_dir = lib.apps_dir().join("dev.example.game");
+        let svc_dir = lib.services_dir().join("dev.example.svc");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&svc_dir).unwrap();
+        let target = device_target();
+        fs::write(
+            rt_dir.join(MANIFEST),
+            format!(r#"{{"schema":3,"kind":"runtime","id":"dev.example.rt","name":"RT","version":"1.0.0","runtime":1,"target":"{target}","tier":"lite","entry":"bin/run","rootfs":"rt.sqfs"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join(MANIFEST),
+            format!(r#"{{"schema":3,"kind":"app","id":"dev.example.game","name":"Game","version":"1.0.0","runtime":1,"target":"{target}","tier":"lite","entry":"bin/game","runner":"dev.example.rt"}}"#),
+        )
+        .unwrap();
+        fs::write(
+            svc_dir.join(MANIFEST),
+            format!(r#"{{"schema":3,"kind":"service","id":"dev.example.svc","name":"Svc","version":"1.0.0","runtime":1,"target":"{target}","tier":"lite","entry":"bin/svc","runtimes":["dev.example.rt"]}}"#),
+        )
+        .unwrap();
+        let apps = lib.scan();
+        let via_apps = lib.scan_runtimes_with_apps(&apps);
+        let via_full = lib.scan_runtimes();
+        assert_eq!(via_apps.len(), 1);
+        assert_eq!(via_apps[0].dependents, vec!["dev.example.game", "dev.example.svc"]);
+        assert_eq!(via_apps[0].dependents, via_full[0].dependents);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

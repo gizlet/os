@@ -127,7 +127,7 @@ pub(super) fn run(
                     }
                 }
             }
-            if user_quit || (!owns_fn && exit.update(home)) {
+            if user_quit || (!owns_fn && !launcher && exit.update(home)) {
                 user_quit = true;
                 eprintln!("gizlet: desktop FN exit requested");
                 break false;

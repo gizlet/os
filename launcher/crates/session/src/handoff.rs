@@ -668,6 +668,11 @@ impl BuiltinCrashGuard {
 
 /// What the session runs its programs with: the real ones on the device, stand-ins in tests.
 pub trait Runner {
+    /// Optional profile default launcher to boot straight into without first
+    /// spawning the built-in Launcher process.
+    fn boot_launcher(&mut self, _paths: &Paths) -> Option<String> {
+        None
+    }
     /// Runs the built-in Launcher with `args`; its exit status.
     fn builtin(&mut self, args: &[String]) -> i32;
     /// Runs `gizlet ARGS`; its exit status.
@@ -741,13 +746,29 @@ fn unwind_to_home(
     }
 }
 
+/// Whether `System::boot_launcher` may boot straight into the profile's default
+/// launcher without spawning the built-in Launcher first.
+#[cfg_attr(not(all(target_os = "linux", feature = "gizlet-os")), allow(dead_code))]
+fn can_direct_boot_launcher(
+    has_display: bool,
+    ota_trial: bool,
+    needs_g31_probe: bool,
+    inbox_holds: bool,
+    select_held: bool,
+) -> bool {
+    has_display && !ota_trial && !needs_g31_probe && !inbox_holds && !select_held
+}
+
 /// Runs the session until the built-in Launcher ends without asking for anything; its status.
 pub fn run(paths: &Paths, runner: &mut dyn Runner) -> i32 {
     // A request left by an earlier session is not this one's.
     let _ = remove(&paths.state);
     let _ = remove(&paths.active);
     let _ = remove(&paths.session_recovery);
-    let mut turn = Turn::Builtin(BuiltinArgs::default(), None, Vec::new());
+    let mut turn = match runner.boot_launcher(paths) {
+        Some(id) => Turn::Launcher(id, LauncherMode::Launcher),
+        None => Turn::Builtin(BuiltinArgs::default(), None, Vec::new()),
+    };
     let mut guard = AppLoopGuard::default();
     let mut builtin_guard = BuiltinCrashGuard::default();
     loop {
@@ -1236,6 +1257,43 @@ fn stop_orphaned_app_scope(id: &str) {
 }
 
 impl Runner for System {
+    fn boot_launcher(&mut self, paths: &Paths) -> Option<String> {
+        #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
+        {
+            let has_display = !gizlet_device::drm::discover_cards(Path::new("/dev/dri")).is_empty();
+            let ota_trial = fs::symlink_metadata("/run/gizlet-ota-trial").is_ok()
+                || Path::new("/run/gizlet-os-trial").is_file();
+            let runtime_root = Self::running_runtime(&Self::runtime_runner());
+            let healthy_path = Path::new(gizlet_device::gpu_driver::GPU_DRIVER_HEALTHY_PATH);
+            let latch_path = Path::new(gizlet_device::gpu_driver::GPU_DRIVER_LATCH_PATH);
+            let needs_g31_probe = !gizlet_device::gpu_driver::is_regular_file(healthy_path)
+                && gizlet_device::gpu_driver::g31_will_be_active(&self.prefix, &runtime_root, latch_path);
+            if !can_direct_boot_launcher(has_display, ota_trial, needs_g31_probe, false, false) {
+                return None;
+            }
+            let id = auto_launcher(&self.prefix, paths, false, false)?;
+            let inbox_holds = gizlet_packages::inbox::holds(&self.prefix, &id);
+            if inbox_holds {
+                println!("Gizlet session: the profile's launcher {id} waits for pending inbox updates");
+                return None;
+            }
+            let select_held = crate::hold_select::held();
+            if !can_direct_boot_launcher(has_display, ota_trial, needs_g31_probe, inbox_holds, select_held) {
+                println!("Gizlet session: SELECT is held, so the system home stays instead of {id}");
+                paths.stay_home(true);
+                return None;
+            }
+            gizlet_device::device_levels::restore_all_once(&self.prefix);
+            println!("Gizlet session: starting the profile's launcher {id} directly");
+            Some(id)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "gizlet-os")))]
+        {
+            let _ = paths;
+            None
+        }
+    }
+
     fn builtin(&mut self, args: &[String]) -> i32 {
         let runner = Self::runtime_runner();
         #[cfg(all(target_os = "linux", feature = "gizlet-os"))]
@@ -1414,6 +1472,7 @@ mod tests {
     /// Plays the programs' parts from a script: each step says what the next program does.
     struct Script {
         paths: Paths,
+        boot_launcher_id: Option<String>,
         steps: VecDeque<Step>,
         ran: Vec<String>,
         clock: Instant,
@@ -1430,6 +1489,7 @@ mod tests {
         fn new(paths: Paths) -> Script {
             Script {
                 paths,
+                boot_launcher_id: None,
                 steps: VecDeque::new(),
                 ran: Vec::new(),
                 clock: Instant::now(),
@@ -1463,6 +1523,10 @@ mod tests {
     }
 
     impl Runner for Script {
+        fn boot_launcher(&mut self, _paths: &Paths) -> Option<String> {
+            self.boot_launcher_id.take()
+        }
+
         fn builtin(&mut self, args: &[String]) -> i32 {
             self.play("builtin", args)
         }
@@ -2677,5 +2741,51 @@ mod tests {
         assert_eq!(s.builtin_crash_cleanups, 0);
         assert!(!p.session_recovery.exists());
         let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn direct_boot_launcher_skips_builtin_and_keeps_stack_bottom() {
+        let p = paths("direct-boot-launcher");
+        let mut s = Script::new(p.clone())
+            // First process is the profile's default launcher directly (no builtin step!).
+            .step(&format!("run --launcher-mode {HALL}"), 10, 0, |p| {
+                assert_eq!(p.read_state().return_context, None);
+                p.request(app(GAME), Some(launcher())).unwrap();
+            })
+            .step(&format!("run {GAME}"), 45, 0, |p| {
+                assert_eq!(p.read_state().return_to, Some(launcher()));
+            })
+            // Exiting the game returns directly to the profile's default launcher;
+            // voluntary exit 0 falls back to built-in home (--stay-home).
+            .step(&format!("run --launcher-mode {HALL}"), 5, 0, |p| {
+                let ctx = p.read_state().return_context.expect("game exit context");
+                assert_eq!(ctx.app_id.as_deref(), Some(GAME));
+                assert_eq!(ctx.duration_secs, 45);
+                assert_eq!(ctx.exit_code, Some(0));
+            })
+            .step("--stay-home", 0, 0, |_| {});
+        s.boot_launcher_id = Some(HALL.into());
+        assert_eq!(run(&p, &mut s), 0);
+        assert_eq!(
+            s.ran,
+            vec![
+                format!("cli run --launcher-mode {HALL}"),
+                format!("cli run {GAME}"),
+                format!("cli run --launcher-mode {HALL}"),
+                "builtin --stay-home".to_string(),
+            ]
+        );
+        assert!(p.staying_home());
+        let _ = fs::remove_dir_all(p.state.parent().unwrap());
+    }
+
+    #[test]
+    fn direct_boot_launcher_gate_blocks_on_any_safety_condition() {
+        assert!(can_direct_boot_launcher(true, false, false, false, false));
+        assert!(!can_direct_boot_launcher(false, false, false, false, false));
+        assert!(!can_direct_boot_launcher(true, true, false, false, false));
+        assert!(!can_direct_boot_launcher(true, false, true, false, false));
+        assert!(!can_direct_boot_launcher(true, false, false, true, false));
+        assert!(!can_direct_boot_launcher(true, false, false, false, true));
     }
 }

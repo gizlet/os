@@ -2276,8 +2276,13 @@ impl Service {
         }
         self.ensure_osd();
         if !self.menu_capable() {
-            // The display mode may have changed since registration.
-            if let Some((conn, _, _)) = self.supervisors().pop().filter(|(conn, _, _)| self.is_desktop(*conn)) {
+            // The display mode may have changed since registration. Never kill the
+            // profile's home launcher (`is_launcher`), which is stack-bottom Home.
+            if let Some((conn, _, _)) = self
+                .supervisors()
+                .pop()
+                .filter(|(conn, _, _)| self.is_desktop(*conn) && !self.is_launcher(*conn))
+            {
                 self.send_control(conn, "exit");
             }
             return;
@@ -2413,8 +2418,10 @@ impl Service {
             Action::Exit => {
                 self.close_menu();
                 if let Some((conn, id, _)) = self.supervisors().pop() {
-                    println!("system ui: ending {id} from the menu");
-                    self.send_control(conn, "exit");
+                    if !self.is_launcher(conn) {
+                        println!("system ui: ending {id} from the menu");
+                        self.send_control(conn, "exit");
+                    }
                 }
             }
             Action::ReturnHome => {
