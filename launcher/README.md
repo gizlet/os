@@ -673,7 +673,7 @@ Every service provides a settings program, its own full-screen interface for sig
 
 ## System menu
 
-Press FN — or hold SELECT alone for 800 ms on any Player 1 controller (a system-reserved virtual-FN gesture synthesized by `gizlet-inputd` into `BTN_MODE` on all models, including handhelds and external gamepads without a dedicated FN button; short SELECT taps emit a 50 ms pulse on release, and `SELECT` chords such as `SELECT+X` or `SELECT+START` flush `SELECT` first and pass straight through) — at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It is a sheet along the right edge, in the Launcher's colours (its dark or light theme, and kids mode's greener ones), so the left of the game stays in sight. Top to bottom it has, when they apply:
+Press FN — or, on Player 1 controllers without a dedicated physical FN / Home button (neither `BTN_MODE` nor `KEY_HOMEPAGE` advertised on the controller group or its sibling nodes, such as Anbernic RG351MP or retro external gamepads), hold SELECT alone for 1.5 s (a system-reserved virtual-FN gesture synthesized by `gizlet-inputd` into `BTN_MODE`; short SELECT taps emit a 50 ms pulse on release, and `SELECT` chords such as `SELECT+X` or `SELECT+START` flush `SELECT` first and pass straight through; controllers advertising `BTN_MODE` or `KEY_HOMEPAGE` pass `SELECT` straight through at zero latency) — at any time for the system menu, drawn above whatever is on the screen; FN again, B or **Continue** closes it. It is a sheet along the right edge, in the Launcher's colours (its dark or light theme, and kids mode's greener ones), so the left of the game stays in sight. Top to bottom it has, when they apply:
 
 | Row | When | What it does |
 | --- | --- | --- |

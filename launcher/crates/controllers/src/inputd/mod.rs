@@ -717,6 +717,21 @@ mod tests {
             serde_json::from_str::<InputdCommand>(&serde_json::to_string(&sus).unwrap()).unwrap(),
             sus
         );
+
+        // Legacy PhysicalDeviceInfo snapshots without `has_mode` deserialize cleanly as false.
+        let legacy_json = r#"{
+            "id":"builtin","name":"RG351MP","transport":"builtin",
+            "bustype":25,"vendor":1,"product":4488,"version":256,
+            "has_sticks":true,"has_right_stick":true,"has_dpad":true,"has_rumble":false,
+            "has_f1":false,"has_f2":false,"has_fn_switch":false,"connected":true
+        }"#;
+        let legacy: PhysicalDeviceInfo = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.has_mode);
+        let mut with_mode = legacy;
+        with_mode.has_mode = true;
+        let roundtrip: PhysicalDeviceInfo =
+            serde_json::from_str(&serde_json::to_string(&with_mode).unwrap()).unwrap();
+        assert!(roundtrip.has_mode);
     }
 
     #[cfg(unix)]
