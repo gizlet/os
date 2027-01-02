@@ -31,7 +31,7 @@ const ART_KEEP: f64 = 60.0;
 const ART_ICON_KEEP: f64 = 300.0;
 const ART_MAX_REMOTE_FRAMES: usize = 48;
 const ART_MAX_REMOTE_ICONS: usize = 96;
-const ART_MAX_LOCAL_ENTRIES: usize = 64;
+const ART_MAX_LOCAL_ENTRIES: usize = 96;
 const MAX_UPLOADS_PER_FRAME: usize = 2;
 const MAX_FRAME_UPLOADS_PER_FRAME: usize = 1;
 const MAX_UPLOAD_BUDGET: Duration = Duration::from_millis(2);
@@ -50,6 +50,8 @@ static DISK_BYTES_SINCE_PRUNE: AtomicU64 = AtomicU64::new(ART_DISK_PRUNE_STEP);
 pub(super) enum Shape {
     Icon,
     Frame,
+    /// Aspect-preserving local ROM boxart (max 256 px longest side, no square center-crop).
+    BoxArt,
 }
 
 impl Shape {
@@ -57,8 +59,17 @@ impl Shape {
         match self {
             Shape::Icon => 1,
             Shape::Frame => 2,
+            Shape::BoxArt => 3,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SafeReadRoot {
+    /// App-writable profile screenshot directory (`O_NOFOLLOW` contained).
+    ProfileScreenshot(PathBuf),
+    /// Mounted TF/SD card volume root for local ROM boxart (`O_NOFOLLOW` + `image_size` ≤ 4096²).
+    RomVolume(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,8 +81,8 @@ pub(super) struct ArtKey {
     // change the lookup, decode or write destination for this request.
     max_dim: u32,
     /// When set, validate and decode from an `O_NOFOLLOW` descriptor strictly contained
-    /// within this profile directory (used for app-writable screenshot galleries).
-    safe_profile_root: Option<PathBuf>,
+    /// within this trusted root directory.
+    safe_root: Option<SafeReadRoot>,
 }
 
 /// Parameters for drawing a [`Shape::Frame`] texture via [`FrameShader`].
@@ -264,23 +275,45 @@ enum DecodeResult {
 
 impl Prepared {
     fn read(key: &ArtKey, cache_dir: Option<&Path>) -> DecodeResult {
-        if let Some(profile_root) = &key.safe_profile_root {
-            let Ok(validated) =
-                gizlet_screenshots::store::open_validated_screenshot(profile_root, &key.path)
-            else {
-                return DecodeResult::Invalid;
-            };
-            let stamp = validated.stamp;
-            let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
-            if let Some(dir) = disk_cache {
-                if let Some(hit) = read_cached_rgba(dir, key, stamp) {
-                    return DecodeResult::Ready(hit);
+        if let Some(safe_root) = &key.safe_root {
+            let (ext, stamp, bytes) = match safe_root {
+                SafeReadRoot::ProfileScreenshot(profile_root) => {
+                    let Ok(validated) = gizlet_screenshots::store::open_validated_screenshot(
+                        profile_root,
+                        &key.path,
+                    ) else {
+                        return DecodeResult::Invalid;
+                    };
+                    let stamp = validated.stamp;
+                    let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
+                    if let Some(dir) = disk_cache {
+                        if let Some(hit) = read_cached_rgba(dir, key, stamp) {
+                            return DecodeResult::Ready(hit);
+                        }
+                    }
+                    let ext = validated.ext.clone();
+                    let Ok(bytes) = validated.read_bounded() else {
+                        return DecodeResult::Invalid;
+                    };
+                    (ext, stamp, bytes)
                 }
-            }
-            let ext = validated.ext.clone();
-            let Ok(bytes) = validated.read_bounded() else {
-                return DecodeResult::Invalid;
+                SafeReadRoot::RomVolume(vol_root) => {
+                    let Ok(validated) =
+                        gizlet_packages::rom_media::open_validated_cover(vol_root, &key.path)
+                    else {
+                        return DecodeResult::Invalid;
+                    };
+                    let stamp = validated.stamp;
+                    let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
+                    if let Some(dir) = disk_cache {
+                        if let Some(hit) = read_cached_rgba(dir, key, stamp) {
+                            return DecodeResult::Ready(hit);
+                        }
+                    }
+                    (validated.ext, stamp, validated.bytes)
+                }
             };
+            let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
             let Some(owned) = prepare_frame_from_memory(&ext, &bytes, key.max_dim) else {
                 return DecodeResult::Invalid;
             };
@@ -317,7 +350,7 @@ impl Prepared {
         }
         let owned = match key.shape {
             Shape::Icon => prepare_icon(&key.path),
-            Shape::Frame => prepare_frame(&key.path, key.max_dim),
+            Shape::Frame | Shape::BoxArt => prepare_frame(&key.path, key.max_dim),
         };
         let Some(owned) = owned else { return DecodeResult::Invalid };
         let prepared = unsafe {
@@ -999,7 +1032,7 @@ impl ArtCache {
     pub fn prune_local_icons(&mut self, keep: &HashSet<(&Path, Option<apps::FileId>)>) {
         let opaque_by_id = &mut self.opaque_by_id;
         self.loaded.retain(|key, entry| {
-            if !entry.local {
+            if !entry.local || key.shape == Shape::BoxArt {
                 return true;
             }
             let alive = keep.contains(&(key.path.as_path(), key.stamp));
@@ -1039,8 +1072,102 @@ impl ArtCache {
 
     /// True unless the local icon at `(path, stamp)` is already loaded and has transparent pixels.
     pub fn local_icon_opaque(&self, path: &Path, stamp: Option<apps::FileId>) -> bool {
-        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
+        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_root: None };
         self.loaded.get(&key).map_or(true, |e| e.opaque)
+    }
+
+    /// Renders a local boxart texture inside a square tile `(x, y, side, side)` without cropping
+    /// titles: near-square covers (`0.84..=1.19`) fill edge-to-edge; portrait (FC/SFC/GBA/PSP/MD)
+    /// and landscape (SNES/N64/4:3) boxart renders aspect-fit centered over a soft platform-tinted matte card.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_box_art_tile(
+        &mut self,
+        p: &Painter,
+        tex: ffi::Texture2D,
+        x: f32,
+        y: f32,
+        side: f32,
+        radius: f32,
+        accent: Color,
+        grayscale: f32,
+        tint: Color,
+    ) {
+        if tex.id == 0 || side <= 0.0 || tex.width <= 0 || tex.height <= 0 {
+            return;
+        }
+        let pal = p.colors();
+        let border = if pal.dark { (0.09f32, 1.0f32) } else { (0.08f32, 0.0f32) };
+        let aspect = tex.width as f32 / tex.height as f32;
+        if (0.84..=1.19).contains(&aspect) {
+            self.draw_frame_styled(
+                p,
+                tex,
+                FrameDraw {
+                    x,
+                    y,
+                    w: side,
+                    h: side,
+                    radius,
+                    scrim: false,
+                    tint,
+                    window: None,
+                    parallax_x: 0.0,
+                    zoom: 1.0,
+                    border: Some(border),
+                },
+                grayscale,
+            );
+            return;
+        }
+
+        // Aspect-fit matte card for portrait or landscape boxart (prevents title cropping).
+        let base_accent = if grayscale > 0.5 {
+            super::glyphs::grayscale_color(accent)
+        } else {
+            accent
+        };
+        let matte_top = if pal.dark {
+            rayui::theme::mix(base_accent, rayui::theme::rgb(0x161b26), 0.72)
+        } else {
+            rayui::theme::mix(base_accent, rayui::theme::rgb(0xeef1f6), 0.78)
+        };
+        let matte_bot = if pal.dark {
+            rayui::theme::mix(base_accent, rayui::theme::rgb(0x0d1018), 0.84)
+        } else {
+            rayui::theme::mix(base_accent, rayui::theme::rgb(0xdce2ec), 0.84)
+        };
+        super::glyphs::rounded_gradient(p, x, y, side, side, radius, matte_top, matte_bot);
+        p.outline(x, y, side, side, radius, 1.0, super::glyphs::hairline(p));
+
+        let pad = (side * 0.055).clamp(3.0, 8.0);
+        let max_w = (side - pad * 2.0).max(8.0);
+        let max_h = (side - pad * 2.0).max(8.0);
+        let (dw, dh) = if aspect >= 1.0 {
+            (max_w, (max_w / aspect).max(4.0))
+        } else {
+            ((max_h * aspect).max(4.0), max_h)
+        };
+        let dx = x + (side - dw) * 0.5;
+        let dy = y + (side - dh) * 0.5;
+        p.shadow(dx, dy + 1.0, dw, dh, 3.0, 6.0, 0.35);
+        self.draw_frame_styled(
+            p,
+            tex,
+            FrameDraw {
+                x: dx,
+                y: dy,
+                w: dw,
+                h: dh,
+                radius: 3.0,
+                scrim: false,
+                tint,
+                window: None,
+                parallax_x: 0.0,
+                zoom: 1.0,
+                border: Some(border),
+            },
+            grayscale,
+        );
     }
 
     /// Draws a texture with GPU smooth reading scrim, antialiased rounded corners,
@@ -1271,8 +1398,8 @@ impl ArtCache {
     }
 
     fn remote_key(&self, path: &Path, shape: Shape) -> ArtKey {
-        let max_dim = if shape == Shape::Icon { 256 } else { self.frame_max_dim };
-        ArtKey { path: path.to_path_buf(), stamp: None, shape, max_dim, safe_profile_root: None }
+        let max_dim = if matches!(shape, Shape::Icon | Shape::BoxArt) { 256 } else { self.frame_max_dim };
+        ArtKey { path: path.to_path_buf(), stamp: None, shape, max_dim, safe_root: None }
     }
 
     fn screenshot_key(&self, profile_dir: &Path, path: &Path) -> ArtKey {
@@ -1281,8 +1408,39 @@ impl ArtCache {
             stamp: None,
             shape: Shape::Frame,
             max_dim: self.frame_max_dim,
-            safe_profile_root: Some(profile_dir.to_path_buf()),
+            safe_root: Some(SafeReadRoot::ProfileScreenshot(profile_dir.to_path_buf())),
         }
+    }
+
+    fn rom_boxart_key(&self, vol_root: &Path, path: &Path) -> ArtKey {
+        ArtKey {
+            path: path.to_path_buf(),
+            stamp: None,
+            shape: Shape::BoxArt,
+            max_dim: 256,
+            safe_root: Some(SafeReadRoot::RomVolume(vol_root.to_path_buf())),
+        }
+    }
+
+    /// Requests an aspect-preserving local ROM boxart cover validated via `O_NOFOLLOW`
+    /// inside `vol_root` (≤ 16 MiB, ≤ 4096×4096) and cached in the 32 MiB `art-v1` RGBA8 cache.
+    pub fn request_rom_boxart(
+        &mut self,
+        vol_root: &Path,
+        path: &Path,
+        visible: bool,
+        now: f64,
+    ) -> Option<ffi::Texture2D> {
+        if self.missing_local.contains(&(path.to_path_buf(), None)) {
+            return None;
+        }
+        let key = self.rom_boxart_key(vol_root, path);
+        self.lookup(key, true, visible, now).map(|(tex, _)| tex)
+    }
+
+    /// Clears any local missing/invalid tombstones under `path` (e.g. when a user changes custom cover).
+    pub fn clear_local_tombstone(&mut self, path: &Path) {
+        self.missing_local.retain(|(p, _)| p != path);
     }
 
     pub fn get_screenshot(&mut self, profile_dir: &Path, path: &Path, now: f64) -> Option<(ffi::Texture2D, f32)> {
@@ -1317,7 +1475,7 @@ impl ArtCache {
             return None;
         }
         self.lookup(
-            ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_profile_root: None },
+            ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_root: None },
             true,
             visible,
             now,
@@ -1437,8 +1595,8 @@ mod tests {
     #[test]
     fn visible_request_promotes_queued_prefetch_item() {
         let mut state = QueueState::default();
-        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
-        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
+        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_root: None };
+        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_root: None };
         state.low.push_back(k1.clone());
         state.low.push_back(k2.clone());
         if let Some(pos) = state.low.iter().position(|item| item == &k2) {
@@ -1459,7 +1617,7 @@ mod tests {
     fn disk_cache_roundtrips_and_invalidates_on_stamp_change() {
         let dir = std::env::temp_dir().join(format!("gizlet-art-disk-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame, max_dim: 640, safe_profile_root: None };
+        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame, max_dim: 640, safe_root: None };
         let prepared = Prepared {
             pixels: vec![12, 34, 56, 255, 78, 90, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255],
             width: 2,
@@ -1555,7 +1713,7 @@ mod tests {
             stamp: None,
             shape: Shape::Icon,
             max_dim: 256,
-            safe_profile_root: None,
+            safe_root: None,
         };
         cache.pending.insert(remote_hi.clone(), Pending { visible: true, local: false });
         cache.pending.insert(remote_lo.clone(), Pending { visible: false, local: false });

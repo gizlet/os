@@ -990,6 +990,12 @@ pub struct VolumeMatchCache {
     pub results: Vec<StatelessRuleResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generic_matches: Vec<GenericRomMatch>,
+    /// Local boxart covers and preview videos discovered during scan (`rel_path_lower -> ResolvedLocalMedia`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_media: BTreeMap<String, crate::rom_media::ResolvedLocalMedia>,
+    /// True once `local_media` has been populated for this volume index (old caches without it re-index cleanly).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub media_indexed: bool,
 }
 
 impl VolumeMatchCache {
@@ -1399,6 +1405,29 @@ where
         installed_runtimes,
         cancel,
     )?;
+    // Resolve local boxart & preview video paths from the already-scanned VolumeFileIndex
+    // (ZERO extra SD directory walks; reads only discovered Pegasus/ES manifests with O_NOFOLLOW).
+    let plat_by_id: HashMap<&str, Option<&str>> = rules
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.platform.as_deref()))
+        .collect();
+    let mut media_targets: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+    for r in &results {
+        let plat = plat_by_id.get(r.id.as_str()).copied().flatten();
+        for m in &r.matches {
+            media_targets.push((m.display_path.as_str(), m.zip_entry.as_deref(), plat));
+        }
+    }
+    for gm in &generic_matches {
+        media_targets.push((
+            gm.display_path.as_str(),
+            gm.zip_entry.as_deref(),
+            Some(gm.platform.as_str()),
+        ));
+    }
+    let local_media =
+        crate::rom_media::resolve_volume_media_map(&resolve_root, file_idx, &media_targets);
     let label = if !vol.label.is_empty() {
         vol.label.clone()
     } else if !file_idx.label.is_empty() {
@@ -1422,6 +1451,8 @@ where
         generic_complete: true,
         results,
         generic_matches,
+        local_media,
+        media_indexed: true,
     };
     save_volume_match_cache(prefix, &cache).map_err(ScanRunError::Message)?;
     Ok(cache)
@@ -2025,6 +2056,8 @@ fn build_offline_preview_match_cache_with_context(
         generic_complete: true,
         results,
         generic_matches,
+        local_media: BTreeMap::new(),
+        media_indexed: false,
     }
 }
 
@@ -2364,6 +2397,8 @@ pub struct RomGameRow {
     pub exact_source: Option<ExactRomSource>,
     /// Present when this row belongs to the orthogonal dedicated "Manual Add" tab.
     pub manual_source: Option<ManualRomEntry>,
+    /// Locally discovered boxart cover & preview video on the ROM's storage volume.
+    pub local_media: Option<crate::rom_media::ResolvedLocalMedia>,
 }
 
 impl RomGameRow {
@@ -3191,6 +3226,15 @@ pub fn build_rom_games_full(
                 }
             }
 
+            let local_media = resolved_exact_source.as_ref().and_then(|ex| {
+                let key = crate::rom_media::normalize_rel_path(&ex.display_path)?
+                    .to_ascii_lowercase();
+                match_caches
+                    .get(&ex.volume_key)
+                    .and_then(|mc| mc.local_media.get(&key))
+                    .cloned()
+            });
+
             let cand = RomGameRow {
                 repo: first.repo.clone(),
                 id: first.id.clone(),
@@ -3220,6 +3264,7 @@ pub fn build_rom_games_full(
                 generic_source: None,
                 exact_source: resolved_exact_source,
                 manual_source: None,
+                local_media,
             };
 
             let cand_is_primary = exact_winner
@@ -3371,6 +3416,9 @@ pub fn build_rom_games_full(
                     .title_for(&fk)
                     .map(str::to_string)
                     .unwrap_or_else(|| generic_rom_title(&gm.display_path));
+                let local_media = crate::rom_media::normalize_rel_path(&gm.display_path)
+                    .map(|k| k.to_ascii_lowercase())
+                    .and_then(|k| mc.local_media.get(&k).cloned());
                 rows.push(RomGameRow {
                     repo: String::new(),
                     id: gm.synthetic_id.clone(),
@@ -3408,6 +3456,7 @@ pub fn build_rom_games_full(
                     }),
                     exact_source: None,
                     manual_source: None,
+                    local_media,
                 });
                 emitted_idx.insert(gm.synthetic_id.clone(), rows.len() - 1);
             }
@@ -3521,6 +3570,9 @@ pub fn build_rom_games_full(
             }),
             exact_source: None,
             manual_source: None,
+            local_media: crate::rom_media::normalize_rel_path(&m.display_path)
+                .map(|k| k.to_ascii_lowercase())
+                .and_then(|k| match_caches.get(&card.volume_key).and_then(|mc| mc.local_media.get(&k)).cloned()),
         });
         emitted_idx.insert(synthetic_id, rows.len() - 1);
     }
@@ -3561,6 +3613,7 @@ pub fn build_manual_rom_games(
     let installed_by_id: HashMap<&str, &App> = installed_apps.iter().map(|a| (a.id(), a)).collect();
     let reg = gizlet_base::platforms::current();
     let mut rows = Vec::with_capacity(overrides.manual_games.len());
+    let mut media_cache = crate::rom_media::MediaDirCache::default();
 
     for entry in &overrides.manual_games {
         let desc = gizlet_rom::generic::generic_rule_for_platform(&entry.platform);
@@ -3614,6 +3667,20 @@ pub fn build_manual_rom_games(
             .map(|d| Arc::from([d.clone()]))
             .unwrap_or_else(|| Arc::from([]));
 
+        let local_media = card
+            .filter(|c| c.online)
+            .and_then(|c| c.mount_root.as_deref())
+            .and_then(|vol_root| {
+                let res = media_cache.resolve_single_rom(
+                    vol_root,
+                    &entry.display_path,
+                    entry.zip_entry.as_deref(),
+                    Some(entry.platform.as_str()),
+                    &reg,
+                );
+                res.has_media().then_some(res)
+            });
+
         rows.push(RomGameRow {
             repo: String::new(),
             id: entry.id.clone(),
@@ -3643,6 +3710,7 @@ pub fn build_manual_rom_games(
             generic_source: None,
             exact_source: None,
             manual_source: Some(entry.clone()),
+            local_media,
         });
     }
 
@@ -3814,7 +3882,8 @@ pub fn provision_direct_launch_shell(
             .collect()
     };
 
-    let has_icon = cached_icon_path.is_some_and(Path::is_file);
+    let existing_icon_path = library.apps_rw_dir().join(&game.id).join("icon.png");
+    let has_icon = cached_icon_path.is_some_and(Path::is_file) || existing_icon_path.is_file();
     let mut manifest_obj = serde_json::json!({
         "schema": 5,
         "kind": "app",
@@ -3856,6 +3925,9 @@ pub fn provision_direct_launch_shell(
     // inbox / Wi-Fi / Store installs never overwrite each other's `origins.json` entries
     // and any origin-write error is propagated. Generic per-ROM shells keep `repo = ""` so
     // Store updates never clobber an individual ROM shell with its platform descriptor.
+    let prev_prefer_store_icon = store
+        .origin(&game.id)
+        .is_some_and(|o| o.prefer_store_icon);
     let origin = Origin {
         repo: if is_standalone_shell {
             String::new()
@@ -3865,6 +3937,8 @@ pub fn provision_direct_launch_shell(
         category: Some("game".into()),
         platform: game.platform.clone(),
         requires_local_assets: true,
+        managed_by_rom_index: true,
+        prefer_store_icon: prev_prefer_store_icon,
         tags: (!game.tags.is_empty()).then(|| game.tags.clone()),
         repository_id: None,
         version: DIRECT_LAUNCH_VERSION.into(),
@@ -3949,7 +4023,13 @@ pub fn projected_primary_binding_for_app_id(
     app_id: &str,
     mounted: &MountedVolumes,
 ) -> Option<(String, local_assets::SlotBinding)> {
-    let rules = load_rom_rules(prefix);
+    let library = Library::new(prefix.to_path_buf());
+    let cached = load_rom_rules(prefix);
+    let rules = if cached.entries.is_empty() {
+        crate::rom_index::load_active_rom_index(&library).to_rules_cache()
+    } else {
+        cached
+    };
     if rules.entries.is_empty() {
         return None;
     }
@@ -4433,6 +4513,7 @@ mod tests {
             generic_source: None,
             exact_source: None,
             manual_source: None,
+            local_media: None,
         };
         assert_eq!(row.rgb(), None);
         row.color = Some(" #34b6ff ".into());
@@ -4637,6 +4718,7 @@ mod tests {
             generic_source: None,
             exact_source: None,
             manual_source: None,
+            local_media: None,
         };
         let err = provision_direct_launch_shell(
             &base,

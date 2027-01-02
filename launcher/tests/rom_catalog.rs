@@ -1720,6 +1720,8 @@ fn generic_single_rom_zip_prefers_outer_title_decodes_gbk_sjis_and_preserves_b64
         offline_preview: false,
         generic_complete: false,
         results: Vec::new(),
+        local_media: BTreeMap::new(),
+        media_indexed: false,
         generic_matches: vec![
             rom_catalog::GenericRomMatch {
                 synthetic_id: "io.gizlet.rom.gb.legacy000001".into(),
@@ -1866,6 +1868,8 @@ fn rescanning_installed_gbk_and_sjis_zip_preserves_synthetic_id_and_saves() {
         offline_preview: false,
         generic_complete: false,
         results: Vec::new(),
+        local_media: BTreeMap::new(),
+        media_indexed: false,
         generic_matches: vec![
             rom_catalog::GenericRomMatch {
                 synthetic_id: pre_ota_gbc_id.clone(),
@@ -2491,6 +2495,270 @@ fn t329_additional_binding_and_orthogonal_manual_tab_and_t337_saves() {
         .flatten()
         .any(|e| e.file_name().to_string_lossy().starts_with("aria.srm.bak."));
     assert!(has_bak, "conflict import must create .bak backup");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rom_index_offline_builtin_external_semver_gc_exemption_and_batch_shell_materialization() {
+    use flate2::{write::GzEncoder, Compression};
+    use gizlet_packages::rom_index::{
+        self, load_active_rom_index, materialize_rom_shells_batch, RomIndexFile, RomIndexSource,
+        ROM_INDEX_RUNTIME_ID, ROM_INDEX_SQFS_ENTRY,
+    };
+    use gizlet_packages::rom_media;
+
+    let base = temp_dir("rom-index-e2e");
+    let card = base.join("tf2");
+    fs::create_dir_all(card.join("roms/nes/media/box2dfront")).unwrap();
+    fs::create_dir_all(card.join("roms/nes/media/video")).unwrap();
+    fs::write(card.join("roms/nes/Contra.nes"), b"NES\x1aCONTRA_INDEX_TEST").unwrap();
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // signature
+        0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', // IHDR
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, // 2x2
+        0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73,
+    ];
+    fs::write(card.join("roms/nes/media/box2dfront/Contra.png"), tiny_png).unwrap();
+    let tiny_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+    fs::write(card.join("roms/nes/media/video/Contra.mp4"), tiny_mp4).unwrap();
+    fs::write(
+        card.join("roms/nes/metadata.pegasus.txt"),
+        b"game: Contra\nfile: Contra.nes\nassets.boxFront: media/box2dfront/Contra.png\nassets.video: media/video/Contra.mp4\n",
+    )
+    .unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:ROM-INDEX-E2E".into(),
+        label: "TF2".into(),
+        mount_root: card_canon.clone(),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let lib = Library::new(base.clone());
+    let store = Store::new(&lib);
+
+    // 1. Built-in `gizlet-rom-index` works 100% offline with zero external runtime installed.
+    let active_builtin = load_active_rom_index(&lib);
+    assert_eq!(active_builtin.source, RomIndexSource::Builtin);
+    assert!(!active_builtin.index.entries.is_empty());
+
+    // 2. Installing a newer hidden `io.gizlet.runtime-rom-index` overrides built-in AND is exempt from GC.
+    let rt_dir = lib.runtimes_dir().join(ROM_INDEX_RUNTIME_ID);
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(
+        rt_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 3,
+            "kind": "runtime",
+            "runtime": 1,
+            "id": ROM_INDEX_RUNTIME_ID,
+            "name": "Gizlet ROM Index",
+            "version": "99.0.0",
+            "tier": "lite",
+            "target": apps::device_target(),
+            "rootfs": "rom-index.sqfs"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let custom_entry = RomRuleEntry {
+        repo: "github.com/gizlet/nes-contra".into(),
+        id: "io.gizlet.nes.contra".into(),
+        platform: Some("nes".into()),
+        name: "Contra".into(),
+        names: BTreeMap::from([("zh-CN".into(), "魂斗罗".into())]),
+        tags: vec!["action".into()],
+        color: Some("#d9484d".into()),
+        device_icon_url: None,
+        runner: Some("github.com/gizlet/runtime-rag".into()),
+        runner_id: None,
+        runtimes: Vec::new(),
+        args: vec!["--core".into(), "nestopia".into()],
+        entry: Some("rom/game.nes".into()),
+        can_direct_launch: true,
+        asset: "rom".into(),
+        kind: AssetKind::File,
+        mount: "rom/game.nes".into(),
+        required: true,
+        download: false,
+        generic: false,
+        downloads: 0,
+        fame: 0,
+        detect: vec![DetectRule {
+            extensions: vec![".nes".into()],
+            checks: vec![DetectCheck {
+                contains: Some(StringOrVec(vec!["CONTRA_INDEX_TEST".into()])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let ext_idx = RomIndexFile {
+        schema: rom_index::ROM_INDEX_SCHEMA,
+        version: "99.0.0".into(),
+        epoch: 1,
+        rev: 99999,
+        entries: vec![custom_entry],
+    };
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&serde_json::to_vec(&ext_idx).unwrap()).unwrap();
+    fs::write(rt_dir.join(ROM_INDEX_SQFS_ENTRY), gz.finish().unwrap()).unwrap();
+
+    let active_ext = load_active_rom_index(&lib);
+    assert_eq!(active_ext.source, RomIndexSource::ExternalSquashFs);
+    assert_eq!(active_ext.version(), "99.0.0");
+
+    // Unused runtime GC must NEVER remove `io.gizlet.runtime-rom-index`.
+    let removed_rts = lib.gc_runtimes();
+    assert!(
+        !removed_rts.iter().any(|id| id == ROM_INDEX_RUNTIME_ID),
+        "system data runtime io.gizlet.runtime-rom-index must be exempt from GC"
+    );
+    assert!(rt_dir.is_dir());
+
+    // 3. Pre-install legacy Store ROM shell with custom `icon.png` + save, plus a Port app untouched.
+    let contra_dir = lib.apps_rw_dir().join("io.gizlet.nes.contra");
+    fs::create_dir_all(&contra_dir).unwrap();
+    fs::write(contra_dir.join("icon.png"), tiny_png).unwrap();
+    fs::write(
+        contra_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 5,
+            "kind": "app",
+            "runtime": 1,
+            "id": "io.gizlet.nes.contra",
+            "name": "Contra Old",
+            "version": "1.0.0",
+            "category": "game",
+            "platform": "nes",
+            "target": apps::device_target(),
+            "tier": "lite",
+            "runner": "github.com/gizlet/runtime-old",
+            "entry": "rom/game.nes",
+            "icon": "icon.png",
+            "assets": [{
+                "name": "rom",
+                "kind": "file",
+                "mount": "rom/game.nes",
+                "download": false,
+                "required": true
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let contra_saves = lib.saves("io.gizlet.nes.contra");
+    fs::create_dir_all(&contra_saves).unwrap();
+    fs::write(contra_saves.join("game.srm"), b"PRECIOUS_USER_SAVE").unwrap();
+
+    let port_dir = lib.apps_rw_dir().join("io.gizlet.port.stardew");
+    fs::create_dir_all(&port_dir).unwrap();
+    let port_manifest = serde_json::json!({
+        "schema": 5,
+        "kind": "app",
+        "runtime": 1,
+        "id": "io.gizlet.port.stardew",
+        "name": "Stardew Valley",
+        "version": "1.5.6",
+        "category": "game",
+        "platform": "port",
+        "target": apps::device_target(),
+        "tier": "lite",
+        "entry": "bin/stardew",
+        "assets": [{
+            "name": "data",
+            "kind": "dir",
+            "mount": "gamedata",
+            "download": false,
+            "required": true
+        }]
+    })
+    .to_string();
+    fs::write(port_dir.join("manifest.json"), &port_manifest).unwrap();
+
+    // 4. Scan + Match + Batch Materialize shells!
+    let cancel = AtomicBool::new(false);
+    let rules = active_ext.to_rules_cache();
+    local_assets::refresh_volume_file_index(
+        &base,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let mc = match_mounted_volume_and_save(&base, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("match cache");
+    assert!(mc.media_indexed, "local media must be indexed in the same pass");
+    let media_entry = mc
+        .local_media
+        .get("roms/nes/contra.nes")
+        .expect("Tianma/Pegasus manifest media discovered");
+    assert_eq!(media_entry.cover_rel.as_deref(), Some("roms/nes/media/box2dfront/Contra.png"));
+    assert_eq!(media_entry.video_rel.as_deref(), Some("roms/nes/media/video/Contra.mp4"));
+
+    // Validate local cover & video guards.
+    assert!(rom_media::open_validated_cover(&card_canon, &card_canon.join("roms/nes/media/box2dfront/Contra.png")).is_ok());
+    assert!(rom_media::validate_local_video(&card_canon, &card_canon.join("roms/nes/media/video/Contra.mp4")).is_ok());
+    fs::write(card_canon.join("roms/nes/fake.mp4"), b"NOT_A_VIDEO_FILE").unwrap();
+    assert!(rom_media::validate_local_video(&card_canon, &card_canon.join("roms/nes/fake.mp4")).is_err());
+
+    let mut progress_seen = false;
+    let summary = materialize_rom_shells_batch(
+        &base,
+        &lib,
+        &store,
+        &rules,
+        &mounted,
+        &cancel,
+        &mut |_| progress_seen = true,
+    )
+    .unwrap();
+    assert!(progress_seen);
+    assert_eq!(summary.refreshed, 1, "existing pure ROM shell refreshed by rom-index");
+
+    let refreshed_contra = lib.get("io.gizlet.nes.contra").unwrap();
+    assert_eq!(
+        refreshed_contra.manifest.runner.as_deref(),
+        Some("github.com/gizlet/runtime-rag")
+    );
+    assert_eq!(refreshed_contra.manifest.icon.as_deref(), Some("icon.png"));
+    assert_eq!(fs::read(contra_dir.join("icon.png")).unwrap(), tiny_png);
+    assert_eq!(fs::read(contra_saves.join("game.srm")).unwrap(), b"PRECIOUS_USER_SAVE");
+    let origin = store.origin("io.gizlet.nes.contra").expect("origin recorded");
+    assert!(origin.managed_by_rom_index);
+    assert_eq!(origin.repo, "github.com/gizlet/nes-contra");
+    assert_eq!(fs::read_to_string(port_dir.join("manifest.json")).unwrap(), port_manifest);
+
+    // Second run is a zero-write no-op (`unchanged == 1`).
+    let summary2 = materialize_rom_shells_batch(
+        &base,
+        &lib,
+        &store,
+        &rules,
+        &mounted,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary2.unchanged, 1);
+    assert_eq!(summary2.created, 0);
+    assert_eq!(summary2.refreshed, 0);
+
+    // Verify `Store::updates()` skips `managed_by_rom_index` shells (zero Store update queries!).
+    let (_origin_u, api_url, requests, stop) = spawn_mock_api(|_| (200, r#"{"updates":[]}"#.into()));
+    let net_store = Store::with_api(&lib, &api_url);
+    let updates = net_store.updates(&lib).unwrap();
+    assert!(updates.is_empty());
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "Store::updates() must not query remote API when only managed_by_rom_index ROM shells exist"
+    );
+    drop(stop);
 
     let _ = fs::remove_dir_all(&base);
 }

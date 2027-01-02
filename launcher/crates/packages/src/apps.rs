@@ -695,6 +695,28 @@ impl Manifest {
         Some([byte(0)?, byte(2)?, byte(4)?])
     }
 
+    /// True when this package is a pure shared-runtime retro ROM shell (no bundled code
+    /// payload/rootfs, requires local ROM asset, non-native/non-Port platform).
+    /// Native apps and Ports (Stardew/GTA/etc.) return `false` and are never touched by `rom-index`.
+    pub fn is_pure_rom_shell(&self) -> bool {
+        if self.kind() != Kind::App
+            || self.is_generic_rom_descriptor()
+            || self.runner.is_none()
+            || self.payload.is_some()
+            || self.rootfs.is_some()
+            || !self.requires_local_assets()
+        {
+            return false;
+        }
+        let plat = self
+            .platform
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        !plat.is_empty() && !matches!(plat.as_str(), "native" | "port" | "portmaster")
+    }
+
     /// True when this Schema 5 runner app (with no SquashFS `payload`) declares an `entry`
     /// covered by a `download = false` local slot (`kind = "file"` exact match or `kind = "dir"`
     /// prefix match, including `mount == ""`).
@@ -1179,6 +1201,12 @@ impl App {
         self.pending_gzl.is_some()
     }
 
+    /// True when this app is a pure shared-runtime retro ROM shell (eligible for `rom-index`
+    /// management; native apps and Ports return `false`).
+    pub fn is_pure_rom_shell(&self) -> bool {
+        self.manifest.is_pure_rom_shell()
+    }
+
     /// A service's settings program, when its manifest names one.
     pub fn settings(&self) -> Option<PathBuf> {
         self.manifest.settings.as_ref().map(|s| self.dir.join(s))
@@ -1481,6 +1509,10 @@ impl Library {
         Ok((runner, deps))
     }
 
+    /// System data runtimes (such as `io.gizlet.runtime-rom-index`) that are never
+    /// referenced by individual app manifests and must be exempted from runtime GC.
+    pub const SYSTEM_DATA_RUNTIMES: &'static [&'static str] = &["io.gizlet.runtime-rom-index"];
+
     /// Removes unreferenced, unmounted runtimes under `packages/runtimes/` under the library lock.
     pub fn gc_runtimes(&self) -> Vec<String> {
         let Some(_lock) = self.lock(true) else { return Vec::new() };
@@ -1521,7 +1553,10 @@ impl Library {
         let mut removed = Vec::new();
         for rt in all_runtimes {
             let id = rt.id().to_owned();
-            if referenced.contains(&id) || crate::layout::is_runtime_mounted(&id) {
+            if referenced.contains(&id)
+                || Self::SYSTEM_DATA_RUNTIMES.iter().any(|sys| *sys == id)
+                || crate::layout::is_runtime_mounted(&id)
+            {
                 continue;
             }
             let Ok(_unused) = self.not_running(&root, &id) else { continue };

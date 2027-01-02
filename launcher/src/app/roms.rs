@@ -2,21 +2,24 @@
 //! multi-card selection, platform filtering (`L2`/`R2`), on-demand Store install
 //! with auto-launch, and offline direct-launch fallback.
 
-use super::{App, Dialog, DialogAction, DialogDetail, Item, ItemId, ItemValue, Page};
+use super::{App, Dialog, DialogAction, DialogDetail, Item, ItemId, ItemValue, Page, ResolvedRomArt};
 use crate::i18n::T;
 use crate::input::Action;
+use gizlet_base::settings::RomCoverSource;
 use gizlet_packages::apps::{Kind, Library};
 use gizlet_packages::gizlet_rom::generic::{
     descriptor_extensions, descriptor_runtime_label, file_matches_descriptor,
     runtime_id_for_runner,
 };
 use gizlet_packages::gizlet_rom::matcher::{filter_unclaimed_picker_shells, PickerShellCandidate};
-use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, ScanProgress};
+use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, ScanPhase, ScanProgress};
 use gizlet_packages::rom_catalog::{
     self, RomCard, RomGameRow, RomGameState, RomRulesCache, VolumeMatchCache,
 };
+use gizlet_packages::rom_index::{self, MaterializeSummary, RomIndexSource};
+use gizlet_packages::rom_media;
 use gizlet_packages::rom_overrides::{
-    self, AdditionalBinding, ManualRomEntry, RomOverridesFile,
+    self, AdditionalBinding, CustomCoverRef, ManualRomEntry, RomOverridesFile,
 };
 use gizlet_packages::rom_saves::{
     self, SaveCandidate, SaveImportAction, SaveImportMode, SaveImportState, SaveImportSummary,
@@ -52,10 +55,12 @@ pub enum RomsScope {
 /// Action cards inside the right-pane `工具` (`Tools`) menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomsToolAction {
+    UpdateIndex,
     FastScan,
     DeepScan,
-    SyncRules,
     ImportSaves,
+    CoverSource,
+    LocalVideos,
     ClearOfflineCards,
 }
 
@@ -95,9 +100,18 @@ pub struct RomMatchPickerState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RomsJobKind {
     AutoInit,
-    SyncRules,
+    UpdateIndex,
     FastScan,
     DeepScan,
+}
+
+/// Explicit 4-stage progress for visible indexing & shell materialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RomsJobStage {
+    SyncIndex,
+    ScanCard { files_visited: usize },
+    MatchRoms { checked: usize, total: usize, found: usize },
+    MaterializeShells { done: usize, total: usize },
 }
 
 type LoadedAssetState = (
@@ -105,11 +119,24 @@ type LoadedAssetState = (
     local_assets::AssetIndex,
 );
 
+/// Stamp of the active external `io.gizlet.runtime-rom-index` manifest (or `None` when using built-in).
+fn rom_index_runtime_stamp(library: &Library) -> Option<(SystemTime, u64)> {
+    let rt = library.find_runtime(rom_index::ROM_INDEX_RUNTIME_ID).ok()?;
+    let meta = std::fs::metadata(rt.dir.join("manifest.json")).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+type CachedRomIndex = (
+    RomRulesCache,
+    String,
+    RomIndexSource,
+    Option<(SystemTime, u64)>,
+);
+
 struct RomsDiskSnapshot {
     mounted: Option<MountedVolumes>,
-    /// `None` means `rom-rules.json` matched the already-loaded `(mtime, len)` stamp and
-    /// was not re-read or re-parsed.
-    rules: Option<(RomRulesCache, Option<(SystemTime, u64)>)>,
+    /// `None` means the active `rom-index` runtime stamp matched the already-loaded index.
+    rules: Option<CachedRomIndex>,
     overrides: RomOverridesFile,
     cards: Vec<RomCard>,
     match_caches: HashMap<String, VolumeMatchCache>,
@@ -161,10 +188,13 @@ fn rebind_unready_installed_apps(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_roms_worker_snapshot(
     prefix: &std::path::Path,
     library: &Library,
     rules: RomRulesCache,
+    index_version: String,
+    index_source: RomIndexSource,
     installed_apps: &[gizlet_packages::apps::App],
     mounted: &MountedVolumes,
     include_mounted: bool,
@@ -178,10 +208,10 @@ fn finish_roms_worker_snapshot(
     let overrides = rom_overrides::load(prefix);
     let played_times = library.played();
     let asset_state = Some(load_asset_state(prefix));
-    let rules_stamp = rom_catalog::rom_rules_stamp(prefix);
+    let rules_stamp = rom_index_runtime_stamp(library);
     RomsDiskSnapshot {
         mounted: include_mounted.then(|| mounted.clone()),
-        rules: Some((rules, rules_stamp)),
+        rules: Some((rules, index_version, index_source, rules_stamp)),
         overrides,
         cards,
         match_caches,
@@ -191,9 +221,11 @@ fn finish_roms_worker_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_roms_scan_work<F>(
+fn run_roms_scan_work<F, M>(
     prefix: &std::path::Path,
     rules: RomRulesCache,
+    index_version: String,
+    index_source: RomIndexSource,
     installed_apps: &[gizlet_packages::apps::App],
     mounted: MountedVolumes,
     target_volume: Option<&str>,
@@ -202,9 +234,11 @@ fn run_roms_scan_work<F>(
     no_roots_msg: &str,
     cancel: &AtomicBool,
     on_progress: &mut F,
-) -> (RomsDiskSnapshot, Option<String>)
+    on_materialize: &mut M,
+) -> (RomsDiskSnapshot, MaterializeSummary, Option<String>)
 where
     F: FnMut(&ScanProgress),
+    M: FnMut(usize, usize),
 {
     let error = if let Some(vk) = target_volume {
         if !mounted.scannable_volumes(prefix).iter().any(|v| v.key == vk) {
@@ -238,25 +272,44 @@ where
         .map(|e| e.to_string())
     };
     let library = Library::new(prefix.to_path_buf());
+    let store = Store::new(&library);
+    let materialize = if error.is_none() && !cancel.load(Ordering::Acquire) {
+        rom_index::materialize_rom_shells_batch(
+            prefix,
+            &library,
+            &store,
+            &rules,
+            &mounted,
+            cancel,
+            &mut |mp| on_materialize(mp.done, mp.total),
+        )
+        .unwrap_or_default()
+    } else {
+        MaterializeSummary::default()
+    };
     let snapshot = finish_roms_worker_snapshot(
         prefix,
         &library,
         rules,
+        index_version,
+        index_source,
         installed_apps,
         &mounted,
         true,
         error.is_none(),
         cancel,
     );
-    (snapshot, error)
+    (snapshot, materialize, error)
 }
 
 enum RomsWorkerMsg {
     Progress(ScanProgress),
+    Stage(RomsJobStage),
     Done {
         kind: RomsJobKind,
         snapshot: RomsDiskSnapshot,
         rules_changed: bool,
+        materialize: MaterializeSummary,
         error: Option<String>,
     },
 }
@@ -285,8 +338,12 @@ pub struct PendingRomLaunch {
 
 pub struct RomsState {
     pub rules: RomRulesCache,
-    /// `(mtime, len)` stamp of the last loaded `rom-rules.json` so background refreshes
-    /// triggered by app installs or card mounts skip re-parsing an unchanged multi-MB file.
+    /// SemVer of the active offline ROM catalog index (`gizlet/rom-index`).
+    pub index_version: String,
+    /// Whether the active index came from the built-in baseline or the external SquashFS runtime.
+    pub index_source: RomIndexSource,
+    /// `(mtime, len)` stamp of the installed `io.gizlet.runtime-rom-index` manifest so background
+    /// refreshes skip decompressing `rom-index.json.gz` when unchanged.
     rules_stamp: Option<(SystemTime, u64)>,
     /// Persisted pure-positive additional bindings, custom titles, and orthogonal manual games.
     pub overrides: RomOverridesFile,
@@ -348,11 +405,19 @@ pub struct RomsState {
     pub loaded: bool,
     /// Cached count of unique matched games across all known storage cards (`O(1)` in draw).
     pub total_matched_games: usize,
-    /// Active background job (sync / rematch / fast scan / deep scan).
+    /// Active background job (index update / fast scan / deep scan).
     pub active_job: Option<RomsJobKind>,
     pub job_progress: Option<ScanProgress>,
+    pub job_stage: Option<RomsJobStage>,
     worker_rx: Option<Receiver<RomsWorkerMsg>>,
     worker_cancel: Option<Arc<AtomicBool>>,
+    /// Active fullscreen local preview video lightbox `(vol_root, video_path)` on `Page::AppDetails`.
+    pub video_fullscreen: Option<(PathBuf, PathBuf)>,
+    /// Background single-game Store icon fetch (`使用商店素材作为图标`).
+    icon_fetch_rx: Option<Receiver<(String, Result<PathBuf, String>)>>,
+    pub icon_fetching_id: Option<String>,
+    /// Paths evicted from `ArtCache` after fetching a Store icon or changing custom cover.
+    cover_evictions: Vec<PathBuf>,
     /// Lightweight background disk loader (`rom-rules.json` + `.meta.json` + `rom-matches/*.json`)
     /// so entering `Page::Roms` never blocks the UI thread with synchronous file I/O or gunzip.
     disk_load_rx: Option<Receiver<RomsDiskSnapshot>>,
@@ -395,6 +460,8 @@ impl Default for RomsState {
     fn default() -> Self {
         Self {
             rules: RomRulesCache::default(),
+            index_version: rom_index::BUILTIN_VERSION.to_owned(),
+            index_source: RomIndexSource::Builtin,
             rules_stamp: None,
             overrides: RomOverridesFile::default(),
             asset_bindings: local_assets::AssetBindings::default(),
@@ -426,8 +493,13 @@ impl Default for RomsState {
             total_matched_games: 0,
             active_job: None,
             job_progress: None,
+            job_stage: None,
             worker_rx: None,
             worker_cancel: None,
+            video_fullscreen: None,
+            icon_fetch_rx: None,
+            icon_fetching_id: None,
+            cover_evictions: Vec::new(),
             disk_load_rx: None,
             disk_reload_queued: false,
             direct_launch_rx: None,
@@ -532,10 +604,12 @@ impl RomsState {
     /// Action cards currently available inside the `工具` (`Tools`) right pane.
     pub fn tool_actions(&self) -> Vec<RomsToolAction> {
         let mut actions = vec![
+            RomsToolAction::UpdateIndex,
             RomsToolAction::FastScan,
             RomsToolAction::DeepScan,
-            RomsToolAction::SyncRules,
             RomsToolAction::ImportSaves,
+            RomsToolAction::CoverSource,
+            RomsToolAction::LocalVideos,
         ];
         if self.offline_cards_count() > 0 {
             actions.push(RomsToolAction::ClearOfflineCards);
@@ -548,7 +622,7 @@ impl RomsState {
         actions
             .get(self.tool_sel)
             .copied()
-            .unwrap_or(RomsToolAction::FastScan)
+            .unwrap_or(RomsToolAction::UpdateIndex)
     }
 
     pub fn total_unique_games(&self) -> usize {
@@ -799,13 +873,16 @@ impl App {
                 } else {
                     (None, cached_mounted)
                 };
-                let next_stamp = rom_catalog::rom_rules_stamp(&prefix);
+                let library = Library::new(prefix.clone());
+                let next_stamp = rom_index_runtime_stamp(&library);
                 let rules = if cached_rules_stamp == Some(next_stamp) {
                     None
                 } else {
-                    Some((rom_catalog::load_rom_rules(&prefix), next_stamp))
+                    let active = rom_index::load_active_rom_index(&library);
+                    let ver = active.version().to_owned();
+                    let src = active.source;
+                    Some((active.to_rules_cache(), ver, src, next_stamp))
                 };
-                let library = Library::new(prefix.clone());
                 let _ = rom_catalog::prune_non_uuid_volume_caches(&library, &mounted);
                 let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
                 let overrides = rom_overrides::load(&prefix);
@@ -841,8 +918,10 @@ impl App {
         if unchanged {
             return;
         }
-        if let Some((rules, rules_stamp)) = snap.rules {
+        if let Some((rules, index_version, index_source, rules_stamp)) = snap.rules {
             self.roms.rules = rules;
+            self.roms.index_version = index_version;
+            self.roms.index_source = index_source;
             self.roms.rules_stamp = rules_stamp;
         }
         self.roms.overrides = snap.overrides;
@@ -883,14 +962,17 @@ impl App {
 
     /// Synchronous reload helper retained for unit tests.
     pub fn reload_roms_from_disk(&mut self) {
-        let rules_stamp = rom_catalog::rom_rules_stamp(&self.prefix);
-        let rules = rom_catalog::load_rom_rules(&self.prefix);
+        let rules_stamp = rom_index_runtime_stamp(&self.library);
+        let active = rom_index::load_active_rom_index(&self.library);
+        let rules = active.to_rules_cache();
+        let index_version = active.version().to_owned();
+        let index_source = active.source;
         let overrides = rom_overrides::load(&self.prefix);
         let (cards, match_caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
         let played_times = self.library.played();
         self.apply_roms_disk_snapshot(RomsDiskSnapshot {
             mounted: None,
-            rules: Some((rules, rules_stamp)),
+            rules: Some((rules, index_version, index_source, rules_stamp)),
             overrides,
             cards,
             match_caches,
@@ -1008,6 +1090,7 @@ impl App {
             generic_source: None,
             exact_source: None,
             manual_source: None,
+            local_media: None,
         }
     }
 
@@ -1322,61 +1405,20 @@ impl App {
         }
     }
 
+    /// Grid browsing NEVER triggers automatic Store icon network downloads;
+    /// covers are rendered strictly from local SD-card boxart or locally installed `icon.png`.
     pub(crate) fn want_visible_rom_icons(&mut self) {
-        if self.roms.showing_tools_pane() || self.in_roms_list() || self.roms.games.is_empty() {
-            self.store.want_external_art(Vec::new());
-            return;
-        }
-        let cols = self.roms.grid_cols.get().max(1);
-        let len = self.roms.games.len();
-        let sel = self.roms.game_sel.min(len - 1);
-        let focus_row = sel / cols;
-        let start = focus_row.saturating_sub(1) * cols;
-        let end = ((focus_row + 4) * cols).min(len);
-        let mut requests: Vec<(String, u8)> = Vec::with_capacity(end.saturating_sub(start));
-        for (offset, g) in self.roms.games[start..end].iter().enumerate() {
-            let idx = start + offset;
-            // Installed ROM shells with a local `icon.png` never display the remote cover.
-            if g.installed
-                && self
-                    .apps
-                    .iter()
-                    .any(|pkg| pkg.id() == g.id && pkg.icon_ref().is_some())
-            {
-                continue;
-            }
-            let Some(url) = g
-                .device_icon_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|u| !u.is_empty())
-            else {
-                continue;
-            };
-            let row = idx / cols;
-            let priority = if idx == sel || row == focus_row {
-                0
-            } else if row > focus_row && row <= focus_row + 2 {
-                1
-            } else {
-                2
-            };
-            if let Some((_, existing)) = requests.iter_mut().find(|(u, _)| u == url) {
-                *existing = (*existing).min(priority);
-            } else {
-                requests.push((url.to_owned(), priority));
-            }
-        }
-        self.store.want_external_art(requests);
+        self.store.want_external_art(Vec::new());
     }
 
-    fn start_roms_sync_rules(&mut self, notify: bool) {
+    fn start_roms_update_index(&mut self, notify: bool) {
         if self.roms.busy() {
             return;
         }
         self.roms.synced_once = true;
-        self.roms.active_job = Some(RomsJobKind::SyncRules);
+        self.roms.active_job = Some(RomsJobKind::UpdateIndex);
         self.roms.job_progress = None;
+        self.roms.job_stage = Some(RomsJobStage::SyncIndex);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         self.roms.worker_cancel = Some(cancel);
@@ -1384,101 +1426,96 @@ impl App {
         self.roms.worker_rx = Some(rx);
 
         let prefix = self.prefix.clone();
-        let mounted = self.mounted_volumes.clone();
-        let fallback_rules = self.roms.rules.clone();
         let installed_apps = self.local_asset_apps();
         self.revision += 1;
         if notify {
-            self.toast(self.t(T::RomsSyncingToast));
+            self.toast(self.t(T::RomsStageSyncIndex));
         }
 
         std::thread::spawn(move || {
+            let mounted = MountedVolumes::detect();
             let library = Library::new(prefix.clone());
             let store = Store::new(&library);
-            let cached_indices: Vec<gizlet_packages::local_assets::file_index::VolumeFileIndex> =
-                gizlet_packages::local_assets::file_index::list_volume_file_index_summaries(&prefix)
-                    .into_iter()
-                    .filter_map(|s| {
-                        gizlet_packages::local_assets::file_index::load_volume_file_index(
-                            &prefix,
-                            &s.volume_key,
-                        )
-                    })
-                    .collect();
-            let idx_refs: Vec<&gizlet_packages::local_assets::file_index::VolumeFileIndex> =
-                cached_indices.iter().collect();
-            let candidates =
-                rom_catalog::detect_candidate_platforms(&prefix, &idx_refs, &installed_apps);
+            let _ = tx.send(RomsWorkerMsg::Stage(RomsJobStage::SyncIndex));
+            // Stage 1: check & install newer hidden `io.gizlet.runtime-rom-index` (non-fatal offline).
+            let (rules_changed, sync_err) =
+                match rom_index::sync_rom_index_runtime(&library, &store, None) {
+                    Ok(rom_index::SyncRomIndexOutcome::Updated { .. }) => (true, None),
+                    Ok(rom_index::SyncRomIndexOutcome::AlreadyCurrent { .. }) => (false, None),
+                    Err(err) => (false, Some(err)),
+                };
+            let active = rom_index::load_active_rom_index(&library);
+            let rules = active.to_rules_cache();
+            let index_version = active.version().to_owned();
+            let index_source = active.source;
+
+            // Stage 3: rematch all cached volumes against active offline index (and resolve local media).
             let tx_prog = tx.clone();
-            match rom_catalog::sync_rom_rules_for_platforms(&prefix, &store, candidates.as_ref()) {
-                Ok((rules, changed)) => {
-                    let _ = rom_catalog::rematch_volumes_with_progress(
-                        &prefix,
-                        &rules,
-                        &mounted,
-                        None,
-                        ScanMode::Fast,
-                        changed,
-                        &cancel_bg,
-                        &mut |p| {
-                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
-                        },
-                    );
-                    let snapshot = finish_roms_worker_snapshot(
-                        &prefix,
-                        &library,
-                        rules,
-                        &installed_apps,
-                        &mounted,
-                        false,
-                        true,
-                        &cancel_bg,
-                    );
-                    let _ = tx.send(RomsWorkerMsg::Done {
-                        kind: RomsJobKind::SyncRules,
-                        snapshot,
-                        rules_changed: changed,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    // Even if offline or API not yet deployed, still rematch locally cached rules.
-                    let _ = rom_catalog::rematch_volumes_with_progress(
-                        &prefix,
-                        &fallback_rules,
-                        &mounted,
-                        None,
-                        ScanMode::Fast,
-                        false,
-                        &cancel_bg,
-                        &mut |p| {
-                            let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
-                        },
-                    );
-                    let snapshot = finish_roms_worker_snapshot(
-                        &prefix,
-                        &library,
-                        fallback_rules,
-                        &installed_apps,
-                        &mounted,
-                        false,
-                        true,
-                        &cancel_bg,
-                    );
-                    let _ = tx.send(RomsWorkerMsg::Done {
-                        kind: RomsJobKind::SyncRules,
-                        snapshot,
-                        rules_changed: false,
-                        error: notify.then_some(err),
-                    });
-                }
-            }
+            let _ = rom_catalog::rematch_volumes_with_progress(
+                &prefix,
+                &rules,
+                &mounted,
+                None,
+                ScanMode::Fast,
+                true,
+                &cancel_bg,
+                &mut |p| {
+                    let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
+                },
+            );
+
+            // Stage 4: materialize & refresh standard `apps/<id>/` ROM shells cleanly.
+            let materialize = if !cancel_bg.load(Ordering::Acquire) {
+                let tx_mat = tx.clone();
+                rom_index::materialize_rom_shells_batch(
+                    &prefix,
+                    &library,
+                    &store,
+                    &rules,
+                    &mounted,
+                    &cancel_bg,
+                    &mut |mp| {
+                        let _ = tx_mat.send(RomsWorkerMsg::Stage(RomsJobStage::MaterializeShells {
+                            done: mp.done,
+                            total: mp.total,
+                        }));
+                    },
+                )
+                .unwrap_or_default()
+            } else {
+                MaterializeSummary::default()
+            };
+
+            let snapshot = finish_roms_worker_snapshot(
+                &prefix,
+                &library,
+                rules,
+                index_version,
+                index_source,
+                &installed_apps,
+                &mounted,
+                true,
+                true,
+                &cancel_bg,
+            );
+            let _ = tx.send(RomsWorkerMsg::Done {
+                kind: RomsJobKind::UpdateIndex,
+                snapshot,
+                rules_changed,
+                materialize,
+                // Offline update is non-fatal when shells were refreshed using built-in/installed index.
+                error: (notify && materialize.created == 0 && materialize.refreshed == 0 && materialize.unchanged == 0)
+                    .then_some(sync_err)
+                    .flatten(),
+            });
         });
     }
 
-    /// Explicit one-tap initialization triggered by the user from the empty-state button:
-    /// 1. Attempts an incremental rule sync (silently falls back to cached local rules when offline).
-    /// 2. Runs a fast scan + match against all mounted online cards (or the selected online card).
+    /// Explicit 4-stage user-triggered initialization:
+    /// 1. Check/update offline `rom-index` runtime (non-fatal offline -> uses built-in baseline).
+    /// 2. Scan mounted storage cards (`IndexingFiles`).
+    /// 3. Match ROMs + discover local boxart/videos (`Matching`).
+    /// 4. Materialize & refresh standard `apps/<id>/` shells (`MaterializeShells`).
     fn start_roms_auto_init(&mut self, target_volume: Option<String>) {
         if self.roms.busy() {
             self.toast(self.t(T::RomsScanBusyToast));
@@ -1489,6 +1526,7 @@ impl App {
         self.roms.synced_once = true;
         self.roms.active_job = Some(RomsJobKind::AutoInit);
         self.roms.job_progress = None;
+        self.roms.job_stage = Some(RomsJobStage::SyncIndex);
         self.roms.welcome_init_active = from_welcome;
         self.roms.init_started_at = self.time;
         self.roms.init_celebrate_at = None;
@@ -1499,7 +1537,6 @@ impl App {
         self.roms.worker_rx = Some(rx);
 
         let prefix = self.prefix.clone();
-        let fallback_rules = self.roms.rules.clone();
         let installed_apps = self.local_asset_apps();
         let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
         self.revision += 1;
@@ -1517,8 +1554,22 @@ impl App {
                 .as_deref()
                 .is_some_and(|vk| !vols.iter().any(|v| v.key == vk));
 
-            // 1. Index mounted storage volumes FIRST so sharded rule sync knows exactly which
-            //    platforms are present on the card(s) and avoids fetching unrelated platforms.
+            // Stage 1: update hidden `rom-index` SquashFS if online (transparent offline fallback).
+            let _ = tx.send(RomsWorkerMsg::Stage(RomsJobStage::SyncIndex));
+            let rules_changed = if !target_offline && !cancel_bg.load(Ordering::Acquire) {
+                matches!(
+                    rom_index::sync_rom_index_runtime(&library, &store, None),
+                    Ok(rom_index::SyncRomIndexOutcome::Updated { .. })
+                )
+            } else {
+                false
+            };
+            let active = rom_index::load_active_rom_index(&library);
+            let rules = active.to_rules_cache();
+            let index_version = active.version().to_owned();
+            let index_source = active.source;
+
+            // Stage 2: scan mounted storage volumes.
             let tx_prog = tx.clone();
             let mut rebind = false;
             let mut built_indices = Vec::new();
@@ -1540,58 +1591,14 @@ impl App {
                 }
             }
 
-            // 2. Sync only candidate platform shards (with transparent offline fallback).
-            let (rules, rules_changed, sync_err) = if target_offline
-                || index_err.is_some()
-                || cancel_bg.load(Ordering::Acquire)
-            {
-                (fallback_rules, false, None)
-            } else {
-                let built_keys: HashSet<&str> =
-                    built_indices.iter().map(|(v, _)| v.key.as_str()).collect();
-                let mut all_indices: Vec<gizlet_packages::local_assets::file_index::VolumeFileIndex> =
-                    gizlet_packages::local_assets::file_index::list_volume_file_index_summaries(
-                        &prefix,
-                    )
-                    .into_iter()
-                    .filter(|s| !built_keys.contains(s.volume_key.as_str()))
-                    .filter_map(|s| {
-                        gizlet_packages::local_assets::file_index::load_volume_file_index(
-                            &prefix,
-                            &s.volume_key,
-                        )
-                    })
-                    .collect();
-                let mut idx_refs: Vec<&gizlet_packages::local_assets::file_index::VolumeFileIndex> =
-                    built_indices.iter().map(|(_, fi)| fi).collect();
-                idx_refs.extend(all_indices.iter());
-                let candidates =
-                    rom_catalog::detect_candidate_platforms(&prefix, &idx_refs, &installed_apps);
-                // Drop temporary borrow before moving on.
-                let _ = &mut all_indices;
-                match rom_catalog::sync_rom_rules_for_platforms(
-                    &prefix,
-                    &store,
-                    candidates.as_ref(),
-                ) {
-                    Ok((rules, changed)) => (rules, changed, None),
-                    Err(err) => (fallback_rules, false, Some(err)),
-                }
-            };
-
-            // 3. Match the already-built in-memory volume indices against synced rules.
+            // Stage 3: match ROMs + discover local boxart/videos in one pass.
+            let mut materialize = MaterializeSummary::default();
             let error = if target_offline {
                 Some(offline_msg)
             } else if let Some(err) = index_err {
                 Some(err)
-            } else if cancel_bg.load(Ordering::Acquire) {
+            } else if cancel_bg.load(Ordering::Acquire) || vols.is_empty() {
                 None
-            } else if vols.is_empty() {
-                if rules.entries.is_empty() {
-                    sync_err
-                } else {
-                    None
-                }
             } else {
                 match rom_catalog::match_built_volumes_and_save(
                     &prefix,
@@ -1605,19 +1612,30 @@ impl App {
                         let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
                     },
                 ) {
-                    Ok(matched_vols) => {
+                    Ok(_) => {
                         rebind = true;
-                        let discovered_any = matched_vols > 0
-                            && vols.iter().any(|v| {
-                                rom_catalog::load_volume_match_cache(&prefix, &v.key).is_some_and(
-                                    |mc| !mc.results.is_empty() || !mc.generic_matches.is_empty(),
-                                )
-                            });
-                        if rules.entries.is_empty() && !discovered_any {
-                            sync_err
-                        } else {
-                            None
+                        // Stage 4: batch-materialize standard `apps/<id>/` shells.
+                        if !cancel_bg.load(Ordering::Acquire) {
+                            let tx_mat = tx.clone();
+                            materialize = rom_index::materialize_rom_shells_batch(
+                                &prefix,
+                                &library,
+                                &store,
+                                &rules,
+                                &mounted,
+                                &cancel_bg,
+                                &mut |mp| {
+                                    let _ = tx_mat.send(RomsWorkerMsg::Stage(
+                                        RomsJobStage::MaterializeShells {
+                                            done: mp.done,
+                                            total: mp.total,
+                                        },
+                                    ));
+                                },
+                            )
+                            .unwrap_or_default();
                         }
+                        None
                     }
                     Err(err) => Some(err.to_string()),
                 }
@@ -1626,6 +1644,8 @@ impl App {
                 &prefix,
                 &library,
                 rules,
+                index_version,
+                index_source,
                 &installed_apps,
                 &mounted,
                 true,
@@ -1636,6 +1656,7 @@ impl App {
                 kind: RomsJobKind::AutoInit,
                 snapshot,
                 rules_changed,
+                materialize,
                 error,
             });
         });
@@ -1864,6 +1885,7 @@ impl App {
         };
         self.roms.active_job = Some(kind);
         self.roms.job_progress = None;
+        self.roms.job_stage = Some(RomsJobStage::ScanCard { files_visited: 0 });
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         self.roms.worker_cancel = Some(cancel);
@@ -1872,6 +1894,8 @@ impl App {
 
         let prefix = self.prefix.clone();
         let rules = self.roms.rules.clone();
+        let index_version = self.roms.index_version.clone();
+        let index_source = self.roms.index_source;
         let installed_apps = self.local_asset_apps();
         let offline_msg = self.t(T::RomsCardOfflineToast).to_string();
         let no_roots_msg = self.t(T::AssetsScanNoRoots).to_string();
@@ -1886,9 +1910,12 @@ impl App {
         std::thread::spawn(move || {
             let mounted = MountedVolumes::detect();
             let tx_prog = tx.clone();
-            let (snapshot, error) = run_roms_scan_work(
+            let tx_mat = tx.clone();
+            let (snapshot, materialize, error) = run_roms_scan_work(
                 &prefix,
                 rules,
+                index_version,
+                index_source,
                 &installed_apps,
                 mounted,
                 target_volume.as_deref(),
@@ -1899,11 +1926,18 @@ impl App {
                 &mut |p| {
                     let _ = tx_prog.send(RomsWorkerMsg::Progress(p.clone()));
                 },
+                &mut |done, total| {
+                    let _ = tx_mat.send(RomsWorkerMsg::Stage(RomsJobStage::MaterializeShells {
+                        done,
+                        total,
+                    }));
+                },
             );
             let _ = tx.send(RomsWorkerMsg::Done {
                 kind,
                 snapshot,
                 rules_changed: false,
+                materialize,
                 error,
             });
         });
@@ -1953,11 +1987,26 @@ impl App {
             self.roms.worker_cancel = None;
             self.roms.active_job = None;
             self.roms.job_progress = None;
+            self.roms.job_stage = None;
             self.revision += 1;
         }
         for msg in msgs {
             match msg {
+                RomsWorkerMsg::Stage(st) => {
+                    self.roms.job_stage = Some(st);
+                    self.revision += 1;
+                }
                 RomsWorkerMsg::Progress(p) => {
+                    self.roms.job_stage = Some(match p.phase {
+                        ScanPhase::IndexingFiles => RomsJobStage::ScanCard {
+                            files_visited: p.files_visited,
+                        },
+                        ScanPhase::Matching => RomsJobStage::MatchRoms {
+                            checked: p.files_checked,
+                            total: p.files_total.max(p.files_visited),
+                            found: p.matches_found,
+                        },
+                    });
                     self.roms.job_progress = Some(p);
                     self.revision += 1;
                 }
@@ -1965,13 +2014,20 @@ impl App {
                     kind,
                     snapshot,
                     rules_changed,
+                    materialize,
                     error,
                 } => {
                     self.roms.worker_rx = None;
                     self.roms.worker_cancel = None;
                     self.roms.active_job = None;
                     self.roms.job_progress = None;
+                    self.roms.job_stage = None;
                     self.apply_roms_disk_snapshot(snapshot);
+                    let touched_shells = materialize.created + materialize.refreshed + materialize.cleaned;
+                    if touched_shells > 0 {
+                        self.store.refresh_origins_async();
+                        self.force_apps_refresh();
+                    }
                     let l = self.lang();
                     if let Some(err) = error {
                         self.roms.welcome_init_active = false;
@@ -2002,15 +2058,79 @@ impl App {
                             }
                             RomsJobKind::FastScan | RomsJobKind::DeepScan => {
                                 let count = self.roms.total_unique_games();
-                                self.toast(T::RomsScanDoneToast.fmt(l, &[&count.to_string()]));
+                                if touched_shells > 0 {
+                                    self.toast(T::RomsMaterializeDoneToast.fmt(
+                                        l,
+                                        &[&touched_shells.to_string(), &count.to_string()],
+                                    ));
+                                } else {
+                                    self.toast(T::RomsScanDoneToast.fmt(l, &[&count.to_string()]));
+                                }
                             }
-                            RomsJobKind::SyncRules if rules_changed => {
-                                let count = self.roms.rules.unique_game_count();
-                                self.toast(T::RomsSyncDoneToast.fmt(l, &[&count.to_string()]));
+                            RomsJobKind::UpdateIndex => {
+                                let count = self.roms.total_unique_games();
+                                if touched_shells > 0 {
+                                    self.toast(T::RomsMaterializeDoneToast.fmt(
+                                        l,
+                                        &[&touched_shells.to_string(), &count.to_string()],
+                                    ));
+                                } else if rules_changed {
+                                    let uniq = self.roms.rules.unique_game_count();
+                                    self.toast(T::RomsSyncDoneToast.fmt(l, &[&uniq.to_string()]));
+                                }
                             }
-                            _ => {}
                         }
                     }
+                    self.revision += 1;
+                }
+            }
+        }
+
+        // Poll manual single-game Store icon fetch (`使用商店素材作为图标`).
+        if let Some(rx) = &self.roms.icon_fetch_rx {
+            match rx.try_recv() {
+                Ok((id, result)) => {
+                    self.roms.icon_fetch_rx = None;
+                    if self.roms.icon_fetching_id.as_deref() == Some(id.as_str()) {
+                        self.roms.icon_fetching_id = None;
+                    }
+                    let l = self.lang();
+                    match result {
+                        Ok(icon_path) => {
+                            if let Some(fk) = self
+                                .roms
+                                .find_row_by_id(&id)
+                                .and_then(Self::rom_file_key_for_game)
+                            {
+                                if self.roms.overrides.custom_cover_for(&fk).is_some() {
+                                    if let Ok((next_ov, ())) =
+                                        rom_overrides::update(&self.prefix, |ov| {
+                                            ov.remove_custom_cover(&fk);
+                                        })
+                                    {
+                                        self.roms.overrides = next_ov;
+                                    }
+                                }
+                            }
+                            self.roms.cover_evictions.push(icon_path);
+                            if let Some(origin) = self.store.origins.get_mut(&id) {
+                                origin.prefer_store_icon = true;
+                            }
+                            self.store.refresh_origins_async();
+                            self.force_apps_refresh();
+                            self.apps_revision += 1;
+                            self.toast(T::RomUseStoreIconDone.get(l));
+                        }
+                        Err(err) => {
+                            self.toast(T::Failed.fmt(l, &[&err]));
+                        }
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.roms.icon_fetch_rx = None;
+                    self.roms.icon_fetching_id = None;
                     self.revision += 1;
                 }
             }
@@ -2115,9 +2235,7 @@ impl App {
                 && !self.apps_refresh_queued
         }) {
             let pending = self.roms.pending_launch.take().unwrap();
-            if (pending.game.generic_source.is_some() || pending.game.manual_source.is_some())
-                && pending.id != pending.game.id
-            {
+            if pending.id != pending.game.id {
                 // The shared emulator runtime (`Kind::Runtime`) just finished installing;
                 // now provision this ROM's isolated per-ROM shell and launch it.
                 self.direct_launch_rom_game(&pending.game);
@@ -2266,21 +2384,10 @@ impl App {
             self.ui_sound(Sfx::Confirm);
             return;
         }
-        if game.generic_source.is_some() || game.manual_source.is_some() {
-            self.open_pending_rom_details(game.clone());
-            self.ui_sound(Sfx::Confirm);
-            return;
-        }
-        self.open_rom_detail_by_meta(
-            game.id.as_str(),
-            game.repo.as_str(),
-            &game.name,
-            &game.names,
-            &game.tags,
-            game.platform.as_deref(),
-            game.color.as_deref(),
-            game.device_icon_url.as_deref(),
-        );
+        // Always local-first: open offline-safe `Page::AppDetails` directly (never jumps to
+        // a network-dependent `Page::StoreDetail` by default; users can press "View in Store" inside).
+        self.open_pending_rom_details(game.clone());
+        self.ui_sound(Sfx::Confirm);
     }
 
     pub(super) fn open_pending_rom_details(&mut self, game: RomGameRow) {
@@ -2408,8 +2515,11 @@ impl App {
             .is_some_and(|s| s.is_additional_binding);
         let is_generic = game.generic_source.is_some();
         let is_manual = game.manual_source.is_some();
+        let has_video = self.resolve_rom_video(game).is_some();
+        let has_store_repo = !game.repo.trim().is_empty();
         let has_any_row = !rel_path.is_empty()
-            || (!self.kids && file_key.is_some())
+            || (!self.kids && (file_key.is_some() || has_store_repo))
+            || has_video
             || cached_save.is_some()
             || is_manual;
         if !has_any_row {
@@ -2426,8 +2536,70 @@ impl App {
             items.push(Item::info(t(T::RomsDetailFile), file_loc));
         }
 
+        if has_video {
+            items.push(Item::new(
+                ItemId::RomPreviewVideo,
+                t(T::RomPreviewVideo),
+                ItemValue::Button,
+            ));
+        }
+
+        if !self.kids && has_store_repo {
+            if self.roms.icon_fetching_id.as_deref() == Some(game.id.as_str()) {
+                items.push(Item::new(
+                    ItemId::None,
+                    t(T::RomUseStoreIconBusy),
+                    ItemValue::Busy,
+                ));
+            } else {
+                items.push(Item::new(
+                    ItemId::RomUseStoreIcon {
+                        id: game.id.clone(),
+                        repo: game.repo.clone(),
+                    },
+                    t(T::RomUseStoreIcon),
+                    ItemValue::Button,
+                ));
+            }
+            if !self.pages.contains(&Page::StoreDetail) {
+                items.push(Item::new(
+                    ItemId::RomOpenStorePage(game.repo.clone()),
+                    t(T::RomOpenStorePage),
+                    ItemValue::Button,
+                ));
+            }
+        }
+
         if !self.kids {
             if let (Some(fk), Some((vk, path, _))) = (file_key.as_ref(), source_tuple) {
+                if self.mounted_volumes.is_volume_mounted(vk) {
+                    items.push(Item::new(
+                        ItemId::RomPickCover {
+                            file_key: fk.clone(),
+                            app_id: game.id.clone(),
+                            volume_key: vk.to_owned(),
+                            rom_rel: path.to_owned(),
+                        },
+                        t(T::RomPickCover),
+                        ItemValue::Button,
+                    ));
+                    if self.roms.overrides.custom_cover_for(fk).is_some()
+                        || self
+                            .store
+                            .origins
+                            .get(&game.id)
+                            .is_some_and(|o| o.prefer_store_icon)
+                    {
+                        items.push(Item::new(
+                            ItemId::RomClearCover {
+                                file_key: fk.clone(),
+                                app_id: game.id.clone(),
+                            },
+                            t(T::RomClearCover),
+                            ItemValue::Button,
+                        ));
+                    }
+                }
                 if is_generic {
                     if let Some(plat) = game.platform.as_deref().filter(|p| !p.trim().is_empty()) {
                         items.push(Item::new(
@@ -2688,30 +2860,21 @@ impl App {
             }
             RomGameState::ReadyInstalled => {
                 let online = self.snapshot.as_ref().is_some_and(|s| s.has_network());
-                if online && game.generic_source.is_none() && !game.repo.trim().is_empty() {
+                let managed_by_index = self
+                    .store
+                    .origins
+                    .get(&game.id)
+                    .is_some_and(|o| o.managed_by_rom_index)
+                    || self.apps.iter().any(|a| {
+                        a.id() == game.id
+                            && (a.is_pure_rom_shell()
+                                || a.manifest.version == gizlet_packages::rom_catalog::DIRECT_LAUNCH_VERSION)
+                    });
+                // Non-ROM apps (e.g. Ports) still follow Store updates; ROM shells are updated
+                // exclusively via `rom-index` and launch directly offline with zero Store checks.
+                if online && !managed_by_index && game.generic_source.is_none() && !game.repo.trim().is_empty() {
                     if let Some(update) = self.store.update_for(&game.id).cloned() {
                         if matches!(self.store.upgrade(&update, &name), Ok(n) if n > 0) {
-                            self.roms.pending_launch = Some(PendingRomLaunch {
-                                id: game.id.clone(),
-                                game: game.clone(),
-                                upgrading: true,
-                                phase: PendingRomLaunchPhase::Installing,
-                            });
-                            self.rebuild_roms_games(Some(&game.id));
-                            self.toast(T::RomsUpdatingLaunchToast.fmt(l, &[&name]));
-                            self.ui_sound(Sfx::Confirm);
-                            self.revision += 1;
-                            return;
-                        }
-                    } else if self
-                        .apps
-                        .iter()
-                        .any(|a| a.id() == game.id && a.manifest.version == "0.0.0-direct")
-                    {
-                        if matches!(
-                            self.store.install(&game.repo, &game.id, &name, Kind::App, Channel::Stable),
-                            Ok(n) if n > 0
-                        ) {
                             self.roms.pending_launch = Some(PendingRomLaunch {
                                 id: game.id.clone(),
                                 game: game.clone(),
@@ -2730,7 +2893,21 @@ impl App {
                 self.ensure_rom_app_bound_and_launch(&game.id);
             }
             RomGameState::ReadyDirectLaunch | RomGameState::NeedPrepare => {
-                if game.generic_source.is_some() || game.manual_source.is_some() {
+                let is_pure_rom_plat = game
+                    .platform
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| {
+                        !p.is_empty()
+                            && !matches!(
+                                p.to_ascii_lowercase().as_str(),
+                                "native" | "port" | "portmaster"
+                            )
+                    });
+                if game.generic_source.is_some()
+                    || game.manual_source.is_some()
+                    || (is_pure_rom_plat && game.can_direct_launch)
+                {
                     if game.state == RomGameState::ReadyDirectLaunch {
                         self.ui_sound(Sfx::Confirm);
                         self.direct_launch_rom_game(&game);
@@ -3025,10 +3202,25 @@ impl App {
                         self.ui_sound(if a == Action::B { Sfx::Back } else { Sfx::Move });
                     }
                     Action::A | Action::Start => match self.roms.focused_tool_action() {
+                        RomsToolAction::UpdateIndex => self.start_roms_update_index(true),
                         RomsToolAction::FastScan => self.start_roms_scan(ScanMode::Fast, None),
                         RomsToolAction::DeepScan => self.start_roms_scan(ScanMode::Deep, None),
-                        RomsToolAction::SyncRules => self.start_roms_sync_rules(true),
                         RomsToolAction::ImportSaves => self.start_batch_save_scan(),
+                        RomsToolAction::CoverSource => {
+                            self.settings.rom_cover_source = match self.settings.rom_cover_source {
+                                RomCoverSource::LocalFirst => RomCoverSource::StoreFirst,
+                                RomCoverSource::StoreFirst => RomCoverSource::LocalFirst,
+                            };
+                            self.save();
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Confirm);
+                        }
+                        RomsToolAction::LocalVideos => {
+                            self.settings.rom_local_videos = !self.settings.rom_local_videos;
+                            self.save();
+                            self.revision += 1;
+                            self.ui_sound(Sfx::Confirm);
+                        }
                         RomsToolAction::ClearOfflineCards => {
                             self.prompt_clear_all_offline_rom_cards();
                         }
@@ -4198,6 +4390,536 @@ impl App {
                 let _ = tx.send(res);
             });
     }
+
+    // =========================================================================
+    // Local ROM Boxart, Preview Video, Cover Picker & On-Demand Store Icon
+    // =========================================================================
+
+    fn rom_file_key_for_game(game: &RomGameRow) -> Option<String> {
+        let (vk, path, ze) = rom_catalog::primary_rom_source_for_game(game)?;
+        let b64 = game
+            .manual_source
+            .as_ref()
+            .and_then(|s| s.zip_entry_b64.as_deref())
+            .or_else(|| game.exact_source.as_ref().and_then(|s| s.zip_entry_b64.as_deref()))
+            .or_else(|| game.generic_source.as_ref().and_then(|s| s.zip_entry_b64.as_deref()));
+        Some(rom_overrides::rom_file_key(vk, path, ze, b64))
+    }
+
+    fn online_volume_root(&self, volume_key: &str) -> Option<PathBuf> {
+        self.mounted_volumes
+            .volumes
+            .iter()
+            .find(|v| v.key == volume_key)
+            .map(|v| v.mount_root.clone())
+            .or_else(|| {
+                self.roms
+                    .cards
+                    .iter()
+                    .find(|c| c.online && c.volume_key == volume_key)
+                    .and_then(|c| c.mount_root.clone())
+            })
+    }
+
+    fn primary_online_volume_root(&self, game: &RomGameRow) -> Option<PathBuf> {
+        if let Some((vk, _, _)) = rom_catalog::primary_rom_source_for_game(game) {
+            if let Some(root) = self.online_volume_root(vk) {
+                return Some(root);
+            }
+        }
+        game.volume_keys
+            .iter()
+            .find_map(|vk| self.online_volume_root(vk))
+    }
+
+    /// Resolves local-only artwork for a ROM game (ZERO network URLs):
+    /// 1. User's explicit custom local cover (`rom-overrides.json::custom_covers`) always wins if mounted.
+    /// 2. `RomCoverSource::LocalFirst` (default): local card boxart -> installed `apps/<id>/icon.png`.
+    /// 3. `RomCoverSource::StoreFirst`: installed `apps/<id>/icon.png` -> local card boxart.
+    pub fn resolve_rom_art(&self, game: &RomGameRow) -> Option<ResolvedRomArt> {
+        if let Some(fk) = Self::rom_file_key_for_game(game) {
+            if let Some(custom) = self.roms.overrides.custom_cover_for(&fk) {
+                if let Some(vol_root) = self.online_volume_root(&custom.volume_key) {
+                    if gizlet_packages::local_assets::file_index::is_safe_relative_path(&custom.rel_path) {
+                        return Some(ResolvedRomArt::LocalBoxArt {
+                            path: vol_root.join(&custom.rel_path),
+                            vol_root,
+                        });
+                    }
+                }
+            }
+        }
+
+        let local_boxart = game
+            .local_media
+            .as_ref()
+            .and_then(|m| m.cover_rel.as_deref())
+            .filter(|rel| gizlet_packages::local_assets::file_index::is_safe_relative_path(rel))
+            .and_then(|rel| {
+                let vol_root = self.primary_online_volume_root(game)?;
+                Some(ResolvedRomArt::LocalBoxArt {
+                    path: vol_root.join(rel),
+                    vol_root,
+                })
+            });
+
+        let app_icon = self
+            .apps
+            .iter()
+            .find(|pkg| pkg.id() == game.id)
+            .and_then(|pkg| pkg.icon_ref())
+            .map(|(path, stamp)| ResolvedRomArt::AppIcon {
+                path: path.to_path_buf(),
+                stamp,
+            });
+
+        if self
+            .store
+            .origins
+            .get(&game.id)
+            .is_some_and(|o| o.prefer_store_icon)
+        {
+            return app_icon.or(local_boxart);
+        }
+
+        match self.settings.rom_cover_source {
+            RomCoverSource::LocalFirst => local_boxart.or(app_icon),
+            RomCoverSource::StoreFirst => app_icon.or(local_boxart),
+        }
+    }
+
+    /// Unified local-only artwork resolver for any installed app (Home / Library / Kids / AppDetails).
+    pub fn resolve_app_art(&self, pkg: &gizlet_packages::apps::App) -> Option<ResolvedRomArt> {
+        if let Some(row) = self.roms.find_row_by_id(pkg.id()) {
+            return self.resolve_rom_art(row);
+        }
+        pkg.icon_ref().map(|(path, stamp)| ResolvedRomArt::AppIcon {
+            path: path.to_path_buf(),
+            stamp,
+        })
+    }
+
+    /// Resolves `(vol_root, video_path)` for a ROM game's local preview video on a mounted card.
+    pub fn resolve_rom_video(&self, game: &RomGameRow) -> Option<(PathBuf, PathBuf)> {
+        let rel = game
+            .local_media
+            .as_ref()?
+            .video_rel
+            .as_deref()
+            .filter(|r| gizlet_packages::local_assets::file_index::is_safe_relative_path(r))?;
+        let vol_root = self.primary_online_volume_root(game)?;
+        Some((vol_root.clone(), vol_root.join(rel)))
+    }
+
+    /// Active ROM game shown on `Page::AppDetails` (either installed or pending).
+    pub fn active_detail_rom_game(&self) -> Option<&RomGameRow> {
+        if self.page() != Page::AppDetails {
+            return None;
+        }
+        if let Some(id) = self.app_id.as_deref() {
+            if let Some(row) = self.roms.find_row_by_id(id) {
+                return Some(row);
+            }
+        }
+        self.selected_pending_rom()
+    }
+
+    pub fn rom_video_fullscreen_open(&self) -> bool {
+        self.page() == Page::AppDetails && self.roms.video_fullscreen.is_some()
+    }
+
+    pub(super) fn open_rom_video_fullscreen(&mut self) {
+        let Some(game) = self.active_detail_rom_game().cloned() else {
+            self.ui_sound(Sfx::Edge);
+            return;
+        };
+        let Some((vol_root, path)) = self.resolve_rom_video(&game) else {
+            self.ui_sound(Sfx::Edge);
+            return;
+        };
+        self.roms.video_fullscreen = Some((vol_root, path));
+        self.revision += 1;
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    pub fn drain_rom_cover_evictions(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.roms.cover_evictions)
+    }
+
+    /// Manually downloads ONE game's Store icon into `apps/<id>/icon.png` on user demand.
+    pub(super) fn start_fetch_store_icon(&mut self, id: String, repo: String) {
+        let l = self.lang();
+        if !self.has_network() {
+            self.toast(T::RomUseStoreIconOffline.get(l));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        if self.roms.icon_fetch_rx.is_some() {
+            self.toast(self.t(T::StoreWait));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        // If this ROM has not been materialized into `apps/<id>/` yet, provision it first.
+        if !self.apps.iter().any(|a| a.id() == id) {
+            if let Some(game) = self.roms.find_row_by_id(&id).cloned() {
+                let library = Library::new(self.prefix.clone());
+                let store = Store::new(&library);
+                let _ = rom_catalog::provision_direct_launch_shell(
+                    &self.prefix,
+                    &library,
+                    &store,
+                    &game,
+                    None,
+                    &self.mounted_volumes,
+                );
+                self.force_apps_refresh();
+            }
+        }
+        let prefix = self.prefix.clone();
+        let id_bg = id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.roms.icon_fetching_id = Some(id);
+        self.roms.icon_fetch_rx = Some(rx);
+        self.revision += 1;
+        self.ui_sound(Sfx::Confirm);
+        let _ = std::thread::Builder::new()
+            .name("rom-store-icon".into())
+            .spawn(move || {
+                let library = Library::new(prefix);
+                let store = Store::new(&library);
+                let res = store
+                    .fetch_store_icon_into_app(&library, &id_bg, &repo)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((id_bg, res));
+            });
+    }
+
+    /// Offline-safe Store page jump from `Page::AppDetails`: never breaks the page when offline.
+    pub(super) fn open_rom_store_page_safe(&mut self, repo: &str) {
+        let l = self.lang();
+        if repo.trim().is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        if !self.has_network() {
+            self.toast(T::RomOpenStorePageOffline.get(l));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let summary = self.active_detail_rom_game().map(|game| Summary {
+            repo: repo.to_owned(),
+            id: game.id.clone(),
+            name: game.name.clone(),
+            names: game.names.clone(),
+            description: None,
+            descriptions: BTreeMap::new(),
+            kind: "app".into(),
+            category: Some("game".into()),
+            tags: game.tags.clone(),
+            color: game.color.clone(),
+            license: None,
+            device_icon_url: None,
+            device_cover_url: None,
+            version: None,
+            created_at: None,
+            updated_at: None,
+            downloads: 0,
+            marks: Vec::new(),
+            awesome: false,
+            curated: false,
+            hero: false,
+            rating: Rating::default(),
+            likes: 0,
+            comments: 0,
+            fame: 0,
+            share_url: None,
+            visibility: "listed".into(),
+            channels: None,
+            capabilities: None,
+            platform: game.platform.clone(),
+            requires_local_assets: true,
+            permissions: Vec::new(),
+        });
+        self.store.enter(self.boot_time());
+        self.store.open(repo, summary);
+        self.push(Page::StoreDetail);
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    /// Opens a volume-contained local image browser starting near the ROM's folder.
+    pub(super) fn open_rom_cover_picker_for_rom(
+        &mut self,
+        file_key: String,
+        app_id: String,
+        volume_key: String,
+        rom_rel: String,
+    ) {
+        let Some(vol_root) = self.online_volume_root(&volume_key) else {
+            self.toast(self.t(T::RomsCardOfflineToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        };
+        let rom_dir = rom_rel
+            .rsplit_once('/')
+            .map(|(d, _)| vol_root.join(d))
+            .filter(|p| p.starts_with(&vol_root) && p.is_dir())
+            .unwrap_or_else(|| vol_root.clone());
+        let start_dir = ["media", "images", "Imgs", "covers", "boxart"]
+            .iter()
+            .map(|sub| rom_dir.join(sub))
+            .find(|p| p.starts_with(&vol_root) && p.is_dir())
+            .unwrap_or(rom_dir);
+        self.open_rom_cover_browser(file_key, app_id, volume_key, start_dir, 0);
+    }
+
+    pub(super) fn open_rom_cover_browser(
+        &mut self,
+        file_key: String,
+        app_id: String,
+        volume_key: String,
+        dir: PathBuf,
+        page: usize,
+    ) {
+        const PAGE_SIZE: usize = 60;
+        let l = self.lang();
+        let Some(vol_root) = self.online_volume_root(&volume_key) else {
+            self.toast(T::RomsCardOfflineToast.get(l));
+            return;
+        };
+        let safe_dir = if dir.starts_with(&vol_root) && dir.is_dir() {
+            dir
+        } else {
+            vol_root.clone()
+        };
+        let mut buttons: Vec<(String, DialogAction)> = Vec::new();
+        if safe_dir != vol_root {
+            if let Some(parent) = safe_dir.parent().filter(|p| p.starts_with(&vol_root)) {
+                buttons.push((
+                    T::AssetBrowseParent.get(l).into(),
+                    DialogAction::RomCoverBrowse {
+                        file_key: file_key.clone(),
+                        app_id: app_id.clone(),
+                        volume_key: volume_key.clone(),
+                        dir: parent.to_path_buf(),
+                        page: 0,
+                    },
+                ));
+            }
+        }
+
+        let mut entries: Vec<(bool, String, PathBuf)> = std::fs::read_dir(&safe_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let path = e.path();
+                if ft.is_dir() {
+                    if local_assets::is_forbidden_dir_name(&name.to_ascii_lowercase()) {
+                        return None;
+                    }
+                    Some((true, name, path))
+                } else if ft.is_file() {
+                    let lower = name.to_ascii_lowercase();
+                    if !lower.ends_with(".p8.png")
+                        && (lower.ends_with(".png")
+                            || lower.ends_with(".jpg")
+                            || lower.ends_with(".jpeg")
+                            || lower.ends_with(".bmp"))
+                    {
+                        Some((false, name, path))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+
+        let total_pages = entries.len().div_ceil(PAGE_SIZE).max(1);
+        let cur_page = page.min(total_pages - 1);
+        let start_idx = cur_page * PAGE_SIZE;
+        let end_idx = (start_idx + PAGE_SIZE).min(entries.len());
+
+        if cur_page > 0 {
+            buttons.push((
+                T::RomsManualPrevPage.fmt(l, &[&cur_page.to_string(), &total_pages.to_string()]),
+                DialogAction::RomCoverBrowse {
+                    file_key: file_key.clone(),
+                    app_id: app_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    page: cur_page - 1,
+                },
+            ));
+        }
+        for (is_dir, name, path) in &entries[start_idx..end_idx] {
+            if *is_dir {
+                buttons.push((
+                    format!("{name}/"),
+                    DialogAction::RomCoverBrowse {
+                        file_key: file_key.clone(),
+                        app_id: app_id.clone(),
+                        volume_key: volume_key.clone(),
+                        dir: path.clone(),
+                        page: 0,
+                    },
+                ));
+            } else {
+                buttons.push((
+                    name.clone(),
+                    DialogAction::RomCoverSelect {
+                        file_key: file_key.clone(),
+                        app_id: app_id.clone(),
+                        volume_key: volume_key.clone(),
+                        path: path.clone(),
+                    },
+                ));
+            }
+        }
+        if cur_page + 1 < total_pages {
+            buttons.push((
+                T::RomsManualNextPage.fmt(
+                    l,
+                    &[&(cur_page + 2).to_string(), &total_pages.to_string()],
+                ),
+                DialogAction::RomCoverBrowse {
+                    file_key: file_key.clone(),
+                    app_id: app_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    page: cur_page + 1,
+                },
+            ));
+        }
+        buttons.push((T::Cancel.get(l).into(), DialogAction::Close));
+
+        let details = if entries.is_empty() {
+            vec![DialogDetail {
+                text: T::RomCoverPickerEmpty.get(l).into(),
+                danger: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        let rel_title = safe_dir
+            .strip_prefix(&vol_root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("{} · /{r}", T::RomCoverPickerTitle.get(l)))
+            .unwrap_or_else(|| T::RomCoverPickerTitle.get(l).into());
+        self.dialog = Some(Dialog {
+            title: rel_title,
+            details,
+            warning: None,
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    pub(super) fn apply_rom_custom_cover(
+        &mut self,
+        file_key: &str,
+        app_id: &str,
+        volume_key: &str,
+        path: &std::path::Path,
+    ) {
+        let l = self.lang();
+        let Some(vol_root) = self.online_volume_root(volume_key) else {
+            self.toast(T::RomsCardOfflineToast.get(l));
+            return;
+        };
+        if let Err(err) = rom_media::open_validated_cover(&vol_root, path) {
+            self.toast(T::Failed.fmt(l, &[&err]));
+            return;
+        }
+        let Ok(rel) = path.strip_prefix(&vol_root) else {
+            self.toast(T::RomsCardOfflineToast.get(l));
+            return;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if let Some(old) = self.roms.overrides.custom_cover_for(file_key) {
+            if let Some(old_root) = self.online_volume_root(&old.volume_key) {
+                self.roms.cover_evictions.push(old_root.join(&old.rel_path));
+            }
+        }
+        self.roms.cover_evictions.push(path.to_path_buf());
+        let fk = file_key.to_owned();
+        let cover_ref = CustomCoverRef {
+            volume_key: volume_key.to_owned(),
+            rel_path: rel_str,
+        };
+        match rom_overrides::update(&self.prefix, |ov| {
+            ov.set_custom_cover(fk, cover_ref);
+        }) {
+            Ok((next_ov, ())) => {
+                self.roms.overrides = next_ov;
+                if let Some(origin) = self.store.origins.get_mut(app_id) {
+                    if origin.prefer_store_icon {
+                        origin.prefer_store_icon = false;
+                        let _ = self
+                            .store
+                            .store()
+                            .set_prefer_store_icon(&self.library, app_id, false);
+                        self.store.refresh_origins_async();
+                    }
+                }
+                self.rebuild_roms_games(Some(app_id));
+                self.apps_revision += 1;
+                self.revision += 1;
+                self.toast(T::RomCoverSavedToast.get(l));
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err]));
+            }
+        }
+    }
+
+    pub(super) fn clear_rom_custom_cover(&mut self, file_key: &str, app_id: &str) {
+        let l = self.lang();
+        if let Some(old) = self.roms.overrides.custom_cover_for(file_key) {
+            if let Some(old_root) = self.online_volume_root(&old.volume_key) {
+                self.roms.cover_evictions.push(old_root.join(&old.rel_path));
+            }
+        }
+        let fk = file_key.to_owned();
+        match rom_overrides::update(&self.prefix, |ov| {
+            ov.remove_custom_cover(&fk);
+        }) {
+            Ok((next_ov, ())) => {
+                self.roms.overrides = next_ov;
+                if let Some(origin) = self.store.origins.get_mut(app_id) {
+                    if origin.prefer_store_icon {
+                        origin.prefer_store_icon = false;
+                        let _ = self
+                            .store
+                            .store()
+                            .set_prefer_store_icon(&self.library, app_id, false);
+                        self.store.refresh_origins_async();
+                    }
+                }
+                self.rebuild_roms_games(Some(app_id));
+                self.apps_revision += 1;
+                self.revision += 1;
+                self.toast(T::RomCoverClearedToast.get(l));
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err]));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4536,6 +5258,8 @@ mod tests {
             &prefix,
             &library,
             app.roms.rules.clone(),
+            rom_index::BUILTIN_VERSION.to_owned(),
+            RomIndexSource::Builtin,
             &installed_apps,
             &mounted,
             true,
@@ -4547,6 +5271,7 @@ mod tests {
             kind: RomsJobKind::FastScan,
             snapshot,
             rules_changed: false,
+            materialize: MaterializeSummary::default(),
             error: None,
         })
         .unwrap();
@@ -4599,6 +5324,8 @@ mod tests {
             &prefix,
             &library,
             app.roms.rules.clone(),
+            rom_index::BUILTIN_VERSION.to_owned(),
+            RomIndexSource::Builtin,
             &installed_apps,
             &mounted,
             true,
@@ -4610,6 +5337,7 @@ mod tests {
             kind: RomsJobKind::DeepScan,
             snapshot,
             rules_changed: false,
+            materialize: MaterializeSummary::default(),
             error: None,
         })
         .unwrap();
@@ -4740,6 +5468,7 @@ mod tests {
             generic_source: None,
             exact_source: None,
             manual_source: None,
+            local_media: None,
         };
 
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -5052,32 +5781,15 @@ mod tests {
         app.rebuild_roms_games(None);
         app.go_module(crate::app::NavModule::Roms, 1.0);
 
-        // Initial window around game 0: skips installed game 0's local icon and bounds queue size.
-        let q0 = app.store.art_queue_urls();
+        // ROM grid browsing NEVER queues remote Store icon downloads (zero network lag).
         assert!(
-            !q0.iter().any(|u| u.contains("nes-00.png")),
-            "installed ROM with local icon must not queue a remote cover download"
+            app.store.art_queue_urls().is_empty(),
+            "My ROMs grid must NEVER queue automatic remote Store icon downloads"
         );
-        assert!(q0.len() <= 16, "initial 4-col window must be bounded, got {}", q0.len());
-        assert!(
-            !q0.iter().any(|u| u.contains("snes-31.png")),
-            "far off-screen covers must not be queued"
-        );
-
-        // Scrolling down to row 5 (index 20) prunes row 0..3 URLs so queue never snowballs.
         app.roms.game_sel = 20;
         app.want_visible_rom_icons();
-        let q_scrolled = app.store.art_queue_urls();
-        assert!(
-            !q_scrolled.iter().any(|u| u.contains("nes-01.png")),
-            "scrolling away must prune stale off-screen ROM cover URLs"
-        );
-        assert!(
-            q_scrolled.iter().any(|u| u.contains("nes-20.png")),
-            "newly visible focused row must be queued"
-        );
+        assert!(app.store.art_queue_urls().is_empty());
 
-        // Switching platform to SNES immediately prunes NES URLs and queues SNES URLs.
         let snes_idx = app
             .roms
             .platforms
@@ -5088,14 +5800,8 @@ mod tests {
         app.apply_roms_platform_filter(None);
         app.roms.game_sel = 0;
         app.want_visible_rom_icons();
-        let q_snes = app.store.art_queue_urls();
-        assert!(
-            q_snes.iter().all(|u| u.contains("snes-")),
-            "platform switch must drop previous platform covers: {q_snes:?}"
-        );
-        assert_eq!(q_snes.len(), 8);
+        assert!(app.store.art_queue_urls().is_empty());
 
-        // Moving sidebar focus to Tools clears queued ROM covers; moving back restores them.
         app.roms.in_content = false;
         app.roms.sidebar_sel = app
             .roms
@@ -5104,66 +5810,23 @@ mod tests {
             .position(|i| *i == RomsSidebarItem::Tools)
             .unwrap();
         app.on_roms_sidebar_focus_changed();
-        assert!(app.store.art_queue_urls().is_empty(), "Tools pane must prune queued ROM covers");
+        assert!(app.store.art_queue_urls().is_empty());
 
-        app.roms.sidebar_sel = 0;
-        app.on_roms_sidebar_focus_changed();
-        assert!(!app.store.art_queue_urls().is_empty(), "returning from Tools must restore visible covers");
-
-        // Switching away to Home clears queued ROM covers so background pages stay idle.
         app.go_module(crate::app::NavModule::Home, -1.0);
-        assert!(app.store.art_queue_urls().is_empty(), "leaving My ROMs must prune queued ROM covers");
-
-        // Switching back to My ROMs immediately re-queues visible covers cleanly.
-        app.go_module(crate::app::NavModule::Roms, 1.0);
-        assert!(!app.store.art_queue_urls().is_empty());
+        assert!(app.store.art_queue_urls().is_empty());
 
         let _ = std::fs::remove_dir_all(&prefix);
     }
 
     #[test]
     fn disk_load_skips_unchanged_rom_rules_and_select_loads_async() {
-        use gizlet_packages::rom_catalog::{save_rom_rules, RomRuleEntry, RomRulesCache};
-
         let prefix = crate::app::tests::test_prefix("roms-stamp-async-select");
-        let rules = RomRulesCache {
-            rev: 7,
-            updated_at: "2026-12-29T00:00:00Z".into(),
-            entries: vec![RomRuleEntry {
-                repo: "github.com/gizlet/contra".into(),
-                id: "io.gizlet.contra".into(),
-                platform: Some("nes".into()),
-                name: "Contra".into(),
-                names: Default::default(),
-                tags: Vec::new(),
-                color: None,
-                device_icon_url: None,
-                runner: Some("retroarch".into()),
-                runner_id: None,
-                runtimes: Vec::new(),
-                args: Vec::new(),
-                entry: None,
-                can_direct_launch: true,
-                asset: "rom".into(),
-                kind: gizlet_packages::apps::AssetKind::File,
-                mount: "rom.nes".into(),
-                required: true,
-                download: false,
-                generic: false,
-                downloads: 0,
-                fame: 0,
-                detect: Vec::new(),
-            }],
-            ..Default::default()
-        };
-        save_rom_rules(&prefix, &rules).unwrap();
-
         let mut app = App::with_prefix(prefix.clone(), None);
         app.welcome = None;
         app.pages = vec![Page::Roms];
 
         // 1. Pressing Select before initial load must kick off background loading instead of
-        //    blocking the UI thread synchronously.
+        //    blocking the UI thread synchronously, loading the compiled-in `rom-index` offline.
         assert!(!app.roms.loaded);
         app.enter_quick_list();
         assert!(!app.roms.loaded, "Select on unloaded Page::Roms must load asynchronously");
@@ -5175,11 +5838,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.roms.loaded);
-        assert_eq!(app.roms.rules.entries.len(), 1);
-        assert!(app.roms.rules_stamp.is_some());
+        assert!(!app.roms.rules.entries.is_empty(), "builtin offline rom-index must load with zero network");
 
-        // 2. Subsequent background reload triggered by app/mount changes must skip re-reading
-        //    and re-parsing `rom-rules.json` when its `(mtime, len)` stamp is unchanged.
+        // 2. Subsequent background reload triggered by app/mount changes must skip re-decompressing
+        //    the offline index when the external runtime stamp is unchanged.
         app.roms.rules.updated_at = "kept-in-memory".into();
         let rev_before = app.roms.revision;
         app.start_roms_disk_load(false);
@@ -5190,7 +5852,7 @@ mod tests {
         }
         assert_eq!(
             app.roms.rules.updated_at, "kept-in-memory",
-            "unchanged rom-rules.json must not be re-parsed on app/mount reload"
+            "unchanged rom-index must not be re-parsed on app/mount reload"
         );
         assert_eq!(
             app.roms.revision, rev_before,
@@ -6253,6 +6915,7 @@ mod tests {
             }),
             exact_source: None,
             manual_source: None,
+            local_media: None,
         };
 
         app.open_rom_game_detail(&mk_generic(RomGameState::NeedPrepare));
@@ -6374,6 +7037,7 @@ mod tests {
                 zip_entry_b64: None,
                 title: None,
             }),
+            local_media: None,
         };
         app.open_rom_game_detail(&manual_row);
         assert_eq!(app.page(), Page::AppDetails);

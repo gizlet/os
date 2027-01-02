@@ -5,7 +5,7 @@
 pub use gizlet_rom::overrides::{
     canonical_zip_entry_anchor, generic_rom_synthetic_id, generic_rom_title,
     manual_rom_synthetic_id, normalize_platform_segment, rom_file_key, AdditionalBinding,
-    ManualRomEntry, RomOverridesFile, ROM_OVERRIDES_SCHEMA,
+    CustomCoverRef, ManualRomEntry, RomOverridesFile, ROM_OVERRIDES_SCHEMA,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
