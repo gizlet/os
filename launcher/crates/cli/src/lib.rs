@@ -416,6 +416,7 @@ pub fn main(args: &[String]) -> i32 {
         ("inbox", rest) => inbox(&library, rest),
         ("assets" | "asset", rest) => assets_command(&library, rest),
         ("system", [sub, rest @ ..]) if sub == "storage" => storage_command(&library, rest),
+        ("system", [sub]) if sub == "ssh-inhibit" => ssh_inhibit_command(),
         ("storage", rest) => storage_command(&library, rest),
         ("print", rest) => gizlet_print::cli::main(rest),
         ("screenshot" | "screenshots", rest) => screenshot_command(&library, rest),
@@ -1789,6 +1790,20 @@ fn assets_command(library: &Library, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => Err(format!("wrong arguments for assets\n{USAGE}")),
+    }
+}
+
+/// `gizlet system ssh-inhibit`: holds a standard `systemd-logind` `sleep`
+/// inhibitor lock while any remote `sshd` session is active
+/// (`gizlet-ssh-inhibit.service`).
+fn ssh_inhibit_command() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        gizlet_base::logind::run_ssh_inhibit().map_err(|e| format!("ssh-inhibit: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        Err("gizlet system ssh-inhibit is only supported on Linux".into())
     }
 }
 

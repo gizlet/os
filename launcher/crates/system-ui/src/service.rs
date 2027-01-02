@@ -5,6 +5,7 @@
 
 use super::download::{self, Step};
 use super::draw::Renderer;
+use super::inhibit::InhibitBridge;
 use super::launch::{self, LaunchRenderer, ReadyAction, ReadyDetector, VisualPhase};
 use super::menu::{self, Action, Context, Input, Menu};
 use gizlet_base::network::BootInstant;
@@ -473,6 +474,8 @@ struct Service {
     avrcp: Option<Player>,
     /// When to connect it next.
     avrcp_at: Instant,
+    /// Bridges `systemd-logind` `BlockInhibited` locks to `gizlet-power`.
+    inhibit: InhibitBridge,
     volume_state: VolumeState,
     mixer: Option<AudioVolume>,
     backlight: Option<Backlight>,
@@ -558,6 +561,7 @@ impl Service {
             fn_debounce: FnDebounce::default(),
             avrcp: None,
             avrcp_at: Instant::now() + AVRCP_AFTER,
+            inhibit: InhibitBridge::new(power_socket()),
             volume_state: VolumeState::default(),
             mixer: None,
             backlight: Backlight::detect().ok(),
@@ -772,6 +776,20 @@ impl Service {
             if let Some(player) = &self.avrcp {
                 fds.push(pollfd(player.fd()));
             }
+            let inhibit_dbus_at = fds.len();
+            let has_inhibit_dbus = if let Some(fd) = self.inhibit.dbus_fd() {
+                fds.push(pollfd(fd));
+                true
+            } else {
+                false
+            };
+            let inhibit_power_at = fds.len();
+            let has_inhibit_power = if let Some(fd) = self.inhibit.power_fd() {
+                fds.push(pollfd(fd));
+                true
+            } else {
+                false
+            };
             let shot_at = fds.len();
             if let Some(worker) = &self.screenshot_worker {
                 fds.push(pollfd(worker.notify_fd.as_raw_fd()));
@@ -847,6 +865,12 @@ impl Service {
             }
             if self.avrcp.is_some() && ready(avrcp_at) {
                 self.read_avrcp();
+            }
+            if has_inhibit_dbus && ready(inhibit_dbus_at) {
+                self.inhibit.read_dbus();
+            }
+            if has_inhibit_power && ready(inhibit_power_at) {
+                self.inhibit.read_power();
             }
             if self.screenshot_worker.is_some() && ready(shot_at) {
                 self.drain_screenshot_results();
@@ -1769,6 +1793,7 @@ impl Service {
             eprintln!("system ui: persist: {err}");
         }
         self.keep_avrcp(now);
+        self.inhibit.tick(now);
         self.check_background(now);
         let (output_change, unity_needed_nodes) = self.output.tick();
         let onboard_became_ready = unity_needed_nodes.is_some();

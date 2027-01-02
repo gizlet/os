@@ -16,6 +16,8 @@ gizlet_base::same_target!();
 
 mod download;
 pub mod draw;
+#[cfg(unix)]
+pub mod inhibit;
 pub mod launch;
 pub mod menu;
 #[cfg(all(target_os = "linux", feature = "gizlet-os"))]

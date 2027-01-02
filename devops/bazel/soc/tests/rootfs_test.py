@@ -1051,7 +1051,23 @@ def main():
     # Wi-Fi and ssh are managed by gizlet-switches.service rather than enabled in the read-only rootfs.
     for wants in ("multi-user.target.wants/ssh.service", "multi-user.target.wants/iwd.service"):
         assert not (systemd / wants).is_symlink(), f"{wants} starts at boot"
-    assert (root / "usr/lib/systemd/system/ssh.service.d/gizlet.conf").is_file(), "ssh.service uses gizlet-ssh"
+    ssh_dropin = (root / "usr/lib/systemd/system/ssh.service.d/gizlet.conf").read_text()
+    assert "Requires=gizlet-ssh.service" in ssh_dropin, "ssh.service uses gizlet-ssh"
+    assert "Wants=gizlet-ssh-inhibit.service" in ssh_dropin, "ssh.service pulls in gizlet-ssh-inhibit"
+    ssh_inhibit_unit = (root / "usr/lib/systemd/system/gizlet-ssh-inhibit.service").read_text()
+    for setting in (
+        "BindsTo=ssh.service",
+        "PartOf=ssh.service",
+        "After=ssh.service dbus.service systemd-logind.service",
+        "ExecStart=/usr/bin/gizlet system ssh-inhibit",
+    ):
+        assert setting in ssh_inhibit_unit, f"gizlet-ssh-inhibit.service lacks {setting}"
+    assert not (systemd / "multi-user.target.wants/gizlet-ssh-inhibit.service").is_symlink(), \
+        "gizlet-ssh-inhibit starts only with ssh.service"
+    sshd_conf = (root / "etc/ssh/sshd_config.d/gizlet.conf").read_text()
+    for setting in ("ClientAliveInterval 30", "ClientAliveCountMax 3"):
+        assert setting in sshd_conf, f"/etc/ssh/sshd_config.d/gizlet.conf lacks {setting}"
+    assert (root / "usr/bin/systemd-inhibit").stat().st_mode & 0o111, "/usr/bin/systemd-inhibit is executable"
     data_unit = (root / "usr/lib/systemd/system/gizlet-data.service").read_text()
     assert "TimeoutStartSec=0" in data_unit, "gizlet-data disables start timeout for offline resize"
     assert "After=gizlet-var.service media.mount" in data_unit, "gizlet-data orders after media.mount"
@@ -1424,6 +1440,7 @@ def main():
     # /usr/bin/gizlet takes none of root's locks or files for a caller without root.
     release = (root / "usr/lib/gizlet/launcher-release").read_text()
     assert '[ "${0##*/}" = gizlet ] && [ -z "$root" ]' in release, "launcher-release hands callers without root to the CLI"
+    assert '[ "${2-}" = ssh-inhibit ]' in release, "launcher-release forwards gizlet system ssh-inhibit"
     # After boot the kernel keeps its messages off the LCD's console, which shows between apps.
     assert "kernel.printk = 3 " in (root / "usr/lib/sysctl.d/gizlet.conf").read_text(), "quiet console sysctl"
     assert (root / "usr/lib/systemd/system/systemd-sysctl.service").exists(), "systemd-sysctl applies sysctl.d"

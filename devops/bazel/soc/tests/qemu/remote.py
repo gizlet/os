@@ -190,7 +190,56 @@ def check_ssh(private, boot_offset, kernel, root, work):
                                    stdin=subprocess.DEVNULL, check=True, timeout=90),
         )
         assert back.read_bytes() == payload.read_bytes(), "scp round trip changed the file"
+        # sshd tears down dead peers (~90 s), gizlet-ssh-inhibit holds a standard
+        # systemd-logind `sleep` inhibitor while an SSH session is open, and
+        # explicit `systemd-inhibit --what=idle` is exposed on BlockInhibited.
+        inhibit_check = run_ssh_retry(
+            "ssh logind inhibitor check",
+            lambda: subprocess.run(
+                [
+                    client,
+                    "root@127.0.0.1",
+                    "sshd -T | grep -E '^(clientaliveinterval|clientalivecountmax) ' | sort; "
+                    "for i in $(seq 30); do "
+                    "systemctl -q is-active gizlet-ssh-inhibit.service && "
+                    "busctl get-property org.freedesktop.login1 /org/freedesktop/login1 "
+                    "org.freedesktop.login1.Manager BlockInhibited | grep -q sleep && break; "
+                    "sleep 0.5; done; "
+                    "systemctl is-active gizlet-ssh-inhibit.service; "
+                    "busctl get-property org.freedesktop.login1 /org/freedesktop/login1 "
+                    "org.freedesktop.login1.Manager BlockInhibited; "
+                    "busctl call org.freedesktop.login1 /org/freedesktop/login1 "
+                    "org.freedesktop.login1.Manager ListInhibitors; "
+                    "systemd-inhibit --what=idle --who=qemu-test --why=idle-check -- "
+                    "busctl get-property org.freedesktop.login1 /org/freedesktop/login1 "
+                    "org.freedesktop.login1.Manager BlockInhibited",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            ),
+        )
+        assert "clientalivecountmax 3\n" in inhibit_check.stdout, inhibit_check.stdout + inhibit_check.stderr
+        assert "clientaliveinterval 30\n" in inhibit_check.stdout, inhibit_check.stdout + inhibit_check.stderr
+        assert "\nactive\n" in inhibit_check.stdout, f"gizlet-ssh-inhibit inactive: {inhibit_check.stdout!r} {inhibit_check.stderr!r}"
+        assert "Active SSH session" in inhibit_check.stdout and "sleep" in inhibit_check.stdout, inhibit_check.stdout
+        assert "idle" in inhibit_check.stdout.splitlines()[-1], inhibit_check.stdout
         console.command("rm /home/payload")
+        # Once all SSH sessions close, gizlet-ssh-inhibit releases its sleep lock
+        # while remaining active alongside ssh.service.
+        expect_lines(
+            console,
+            "for i in $(seq 30); do "
+            "busctl call org.freedesktop.login1 /org/freedesktop/login1 "
+            "org.freedesktop.login1.Manager ListInhibitors | grep -q 'Active SSH session' || break; "
+            "sleep 0.5; done; "
+            "systemctl is-active gizlet-ssh-inhibit.service; "
+            "busctl call org.freedesktop.login1 /org/freedesktop/login1 "
+            "org.freedesktop.login1.Manager ListInhibitors | grep -F 'Active SSH session' || echo no-ssh-lock",
+            b"active",
+            b"no-ssh-lock",
+        )
         console.enter("/usr/lib/gizlet/launcher-release start --probe")
         console.expect(b"wifi: Ok(WifiState { on: true")
         console.expect(b'ssh: Ok(SshState { on: true, running: true, keys: Some(1), password: Some("gizlet test") })')
@@ -261,8 +310,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
         check_remote_after_reboot(console)
         # Once imported, the switches stay as the launcher leaves them.
         console.command("/usr/lib/gizlet/gizlet-switch ssh off && /usr/lib/gizlet/gizlet-switch wifi off")
-        console.enter("systemctl is-active ssh iwd; /usr/lib/gizlet/gizlet-switch ssh")
-        console.expect(b"\r\ninactive\r\ninactive\r\noff\r\n")
+        console.enter("systemctl is-active ssh gizlet-ssh-inhibit iwd; /usr/lib/gizlet/gizlet-switch ssh")
+        console.expect(b"\r\ninactive\r\ninactive\r\ninactive\r\noff\r\n")
         console.expect(PROMPT)
         console.enter("date +%z; /usr/lib/gizlet/gizlet-switch timezone America/New_York && date +%Z | grep -qx -e EST -e EDT && echo new-york")
         console.expect(b"\r\n+0800\r\nnew-york\r\n")
@@ -276,8 +325,8 @@ def check_ssh(private, boot_offset, kernel, root, work):
         console.stop()
     with boot(private, kernel, root) as console:
         console.expect(PROMPT)
-        console.enter("sleep 5; systemctl is-active ssh iwd systemd-resolved; /usr/lib/gizlet/gizlet-switch wifi; /usr/lib/gizlet/gizlet-switch timezone")
-        console.expect(b"\r\ninactive\r\ninactive\r\ninactive\r\noff\r\nAmerica/New_York\r\n")
+        console.enter("sleep 5; systemctl is-active ssh gizlet-ssh-inhibit iwd systemd-resolved; /usr/lib/gizlet/gizlet-switch wifi; /usr/lib/gizlet/gizlet-switch timezone")
+        console.expect(b"\r\ninactive\r\ninactive\r\ninactive\r\ninactive\r\noff\r\nAmerica/New_York\r\n")
         console.expect(PROMPT)
         # Remote Connection, turned off, stays off.
         expect_lines(console, "systemctl is-active gizlet-remote.service; gizlet remote", b"inactive", b"wi-fi access: off", b"service: not running")

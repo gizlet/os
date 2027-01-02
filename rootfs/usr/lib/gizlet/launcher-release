@@ -384,7 +384,7 @@ elif [ "${0##*/}" = gizlet ]; then
                 shift 2
                 exec "$factory/bin/cli" ota "$@"
             fi
-            if [ "${2-}" = storage ]; then
+            if [ "${2-}" = storage ] || [ "${2-}" = ssh-inhibit ]; then
                 dir=$(active_dir)
                 exec "$dir/bin/cli" "$@"
             fi

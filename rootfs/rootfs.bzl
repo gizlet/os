@@ -86,6 +86,7 @@ ROOTFS_FILES = {
     "//rootfs:usr/lib/systemd/system/gizlet-reboot-flag.service": "usr/lib/systemd/system/gizlet-reboot-flag.service",
     "//rootfs:usr/lib/systemd/system/gizlet-services.service": "usr/lib/systemd/system/gizlet-services.service",
     "//rootfs:usr/lib/systemd/system/gizlet-shutdown-log.service": "usr/lib/systemd/system/gizlet-shutdown-log.service",
+    "//rootfs:usr/lib/systemd/system/gizlet-ssh-inhibit.service": "usr/lib/systemd/system/gizlet-ssh-inhibit.service",
     "//rootfs:usr/lib/systemd/system/gizlet-ssh.service": "usr/lib/systemd/system/gizlet-ssh.service",
     "//rootfs:usr/lib/systemd/system/gizlet-storage-migrate.service": "usr/lib/systemd/system/gizlet-storage-migrate.service",
     "//rootfs:usr/lib/systemd/system/gizlet-switches.service": "usr/lib/systemd/system/gizlet-switches.service",
