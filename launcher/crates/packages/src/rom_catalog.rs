@@ -2480,6 +2480,86 @@ impl RomGameRow {
     }
 }
 
+fn runtime_spec_installed(
+    spec: &str,
+    id_hint: Option<&str>,
+    installed_runtime_specs: &HashSet<String>,
+) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    installed_runtime_specs.contains(&trimmed.to_ascii_lowercase())
+        || id_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()))
+        || gizlet_rom::generic::runtime_id_for_runner(trimmed)
+            .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()))
+}
+
+fn all_runtimes_installed(
+    runner: Option<&str>,
+    runner_id: Option<&str>,
+    runtimes: &[String],
+    installed_runtime_specs: &HashSet<String>,
+) -> bool {
+    let runner_ok = runner.is_none_or(|r| runtime_spec_installed(r, runner_id, installed_runtime_specs));
+    let extra_ok = runtimes
+        .iter()
+        .all(|rt| runtime_spec_installed(rt, None, installed_runtime_specs));
+    runner_ok && extra_ok
+}
+
+fn any_runtime_installing(
+    runner: Option<&str>,
+    runner_id: Option<&str>,
+    runtimes: &[String],
+    installing_ids: &HashSet<String>,
+) -> bool {
+    if runner_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|rid| installing_ids.contains(rid))
+    {
+        return true;
+    }
+    if let Some(r) = runner {
+        if installing_ids.contains(r)
+            || gizlet_rom::generic::runtime_id_for_runner(r)
+                .is_some_and(|rid| installing_ids.contains(&rid))
+        {
+            return true;
+        }
+    }
+    runtimes.iter().any(|rt| {
+        installing_ids.contains(rt)
+            || gizlet_rom::generic::runtime_id_for_runner(rt)
+                .is_some_and(|rid| installing_ids.contains(&rid))
+    })
+}
+
+/// True when every runtime declared by an installed `app` (`runner` + `runtimes`) is currently
+/// installed. Native apps without `runner`/`runtimes` return `true`.
+pub fn app_runtimes_installed(app: &App, installed_runtime_specs: &HashSet<String>) -> bool {
+    all_runtimes_installed(
+        app.manifest.runner.as_deref(),
+        None,
+        &app.manifest.runtimes,
+        installed_runtime_specs,
+    )
+}
+
+/// True when any runtime declared by `app` (`runner` or `runtimes`) is currently being installed.
+pub fn app_runtime_installing(app: &App, installing_ids: &HashSet<String>) -> bool {
+    any_runtime_installing(
+        app.manifest.runner.as_deref(),
+        None,
+        &app.manifest.runtimes,
+        installing_ids,
+    )
+}
+
 /// Returns `(volume_key, display_path, zip_entry)` for the primary local ROM file of `game`.
 pub fn primary_rom_source_for_game(game: &RomGameRow) -> Option<(&str, &str, Option<&str>)> {
     if let Some(m) = &game.manual_source {
@@ -3184,26 +3264,38 @@ pub fn build_rom_games_full(
                     .as_deref()
                     .and_then(gizlet_rom::generic::runtime_id_for_runner)
             });
-            let runtime_installed = first
-                .runner
-                .as_deref()
-                .is_some_and(|spec| installed_runtime_specs.contains(&spec.to_ascii_lowercase()))
-                || runner_id
-                    .as_deref()
-                    .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+            let rule_runtime_installed = first.runner.is_some()
+                && all_runtimes_installed(
+                    first.runner.as_deref(),
+                    runner_id.as_deref(),
+                    &first.runtimes,
+                    installed_runtime_specs,
+                );
+            let runtime_installed = match installed_app {
+                Some(app) => app_runtimes_installed(app, installed_runtime_specs),
+                None => rule_runtime_installed,
+            };
+            let is_installing = installing_ids.contains(id)
+                || any_runtime_installing(
+                    first.runner.as_deref(),
+                    runner_id.as_deref(),
+                    &first.runtimes,
+                    installing_ids,
+                )
+                || installed_app.is_some_and(|app| app_runtime_installing(app, installing_ids));
             let all_required_online =
                 required_slots == 0 || matched_required_online >= required_slots;
             let all_required_any = required_slots == 0 || matched_required_any >= required_slots;
 
-            let state = if installing_ids.contains(id) {
+            let state = if is_installing {
                 RomGameState::Installing
             } else if !all_required_any {
                 RomGameState::MissingSlots
             } else if !all_required_online || !any_online_match {
                 RomGameState::CardOffline
-            } else if installed {
+            } else if installed && runtime_installed {
                 RomGameState::ReadyInstalled
-            } else if can_direct_launch && runtime_installed {
+            } else if !installed && can_direct_launch && runtime_installed {
                 RomGameState::ReadyDirectLaunch
             } else {
                 RomGameState::NeedPrepare
@@ -3372,19 +3464,19 @@ pub fn build_rom_games_full(
                         .as_deref()
                         .and_then(gizlet_rom::generic::runtime_id_for_runner)
                 });
-                let runner_ok = desc.runner.as_deref().map_or(true, |r| {
-                    installed_runtime_specs.contains(&r.to_ascii_lowercase())
-                        || runner_id
-                            .as_deref()
-                            .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()))
-                });
-                let extra_runtimes_ok = desc
-                    .runtimes
-                    .iter()
-                    .all(|rt| installed_runtime_specs.contains(&rt.to_ascii_lowercase()));
-                let runtime_installed =
+                let desc_runtime_installed =
                     descriptor_runtimes_installed(desc, installed_runtime_specs)
-                        || (runner_ok && extra_runtimes_ok && desc.runner.is_some());
+                        || (desc.runner.is_some()
+                            && all_runtimes_installed(
+                                desc.runner.as_deref(),
+                                runner_id.as_deref(),
+                                &desc.runtimes,
+                                installed_runtime_specs,
+                            ));
+                let runtime_installed = match installed_app {
+                    Some(app) => app_runtimes_installed(app, installed_runtime_specs),
+                    None => desc_runtime_installed,
+                };
                 let can_direct_launch = desc.can_direct_launch
                     && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
                     && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
@@ -3393,16 +3485,20 @@ pub fn build_rom_games_full(
                 }
                 let is_installing = installing_ids.contains(&gm.synthetic_id)
                     || installing_ids.contains(&desc.id)
-                    || runner_id
-                        .as_deref()
-                        .is_some_and(|rid| installing_ids.contains(rid));
+                    || any_runtime_installing(
+                        desc.runner.as_deref(),
+                        runner_id.as_deref(),
+                        &desc.runtimes,
+                        installing_ids,
+                    )
+                    || installed_app.is_some_and(|app| app_runtime_installing(app, installing_ids));
                 let state = if is_installing {
                     RomGameState::Installing
                 } else if !card.online {
                     RomGameState::CardOffline
-                } else if installed {
+                } else if installed && runtime_installed {
                     RomGameState::ReadyInstalled
-                } else if can_direct_launch && runtime_installed {
+                } else if !installed && can_direct_launch && runtime_installed {
                     RomGameState::ReadyDirectLaunch
                 } else {
                     RomGameState::NeedPrepare
@@ -3492,16 +3588,25 @@ pub fn build_rom_games_full(
         if emitted_idx.contains_key(&synthetic_id) {
             continue;
         }
-        let installed = installed_by_id.contains_key(synthetic_id.as_str());
+        let installed_app = installed_by_id.get(synthetic_id.as_str()).copied();
+        let installed = installed_app.is_some();
         let runner_id = desc.runner_id.clone().or_else(|| {
             desc.runner
                 .as_deref()
                 .and_then(gizlet_rom::generic::runtime_id_for_runner)
         });
-        let runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs)
-            || runner_id
-                .as_deref()
-                .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+        let desc_runtime_installed = descriptor_runtimes_installed(desc, installed_runtime_specs)
+            || (desc.runner.is_some()
+                && all_runtimes_installed(
+                    desc.runner.as_deref(),
+                    runner_id.as_deref(),
+                    &desc.runtimes,
+                    installed_runtime_specs,
+                ));
+        let runtime_installed = match installed_app {
+            Some(app) => app_runtimes_installed(app, installed_runtime_specs),
+            None => desc_runtime_installed,
+        };
         let can_direct_launch = desc.can_direct_launch
             && desc.runner.as_deref().is_some_and(|r| !r.trim().is_empty())
             && desc.entry.as_deref().is_some_and(|e| !e.trim().is_empty());
@@ -3510,16 +3615,20 @@ pub fn build_rom_games_full(
         }
         let is_installing = installing_ids.contains(&synthetic_id)
             || installing_ids.contains(&desc.id)
-            || runner_id
-                .as_deref()
-                .is_some_and(|rid| installing_ids.contains(rid));
+            || any_runtime_installing(
+                desc.runner.as_deref(),
+                runner_id.as_deref(),
+                &desc.runtimes,
+                installing_ids,
+            )
+            || installed_app.is_some_and(|app| app_runtime_installing(app, installing_ids));
         let state = if is_installing {
             RomGameState::Installing
         } else if !card.online {
             RomGameState::CardOffline
-        } else if installed {
+        } else if installed && runtime_installed {
             RomGameState::ReadyInstalled
-        } else if can_direct_launch && runtime_installed {
+        } else if !installed && can_direct_launch && runtime_installed {
             RomGameState::ReadyDirectLaunch
         } else {
             RomGameState::NeedPrepare
@@ -3622,33 +3731,44 @@ pub fn build_manual_rom_games(
         let primary_card_name = card
             .map(|c| c.display_name.clone())
             .unwrap_or_else(|| short_volume_tag(&entry.volume_key));
-        let installed = installed_by_id.contains_key(entry.id.as_str());
+        let installed_app = installed_by_id.get(entry.id.as_str()).copied();
+        let installed = installed_app.is_some();
         let runner_id = entry
             .runner_id
             .clone()
             .or_else(|| desc.and_then(|d| d.runner_id.clone()))
             .or_else(|| gizlet_rom::generic::runtime_id_for_runner(&entry.runner));
-        let runtime_installed =
-            installed_runtime_specs.contains(&entry.runner.to_ascii_lowercase())
-                || runner_id
-                    .as_deref()
-                    .is_some_and(|rid| installed_runtime_specs.contains(&rid.to_ascii_lowercase()));
+        let extra_runtimes: &[String] = desc.map(|d| d.runtimes.as_slice()).unwrap_or(&[]);
+        let entry_runtime_installed = all_runtimes_installed(
+            Some(entry.runner.as_str()),
+            runner_id.as_deref(),
+            extra_runtimes,
+            installed_runtime_specs,
+        );
+        let runtime_installed = match installed_app {
+            Some(app) => app_runtimes_installed(app, installed_runtime_specs),
+            None => entry_runtime_installed,
+        };
         let entry_path = entry
             .entry
             .clone()
             .or_else(|| desc.and_then(|d| d.entry.clone()))
             .unwrap_or_else(|| "rom/game.rom".into());
         let is_installing = installing_ids.contains(&entry.id)
-            || runner_id
-                .as_deref()
-                .is_some_and(|rid| installing_ids.contains(rid));
+            || any_runtime_installing(
+                Some(entry.runner.as_str()),
+                runner_id.as_deref(),
+                extra_runtimes,
+                installing_ids,
+            )
+            || installed_app.is_some_and(|app| app_runtime_installing(app, installing_ids));
         let state = if is_installing {
             RomGameState::Installing
         } else if !online {
             RomGameState::CardOffline
-        } else if installed {
+        } else if installed && runtime_installed {
             RomGameState::ReadyInstalled
-        } else if runtime_installed {
+        } else if !installed && runtime_installed {
             RomGameState::ReadyDirectLaunch
         } else {
             RomGameState::NeedPrepare
@@ -3882,8 +4002,6 @@ pub fn provision_direct_launch_shell(
             .collect()
     };
 
-    let existing_icon_path = library.apps_rw_dir().join(&game.id).join("icon.png");
-    let has_icon = cached_icon_path.is_some_and(Path::is_file) || existing_icon_path.is_file();
     let mut manifest_obj = serde_json::json!({
         "schema": 5,
         "kind": "app",
@@ -3913,17 +4031,11 @@ pub fn provision_direct_launch_shell(
         if !game.tags.is_empty() {
             obj.insert("tags".into(), serde_json::json!(game.tags));
         }
-        if has_icon {
-            obj.insert("icon".into(), serde_json::json!("icon.png"));
-        }
     }
 
-    let manifest_text = serde_json::to_string_pretty(&manifest_obj).map_err(|e| e.to_string())?;
-    let manifest = Manifest::parse(&manifest_text)?;
-
-    // Record Store origin under the Store lock via `install_recorded_app` so concurrent
-    // inbox / Wi-Fi / Store installs never overwrite each other's `origins.json` entries
-    // and any origin-write error is propagated. Generic per-ROM shells keep `repo = ""` so
+    // Record Store origin under the Store + Library locks via `install_recorded_app` so concurrent
+    // inbox / Wi-Fi / Store installs never overwrite each other's packages or `origins.json` entries
+    // and any lock or origin-write error is propagated. Generic per-ROM shells keep `repo = ""` so
     // Store updates never clobber an individual ROM shell with its platform descriptor.
     let prev_prefer_store_icon = store
         .origin(&game.id)
@@ -3949,22 +4061,56 @@ pub fn provision_direct_launch_shell(
         other: BTreeMap::new(),
     };
     let installed = store.install_recorded_app(library, &game.id, origin, || {
+        let _lib_lock = library.lock_waiting()?;
+        let apps_lock_dir = library.apps_lock_dir();
+        let _ = fs::create_dir_all(&apps_lock_dir);
+        let _not_running = library.not_running(&apps_lock_dir, &game.id)?;
         library.resolve_runtime(runner)?;
         for rt in &game.runtimes {
             library.resolve_runtime(rt)?;
         }
         library.check_app_kind_conflict(&game.id)?;
 
-        let app_dir = library.apps_rw_dir().join(&game.id);
+        // Refresh an existing user-renamed ROM directory in place (4-partition TF1) instead of
+        // duplicating into canonical `apps/<id>/`, and never clobber native/Port packages.
+        if let Ok(existing) = library.lookup(&game.id) {
+            if existing.is_pending_gzl() || !existing.is_pure_rom_shell() {
+                return Err(format!(
+                    "{} is installed as a non-ROM or pending package",
+                    game.id
+                ));
+            }
+        }
+        let app_dir = library.resolve_writable_app_dir_for_write(&game.id)?;
         fs::create_dir_all(&app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
         let _ = gizlet_base::users::set_mode(&app_dir, 0o755);
 
+        let mut preserved_icon: Option<String> = None;
         if let Some(src) = cached_icon_path.filter(|p| p.is_file()) {
             let dst = app_dir.join("icon.png");
             if fs::copy(src, &dst).is_ok() {
                 let _ = gizlet_base::users::set_mode(&dst, 0o644);
+                preserved_icon = Some("icon.png".into());
+            }
+        } else if let Ok(existing) = library.lookup(&game.id) {
+            if let Some(rel) = existing.manifest.icon.as_deref() {
+                if !rel.trim().is_empty() && app_dir.join(rel).is_file() {
+                    preserved_icon = Some(rel.to_string());
+                }
             }
         }
+        if preserved_icon.is_none() && app_dir.join("icon.png").is_file() {
+            preserved_icon = Some("icon.png".into());
+        }
+        if let Some(icon) = &preserved_icon {
+            if let Some(obj) = manifest_obj.as_object_mut() {
+                obj.insert("icon".into(), serde_json::json!(icon));
+            }
+        }
+
+        let manifest_text =
+            serde_json::to_string_pretty(&manifest_obj).map_err(|e| e.to_string())?;
+        let manifest = Manifest::parse(&manifest_text)?;
 
         // Pre-create placeholder bind targets for local slots so read-only TF1 public mounts succeed at launch.
         for asset in &manifest.assets {
@@ -3979,7 +4125,7 @@ pub fn provision_direct_launch_shell(
             .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
         let _ = gizlet_base::users::set_mode(&manifest_path, 0o644);
 
-        library.get(&game.id)
+        library.lookup(&game.id)
     })?;
 
     if let Some((slot_name, binding)) = explicit_binding {

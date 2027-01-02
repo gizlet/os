@@ -4336,6 +4336,9 @@ impl App {
             self.toast(T::HomeUnpackingWaitToast.fmt(l, &[&name]));
             return;
         }
+        if self.maybe_prepare_missing_rom_runtime_for_app(&app) {
+            return;
+        }
         if let Err(err) = gizlet_packages::local_assets::check_launch_readiness(
             &self.library,
             &app,

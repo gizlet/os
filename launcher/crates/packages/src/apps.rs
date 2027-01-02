@@ -1901,6 +1901,13 @@ impl Library {
         self.scan_inner(false)
     }
 
+    /// Runs crash recovery and returns live installed apps while the caller already holds
+    /// `library.lock_waiting()`.
+    pub(crate) fn scan_locked(&self) -> Vec<App> {
+        self.recover();
+        self.scan_inner(false)
+    }
+
     fn scan_inner(&self, persist_and_sync: bool) -> Vec<App> {
         if persist_and_sync {
             // The launcher scans while `gizlet install` may be running: it never
@@ -2352,6 +2359,46 @@ impl Library {
         }
         found.sort();
         found
+    }
+
+    /// Resolves the writable directory under `apps_rw_dir()` for an existing installed app `id`
+    /// (supporting user-renamed directories on 4-partition TF1 cards, e.g. `apps/Contra/`).
+    /// Returns `Ok(Some(dir))` for an existing writable unpacked app directory, `Ok(None)` when
+    /// not installed, or `Err(...)` if `id` is a pending `.gzl` file or invalid.
+    pub(crate) fn existing_writable_app_dir(&self, id: &str) -> Result<Option<PathBuf>, String> {
+        if !is_valid_id(id) {
+            return Err(format!("{id:?} is not a valid app ID"));
+        }
+        let apps_rw = self.apps_rw_dir();
+        match self.find_app_entry_in(&apps_rw, id) {
+            Some((_, true)) => Err(format!("{id} is a pending .gzl package")),
+            Some((dir, false)) => Ok(Some(dir)),
+            None => Ok(None),
+        }
+    }
+
+    /// Resolves the writable destination directory under `apps_rw_dir()` for installing or
+    /// refreshing app `id` in place: reuses an existing renamed directory (preserving its folder
+    /// name and assets such as `icon.png`), or returns canonical `apps_rw/<id>` after verifying
+    /// that path is not occupied by another app or unrelated directory.
+    pub(crate) fn resolve_writable_app_dir_for_write(&self, id: &str) -> Result<PathBuf, String> {
+        if let Some(existing) = self.existing_writable_app_dir(id)? {
+            return Ok(existing);
+        }
+        let dest = self.apps_rw_dir().join(id);
+        if dest.exists() {
+            if let Some(other_id) = Self::dir_manifest_id(&dest) {
+                return Err(format!(
+                    "cannot write {id}: {} is occupied by another app ({other_id})",
+                    dest.display()
+                ));
+            }
+            return Err(format!(
+                "cannot write {id}: {} already exists and is not an installation of {id}",
+                dest.display()
+            ));
+        }
+        Ok(dest)
     }
 
     /// Lists all pending dropped `*.gzl` files inside `apps_root` whose manifest declares app `id`.

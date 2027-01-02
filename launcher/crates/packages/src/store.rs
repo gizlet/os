@@ -3856,6 +3856,24 @@ impl Store {
         self.install_recorded_result(library, id, Kind::App, Some(origin), install, |e| e.to_string())
     }
 
+    /// Runs a batch package mutation + origin update transaction under the Store lock
+    /// (`<prefix>/store/.lock`), committing `origins.json` atomically before releasing the lock.
+    /// Callers that mutate `apps_rw_dir()` must acquire `library.lock_waiting()` inside `f`
+    /// (preserving the canonical `Store::lock` -> `Library::lock_waiting` lock order).
+    pub(crate) fn with_locked_mutation<R>(
+        &self,
+        library: &Library,
+        f: impl FnOnce(&mut BTreeMap<String, Origin>) -> Result<(bool, R), String>,
+    ) -> Result<R, String> {
+        let _lock = self.lock(library).map_err(|e| e.to_string())?;
+        let mut origins = self.origins();
+        let (changed, result) = f(&mut origins)?;
+        if changed {
+            self.write_origins(&origins).map_err(|e| e.to_string())?;
+        }
+        Ok(result)
+    }
+
     /// Atomically updates multiple app origins in `origins.json` in a single Store-locked
     /// write (used by `rom_index::materialize_rom_shells_batch` to avoid O(N²) disk rewrites).
     pub fn batch_update_origins(
@@ -3867,28 +3885,26 @@ impl Store {
         if upserts.is_empty() && removals.is_empty() {
             return Ok(());
         }
-        let _lock = self.lock(library).map_err(|e| e.to_string())?;
-        let mut origins = self.origins();
-        let mut changed = false;
-        for id in removals {
-            if origins.remove(id).is_some() {
-                changed = true;
+        self.with_locked_mutation(library, |origins| {
+            let mut changed = false;
+            for id in removals {
+                if origins.remove(id).is_some() {
+                    changed = true;
+                }
             }
-        }
-        for (id, origin) in upserts {
-            if origins.get(id) != Some(origin) {
-                origins.insert(id.clone(), origin.clone());
-                changed = true;
+            for (id, origin) in upserts {
+                if origins.get(id) != Some(origin) {
+                    origins.insert(id.clone(), origin.clone());
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.write_origins(&origins).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+            Ok((changed, ()))
+        })
     }
 
     /// Fetches the Store icon for `repo` on demand and atomically installs it into
-    /// `apps/<app_id>/icon.png`, ensuring `manifest.json` declares `"icon": "icon.png"`.
+    /// the app's writable directory (`apps/<id>/icon.png`, or its user-renamed folder on 4-partition TF1),
+    /// ensuring `manifest.json` declares `"icon": "icon.png"` and `origin.prefer_store_icon = true`.
     pub fn fetch_store_icon_into_app(
         &self,
         library: &Library,
@@ -3911,8 +3927,12 @@ impl Store {
             return Err(Error::Other("downloaded Store icon is not a PNG".into()));
         }
 
-        let _lock = self.lock(library)?;
-        let app_dir = library.apps_rw_dir().join(app_id);
+        let _store_lock = self.lock(library)?;
+        let _lib_lock = library.lock_waiting().map_err(Error::Other)?;
+        let app_dir = library
+            .existing_writable_app_dir(app_id)
+            .map_err(Error::Other)?
+            .ok_or_else(|| Error::Other(format!("{app_id} is not installed locally")))?;
         let manifest_path = app_dir.join("manifest.json");
         if !manifest_path.is_file() {
             return Err(Error::Other(format!("{app_id} is not installed locally")));

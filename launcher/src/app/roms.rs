@@ -1021,7 +1021,14 @@ impl App {
             .get(id)
             .cloned()
             .unwrap_or_default();
-        let (state, online, mut primary_card_name, missing_slot_names) =
+        let runtime_specs = self.cached_installed_runtime_specs();
+        let installing = self.roms_installing_ids();
+        let runtime_installed = rom_catalog::app_runtimes_installed(pkg, &runtime_specs);
+        let is_installing =
+            installing.contains(id) || rom_catalog::app_runtime_installing(pkg, &installing);
+        let (state, online, mut primary_card_name, missing_slot_names) = if is_installing {
+            (RomGameState::Installing, true, pkg.volume_label.clone(), Vec::new())
+        } else {
             match self.app_playability.get(id) {
                 Some(AppPlayability::Offline { volume_label, .. }) => (
                     RomGameState::CardOffline,
@@ -1035,16 +1042,26 @@ impl App {
                     pkg.volume_label.clone(),
                     vec![slot_title.clone()],
                 ),
+                _ if !runtime_installed => (
+                    RomGameState::NeedPrepare,
+                    true,
+                    pkg.volume_label.clone(),
+                    Vec::new(),
+                ),
                 _ => (
                     RomGameState::ReadyInstalled,
                     true,
                     pkg.volume_label.clone(),
                     Vec::new(),
                 ),
-            };
+            }
+        };
         if volume_keys.is_empty() && !pkg.volume_key.is_empty() {
             volume_keys.push(pkg.volume_key.clone());
-        } else if state == RomGameState::ReadyInstalled {
+        } else if matches!(
+            state,
+            RomGameState::ReadyInstalled | RomGameState::NeedPrepare | RomGameState::Installing
+        ) {
             if let Some(card_name) = volume_keys.iter().find_map(|vk| {
                 self.roms
                     .cards
@@ -1061,6 +1078,11 @@ impl App {
             .get(id)
             .map(|o| o.repo.clone())
             .unwrap_or_default();
+        let runner_id = pkg
+            .manifest
+            .runner
+            .as_deref()
+            .and_then(runtime_id_for_runner);
         RomGameRow {
             repo,
             id: id.to_string(),
@@ -1071,15 +1093,15 @@ impl App {
             color: pkg.manifest.color.clone(),
             device_icon_url: None,
             runner: pkg.manifest.runner.clone(),
-            runner_id: None,
+            runner_id,
             runtimes: pkg.manifest.runtimes.clone(),
             args: pkg.manifest.args.clone(),
             entry: (!pkg.manifest.entry.is_empty()).then(|| pkg.manifest.entry.clone()),
-            can_direct_launch: false,
+            can_direct_launch: pkg.is_pure_rom_shell(),
             slots: Arc::from([]),
             state,
             installed: true,
-            runtime_installed: true,
+            runtime_installed,
             matched_slots: 0,
             required_slots: 0,
             missing_slot_names,
@@ -1096,16 +1118,24 @@ impl App {
 
     /// Reconciles installed ROM/port rows against the app's real asset/binding readiness
     /// (`self.app_playability`), so an installed game with a valid hosted asset pack stays
-    /// playable even if a previously scanned removable card containing a duplicate ROM is ejected.
+    /// playable even if a previously scanned removable card containing a duplicate ROM is ejected,
+    /// while materialized shells missing emulator runtimes remain in `NeedPrepare` / `Installing`.
     fn apply_installed_readiness(&self, rows: &mut [RomGameRow], installing: &HashSet<String>) {
         use gizlet_packages::local_assets::AppPlayability;
         for row in rows {
-            if !row.installed || installing.contains(&row.id) {
+            if !row.installed
+                || installing.contains(&row.id)
+                || row.state == RomGameState::Installing
+            {
                 continue;
             }
             match self.app_playability.get(&row.id) {
                 None | Some(AppPlayability::Ready) => {
-                    row.state = RomGameState::ReadyInstalled;
+                    row.state = if row.runtime_installed {
+                        RomGameState::ReadyInstalled
+                    } else {
+                        RomGameState::NeedPrepare
+                    };
                     row.online = true;
                     row.missing_slot_names.clear();
                 }
@@ -2236,9 +2266,16 @@ impl App {
         }) {
             let pending = self.roms.pending_launch.take().unwrap();
             if pending.id != pending.game.id {
-                // The shared emulator runtime (`Kind::Runtime`) just finished installing;
-                // now provision this ROM's isolated per-ROM shell and launch it.
-                self.direct_launch_rom_game(&pending.game);
+                // A shared emulator runtime (`Kind::Runtime`) just finished installing.
+                // Chain any remaining missing runtimes (e.g. extra `runtimes` deps) before launch;
+                // once all runtimes exist, launch materialized shells directly or provision first.
+                if let Some((next_repo, next_rid)) = self.next_missing_rom_runtime(&pending.game) {
+                    self.start_install_missing_rom_runtime(pending.game, next_repo, next_rid);
+                } else if self.apps.iter().any(|a| a.id() == pending.game.id) {
+                    self.ensure_rom_app_bound_and_launch(&pending.game.id);
+                } else {
+                    self.direct_launch_rom_game(&pending.game);
+                }
             } else if self.apps.iter().any(|a| a.id() == pending.id) {
                 self.ensure_rom_app_bound_and_launch(&pending.id);
             }
@@ -2841,6 +2878,134 @@ impl App {
         self.activate_rom_game(game);
     }
 
+    /// Finds the first missing `(store_repo, runtime_id)` among `runner` and `runtimes`.
+    fn first_missing_runtime_spec(
+        &self,
+        runner: Option<&str>,
+        runner_id: Option<&str>,
+        runtimes: &[String],
+    ) -> Option<(String, String)> {
+        let installed = self.cached_installed_runtime_specs();
+        let check = |spec: &str, id_hint: Option<&str>| -> Option<(String, String)> {
+            let trimmed = spec.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let rid = id_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| runtime_id_for_runner(trimmed));
+            let present = installed.contains(&trimmed.to_ascii_lowercase())
+                || rid
+                    .as_deref()
+                    .is_some_and(|r| installed.contains(&r.to_ascii_lowercase()));
+            if present {
+                return None;
+            }
+            rid.map(|r| (trimmed.to_owned(), r))
+        };
+        if let Some(r) = runner {
+            if let Some(missing) = check(r, runner_id) {
+                return Some(missing);
+            }
+        }
+        for rt in runtimes {
+            if let Some(missing) = check(rt, None) {
+                return Some(missing);
+            }
+        }
+        None
+    }
+
+    pub(super) fn next_missing_rom_runtime(&self, game: &RomGameRow) -> Option<(String, String)> {
+        if let Some(missing) = self.first_missing_runtime_spec(
+            game.runner.as_deref(),
+            game.runner_id.as_deref(),
+            &game.runtimes,
+        ) {
+            return Some(missing);
+        }
+        if let Some(app) = self.apps.iter().find(|a| a.id() == game.id) {
+            return self.first_missing_runtime_spec(
+                app.manifest.runner.as_deref(),
+                game.runner_id.as_deref(),
+                &app.manifest.runtimes,
+            );
+        }
+        None
+    }
+
+    fn start_install_missing_rom_runtime(
+        &mut self,
+        game: RomGameRow,
+        rt_repo: String,
+        rt_id: String,
+    ) {
+        let l = self.lang();
+        let name = game.name_for(self.lang_code()).to_string();
+        if !self.snapshot.as_ref().is_some_and(|s| s.has_network()) {
+            self.toast(self.t(T::RomsOfflineNeedNetToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        if rt_repo.trim().is_empty() || !rt_repo.contains('/') {
+            self.toast(self.t(T::RomsOfflineNeedNetToast));
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        match self
+            .store
+            .install(&rt_repo, &rt_id, &name, Kind::Runtime, Channel::Stable)
+        {
+            Ok(n) if n > 0 => {
+                let focus_id = game.id.clone();
+                self.roms.pending_launch = Some(PendingRomLaunch {
+                    id: rt_id,
+                    game,
+                    upgrading: false,
+                    phase: PendingRomLaunchPhase::Installing,
+                });
+                self.rebuild_roms_games(Some(&focus_id));
+                self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
+                self.ui_sound(Sfx::Confirm);
+                self.revision += 1;
+            }
+            Ok(_) => {
+                self.toast(self.t(T::StoreWait));
+                self.ui_sound(Sfx::Edge);
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err.to_string()]));
+                self.ui_sound(Sfx::Edge);
+            }
+        }
+    }
+
+    /// Intercepts launches of installed pure ROM shells from Home / Library / AppDetails when
+    /// one or more declared runtimes (`runner` or `runtimes`) are not yet installed, routing
+    /// them through the Store runtime-preparation flow instead of failing with missing runtime.
+    pub(super) fn maybe_prepare_missing_rom_runtime_for_app(
+        &mut self,
+        app: &gizlet_packages::apps::App,
+    ) -> bool {
+        if !app.is_pure_rom_shell() {
+            return false;
+        }
+        let rom_row = self.roms.find_row_by_id(app.id()).cloned();
+        let runner_id_hint = rom_row.as_ref().and_then(|r| r.runner_id.as_deref());
+        let Some((rt_repo, rt_id)) = self.first_missing_runtime_spec(
+            app.manifest.runner.as_deref(),
+            runner_id_hint,
+            &app.manifest.runtimes,
+        ) else {
+            return false;
+        };
+        let game = rom_row.unwrap_or_else(|| self.fallback_installed_rom_row(app));
+        self.start_install_missing_rom_runtime(game, rt_repo, rt_id);
+        true
+    }
+
     pub(super) fn activate_rom_game(&mut self, game: RomGameRow) {
         let l = self.lang();
         let name = game.name_for(self.lang_code()).to_string();
@@ -2911,42 +3076,11 @@ impl App {
                     if game.state == RomGameState::ReadyDirectLaunch {
                         self.ui_sound(Sfx::Confirm);
                         self.direct_launch_rom_game(&game);
-                    } else if self.snapshot.as_ref().is_some_and(|s| s.has_network()) {
-                        let runner_repo = game.runner.as_deref().unwrap_or("");
-                        let runner_id = Self::rom_runtime_job_id(&game);
-                        if let (false, Some(rid)) = (runner_repo.trim().is_empty(), runner_id) {
-                            match self.store.install(
-                                runner_repo,
-                                &rid,
-                                &name,
-                                Kind::Runtime,
-                                Channel::Stable,
-                            ) {
-                                Ok(n) if n > 0 => {
-                                    self.roms.pending_launch = Some(PendingRomLaunch {
-                                        id: rid,
-                                        game: game.clone(),
-                                        upgrading: false,
-                                        phase: PendingRomLaunchPhase::Installing,
-                                    });
-                                    self.rebuild_roms_games(Some(&game.id));
-                                    self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
-                                    self.ui_sound(Sfx::Confirm);
-                                    self.revision += 1;
-                                }
-                                Ok(_) => {
-                                    self.toast(self.t(T::StoreWait));
-                                    self.ui_sound(Sfx::Edge);
-                                }
-                                Err(err) => {
-                                    self.toast(T::Failed.fmt(l, &[&err.to_string()]));
-                                    self.ui_sound(Sfx::Edge);
-                                }
-                            }
-                        } else {
-                            self.toast(self.t(T::RomsOfflineNeedNetToast));
-                            self.ui_sound(Sfx::Edge);
-                        }
+                    } else if let Some((rt_repo, rt_id)) = self.next_missing_rom_runtime(&game) {
+                        self.start_install_missing_rom_runtime(game, rt_repo, rt_id);
+                    } else if self.apps.iter().any(|a| a.id() == game.id) {
+                        self.ui_sound(Sfx::Confirm);
+                        self.ensure_rom_app_bound_and_launch(&game.id);
                     } else {
                         self.toast(self.t(T::RomsOfflineNeedNetToast));
                         self.ui_sound(Sfx::Edge);
@@ -7042,6 +7176,266 @@ mod tests {
         app.open_rom_game_detail(&manual_row);
         assert_eq!(app.page(), Page::AppDetails);
         assert!(app.selected_pending_rom().is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fresh_card_materialized_rom_shell_stays_need_prepare_until_runtimes_installed_and_launches_through_store() {
+        use gizlet_packages::apps::{AssetKind, DetectCheck, DetectRule, StringOrVec};
+        use gizlet_packages::local_assets::VolumeInfo;
+        use gizlet_packages::rom_catalog::{
+            match_mounted_volume_and_save, RomGameState, RomRuleEntry, RomRulesCache,
+        };
+        use gizlet_packages::rom_index::materialize_rom_shells_batch;
+        use std::sync::atomic::AtomicBool;
+
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-fresh-card-materialized-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        std::fs::create_dir_all(card.join("roms/nes")).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        std::fs::write(card.join("roms/nes/Contra.nes"), b"NES\x1aFRESH_CARD_ROM").unwrap();
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+
+        let vol = VolumeInfo {
+            key: "uuid:FRESH-CARD".into(),
+            label: "TF2".into(),
+            mount_root: card_canon.clone(),
+        };
+        let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+        let lib = Library::new(prefix.clone());
+        let store = Store::new(&lib);
+        let rules = RomRulesCache {
+            schema: 1,
+            epoch: 1,
+            rev: 1,
+            updated_at: "test".into(),
+            entries: vec![RomRuleEntry {
+                repo: "github.com/gizlet/nes-contra".into(),
+                id: "io.gizlet.nes.contra".into(),
+                platform: Some("nes".into()),
+                name: "Contra".into(),
+                names: BTreeMap::new(),
+                tags: vec!["action".into()],
+                color: None,
+                device_icon_url: None,
+                runner: Some("github.com/gizlet/runtime-rag".into()),
+                runner_id: Some("io.gizlet.runtime-rag".into()),
+                runtimes: vec!["github.com/gizlet/runtime-extra".into()],
+                args: vec!["--core".into(), "nestopia".into()],
+                entry: Some("rom/game.nes".into()),
+                can_direct_launch: true,
+                asset: "rom".into(),
+                kind: AssetKind::File,
+                mount: "rom/game.nes".into(),
+                required: true,
+                download: false,
+                generic: false,
+                downloads: 0,
+                fame: 0,
+                detect: vec![DetectRule {
+                    extensions: vec![".nes".into()],
+                    checks: vec![DetectCheck {
+                        contains: Some(StringOrVec(vec!["FRESH_CARD_ROM".into()])),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }],
+            shard_revs: BTreeMap::new(),
+        };
+
+        let cancel = AtomicBool::new(false);
+        local_assets::refresh_volume_file_index(
+            &prefix,
+            std::slice::from_ref(&vol),
+            &mounted,
+            None,
+            ScanMode::Fast,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        let mc = match_mounted_volume_and_save(&prefix, &rules, &vol, ScanMode::Fast, &cancel)
+            .unwrap()
+            .expect("match cache");
+
+        // Fresh card: zero runtimes installed, yet batch materialization creates the shell.
+        let summary = materialize_rom_shells_batch(
+            &prefix,
+            &lib,
+            &store,
+            &rules,
+            &mounted,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.created, 1);
+        assert!(lib.get("io.gizlet.nes.contra").is_ok());
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        app.mounted_volumes = mounted.clone();
+        app.apps = lib.scan();
+        app.runtimes.clear();
+        app.store.origins = store.all_origins(&lib);
+        app.roms.asset_bindings = local_assets::load_bindings(&prefix);
+        app.app_playability.clear();
+        app.roms.rules = rules;
+        app.roms.cards = vec![RomCard {
+            volume_key: vol.key.clone(),
+            label: "TF2".into(),
+            display_name: "TF2".into(),
+            online: true,
+            indexed: true,
+            indexed_at: Some("1".into()),
+            scan_mode: Some(ScanMode::Fast),
+            files_count: 1,
+            zips_count: 0,
+            mount_root: Some(card_canon),
+            matched_games: 1,
+        }];
+        app.roms.match_caches.insert(vol.key.clone(), mc);
+        app.rebuild_roms_games(None);
+
+        let row = app
+            .roms
+            .all_playable_games
+            .iter()
+            .find(|g| g.id == "io.gizlet.nes.contra")
+            .expect("materialized shell row")
+            .clone();
+        assert!(row.installed);
+        assert!(!row.runtime_installed);
+        assert_eq!(
+            row.state,
+            RomGameState::NeedPrepare,
+            "fresh-card materialized shell without runtimes must stay NeedPrepare"
+        );
+
+        // Offline launch from My ROMs or Home/Details refuses cleanly with offline notice (never fails launching).
+        let mut offline_snap = crate::system::probe(prefix.clone());
+        offline_snap.network.clear();
+        if let Ok(ports) = offline_snap.usb_ports.as_mut() {
+            ports.clear();
+        }
+        app.snapshot = Some(offline_snap.clone());
+        app.activate_rom_game(row.clone());
+        assert!(!app.is_launching());
+        assert!(app.roms.pending_launch.is_none());
+
+        app.launch("io.gizlet.nes.contra");
+        assert!(!app.is_launching());
+        assert!(app.roms.pending_launch.is_none());
+
+        // Online launch queues `Kind::Runtime` install for `io.gizlet.runtime-rag` (NOT missing-runtime failure).
+        let mut online_snap = offline_snap;
+        online_snap.network.push(gizlet_base::network::Link {
+            name: "wlan0".into(),
+            kind: gizlet_base::network::Kind::Wifi,
+            addresses: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20))],
+            connection: 1,
+        });
+        app.snapshot = Some(online_snap);
+        app.activate_rom_game(row);
+        assert!(!app.is_launching());
+        let pending = app
+            .roms
+            .pending_launch
+            .as_ref()
+            .expect("online Start on materialized shell without runtime must queue runtime install");
+        assert_eq!(pending.id, "io.gizlet.runtime-rag");
+        app.roms.pending_launch = None;
+        app.store.job = None;
+        app.store.queue.clear();
+
+        // Installing only `runtime-rag` while extra `runtime-extra` is still missing MUST keep NeedPrepare!
+        let rt1 = lib.runtimes_dir().join("io.gizlet.runtime-rag");
+        std::fs::create_dir_all(&rt1).unwrap();
+        std::fs::write(
+            rt1.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "kind": "runtime",
+                "runtime": 1,
+                "id": "io.gizlet.runtime-rag",
+                "name": "RAG",
+                "version": "1.0.0",
+                "tier": "lite",
+                "target": gizlet_packages::apps::device_target(),
+                "entry": "bin/rag",
+                "rootfs": "rag.sqfs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        app.runtimes = vec![RuntimeUsage {
+            package: lib.find_runtime("io.gizlet.runtime-rag").unwrap(),
+            size: 1024,
+            repo: Some("github.com/gizlet/runtime-rag".into()),
+            dependents: Vec::new(),
+            mounted: false,
+        }];
+        app.rebuild_roms_games(None);
+        let row_partial = app
+            .roms
+            .all_playable_games
+            .iter()
+            .find(|g| g.id == "io.gizlet.nes.contra")
+            .unwrap();
+        assert_eq!(
+            row_partial.state,
+            RomGameState::NeedPrepare,
+            "missing extra runtime dependency must keep shell in NeedPrepare"
+        );
+        assert_eq!(
+            app.next_missing_rom_runtime(row_partial),
+            Some((
+                "github.com/gizlet/runtime-extra".into(),
+                "io.gizlet.runtime-extra".into()
+            ))
+        );
+
+        // Once BOTH runner and extra runtime are installed, state flips to ReadyInstalled.
+        let rt2 = lib.runtimes_dir().join("io.gizlet.runtime-extra");
+        std::fs::create_dir_all(&rt2).unwrap();
+        std::fs::write(
+            rt2.join("manifest.json"),
+            serde_json::json!({
+                "schema": 3,
+                "kind": "runtime",
+                "runtime": 1,
+                "id": "io.gizlet.runtime-extra",
+                "name": "Extra",
+                "version": "1.0.0",
+                "tier": "lite",
+                "target": gizlet_packages::apps::device_target(),
+                "rootfs": "extra.sqfs"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        app.runtimes.push(RuntimeUsage {
+            package: lib.find_runtime("io.gizlet.runtime-extra").unwrap(),
+            size: 1024,
+            repo: Some("github.com/gizlet/runtime-extra".into()),
+            dependents: Vec::new(),
+            mounted: false,
+        });
+        app.rebuild_roms_games(None);
+        let row_ready = app
+            .roms
+            .all_playable_games
+            .iter()
+            .find(|g| g.id == "io.gizlet.nes.contra")
+            .unwrap();
+        assert!(row_ready.runtime_installed);
+        assert_eq!(row_ready.state, RomGameState::ReadyInstalled);
 
         let _ = std::fs::remove_dir_all(&base);
     }

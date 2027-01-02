@@ -2762,3 +2762,179 @@ fn rom_index_offline_builtin_external_semver_gc_exemption_and_batch_shell_materi
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn rom_index_batch_refreshes_and_cleans_renamed_tf1_shell_in_place_without_duplicates() {
+    use gizlet_packages::rom_index::materialize_rom_shells_batch;
+    use gizlet_packages::storage_v2::Tf1Volume;
+
+    let base = temp_dir("rom-index-renamed-tf1");
+    let prefix = base.join("data");
+    let tf1_root = base.join("tf1");
+    let card = base.join("tf2");
+    fs::create_dir_all(tf1_root.join("apps/Contra")).unwrap();
+    fs::create_dir_all(card.join("roms/nes")).unwrap();
+    fs::write(card.join("roms/nes/Contra.nes"), b"NES\x1aRENAMED_TF1_TEST").unwrap();
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73,
+    ];
+    let renamed_dir = tf1_root.join("apps/Contra");
+    fs::write(renamed_dir.join("icon.png"), tiny_png).unwrap();
+    fs::write(
+        renamed_dir.join("manifest.json"),
+        serde_json::json!({
+            "schema": 5,
+            "kind": "app",
+            "runtime": 1,
+            "id": "io.gizlet.nes.contra",
+            "name": "Contra Old",
+            "version": "1.0.0",
+            "category": "game",
+            "platform": "nes",
+            "target": apps::device_target(),
+            "tier": "lite",
+            "runner": "github.com/gizlet/runtime-old",
+            "entry": "rom/game.nes",
+            "icon": "icon.png",
+            "assets": [{
+                "name": "rom",
+                "kind": "file",
+                "mount": "rom/game.nes",
+                "download": false,
+                "required": true
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let tf1 = Tf1Volume::new(tf1_root.clone(), tf1_root.clone(), "uuid:TF1-TEST", "TF1");
+    let lib = Library::with_tf1(prefix.clone(), Some(tf1));
+    let store = Store::new(&lib);
+    let saves = lib.saves("io.gizlet.nes.contra");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(saves.join("game.srm"), b"KEEP_MY_SAVE").unwrap();
+
+    let card_canon = fs::canonicalize(&card).unwrap();
+    let vol = VolumeInfo {
+        key: "uuid:TF2-RENAMED".into(),
+        label: "TF2".into(),
+        mount_root: card_canon.clone(),
+    };
+    let mounted = MountedVolumes::from_volumes(vec![vol.clone()]);
+    let rules = RomRulesCache {
+        schema: 1,
+        epoch: 1,
+        rev: 1,
+        updated_at: "test".into(),
+        entries: vec![RomRuleEntry {
+            repo: "github.com/gizlet/nes-contra".into(),
+            id: "io.gizlet.nes.contra".into(),
+            platform: Some("nes".into()),
+            name: "Contra".into(),
+            names: BTreeMap::from([("zh-CN".into(), "魂斗罗".into())]),
+            tags: vec!["action".into()],
+            color: None,
+            device_icon_url: None,
+            runner: Some("github.com/gizlet/runtime-rag".into()),
+            runner_id: None,
+            runtimes: Vec::new(),
+            args: vec!["--core".into(), "nestopia".into()],
+            entry: Some("rom/game.nes".into()),
+            can_direct_launch: true,
+            asset: "rom".into(),
+            kind: AssetKind::File,
+            mount: "rom/game.nes".into(),
+            required: true,
+            download: false,
+            generic: false,
+            downloads: 0,
+            fame: 0,
+            detect: vec![DetectRule {
+                extensions: vec![".nes".into()],
+                checks: vec![DetectCheck {
+                    contains: Some(StringOrVec(vec!["RENAMED_TF1_TEST".into()])),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }],
+        shard_revs: BTreeMap::new(),
+    };
+
+    let cancel = AtomicBool::new(false);
+    local_assets::refresh_volume_file_index(
+        &prefix,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    match_mounted_volume_and_save(&prefix, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("match cache");
+
+    // 1. Refresh happens IN PLACE inside `apps/Contra/`, preserving `icon.png` with zero duplicate dir.
+    let summary = materialize_rom_shells_batch(
+        &prefix,
+        &lib,
+        &store,
+        &rules,
+        &mounted,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(summary.refreshed, 1);
+    assert_eq!(summary.created, 0);
+    assert!(
+        !tf1_root.join("apps/io.gizlet.nes.contra").exists(),
+        "must NOT create duplicate canonical folder when user-renamed folder exists"
+    );
+    let refreshed = lib.get("io.gizlet.nes.contra").unwrap();
+    assert_eq!(refreshed.dir, renamed_dir);
+    assert_eq!(
+        refreshed.manifest.runner.as_deref(),
+        Some("github.com/gizlet/runtime-rag")
+    );
+    assert_eq!(refreshed.manifest.icon.as_deref(), Some("icon.png"));
+    assert_eq!(fs::read(renamed_dir.join("icon.png")).unwrap(), tiny_png);
+
+    // 2. Deleting the ROM on the mounted card cleans `apps/Contra/` in place while keeping saves.
+    fs::remove_file(card_canon.join("roms/nes/Contra.nes")).unwrap();
+    local_assets::refresh_volume_file_index(
+        &prefix,
+        std::slice::from_ref(&vol),
+        &mounted,
+        None,
+        ScanMode::Fast,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    match_mounted_volume_and_save(&prefix, &rules, &vol, ScanMode::Fast, &cancel)
+        .unwrap()
+        .expect("empty match cache");
+    let cleaned = materialize_rom_shells_batch(
+        &prefix,
+        &lib,
+        &store,
+        &rules,
+        &mounted,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(cleaned.cleaned, 1);
+    assert!(!renamed_dir.exists(), "renamed folder must be removed during cleanup");
+    assert!(store.origin("io.gizlet.nes.contra").is_none());
+    assert_eq!(fs::read(saves.join("game.srm")).unwrap(), b"KEEP_MY_SAVE");
+
+    let _ = fs::remove_dir_all(&base);
+}
