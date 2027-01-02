@@ -11,6 +11,7 @@ testing = []
 gizlet-os = []
 
 [dependencies]
+gizlet-rom.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 reqwest.workspace = true

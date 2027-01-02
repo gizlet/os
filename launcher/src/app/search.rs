@@ -15,6 +15,7 @@ use crate::search_index::{
 use crate::storefront::{StoreKind, StoreSection};
 use gizlet_base::settings::Language;
 use gizlet_packages::apps;
+use gizlet_packages::gizlet_rom::matcher::PickerShellCandidate;
 use gizlet_packages::rom_catalog::RomGameRow;
 use gizlet_packages::store::Summary;
 use std::collections::HashMap;
@@ -94,9 +95,11 @@ pub struct DenseListSearchState {
     pub home_query: String,
     pub roms_query: String,
     pub store_query: String,
+    pub picker_query: String,
     pub home_input_mode: SearchInputMode,
     pub roms_input_mode: SearchInputMode,
     pub store_input_mode: SearchInputMode,
+    pub picker_input_mode: SearchInputMode,
     pub prefix_mode: SearchPrefixMode,
     /// Drafts belong to the open drawer, never to the saved Home or Store query.
     pub ime: Ime,
@@ -108,6 +111,7 @@ pub struct DenseListSearchState {
     pub kb_col: usize,
     pub home_list_sel: usize,
     pub roms_list_sel: usize,
+    pub picker_list_sel: usize,
     pub home_az_sort: bool,
     pub roms_az_sort: bool,
     /// Active platform filter for `Page::Roms` `Select` playable games list (`None` = All).
@@ -119,6 +123,8 @@ pub struct DenseListSearchState {
     home_index: HashMap<String, SearchEntry>,
     roms_index_key: (u64, Language),
     roms_index: HashMap<String, SearchEntry>,
+    pub(crate) picker_index_key: (u64, Language),
+    picker_index: HashMap<String, SearchEntry>,
     store_index_key: (u64, StoreSection, StoreKind, u32, Language),
     store_index: HashMap<String, SearchEntry>,
     /// What each `store_index` entry was built from, so a new catalog page or a
@@ -132,9 +138,11 @@ impl Default for DenseListSearchState {
             home_query: String::new(),
             roms_query: String::new(),
             store_query: String::new(),
+            picker_query: String::new(),
             home_input_mode: SearchInputMode::Qwerty,
             roms_input_mode: SearchInputMode::Qwerty,
             store_input_mode: SearchInputMode::Qwerty,
+            picker_input_mode: SearchInputMode::Qwerty,
             prefix_mode: SearchPrefixMode::Auto,
             ime: Ime::default(),
             focus_list: false,
@@ -143,6 +151,7 @@ impl Default for DenseListSearchState {
             kb_col: 0,
             home_list_sel: 0,
             roms_list_sel: 0,
+            picker_list_sel: 0,
             home_az_sort: false,
             roms_az_sort: false,
             roms_platform: None,
@@ -152,11 +161,20 @@ impl Default for DenseListSearchState {
             home_index: HashMap::new(),
             roms_index_key: (u64::MAX, Language::ZhCn),
             roms_index: HashMap::new(),
+            picker_index_key: (u64::MAX, Language::ZhCn),
+            picker_index: HashMap::new(),
             store_index_key: (u64::MAX, StoreSection::All, StoreKind::All, u32::MAX, Language::ZhCn),
             store_index: HashMap::new(),
             store_index_fp: HashMap::new(),
         }
     }
+}
+
+/// One row in `Page::RomMatchPicker`'s zero-icon Store-shell selector.
+#[derive(Clone, Copy)]
+pub struct PickerListRow<'a> {
+    pub candidate: &'a PickerShellCandidate,
+    pub match_kind: Option<MatchKind>,
 }
 
 /// One row in Home's zero-icon dense list (`HomeView::List`).
@@ -310,14 +328,22 @@ impl App {
             && (self.redesign.quick_list || self.redesign.drawer == Drawer::Search)
     }
 
+    pub fn in_rom_match_picker(&self) -> bool {
+        self.page() == Page::RomMatchPicker
+    }
+
     pub fn in_dense_list(&self) -> bool {
-        self.in_home_list() || self.in_roms_list() || self.in_store_all_list()
+        self.in_home_list()
+            || self.in_roms_list()
+            || self.in_store_all_list()
+            || self.in_rom_match_picker()
     }
 
     pub fn active_search_input_mode(&self) -> SearchInputMode {
         match self.page() {
             Page::Store => self.redesign.search.store_input_mode,
             Page::Roms => self.redesign.search.roms_input_mode,
+            Page::RomMatchPicker => self.redesign.search.picker_input_mode,
             _ => self.redesign.search.home_input_mode,
         }
     }
@@ -326,6 +352,7 @@ impl App {
         match self.page() {
             Page::Store => &mut self.redesign.search.store_input_mode,
             Page::Roms => &mut self.redesign.search.roms_input_mode,
+            Page::RomMatchPicker => &mut self.redesign.search.picker_input_mode,
             _ => &mut self.redesign.search.home_input_mode,
         }
     }
@@ -334,6 +361,7 @@ impl App {
         match self.page() {
             Page::Store => &self.redesign.search.store_query,
             Page::Roms => &self.redesign.search.roms_query,
+            Page::RomMatchPicker => &self.redesign.search.picker_query,
             _ => &self.redesign.search.home_query,
         }
     }
@@ -342,6 +370,7 @@ impl App {
         match self.page() {
             Page::Store => &mut self.redesign.search.store_query,
             Page::Roms => &mut self.redesign.search.roms_query,
+            Page::RomMatchPicker => &mut self.redesign.search.picker_query,
             _ => &mut self.redesign.search.home_query,
         }
     }
@@ -408,12 +437,50 @@ impl App {
         SearchEntry::build(&game.id, &game.repo, primary, names, meta)
     }
 
+    fn build_picker_entry(cand: &PickerShellCandidate, lang: Language) -> SearchEntry {
+        let mut names: Vec<&str> = Vec::with_capacity(2 + cand.names.len());
+        names.push(&cand.name);
+        for v in cand.names.values() {
+            names.push(v.as_str());
+        }
+        let mut meta: Vec<&str> = vec![&cand.platform];
+        if let Some(pl) = platform(&cand.platform) {
+            meta.push(pl.name);
+            meta.push(pl.display_name(lang));
+        }
+        SearchEntry::build(&cand.id, &cand.repo, &cand.display_name, names, meta)
+    }
+
     /// Rebuilds the cached in-memory pinyin indices whenever installed apps, playable
     /// ROM games, Store `All` catalog, or language changes. Store entries whose inputs did not change
     /// are kept: building every pinyin entry of a 1,000-item catalog took 11–16 ms on
     /// an R36S, each time a page of it arrived.
     pub fn sync_search_indices(&mut self) {
         let lang = self.lang();
+        if self.page() == Page::RomMatchPicker {
+            let pk = (
+                self.roms
+                    .picker
+                    .as_ref()
+                    .map_or(0, |p| p.candidates.len() as u64 ^ (self.roms.revision << 16)),
+                lang,
+            );
+            if self.redesign.search.picker_index_key != pk {
+                let entries: HashMap<String, SearchEntry> = self
+                    .roms
+                    .picker
+                    .as_ref()
+                    .map(|p| {
+                        p.candidates
+                            .iter()
+                            .map(|c| (c.id.clone(), Self::build_picker_entry(c, lang)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.redesign.search.picker_index = entries;
+                self.redesign.search.picker_index_key = pk;
+            }
+        }
         let hk = (self.apps_revision, lang);
         if self.redesign.search.home_index_key != hk {
             let entries: HashMap<String, SearchEntry> = self
@@ -721,8 +788,97 @@ impl App {
         self.redesign.search.store_rows(self.store.browse_display_items(), self.lang())
     }
 
+    pub fn picker_list_rows(&self) -> Vec<PickerListRow<'_>> {
+        let Some(picker) = self.roms.picker.as_ref() else {
+            return Vec::new();
+        };
+        let query = self.redesign.search.picker_query.trim();
+        if query.is_empty() {
+            return picker
+                .candidates
+                .iter()
+                .map(|c| PickerListRow {
+                    candidate: c,
+                    match_kind: None,
+                })
+                .collect();
+        }
+        let mut scored: Vec<((bool, u8), PickerListRow<'_>)> = Vec::new();
+        for c in &picker.candidates {
+            let cached = self.redesign.search.picker_index.get(&c.id);
+            let owned;
+            let entry = match cached {
+                Some(e) => e,
+                None => {
+                    owned = Self::build_picker_entry(c, self.lang());
+                    &owned
+                }
+            };
+            if let Some(m) = match_entry(entry, query, false) {
+                scored.push((
+                    (!c.recommended, m.tier),
+                    PickerListRow {
+                        candidate: c,
+                        match_kind: Some(m.kind),
+                    },
+                ));
+            }
+        }
+        scored.sort_by_key(|(key, _)| *key);
+        scored.into_iter().map(|(_, row)| row).collect()
+    }
+
+    pub fn rom_match_picker_input(&mut self, actions: &[Action]) {
+        self.sync_search_indices();
+        for &a in actions {
+            match a {
+                Action::B => {
+                    self.roms.picker = None;
+                    if self.pages.len() > 1 {
+                        self.pages.pop();
+                    }
+                    self.ui_sound(Sfx::Back);
+                    return;
+                }
+                Action::X | Action::Select => {
+                    self.redesign.drawer = Drawer::Search;
+                    self.redesign.search.focus_list = false;
+                    self.revision += 1;
+                    self.ui_sound(Sfx::Confirm);
+                    return;
+                }
+                Action::Up | Action::Down => {
+                    let n = self.picker_list_rows().len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let cur = self.redesign.search.picker_list_sel.min(n - 1);
+                    let next = if a == Action::Up {
+                        cur.saturating_sub(1)
+                    } else {
+                        (cur + 1).min(n - 1)
+                    };
+                    if next != cur {
+                        self.redesign.search.picker_list_sel = next;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else {
+                        self.ui_sound(Sfx::Edge);
+                    }
+                }
+                Action::A | Action::Start => {
+                    self.confirm_rom_match_picker();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn dense_list_row_count(&self) -> usize {
-        if self.in_store_all_list() {
+        if self.in_rom_match_picker() {
+            self.picker_list_rows().len()
+        } else if self.in_store_all_list() {
             self.store_all_rows().len()
         } else if self.in_roms_list() {
             self.roms_list_rows().len()
@@ -1174,6 +1330,7 @@ impl App {
         match self.page() {
             Page::Store => self.store.store_sel = 0,
             Page::Roms => self.redesign.search.roms_list_sel = 0,
+            Page::RomMatchPicker => self.redesign.search.picker_list_sel = 0,
             _ => self.redesign.search.home_list_sel = 0,
         }
     }
@@ -1190,6 +1347,7 @@ impl App {
         let query = match page {
             Page::Store => &mut search.store_query,
             Page::Roms => &mut search.roms_query,
+            Page::RomMatchPicker => &mut search.picker_query,
             _ => &mut search.home_query,
         };
         (&mut search.ime, query)
@@ -1241,6 +1399,7 @@ impl App {
         self.sync_search_indices();
         let is_store = self.page() == Page::Store;
         let is_roms = self.page() == Page::Roms;
+        let is_picker = self.page() == Page::RomMatchPicker;
         // Always stay in QWERTY mode (T9 removed).
         *self.active_search_input_mode_mut() = SearchInputMode::Qwerty;
         let mut text_consumed = false;
@@ -1270,7 +1429,9 @@ impl App {
                         );
                     if self.redesign.search.focus_list || n == 1 || direct_ready {
                         self.redesign.drawer = Drawer::None;
-                        if is_store {
+                        if is_picker {
+                            self.confirm_rom_match_picker();
+                        } else if is_store {
                             self.activate_store_all_row();
                         } else if is_roms {
                             self.open_roms_list_detail();
@@ -1296,7 +1457,16 @@ impl App {
                     return;
                 }
                 TextInput::Cancel => {
-                    self.exit_quick_list(true);
+                    if is_picker {
+                        self.redesign.drawer = Drawer::None;
+                        self.roms.picker = None;
+                        if self.pages.len() > 1 {
+                            self.pages.pop();
+                        }
+                        self.ui_sound(Sfx::Back);
+                    } else {
+                        self.exit_quick_list(true);
+                    }
                     return;
                 }
             }
@@ -1325,7 +1495,11 @@ impl App {
                     continue;
                 }
                 Action::X => {
-                    if is_roms {
+                    if is_picker {
+                        self.redesign.search.focus_list = !self.redesign.search.focus_list;
+                        self.revision += 1;
+                        self.ui_sound(Sfx::Move);
+                    } else if is_roms {
                         if self.roms_can_filter() {
                             self.exit_quick_list(false);
                             self.open_drawer(Drawer::RomsFilter);
@@ -1368,6 +1542,9 @@ impl App {
                     continue;
                 }
                 Action::L2 | Action::R2 => {
+                    if is_picker {
+                        continue;
+                    }
                     let d = if a == Action::L2 { -1 } else { 1 };
                     if is_store {
                         self.step_store_all_sort(d);
@@ -1389,13 +1566,25 @@ impl App {
                         self.revision += 1;
                         self.ui_sound_at(Sfx::Move, 0.4);
                     }
-                    Action::B => {}
+                    Action::B => {
+                        if is_picker {
+                            self.redesign.drawer = Drawer::None;
+                            self.roms.picker = None;
+                            if self.pages.len() > 1 {
+                                self.pages.pop();
+                            }
+                            self.ui_sound(Sfx::Back);
+                            return;
+                        }
+                    }
                     Action::Up | Action::Down => {
                         let n = self.dense_list_row_count();
                         if n == 0 {
                             continue;
                         }
-                        let sel = if is_store {
+                        let sel = if is_picker {
+                            &mut self.redesign.search.picker_list_sel
+                        } else if is_store {
                             &mut self.store.store_sel
                         } else if is_roms {
                             &mut self.redesign.search.roms_list_sel
@@ -1417,7 +1606,9 @@ impl App {
                     }
                     Action::A => {
                         self.redesign.drawer = Drawer::None;
-                        if is_store {
+                        if is_picker {
+                            self.confirm_rom_match_picker();
+                        } else if is_store {
                             self.activate_store_all_row();
                         } else if is_roms {
                             self.open_roms_list_detail();
@@ -1434,7 +1625,10 @@ impl App {
                         return;
                     }
                     Action::Start => {
-                        if is_store {
+                        if is_picker {
+                            self.redesign.drawer = Drawer::None;
+                            self.confirm_rom_match_picker();
+                        } else if is_store {
                             self.launch_store_all_row();
                         } else if is_roms {
                             self.redesign.drawer = Drawer::None;
@@ -2356,6 +2550,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("runtime-retroarch".to_string()),
+                runner_id: None,
                 runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
@@ -2372,6 +2567,8 @@ mod tests {
                 primary_path: format!("roms/{plat}/{en}.zip"),
                 online,
                 generic_source: None,
+                exact_source: None,
+                manual_source: None,
             }
         };
 
