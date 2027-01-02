@@ -28,8 +28,11 @@
  * system UI service for the current media session), the device does not
  * sleep: idle, the power key and Sleep turn the screen off instead, a button
  * press or the power key lights it again, and volume keys keep working with
- * the screen off. If playback stops while the screen is off, the device
- * sleeps PLAYING_GRACE_MS later.
+ * the screen off. While only an `inhibit-sleep` lease is held (such as a
+ * systemd-logind `sleep` inhibitor for active SSH), idle turns the screen off
+ * to save backlight power while keeping CPU and network awake, whereas the
+ * power key and Sleep still suspend immediately. Once all inhibitors clear
+ * while the screen is off, the device sleeps INHIBIT_GRACE_MS later.
  *
  * It runs on the system, not in the launcher, so the timer also runs while an
  * app has the screen. The file is read again whenever it changes.
@@ -80,8 +83,8 @@
  * them. */
 #define PENDING_MS 50
 #define PENDING_LIMIT_MS 10000
-/* With the screen off for playback, how long after it stops the device sleeps. */
-#define PLAYING_GRACE_MS 60000
+/* With the screen off for playback or an inhibitor, how long after it ends the device sleeps. */
+#define INHIBIT_GRACE_MS 60000
 /* Minimum interval between repeated poweroff attempts if systemd has not stopped us yet. */
 #define POWEROFF_RETRY_MS 30000
 #define BITS(n) (((n) + 7) / 8)
@@ -107,12 +110,16 @@ static enum screen_state screen = SCREEN_ON;
 static int saved_brightness = -1;
 static int grabbed;
 static volatile sig_atomic_t stopping, sleep_requested;
-/* Root requested waking an externally blanked/playing-dark screen via power.sock. */
+/* Root requested waking an externally blanked/inhibit-dark screen via power.sock. */
 static int wake_requested;
-/* The screen is off because something plays, rather than for sleep. */
-static int playing_dark;
-/* The battery is nearly empty: `playing` is ignored until it is not. */
+/* The screen is off because playback or a sleep inhibitor kept the device up. */
+static int inhibit_dark;
+/* Volume-only devices are currently left ungrabbed while `grabbed` is set. */
+static int volume_keys_open;
+/* The battery is nearly empty: leases and `playing` are ignored until it is not. */
 static int battery_low;
+
+static int held_playing(void);
 
 /* Apps holding a lease, each on its own connection. */
 struct client {
@@ -250,10 +257,15 @@ static void resync(struct device *d) {
     if (write(d->fd, ev, n * sizeof ev[0]) < 0) fprintf(stderr, "gizlet-power: cannot resync %s: %s\n", d->name, strerror(errno));
 }
 
+static int allow_volume_keys(void) {
+    return inhibit_dark && held_playing();
+}
+
 static void grab(int on) {
+    int leave_vol = on && allow_volume_keys();
     for (int i = 0; i < ndevices; i++) {
         struct device *d = &devices[i];
-        if (on && d->volume_only && playing_dark) continue;
+        if (leave_vol && d->volume_only) continue;
         if (on) {
             for (int a = 0; a < ABS_CNT; a++) {
                 struct input_absinfo now;
@@ -264,6 +276,17 @@ static void grab(int on) {
         if (!on) resync(d);
     }
     grabbed = on;
+    volume_keys_open = leave_vol;
+}
+
+static void sync_volume_grab(void) {
+    if (!grabbed) return;
+    int want_open = allow_volume_keys();
+    if (want_open == volume_keys_open) return;
+    for (int i = 0; i < ndevices; i++) {
+        if (devices[i].volume_only) ioctl(devices[i].fd, EVIOCGRAB, want_open ? 0 : 1);
+    }
+    volume_keys_open = want_open;
 }
 
 static int is_gamepad_led_name(const char *name) {
@@ -310,7 +333,7 @@ static void notify_screen(const char *line) {
 }
 
 static void set_screen(enum screen_state next) {
-    if (next != SCREEN_OFF) playing_dark = 0;
+    if (next != SCREEN_OFF) inhibit_dark = 0;
     if (next == screen) return;
     enum screen_state prev = screen;
     int was_blanked = blanked;
@@ -449,7 +472,15 @@ static int read_client(int i) {
                     const char *state = (screen == SCREEN_OFF || blanked) ? "screen-off\n" : "screen-on\n";
                     send(c->fd, state, strlen(state), MSG_NOSIGNAL | MSG_DONTWAIT);
                 }
-                c->lease = lease_apply(c->lease, r);
+                enum lease next_lease = lease_apply(c->lease, r);
+                if (battery_low && lease_inhibits_deep_sleep(next_lease)) {
+                    if (next_lease != c->lease) {
+                        send(c->fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
+                    }
+                    c->lease = LEASE_NONE;
+                } else {
+                    c->lease = next_lease;
+                }
                 c->playing = lease_playing_apply(c->playing, r) && !battery_low;
             }
             c->len = 0;
@@ -474,7 +505,7 @@ static enum lease held_lease(void) {
 /* Ends active leases, flushes filesystems, and initiates a clean poweroff. */
 static void request_poweroff(const struct power_state *ps) {
     for (int i = 0; i < nclients; i++) {
-        if (!lease_keeps_awake(clients[i].lease) && !clients[i].playing) continue;
+        if (!lease_inhibits_deep_sleep(clients[i].lease) && !clients[i].playing) continue;
         send(clients[i].fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
         clients[i].lease = LEASE_NONE;
         clients[i].playing = 0;
@@ -620,7 +651,7 @@ static void rescan(void) {
         unsigned char keys[BITS(KEY_CNT)] = {0};
         d->volume_only = !test_bit(types, EV_ABS) && ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
                          lease_volume_only(keys, sizeof keys);
-        if (grabbed && !(d->volume_only && playing_dark)) ioctl(fd, EVIOCGRAB, 1);
+        if (grabbed && !(d->volume_only && volume_keys_open)) ioctl(fd, EVIOCGRAB, 1);
     }
     closedir(dir);
 }
@@ -688,7 +719,7 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, NULL);
     open_socket();
 
-    long long last_use = now_ms(), last_event = last_use, last_scan = 0, settle_until = 0, playing_ended_at = 0;
+    long long last_use = now_ms(), last_event = last_use, last_scan = 0, settle_until = 0, inhibit_ended_at = 0, ota_retry_at = 0;
     /* A sleep asked for by the power key or SIGUSR1, once every button is up
      * and every stick at rest (sticks only up to PENDING_LIMIT_MS). */
     int pending = 0;
@@ -722,17 +753,15 @@ int main(int argc, char **argv) {
                 }
             }
             if (ps.external) poweroff_sent = 0;
-            if (lease_keeps_awake(held_lease()) || held_playing() || battery_low) {
-                battery_low = lease_battery_low(ps.external, ps.percent);
-                if (battery_low && (lease_keeps_awake(held_lease()) || held_playing())) {
-                    puts("gizlet-power: battery low; the apps' leases end");
-                    fflush(stdout);
-                    for (int i = 0; i < nclients; i++) {
-                        if (!lease_keeps_awake(clients[i].lease) && !clients[i].playing) continue;
-                        send(clients[i].fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
-                        clients[i].lease = LEASE_NONE;
-                        clients[i].playing = 0;
-                    }
+            battery_low = lease_battery_low(ps.external, ps.percent);
+            if (battery_low && (lease_inhibits_deep_sleep(held_lease()) || held_playing())) {
+                puts("gizlet-power: battery low; the apps' leases end");
+                fflush(stdout);
+                for (int i = 0; i < nclients; i++) {
+                    if (!lease_inhibits_deep_sleep(clients[i].lease) && !clients[i].playing) continue;
+                    send(clients[i].fd, "battery-low\n", 12, MSG_NOSIGNAL | MSG_DONTWAIT);
+                    clients[i].lease = LEASE_NONE;
+                    clients[i].playing = 0;
                 }
             }
             if (critical_battery_update(&crit, ps.external, ps.battery_present, ps.percent,
@@ -746,9 +775,10 @@ int main(int argc, char **argv) {
         }
         int seconds = sleep_after_seconds(config, external);
         enum lease hold = held_lease();
-        /* An app holds the device: no dimming and no idle sleep, and the timer
-         * starts afresh when it lets go. */
-        if (lease_keeps_awake(hold)) {
+        /* An awake/screen lease holds the screen lit: no dimming and no idle
+         * sleep, and the timer starts afresh when it lets go. An inhibit-sleep
+         * lease still lets the screen dim and turn off to save backlight. */
+        if (lease_keeps_screen_on(hold)) {
             seconds = 0;
             last_use = last_event = t;
         }
@@ -760,50 +790,89 @@ int main(int argc, char **argv) {
         if (wake_requested) {
             wake_requested = 0;
             if (screen == SCREEN_OFF) {
-                playing_dark = 0;
+                inhibit_dark = 0;
+                inhibit_ended_at = 0;
+                ota_retry_at = 0;
                 last_use = last_event = t;
                 set_screen(SCREEN_ON);
-            } else if (blanked && lease_takes_power_key(held_lease())) {
+            } else if (blanked && lease_takes_power_key(hold)) {
                 notify("power\n", lease_takes_power_key);
             }
         }
-        if (screen == SCREEN_OFF) pending = 0;
+        if (screen == SCREEN_OFF && !inhibit_dark) pending = 0;
         long long off_at = last_use + (long long)seconds * 1000;
         long long dim_at = off_at - (seconds > DIM_SECONDS * 2 ? DIM_SECONDS * 1000 : 0);
         /* What is held is only read when the device is due to dim or sleep. */
         int held = seconds && screen != SCREEN_OFF && t >= dim_at && idle_held_counts(t, last_event) && controls_held();
         /* Off, after a failed sleep, waits for a press. */
         enum screen_state next = screen == SCREEN_OFF ? SCREEN_OFF : idle_next(screen, t, &last_use, seconds, DIM_SECONDS, held);
+        int idle_off = next == SCREEN_OFF && screen != SCREEN_OFF;
         int released = pending && !any_key_down() && (t - pending_since >= PENDING_LIMIT_MS || !controls_held());
         int playing = held_playing();
-        if (playing_dark && !playing) {
-            if (!playing_ended_at) playing_ended_at = t;
+        int auto_blocked = lease_blocks_auto_sleep(hold, playing, battery_low);
+        if (inhibit_dark) sync_volume_grab();
+        if (inhibit_dark && !auto_blocked) {
+            if (!inhibit_ended_at) inhibit_ended_at = t;
         } else {
-            playing_ended_at = 0;
+            inhibit_ended_at = 0;
         }
-        int playing_over = playing_ended_at && t - playing_ended_at >= PLAYING_GRACE_MS;
-        if ((next == SCREEN_OFF && screen != SCREEN_OFF) || released || playing_over) {
+        int grace_over = inhibit_dark && !auto_blocked &&
+                         (battery_low || (inhibit_ended_at && t - inhibit_ended_at >= INHIBIT_GRACE_MS));
+        if (ota_retry_at && t < ota_retry_at) {
+            idle_off = 0;
+            grace_over = 0;
+        } else if (ota_retry_at && t >= ota_retry_at) {
+            ota_retry_at = 0;
+        }
+        if (idle_off || released || grace_over) {
             pending = 0;
-            /* Something plays: the screen goes off and the device stays up. */
-            if (playing) {
+            /* Manual sleep is only kept out of deep sleep by background playback;
+             * automatic idle sleep also honors inhibit-sleep / awake leases. */
+            int keep_up = released ? lease_blocks_manual_sleep(playing, battery_low)
+                                   : auto_blocked;
+            if (keep_up) {
                 if (screen != SCREEN_OFF) {
-                    playing_dark = 1;
+                    inhibit_dark = 1;
                     set_screen(SCREEN_OFF);
-                    puts("gizlet-power: screen off while something plays");
+                    puts(playing ? "gizlet-power: screen off while something plays"
+                                 : "gizlet-power: screen off while sleep is inhibited");
                     fflush(stdout);
                 }
                 continue;
             }
-            playing_ended_at = 0;
-            if (playing_dark) {
-                playing_dark = 0;
-                grab(1);
-            }
+            int was_inhibit_dark = inhibit_dark;
+            int ota_busy = 0;
             enum suspend_result r = SUSPEND_CANCELLED;
             int ota_lock = open("/run/gizlet-ota.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (ota_lock >= 0) {
-                if (flock(ota_lock, LOCK_EX | LOCK_NB) == 0) r = suspend();
+                if (flock(ota_lock, LOCK_EX | LOCK_NB) == 0) {
+                    inhibit_ended_at = 0;
+                    if (inhibit_dark) {
+                        inhibit_dark = 0;
+                        grab(1);
+                    }
+                    r = suspend();
+                } else {
+                    ota_busy = 1;
+                }
                 close(ota_lock);
+            } else {
+                inhibit_ended_at = 0;
+                if (inhibit_dark) {
+                    inhibit_dark = 0;
+                    grab(1);
+                }
+                r = suspend();
+            }
+            if (ota_busy) {
+                ota_retry_at = t + RESCAN_MS;
+                if (was_inhibit_dark) {
+                    inhibit_dark = 1;
+                } else {
+                    last_use = last_event = now_ms();
+                    set_screen(SCREEN_ON);
+                }
+                continue;
             }
             if (r != SUSPEND_FAILED) {
                 last_use = last_event = now_ms();
@@ -831,7 +900,8 @@ int main(int argc, char **argv) {
             long long grab_wait = t < settle_until ? settle_until - t : PENDING_MS;
             if (grab_wait < wait) wait = grab_wait;
         }
-        if (playing_ended_at && PLAYING_GRACE_MS - (t - playing_ended_at) < wait) wait = PLAYING_GRACE_MS - (t - playing_ended_at);
+        if (inhibit_ended_at && INHIBIT_GRACE_MS - (t - inhibit_ended_at) < wait) wait = INHIBIT_GRACE_MS - (t - inhibit_ended_at);
+        if (ota_retry_at && ota_retry_at - t < wait) wait = ota_retry_at - t;
         if (wait < 0) wait = 0;
         struct pollfd fds[MAX_DEVICES + 1 + MAX_CLIENTS];
         for (int i = 0; i < ndevices; i++) fds[i] = (struct pollfd){.fd = devices[i].fd, .events = POLLIN};
@@ -859,7 +929,7 @@ int main(int argc, char **argv) {
             ssize_t len;
             while ((len = read(devices[i].fd, ev, sizeof ev)) > 0) {
                 /* Volume keys with the screen off for playback change the volume only. */
-                if (playing_dark && devices[i].volume_only) continue;
+                if (volume_keys_open && devices[i].volume_only) continue;
                 for (size_t k = 0; k < (size_t)len / sizeof ev[0]; k++) {
                     used |= is_activity(&devices[i], &ev[k], &pressed, &power);
                 }
@@ -871,7 +941,9 @@ int main(int argc, char **argv) {
         if (t < settle_until) used = pressed = power = 0;
         if (screen == SCREEN_OFF) {
             if (pressed) {
-                playing_dark = 0;
+                inhibit_dark = 0;
+                inhibit_ended_at = 0;
+                ota_retry_at = 0;
                 last_use = last_event = t;
                 set_screen(SCREEN_ON);
             }

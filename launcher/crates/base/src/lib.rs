@@ -5,6 +5,8 @@ pub mod bootfs;
 pub mod clock;
 #[cfg(unix)]
 pub mod dbus;
+#[cfg(unix)]
+pub mod logind;
 pub mod desktop_userns;
 pub mod file_lock;
 pub use file_lock::FileLock;

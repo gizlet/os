@@ -13,6 +13,9 @@ static void check(int ok, const char *what) {
 }
 
 int main(void) {
+    check(lease_parse("inhibit-sleep\n") == REQUEST_INHIBIT_SLEEP, "inhibit-sleep");
+    check(lease_parse("  inhibit-sleep \r\n") == REQUEST_INHIBIT_SLEEP, "inhibit-sleep with whitespace");
+    check(lease_parse("inhibit") == REQUEST_UNKNOWN, "inhibit prefix");
     check(lease_parse("awake\n") == REQUEST_AWAKE, "awake");
     check(lease_parse("screen off\r\n") == REQUEST_SCREEN_OFF, "screen off with CRLF");
     check(lease_parse("  screen on ") == REQUEST_SCREEN_ON, "screen on with blanks");
@@ -23,8 +26,17 @@ int main(void) {
     check(lease_parse("") == REQUEST_UNKNOWN, "empty");
 
     enum lease l = LEASE_NONE;
+    l = lease_apply(l, REQUEST_INHIBIT_SLEEP);
+    check(l == LEASE_INHIBIT_SLEEP && !lease_keeps_screen_on(l) && lease_inhibits_deep_sleep(l) && !lease_blanks(l),
+          "inhibit-sleep allows screen-off while inhibiting automatic deep sleep");
+    check(!lease_takes_power_key(l), "inhibit-sleep leaves the power key to sleep");
+    check(lease_blocks_auto_sleep(l, 0, 0), "inhibit-sleep blocks automatic deep sleep");
+    check(!lease_blocks_auto_sleep(l, 0, 1), "battery low overrides inhibit-sleep");
+    check(!lease_blocks_manual_sleep(0, 0), "inhibit-sleep never blocks manual sleep");
+    check(lease_blocks_manual_sleep(1, 0), "playing keeps lock-screen playback on manual sleep");
+    check(!lease_blocks_manual_sleep(1, 1), "battery low overrides playing on manual sleep");
     l = lease_apply(l, REQUEST_AWAKE);
-    check(l == LEASE_AWAKE && lease_keeps_awake(l) && !lease_blanks(l), "awake holds the idle timer");
+    check(l == LEASE_AWAKE && lease_keeps_screen_on(l) && lease_inhibits_deep_sleep(l) && !lease_blanks(l), "awake holds the idle timer");
     check(!lease_takes_power_key(l), "awake leaves the power key to sleep");
     l = lease_apply(l, REQUEST_SCREEN_OFF);
     check(l == LEASE_DARK && lease_blanks(l) && lease_takes_power_key(l), "screen off blanks and takes the key");
@@ -37,8 +49,10 @@ int main(void) {
     l = lease_apply(l, REQUEST_AWAKE);
     check(l == LEASE_AWAKE && !lease_takes_power_key(l), "awake gives the key back");
     l = lease_apply(l, REQUEST_RELEASE);
-    check(l == LEASE_NONE && !lease_keeps_awake(l), "release");
+    check(l == LEASE_NONE && !lease_keeps_screen_on(l) && !lease_inhibits_deep_sleep(l), "release");
 
+    check(lease_combine(LEASE_NONE, LEASE_INHIBIT_SLEEP) == LEASE_INHIBIT_SLEEP, "inhibit-sleep beats none");
+    check(lease_combine(LEASE_INHIBIT_SLEEP, LEASE_AWAKE) == LEASE_AWAKE, "awake beats inhibit-sleep");
     check(lease_combine(LEASE_AWAKE, LEASE_DARK) == LEASE_DARK, "the darkest lease wins");
     check(lease_combine(LEASE_NONE, LEASE_AWAKE) == LEASE_AWAKE, "any lease holds");
     check(lease_combine(LEASE_NONE, LEASE_NONE) == LEASE_NONE, "no lease");
@@ -72,6 +86,7 @@ int main(void) {
 
     check(lease_request_allowed(REQUEST_SLEEP, 1), "root may request sleep");
     check(!lease_request_allowed(REQUEST_SLEEP, 0), "non-root may not request sleep");
+    check(lease_request_allowed(REQUEST_INHIBIT_SLEEP, 0), "non-root may hold inhibit-sleep lease");
     check(lease_request_allowed(REQUEST_AWAKE, 0), "non-root may hold awake lease");
     check(lease_request_allowed(REQUEST_SCREEN_OFF, 0), "non-root may blank screen");
     check(lease_request_allowed(REQUEST_PLAYING, 0), "non-root may send playing");

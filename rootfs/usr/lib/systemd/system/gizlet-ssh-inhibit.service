@@ -1,0 +1,14 @@
+[Unit]
+Description=Gizlet OS SSH session sleep inhibitor
+# Pulled in by ssh.service (ssh.service.d/gizlet.conf); stops with ssh.service.
+BindsTo=ssh.service
+PartOf=ssh.service
+After=ssh.service dbus.service systemd-logind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gizlet system ssh-inhibit
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+SyslogIdentifier=gizlet-ssh-inhibit

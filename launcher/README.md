@@ -213,11 +213,14 @@ An app that plays for a long time without input can hold the device through gizl
 
 | Request | Holds |
 | --- | --- |
-| `awake` | No dimming and no idle sleep, with the screen on; the power key still sleeps the device. For video or read-along audio. |
+| `inhibit-sleep` | Allows dimming and screen-off on idle to save backlight power, while keeping CPU and network awake instead of entering deep sleep until released (plus a 60 s grace period). The power key and explicit Sleep still suspend immediately. Used for `systemd-logind` `sleep` inhibitors. |
+| `awake` | No dimming and no idle sleep, with the screen on; the power key still sleeps the device. For video, read-along audio, and `systemd-logind` `idle` inhibitors. |
 | `screen off` | No sleep, with the backlight off. Inputs still reach the app, and the power key does not sleep the device: gizlet-power sends the line `power` instead. For listening with the screen locked. |
 | `screen on` | The backlight on again, still without sleep and still sending `power`, as when a locked screen lights up. Send `awake` to give the power key back. |
 | `release` | Nothing: the idle timer runs again from now. |
 | `sleep` | Nothing held; the device sleeps now, as the Power menu's Sleep does (root clients only; apps use `device.control` `power.sleep`). |
+
+`gizlet-system-ui` watches `org.freedesktop.login1.Manager.BlockInhibited` on the system D-Bus so standard Linux `systemd-inhibit` locks apply automatically (`idle` holds `awake`; `sleep` alone holds `inhibit-sleep`). When `ssh.service` is turned on, its companion unit `gizlet-ssh-inhibit.service` (`gizlet system ssh-inhibit`) holds a standard `sleep` inhibitor while any remote SSH session is open, and releases it when the session ends (or after ~90 s on a dead peer via `ClientAliveInterval 30` / `ClientAliveCountMax 3`).
 
 When the battery falls to 3 % on battery power, gizlet-power sends `battery-low` and ends every lease, so the device sleeps as usual. Unknown lines are ignored. [lease.h](../services/power/lease.h)
 
