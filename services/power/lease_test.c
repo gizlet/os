@@ -92,6 +92,13 @@ int main(void) {
     check(lease_request_allowed(REQUEST_PLAYING, 0), "non-root may send playing");
     check(lease_request_allowed(REQUEST_WATCH_SCREEN, 0), "non-root may watch screen");
 
+    check(lease_inhibit_wait_ms(100000, 0, 60000, 0, 2000) == 2000, "no grace or ota retry keeps max_wait");
+    check(lease_inhibit_wait_ms(159500, 100000, 60000, 0, 2000) == 500, "active grace bounds wait");
+    check(lease_inhibit_wait_ms(160500, 100000, 60000, 0, 2000) == 0, "expired grace without ota retry wakes immediately");
+    check(lease_inhibit_wait_ms(160500, 100000, 60000, 162500, 2000) == 2000, "expired grace does not busy-loop during ota retry");
+    check(lease_inhibit_wait_ms(161700, 100000, 60000, 162500, 2000) == 800, "ota retry remaining bounds wait");
+    check(lease_inhibit_wait_ms(163000, 100000, 60000, 162500, 2000) == 0, "elapsed ota retry wakes immediately");
+
     if (failures) return 1;
     puts("lease_test: ok");
     return 0;

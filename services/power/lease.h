@@ -180,4 +180,23 @@ static inline int lease_battery_low(int external, int percent) {
     return !external && percent >= 0 && percent <= LEASE_BATTERY_LOW;
 }
 
+/* Next poll() timeout bound from the post-inhibit grace period and any active
+ * OTA-lock retry backoff. While an OTA retry backoff is pending, an already-
+ * expired grace deadline must not collapse the poll timeout to 0. */
+static inline long long lease_inhibit_wait_ms(long long now, long long inhibit_ended_at,
+                                              long long grace_ms, long long ota_retry_at,
+                                              long long max_wait) {
+    long long wait = max_wait;
+    if (ota_retry_at) {
+        long long retry_rem = ota_retry_at - now;
+        if (retry_rem < 0) retry_rem = 0;
+        if (retry_rem < wait) wait = retry_rem;
+    } else if (inhibit_ended_at) {
+        long long grace_rem = grace_ms - (now - inhibit_ended_at);
+        if (grace_rem < 0) grace_rem = 0;
+        if (grace_rem < wait) wait = grace_rem;
+    }
+    return wait;
+}
+
 #endif

@@ -900,8 +900,7 @@ int main(int argc, char **argv) {
             long long grab_wait = t < settle_until ? settle_until - t : PENDING_MS;
             if (grab_wait < wait) wait = grab_wait;
         }
-        if (inhibit_ended_at && INHIBIT_GRACE_MS - (t - inhibit_ended_at) < wait) wait = INHIBIT_GRACE_MS - (t - inhibit_ended_at);
-        if (ota_retry_at && ota_retry_at - t < wait) wait = ota_retry_at - t;
+        wait = lease_inhibit_wait_ms(t, inhibit_ended_at, INHIBIT_GRACE_MS, ota_retry_at, wait);
         if (wait < 0) wait = 0;
         struct pollfd fds[MAX_DEVICES + 1 + MAX_CLIENTS];
         for (int i = 0; i < ndevices; i++) fds[i] = (struct pollfd){.fd = devices[i].fd, .events = POLLIN};
