@@ -58,6 +58,23 @@ pub struct InputdSnapshot {
     pub suspend_mode: OverrideSuspendMode,
 }
 
+impl InputdSnapshot {
+    /// Whether any connected device exposes an extended F1 key (`BTN_TRIGGER_HAPPY1`).
+    pub fn has_f1(&self) -> bool {
+        self.devices.iter().any(|d| d.connected && d.has_f1)
+    }
+
+    /// Whether any connected device exposes an extended F2 key (`BTN_TRIGGER_HAPPY2`).
+    pub fn has_f2(&self) -> bool {
+        self.devices.iter().any(|d| d.connected && d.has_f2)
+    }
+
+    /// Whether any connected device exposes a physical FN slide switch (`SW_KEYPAD_SLIDE`).
+    pub fn has_fn_switch(&self) -> bool {
+        self.devices.iter().any(|d| d.connected && d.has_fn_switch)
+    }
+}
+
 /// Compact Bluetooth TV remote button snapshot injected by `gizlet-bt-remote`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteGamepadInput {
@@ -732,6 +749,47 @@ mod tests {
         let roundtrip: PhysicalDeviceInfo =
             serde_json::from_str(&serde_json::to_string(&with_mode).unwrap()).unwrap();
         assert!(roundtrip.has_mode);
+    }
+
+    #[test]
+    fn snapshot_extra_control_queries_follow_connected_device_capabilities() {
+        let mut dev = PhysicalDeviceInfo {
+            id: "builtin".into(),
+            name: "RGB10Max2".into(),
+            transport: Transport::Builtin,
+            bustype: 25,
+            vendor: 1,
+            product: 4488,
+            version: 256,
+            has_sticks: true,
+            has_right_stick: true,
+            has_dpad: true,
+            has_rumble: false,
+            has_mode: true,
+            has_f1: true,
+            has_f2: false,
+            has_fn_switch: false,
+            connected: true,
+        };
+        let snap = InputdSnapshot {
+            devices: vec![dev.clone()],
+            ..InputdSnapshot::default()
+        };
+        assert!(snap.has_f1());
+        assert!(!snap.has_f2());
+        assert!(!snap.has_fn_switch());
+
+        // Disconnected devices must not expose extra controls.
+        dev.connected = false;
+        dev.has_f2 = true;
+        dev.has_fn_switch = true;
+        let disconnected = InputdSnapshot {
+            devices: vec![dev],
+            ..InputdSnapshot::default()
+        };
+        assert!(!disconnected.has_f1());
+        assert!(!disconnected.has_f2());
+        assert!(!disconnected.has_fn_switch());
     }
 
     #[cfg(unix)]

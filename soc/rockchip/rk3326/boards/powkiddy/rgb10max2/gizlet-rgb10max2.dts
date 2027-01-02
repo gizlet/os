@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
  * Powkiddy RGB10Max2 (5" 480x854 2-lane DSI ST7701S rotated 270 deg, dual
- * sticks, GPIO3_PB1 '-' FN key, GPIO2_PA0/PA1 volume keys, single TF slot,
- * 4200 mAh battery, direct RK817 audio).
+ * sticks, 18-button joypad with GPIO3_PB1 '-' FN & GPIO3_PB4 '+' F1 keys,
+ * GPIO2_PA0/PA1 volume keys, internal GL850G USB hub + RTL8723BU Wi-Fi/BT on
+ * usb20_otg powered by vcc_host, single TF slot, 4200 mAh battery, direct
+ * RK817 audio).
  */
 #include "rk3326-odroid-go.dtsi"
 #include "retrogame_joypad_s2_f1.dtsi"
@@ -42,11 +44,19 @@
 		};
 	};
 
+	/*
+	 * RGB10MAX2 wires an internal 4-port USB 2.0 hub (05e3:0608 GL850G,
+	 * hosting the onboard RTL8723BU 0bda:b720 Wi-Fi/BT combo and the
+	 * external OTG port) behind usb20_otg (ff300000.usb), so the
+	 * controller stays in permanent host mode. Omit internal-role="wifi"
+	 * because the port is non-switchable and Wi-Fi is never blocked by
+	 * host mode (the chassis also has a physical Wi-Fi cut-off switch).
+	 */
 	gizlet-usb-ports {
 		port-otg {
 			label = "otg";
-			modes = "disabled", "host", "device";
-			default-mode = "disabled";
+			modes = "host";
+			default-mode = "host";
 			controllers = "ff300000.usb";
 		};
 	};
@@ -79,9 +89,12 @@
 };
 
 /*
- * Align the 17-button rocknix-singleadc-joypad evdev identity with the shared
- * RK3326 SDL2 controller mapping exported by gizlet-launcher; the left front
- * '-' key (GPIO3_PB1) emits BTN_MODE for the Gizlet FN menu.
+ * Align the 18-button rocknix-singleadc-joypad evdev identity with the shared
+ * RK3326 SDL2 controller mapping exported by gizlet-launcher:
+ * - left front '-' key (GPIO3_PB1) emits BTN_MODE for the Gizlet FN menu;
+ * - right front '+' key (GPIO3_PB4) emits BTN_TRIGGER_HAPPY1 (inputd F1);
+ * - stacked shoulder triggers swap L1/L2 (GPIO3_PB2/GPIO2_PA6) and R1/R2
+ *   (GPIO3_PB7/GPIO2_PA7) relative to the flat Odroid-Go Super matrix.
  */
 &joypad {
 	compatible = "rocknix-singleadc-joypad";
@@ -150,6 +163,11 @@
 	mode {
 		gpios = <&gpio3 RK_PB1 GPIO_ACTIVE_LOW>;
 	};
+	f1 {
+		label = "GPIO BTN_F1";
+		gpios = <&gpio3 RK_PB4 GPIO_ACTIVE_LOW>;
+		linux,code = <BTN_TRIGGER_HAPPY1>;
+	};
 
 	thumbl {
 		gpios = <&gpio2 RK_PA4 GPIO_ACTIVE_LOW>;
@@ -159,23 +177,26 @@
 	};
 
 	tl {
-		gpios = <&gpio2 RK_PA6 GPIO_ACTIVE_LOW>;
-	};
-	tr {
-		gpios = <&gpio2 RK_PA7 GPIO_ACTIVE_LOW>;
-	};
-	tl2 {
 		gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_LOW>;
 	};
-	tr2 {
+	tr {
 		gpios = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+	};
+	tl2 {
+		gpios = <&gpio2 RK_PA6 GPIO_ACTIVE_LOW>;
+	};
+	tr2 {
+		gpios = <&gpio2 RK_PA7 GPIO_ACTIVE_LOW>;
 	};
 };
 
 /*
- * Keep OTG VBUS off at cold boot; gizlet-usb-mode switches between disabled,
- * host, and device via usb-role-switch and DWC2 controls vcc_host (GPIO0_PB7)
- * directly. Keep pwm0 disabled so GPIO0_PB7 stays dedicated to vcc_host.
+ * Keep usb20_otg permanently in host mode so the internal GL850G USB hub
+ * (onboard RTL8723BU Wi-Fi/BT + external OTG port) enumerates at boot. Keep
+ * pwm0 disabled so GPIO0_PB7 stays dedicated to vcc_host, and retain
+ * regulator-boot-on while dropping regulator-always-on so DWC2 owns VBUS
+ * cleanly across boot and shutdown (dwc2-host-suspend-preserve-vbus keeps
+ * vbus-supply alive across host bus autosuspend).
  */
 &pwm0 {
 	status = "disabled";
@@ -183,7 +204,6 @@
 
 &vcc_host {
 	/delete-property/ regulator-always-on;
-	/delete-property/ regulator-boot-on;
 };
 
 &u2phy_otg {
@@ -192,10 +212,10 @@
 
 &usb20_otg {
 	status = "okay";
-	dr_mode = "otg";
-	usb-role-switch;
-	role-switch-default-mode = "peripheral";
+	dr_mode = "host";
 	vbus-supply = <&vcc_host>;
+	/delete-property/ usb-role-switch;
+	/delete-property/ role-switch-default-mode;
 };
 
 &rk817 {
@@ -265,6 +285,7 @@
 					<2 RK_PA7 RK_FUNC_GPIO &pcfg_pull_up>,
 					<3 RK_PB1 RK_FUNC_GPIO &pcfg_pull_up>,
 					<3 RK_PB2 RK_FUNC_GPIO &pcfg_pull_up>,
+					<3 RK_PB4 RK_FUNC_GPIO &pcfg_pull_up>,
 					<3 RK_PB7 RK_FUNC_GPIO &pcfg_pull_up>;
 		};
 

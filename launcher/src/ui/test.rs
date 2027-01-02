@@ -293,7 +293,21 @@ fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32, draw_backdro
     };
     let lines = p.wrap(&name, w - 48.0, 19.0, Weight::Regular);
     let lines = &lines[..lines.len().min(3)];
-    let extra_h = if app.inputd_snapshot.has_extra_controls { 34.0 } else { 0.0 };
+    let mut badges: Vec<(&str, bool)> = Vec::with_capacity(3);
+    if app.inputd_snapshot.has_f1() {
+        badges.push(("F1", app.inputd_extra_active.contains("f1")));
+    }
+    if app.inputd_snapshot.has_f2() {
+        badges.push(("F2", app.inputd_extra_active.contains("f2")));
+    }
+    if app.inputd_snapshot.has_fn_switch() {
+        badges.push((
+            "FN SW",
+            app.inputd_extra_active.contains("fn_switch")
+                || app.inputd_snapshot.fn_switch_state == Some(true),
+        ));
+    }
+    let extra_h = if badges.is_empty() { 0.0 } else { 34.0 };
     let (logo, gap, line_h) = (46.0, 20.0, 26.0);
     let top = y + (h - extra_h - logo - gap - line_h * lines.len() as f32) / 2.0;
     icons::logo(p, x + w / 2.0, top + logo / 2.0, logo, pal.primary, pal.on_primary);
@@ -301,20 +315,12 @@ fn screen(p: &mut Painter, app: &App, pad: &RawPad, x: f32, y: f32, draw_backdro
         let ly = top + logo + gap + line_h * (i as f32 + 0.5);
         p.text_center(line, x + w / 2.0, ly, 19.0, Weight::Regular, rgb(0xe6eaf0));
     }
-    if app.inputd_snapshot.has_extra_controls {
-        let badges: [(&str, bool); 3] = [
-            ("F1", app.inputd_extra_active.contains("f1")),
-            ("F2", app.inputd_extra_active.contains("f2")),
-            (
-                "FN SW",
-                app.inputd_extra_active.contains("fn_switch")
-                    || app.inputd_snapshot.fn_switch_state == Some(true),
-            ),
-        ];
+    if !badges.is_empty() {
         let bw = 72.0;
         let bh = 22.0;
         let bgap = 10.0;
-        let total = bw * 3.0 + bgap * 2.0;
+        let n = badges.len() as f32;
+        let total = bw * n + bgap * (n - 1.0);
         let bx0 = x + (w - total) * 0.5;
         let by0 = y + h - bh - 12.0;
         for (idx, (tag, active)) in badges.into_iter().enumerate() {
