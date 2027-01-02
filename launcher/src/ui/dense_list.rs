@@ -1114,6 +1114,7 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
                 HomeNavItem::Apps => T::StoreKindApp.get(l).to_string(),
                 HomeNavItem::Services => T::StoreKindService.get(l).to_string(),
                 HomeNavItem::Launchers => T::TagLauncher.get(l).to_string(),
+                HomeNavItem::Screenshots => T::HomeTabScreenshots.get(l).to_string(),
                 HomeNavItem::All => T::StoreKindAll.get(l).to_string(),
                 HomeNavItem::Platform(pi) => PLATFORMS[pi].display_name(l).to_string(),
                 HomeNavItem::Updates => {

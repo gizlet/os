@@ -15,8 +15,11 @@ const CLIENT = rid();
 /* ---------- every string on the page ---------- */
 const STR = {
   zh: {
-    title: '远程连接', tabFiles: '文件', tabApps: '程序', tabSystem: '系统', tabLogs: '日志',
-    home: '主文件夹', tf1: 'TF1 卡', tf2: 'TF2 卡', profile: '当前 profile', device: '设备数据', root: '根目录',
+    title: '远程连接', tabFiles: '文件', tabShots: '截图', tabApps: '程序', tabSystem: '系统', tabLogs: '日志',
+    home: '主文件夹', screenshots: '系统截图', tf1: 'TF1 卡', tf2: 'TF2 卡', profile: '当前 profile', device: '设备数据', root: '根目录',
+    shCapture: '立即截屏', shZipAll: '打包下载全部', shRefresh: '刷新', shAll: '全部', shSys: '系统截屏', shApp: '应用截图',
+    shEmpty: '还没有截图。在游戏里双击 FN 即可快速截屏。', shCaptured: '已截取当前画面', shMeta: '{n} 张截图 · 共 {size}',
+    shCapErr: '截屏失败：{msg}',
     tf1Note: 'ROM 放 roms/，应用在 apps/', tf2Note: '放 ROM（如 roms/）', profileNote: '各 app 的存档在 apps/ 里',
     gTf1Root: '**放游戏 ROM：**放到 `roms/<平台名>/`（如 `gba`、`nes`、`sfc`、`psp`，或避开 `apps/`、`shared/` 的任意目录），传完回掌机「我的 ROM」扫盘。**装 .gzl 程序：**建议切到「程序」页直接安装，或放进 `apps/` 开机自动解压。',
     gTf2Root: '**TF2 卡任意目录都会被扫描：**建议把复古游戏 ROM 放到 `roms/<平台名>/`（如 `gba`、`nes`、`sfc`、`psp`）或任意文件夹，传完回掌机「我的 ROM」扫盘即可游玩。',
@@ -77,8 +80,11 @@ const STR = {
     goneBody: '掌机在设置里断开了它，或者 12 小时到期、掌机重启、掌机退出了 Gizlet 账号。', signInAgain: '重新登录'
   },
   en: {
-    title: 'Remote Connection', tabFiles: 'Files', tabApps: 'Programs', tabSystem: 'System', tabLogs: 'Logs',
-    home: 'Home folder', tf1: 'TF1 card', tf2: 'TF2 card', profile: 'Current profile', device: 'Device data', root: 'Root',
+    title: 'Remote Connection', tabFiles: 'Files', tabShots: 'Screenshots', tabApps: 'Programs', tabSystem: 'System', tabLogs: 'Logs',
+    home: 'Home folder', screenshots: 'Screenshots', tf1: 'TF1 card', tf2: 'TF2 card', profile: 'Current profile', device: 'Device data', root: 'Root',
+    shCapture: 'Capture Now', shZipAll: 'Download All ZIP', shRefresh: 'Refresh', shAll: 'All', shSys: 'System', shApp: 'In-App',
+    shEmpty: 'No screenshots yet. Double-tap FN in any game to capture.', shCaptured: 'Captured screen', shMeta: '{n} screenshots · {size}',
+    shCapErr: 'Capture failed: {msg}',
     tf1Note: 'ROMs: roms/ · Apps: apps/', tf2Note: 'ROMs in roms/ or any folder', profileNote: 'Apps keep their saves in apps/',
     gTf1Root: '**ROMs & local game data:** put them in `roms/<platform>/` (such as `gba`, `nes`, `sfc`, `psp`, or any folder outside `apps/` and `shared/`), then scan in My ROMs on the handheld. **.gzl packages:** install directly in Programs, or drop into `apps/` to unpack at boot.',
     gTf2Root: '**Every folder on the TF2 card is scanned:** put ROMs in `roms/<platform>/` (such as `gba`, `nes`, `sfc`, `psp`) or any folder, then scan in My ROMs on the handheld.',
@@ -172,6 +178,7 @@ const ICON = {
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   pkg: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/>',
   play: '<path d="M8 5.5v13l10.5-6.5z"/>',
+  camera: '<path d="M4 8.5A2 2 0 0 1 6 6.5h2.2l1.3-2h5l1.3 2H18a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.2"/>',
   log: '<path d="M5 4.5h14v15H5zM8.5 9h7M8.5 12h7M8.5 15h4.5"/>'
 };
 const FD = (b, f, x) => '<path d="M6 2.5h8l4.5 4.5v14.5H6z" fill="' + b + '"/><path d="M14 2.5V7h4.5z" fill="' + f + '"/>' + (x || '');
@@ -274,6 +281,7 @@ const S = {
 const placeLabel = id => t(id);
 const PLACE_META = {
   home: {icon: 'home'},
+  screenshots: {icon: 'camera'},
   tf1: {icon: 'card', note: 'tf1Note'},
   tf2: {icon: 'card', note: 'tf2Note'},
   profile: {icon: 'person', note: 'profileNote'},
@@ -458,7 +466,7 @@ async function retry(auto) {
 /* ---------- tabs and addresses ---------- */
 function route(how) {
   const raw = location.hash.replace(/^#\/?/, '');
-  const m = /^(files|apps|system|logs)(\/.*)?$/.exec(raw.split('?')[0]);
+  const m = /^(files|screenshots|apps|system|logs)(\/.*)?$/.exec(raw.split('?')[0]);
   const tab = m ? m[1] : 'files';
   if (tab === 'files') {
     const rest = m && m[2] ? m[2] : null;
@@ -485,6 +493,7 @@ function showTab(tab, fromRoute) {
     if (location.hash !== url) history.pushState(null, '', url);
   }
   if (was === 'logs' && tab !== 'logs') logsClose();
+  if (tab === 'screenshots') loadShots();
   if (tab === 'apps') loadApps();
   if (tab === 'system') { renderSystem(); start().catch(noop); }
   if (tab === 'logs') logsOpen();
@@ -1580,6 +1589,134 @@ async function handleDrop(dt) {
   enqueue(out, base);
 }
 
+/* ---------- screenshots ---------- */
+const SH = { items: [], total: 0, filter: 'all', boxIdx: -1 };
+const shotFileUrl = p => '/api/file?path=' + enc(p);
+
+function filteredShots() {
+  if (SH.filter === 'all') return SH.items;
+  if (SH.filter === 'system') return SH.items.filter(x => x.source === 'system');
+  return SH.items.filter(x => x.app_id === SH.filter);
+}
+
+async function loadShots() {
+  try {
+    const res = await api('GET', '/api/screenshots');
+    SH.items = Array.isArray(res.items) ? res.items : [];
+    SH.total = res.total_bytes || 0;
+    renderShots();
+  } catch (e) {
+    if (!handled(e)) toast(errText(e), true);
+  }
+}
+
+function renderShots() {
+  const filters = $('shFilters'), grid = $('shGrid'), meta = $('shMeta');
+  if (!filters || !grid) return;
+  const appCounts = new Map();
+  let sysCount = 0;
+  SH.items.forEach(x => {
+    if (x.source === 'system') sysCount++;
+    const key = x.app_id || 'system';
+    if (!appCounts.has(key)) appCounts.set(key, { id: key, name: x.app_name || key, n: 0 });
+    appCounts.get(key).n++;
+  });
+  if (SH.filter !== 'all' && SH.filter !== 'system' && !appCounts.has(SH.filter)) SH.filter = 'all';
+
+  filters.textContent = '';
+  const addChip = (id, label) => filters.append(h('button', {
+    type: 'button',
+    class: 'shf' + (SH.filter === id ? ' on' : ''),
+    onclick: () => { SH.filter = id; renderShots(); }
+  }, label));
+  addChip('all', t('shAll') + ' (' + SH.items.length + ')');
+  if (sysCount) addChip('system', t('shSys') + ' (' + sysCount + ')');
+  Array.from(appCounts.values()).sort((a, b) => b.n - a.n).forEach(a => {
+    if (a.id !== 'system') addChip(a.id, a.name + ' (' + a.n + ')');
+  });
+
+  const shown = filteredShots();
+  const shownBytes = shown.reduce((s, x) => s + (x.size || 0), 0);
+  meta.textContent = shown.length ? t('shMeta', { n: shown.length, size: fmt(shownBytes, true) }) : '';
+  $('shZip').disabled = shown.length === 0;
+
+  grid.textContent = '';
+  if (!shown.length) {
+    grid.append(h('div', { class: 'empty' }, h('p', null, t('shEmpty'))));
+    return;
+  }
+  shown.forEach((item, idx) => {
+    const srcLabel = item.source === 'system' ? t('shSys') : t('shApp');
+    const title = item.app_id === 'system' ? 'Gizlet OS' : (item.app_name || item.app_id);
+    const info = item.width + '×' + item.height + ' · ' + fmt(item.size);
+    grid.append(h('div', { class: 'shcard', onclick: () => openShotBox(idx) },
+      h('img', { src: shotFileUrl(item.path), loading: 'lazy', alt: title }),
+      h('span', { class: 'shbadge' }, srcLabel),
+      h('div', { class: 'shcap' }, h('b', null, title), h('small', null, info))));
+  });
+}
+
+function openShotBox(idx) {
+  const shown = filteredShots();
+  if (!shown.length) return;
+  SH.boxIdx = ((idx % shown.length) + shown.length) % shown.length;
+  const item = shown[SH.boxIdx];
+  const title = item.app_id === 'system' ? 'Gizlet OS' : (item.app_name || item.app_id);
+  const url = shotFileUrl(item.path);
+  $('shBoxName').textContent = title;
+  $('shBoxInfo').textContent = item.width + '×' + item.height + ' · ' + fmt(item.size) + ' · ' + (SH.boxIdx + 1) + ' / ' + shown.length;
+  $('shBoxImg').src = url;
+  $('shBoxDl').href = url;
+  $('shBoxDl').download = item.path.split('/').pop() || 'screenshot.png';
+  $('shPrev').hidden = shown.length <= 1;
+  $('shNext').hidden = shown.length <= 1;
+  $('shBox').hidden = false;
+}
+
+function closeShotBox() {
+  SH.boxIdx = -1;
+  $('shBox').hidden = true;
+  $('shBoxImg').removeAttribute('src');
+}
+
+async function captureShotNow() {
+  const btn = $('shCap');
+  btn.disabled = true;
+  try {
+    await api('POST', '/api/screenshots/capture', {});
+    toast(t('shCaptured'));
+    await loadShots();
+  } catch (e) {
+    if (!handled(e)) toast(t('shCapErr', { msg: e.message || String(e) }), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function downloadAllShots() {
+  const shown = filteredShots();
+  if (!shown.length) return;
+  const href = '/api/screenshots/zip?filter=' + enc(SH.filter);
+  clickLink(href, 'screenshots.zip');
+}
+
+async function deleteActiveShot() {
+  const shown = filteredShots();
+  const item = shown[SH.boxIdx];
+  if (!item) return;
+  const name = item.path.split('/').pop() || item.path;
+  const ok = await confirm2(t('delOne', { name }), t('delBody'), t('delete'), 'danger');
+  if (!ok) return;
+  try {
+    await api('POST', '/api/delete', { paths: [item.path] });
+    toast(t('deleted', { n: 1 }));
+    closeShotBox();
+    await loadShots();
+  } catch (e) {
+    if (!handled(e)) toast(errText(e), true);
+  }
+}
+
 /* ---------- start ---------- */
 function init() {
   document.documentElement.lang = ZH ? 'zh-CN' : 'en';
@@ -1635,8 +1772,22 @@ function init() {
   $('lUnit').onchange = ev => { L_.unit = ev.target.value; renderUnits(); history.replaceState(null, '', '#/logs?unit=' + enc(L_.unit)); logsConnect(); renderLogs(); };
   $('lFind').oninput = ev => { L_.query = ev.target.value.trim(); $('lOut').dataset.stick = '1'; renderLogs(); };
   $('lPause').onclick = () => { L_.paused = !L_.paused; if (!L_.paused) $('lOut').dataset.stick = '1'; renderLogs(); };
+  $('shCap').onclick = captureShotNow;
+  $('shZip').onclick = downloadAllShots;
+  $('shRef').onclick = loadShots;
+  $('shBoxX').onclick = closeShotBox;
+  $('shPrev').onclick = () => openShotBox(SH.boxIdx - 1);
+  $('shNext').onclick = () => openShotBox(SH.boxIdx + 1);
+  $('shBoxRm').onclick = deleteActiveShot;
+  $('shBox').onclick = ev => { if (ev.target === $('shBox')) closeShotBox(); };
 
   document.addEventListener('keydown', ev => {
+    if (!$('shBox').hidden) {
+      if (ev.key === 'Escape') closeShotBox();
+      else if (ev.key === 'ArrowLeft') openShotBox(SH.boxIdx - 1);
+      else if (ev.key === 'ArrowRight') openShotBox(SH.boxIdx + 1);
+      return;
+    }
     if (ev.key !== 'Escape' || !$('modal').hidden || S.tab !== 'files') return;
     if (S.open != null) toggleOpen(S.open);
     else if (S.sel.size) { S.sel.clear(); renderList(); }
@@ -1679,6 +1830,7 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !S.ready) return;
     if (S.tab === 'files') loadList(true);
+    if (S.tab === 'screenshots') loadShots();
     if (S.tab === 'apps') loadApps();
   });
 

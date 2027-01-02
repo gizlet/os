@@ -839,7 +839,7 @@ The installer verifies the signature and architecture and runtime requirements, 
 
 ## Where new code goes
 
-The Launcher is 15 crates in layers. This one, `src/`, is the interface; the others are in `crates/`. A crate uses only the layers below its own, and the crates of one layer do not use each other:
+The Launcher is 16 crates in layers. This one, `src/`, is the interface; the others are in `crates/`. A crate uses only the layers below its own, and the crates of one layer do not use each other:
 
 | Layer | Crates |
 | --- | --- |
@@ -847,7 +847,7 @@ The Launcher is 15 crates in layers. This one, `src/`, is the interface; the oth
 | Commands and the menu above apps | [cli](crates/cli/src/lib.rs) · [system-ui](crates/system-ui/src/lib.rs) |
 | Wi-Fi Access | [remote](crates/remote/src/lib.rs) |
 | Running apps | [session](crates/session/src/lib.rs) |
-| Features | [ai](crates/ai/src/lib.rs) · [cast](crates/cast/src/lib.rs) · [controllers](crates/controllers/src/lib.rs) · [diagnostics](crates/diagnostics/src/lib.rs) · [print](crates/print/src/lib.rs) · [usb-link](crates/usb-link/src/lib.rs) |
+| Features | [ai](crates/ai/src/lib.rs) · [cast](crates/cast/src/lib.rs) · [controllers](crates/controllers/src/lib.rs) · [diagnostics](crates/diagnostics/src/lib.rs) · [print](crates/print/src/lib.rs) · [screenshots](crates/screenshots/src/lib.rs) · [usb-link](crates/usb-link/src/lib.rs) |
 | Packages and storage | [packages](crates/packages/src/lib.rs) |
 | The gizlet.io account | [account](crates/account/src/lib.rs) |
 | Hardware | [device](crates/device/src/lib.rs) |

@@ -76,16 +76,18 @@ pub enum ExtAction {
     PerfCycle,
     BrightnessStep,
     QuickMenu,
+    Screenshot,
 }
 
 impl ExtAction {
-    pub const ALL: [ExtAction; 6] = [
+    pub const ALL: [ExtAction; 7] = [
         ExtAction::None,
         ExtAction::MuteToggle,
         ExtAction::DpadStickToggle,
         ExtAction::PerfCycle,
         ExtAction::BrightnessStep,
         ExtAction::QuickMenu,
+        ExtAction::Screenshot,
     ];
 
     pub fn cycle(self, step: i32) -> Self {

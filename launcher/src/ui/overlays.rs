@@ -429,6 +429,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
             | DialogAction::AssetImportPrompt { .. }
+            | DialogAction::ExportScreenshots { .. }
             | DialogAction::RomManualPickRuntime { .. }
             | DialogAction::RomManualPickCard { .. }
             | DialogAction::RomManualBrowse { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
@@ -455,6 +456,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
@@ -546,6 +548,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }

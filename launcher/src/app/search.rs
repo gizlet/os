@@ -1950,6 +1950,9 @@ mod tests {
         assert_eq!(app.home_filtered_apps().iter().map(|a| a.id()).collect::<Vec<_>>(), vec!["io.g.launch"]);
         assert!(!app.home_can_filter());
         app.switch_subview(1);
+        assert_eq!(app.redesign.home_view, HomeView::Screenshots);
+        assert!(!app.home_can_filter());
+        app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Updates);
         app.switch_subview(1);
         assert_eq!(app.redesign.home_view, HomeView::Shelf);
