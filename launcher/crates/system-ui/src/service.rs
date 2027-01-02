@@ -15,12 +15,13 @@ use gizlet_device::audio_tuning::AudioTuning;
 use gizlet_device::audio_volume::{self, AudioVolume, VolumeLevel};
 use gizlet_device::backlight::Backlight;
 use gizlet_device::device_levels::{self, AudioVolumeStore, LevelPersister, SavedVolume};
+use gizlet_device::drm_capture::{CaptureError, CapturedFrame};
 use gizlet_device::fn_debounce::{FnDebounce, FnEdge};
-use gizlet_device::osd::{Canvas, VolumeOsd};
+use gizlet_device::osd::{Canvas, Layout as OsdLayout, VolumeOsd};
 use gizlet_device::pipewire::{self, SinkKind};
 use gizlet_device::rgb_leds::{RgbLedConfig, RgbLedWorker};
 use gizlet_device::volume_keys::{
-    self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, VolumeState,
+    self, Applied, AudioTarget, Feedback, JackSwitch, KeyAction, OsdController, SysCmd, VolumeState,
 };
 use gizlet_device_input::{InputConfig, Pad, Raw};
 use gizlet_packages::apps;
@@ -45,6 +46,8 @@ use std::time::{Duration, Instant};
 
 /// How long after starting the menu is drawn once ahead ([`Service::warm_menu`]).
 const WARM_AFTER: Duration = Duration::from_secs(3);
+/// Maximum lifetime of a 0 ms pre-captured frame waiting for double-tap commit or menu open.
+const PRE_CAPTURE_TTL: Duration = Duration::from_secs(3);
 /// How long after starting, and after losing the system bus, the AVRCP player connects.
 const AVRCP_AFTER: Duration = Duration::from_secs(2);
 const AVRCP_RETRY: Duration = Duration::from_secs(30);
@@ -271,12 +274,67 @@ enum Handoff {
     ToForeground { id: String, pid: u32, app: Conn, control: u64, deadline: Instant },
 }
 
+struct ScreenshotTask {
+    frame: CapturedFrame,
+    profile_dir: PathBuf,
+    app_id: Option<String>,
+    app_label: Option<String>,
+}
+
+struct ScreenshotDone {
+    app_label: Option<String>,
+    res: Result<gizlet_screenshots::ScreenshotEntry, String>,
+}
+
+struct ScreenshotWorker {
+    tx: mpsc::SyncSender<ScreenshotTask>,
+    rx: mpsc::Receiver<ScreenshotDone>,
+    notify_fd: Arc<std::os::fd::OwnedFd>,
+}
+
+impl ScreenshotWorker {
+    fn spawn() -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        let raw_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return None;
+        }
+        let notify_fd = Arc::new(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) });
+        let worker_notify = Arc::clone(&notify_fd);
+        let (tx, task_rx) = mpsc::sync_channel::<ScreenshotTask>(2);
+        let (res_tx, rx) = mpsc::channel::<ScreenshotDone>();
+        std::thread::Builder::new()
+            .name("gizlet-shot-save".into())
+            .spawn(move || {
+                while let Ok(task) = task_rx.recv() {
+                    let res = gizlet_screenshots::save_captured_frame(
+                        &task.profile_dir,
+                        task.app_id.as_deref(),
+                        &task.frame,
+                    );
+                    let _ = res_tx.send(ScreenshotDone { app_label: task.app_label, res });
+                    let one = 1u64.to_ne_bytes();
+                    let _ = unsafe { libc::write(worker_notify.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+                }
+            })
+            .ok()?;
+        Some(Self { tx, rx, notify_fd })
+    }
+
+    fn drain_notify(&self) {
+        let mut buf = [0u8; 8];
+        let _ = unsafe { libc::read(self.notify_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    }
+}
+
 /// The FN menu while it is up.
 struct OpenMenu {
     menu: Menu,
     ctx: Context,
     downloads: download::Watch,
     select_first: bool,
+    /// Clean 0 ms DRM frame captured right before the menu opened (dropped on close if unused).
+    frozen_frame: Option<CapturedFrame>,
     /// While the menu has the controls, gizlet-power sees none of their use:
     /// this connection holds its `awake` lease, so the screen neither dims
     /// nor sleeps under the menu. Closing the menu closes it, which lets go.
@@ -423,8 +481,12 @@ struct Service {
     backlight: Option<Backlight>,
     jack: JackSwitch,
     feedback: Option<Feedback>,
-    /// Where the Launcher's volume slider sends `U`, `D` and `M`.
+    /// Where the Launcher's volume slider sends `U`, `D` and `M` (and `inputd` sends `P`/`S`).
     volume_commands: Option<std::os::unix::net::UnixDatagram>,
+    /// 0 ms pre-captured frame waiting for double-tap FN commit or FN menu open.
+    pre_capture: Option<(Instant, CapturedFrame)>,
+    /// Bounded background PNG encoder/saver waking `poll()` via `eventfd`.
+    screenshot_worker: Option<ScreenshotWorker>,
     bg_writer: Arc<BgWriter>,
     persister: LevelPersister,
     pending_boot_brightness: Option<u8>,
@@ -506,6 +568,8 @@ impl Service {
             jack,
             feedback: Feedback::new().ok(),
             volume_commands: volume_keys::bind_cmd_socket(),
+            pre_capture: None,
+            screenshot_worker: ScreenshotWorker::spawn(),
             bg_writer,
             persister,
             pending_boot_brightness,
@@ -726,6 +790,13 @@ impl Service {
             } else {
                 false
             };
+            let shot_at = fds.len();
+            if let Some(worker) = &self.screenshot_worker {
+                fds.push(pollfd(worker.notify_fd.as_raw_fd()));
+            }
+            if self.pre_capture.as_ref().is_some_and(|(at, _)| at.elapsed() > PRE_CAPTURE_TTL) {
+                self.pre_capture = None;
+            }
             let timeout = self.timeout();
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout.as_millis().min(1000) as i32) };
             if n < 0 {
@@ -759,13 +830,37 @@ impl Service {
             let events = self.read_devices(&device_ready);
             self.handle_events(events);
             if self.volume_commands.is_some() && ready(commands_at) {
-                let actions = self
+                let cmds = self
                     .volume_commands
                     .as_ref()
-                    .map(volume_keys::recv_cmd_actions)
+                    .map(volume_keys::recv_sys_cmds)
                     .unwrap_or_default();
-                if !actions.is_empty() {
-                    self.change_volume(&actions);
+                let mut vol_actions = Vec::new();
+                for cmd in cmds {
+                    match cmd {
+                        SysCmd::Volume(a) => vol_actions.push(a),
+                        SysCmd::PreCapture => {
+                            if !vol_actions.is_empty() {
+                                self.change_volume(&vol_actions);
+                                vol_actions.clear();
+                            }
+                            if !self.screen_off {
+                                self.pre_capture_frame();
+                            }
+                        }
+                        SysCmd::Screenshot => {
+                            if !vol_actions.is_empty() {
+                                self.change_volume(&vol_actions);
+                                vol_actions.clear();
+                            }
+                            if !self.screen_off {
+                                self.trigger_screenshot(None);
+                            }
+                        }
+                    }
+                }
+                if !vol_actions.is_empty() {
+                    self.change_volume(&vol_actions);
                 }
             }
             if self.avrcp.is_some() && ready(avrcp_at) {
@@ -777,6 +872,9 @@ impl Service {
             if has_inhibit_power && ready(inhibit_power_at) {
                 self.inhibit.read_power();
             }
+            if self.screenshot_worker.is_some() && ready(shot_at) {
+                self.drain_screenshot_results();
+            }
             if ready(power_at) && self.power.stream.is_some() {
                 let events = self.power.read();
                 if events.battery_low {
@@ -786,6 +884,7 @@ impl Service {
                 match events.screen_on {
                     Some(false) => {
                         self.screen_off = true;
+                        self.pre_capture = None;
                         self.fn_debounce.reset();
                         self.close_menu_for_screen_off();
                         if let Some(rgb) = self.rgb_leds.as_ref() {
@@ -2185,11 +2284,22 @@ impl Service {
         }
         self.desktop_warning = None;
         self.config = input_config();
+        let frozen_frame = self
+            .take_fresh_pre_capture()
+            .or_else(|| gizlet_device::drm_capture::linux::capture_active_rgb().ok());
         let ctx = self.context();
         let menu = Menu::open(&ctx);
         self.download_switch = None;
         let downloads = download::Watch::start(paths::prefix(), ctx.zh);
-        self.menu = Some(OpenMenu { menu, ctx, downloads, select_first: true, _awake: power_lease("awake"), used_at: BootInstant::now() });
+        self.menu = Some(OpenMenu {
+            menu,
+            ctx,
+            downloads,
+            select_first: true,
+            frozen_frame,
+            _awake: power_lease("awake"),
+            used_at: BootInstant::now(),
+        });
         self.ungrab = false;
         for device in self.devices.iter_mut().filter(|d| d.grabbable()) {
             device.grab(true);
@@ -2290,6 +2400,12 @@ impl Service {
                 self.redraw_menu()
             }
             Action::Close => self.close_menu(),
+            Action::Screenshot => {
+                let frozen = self.menu.as_mut().and_then(|open| open.frozen_frame.take());
+                let app_label = self.menu.as_ref().and_then(|open| open.ctx.foreground.clone());
+                self.close_menu();
+                self.trigger_screenshot_with_label(frozen, app_label);
+            }
             Action::Home => {
                 self.close_menu();
                 self.to_background();
@@ -2636,6 +2752,7 @@ impl Service {
             app_swap_xy,
             can_dpad_stick,
             dpad_as_left_stick,
+            can_screenshot: true,
             power: power_actions(self.kids),
             update: update_state(&paths::prefix()),
         }
@@ -2701,7 +2818,139 @@ impl Service {
         let menu = Menu::open(&ctx);
         let mut canvas = Canvas::new(w, h);
         self.renderer.render(&menu, &ctx, &mut canvas);
+        if let Some(toast_layout) = OsdLayout::for_toast(w, h, w, h, 260.0, 48.0) {
+            let _ = self.renderer.screenshot_toast(
+                &toast_layout,
+                ctx.dark,
+                ctx.kids,
+                if ctx.zh { "已保存截图" } else { "Screenshot saved" },
+                Some("Gizlet · 640×480"),
+                true,
+            );
+        }
         println!("system ui: menu drawn once ahead in {} ms", started.elapsed().as_millis());
+    }
+
+    // ------------------------------------------------------------- screenshots
+
+    fn pre_capture_frame(&mut self) {
+        if let Ok(frame) = gizlet_device::drm_capture::linux::capture_active_rgb() {
+            self.pre_capture = Some((Instant::now(), frame));
+        }
+    }
+
+    fn take_fresh_pre_capture(&mut self) -> Option<CapturedFrame> {
+        let (at, frame) = self.pre_capture.take()?;
+        (at.elapsed() <= PRE_CAPTURE_TTL).then_some(frame)
+    }
+
+    fn foreground_app_info(&self, lang: &str) -> (Option<String>, Option<String>) {
+        let Some((conn, id, _)) = self.supervisors().pop() else {
+            return (None, None);
+        };
+        if self.is_launcher(conn) {
+            return (None, None);
+        }
+        let label = display_name(&id, lang);
+        (Some(id), Some(label))
+    }
+
+    fn trigger_screenshot(&mut self, prefrozen: Option<CapturedFrame>) {
+        let lang = settings::current().language.app_code();
+        let (_, label) = self.foreground_app_info(lang);
+        self.trigger_screenshot_with_label(prefrozen, label);
+    }
+
+    fn trigger_screenshot_with_label(&mut self, prefrozen: Option<CapturedFrame>, app_label: Option<String>) {
+        let lang = settings::current().language.app_code();
+        let zh = lang.starts_with("zh");
+        let (app_id, fallback_label) = self.foreground_app_info(lang);
+        let label = app_label.or(fallback_label);
+
+        let frame = match prefrozen.or_else(|| self.take_fresh_pre_capture()) {
+            Some(f) => f,
+            None => match gizlet_device::drm_capture::linux::capture_active_rgb() {
+                Ok(f) => f,
+                Err(err) => {
+                    let msg = match err {
+                        CaptureError::UnsupportedFormat { .. } => {
+                            if zh { "当前画面格式暂不支持截屏" } else { "Screen format not supported" }
+                        }
+                        _ => {
+                            if zh { "截屏失败" } else { "Screenshot failed" }
+                        }
+                    };
+                    eprintln!("system ui: screenshot capture failed: {err}");
+                    self.show_screenshot_toast(msg, None, false);
+                    return;
+                }
+            },
+        };
+
+        let profile_dir = profiles::Profiles::open().current_dir_or_mount();
+        let Some(worker) = self.screenshot_worker.as_ref() else {
+            eprintln!("system ui: screenshot worker unavailable");
+            return;
+        };
+        let task = ScreenshotTask { frame, profile_dir, app_id, app_label: label };
+        if let Err(err) = worker.tx.try_send(task) {
+            eprintln!("system ui: screenshot queue busy ({err})");
+        }
+    }
+
+    fn drain_screenshot_results(&mut self) {
+        let mut results = Vec::new();
+        if let Some(worker) = self.screenshot_worker.as_ref() {
+            worker.drain_notify();
+            while let Ok(done) = worker.rx.try_recv() {
+                results.push(done);
+            }
+        }
+        if results.is_empty() {
+            return;
+        }
+        let zh = settings::current().language.app_code().starts_with("zh");
+        for done in results {
+            match done.res {
+                Ok(entry) => {
+                    let title = if zh { "已保存截图" } else { "Screenshot saved" };
+                    let app = done.app_label.unwrap_or_else(|| {
+                        if zh { "质子 OS".into() } else { "Gizlet OS".into() }
+                    });
+                    let sub = format!("{app} · {}×{}", entry.width, entry.height);
+                    self.show_screenshot_toast(title, Some(&sub), true);
+                }
+                Err(err) => {
+                    eprintln!("system ui: screenshot save failed: {err}");
+                    let title = if err.contains("insufficient free space") {
+                        if zh { "存储空间不足，无法截屏" } else { "Not enough storage space" }
+                    } else if zh {
+                        "截屏保存失败"
+                    } else {
+                        "Failed to save screenshot"
+                    };
+                    self.show_screenshot_toast(title, None, false);
+                }
+            }
+        }
+    }
+
+    fn show_screenshot_toast(&mut self, title: &str, subtitle: Option<&str>, ok: bool) {
+        if self.screen_off || self.menu.is_some() || self.launch.is_some() {
+            return;
+        }
+        self.ensure_osd();
+        let Some(info) = self.osd.as_ref().and_then(OsdController::screen_info) else {
+            return;
+        };
+        let Some(layout) = OsdLayout::for_toast(info.crtc_w, info.crtc_h, info.max_w, info.max_h, 260.0, 48.0) else {
+            return;
+        };
+        let dark = settings::current().theme == settings::Theme::Dark;
+        let canvas = self.renderer.screenshot_toast(&layout, dark, self.kids, title, subtitle, ok);
+        if let Some(osd) = self.osd.as_ref() {
+            osd.show_toast(layout, Arc::new(canvas));
+        }
     }
 
     // ---------------------------------------------------------- launch splash

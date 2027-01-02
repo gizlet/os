@@ -629,7 +629,7 @@ fn a_browser_manages_files_and_programs_and_the_service_cleans_up() {
     assert!(page.header("content-security-policy").unwrap().contains("default-src 'self'"));
     let info = request(port, "GET", "/api/info", &[], b"", None).unwrap().json();
     let places: Vec<&str> = info["places"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
-    assert_eq!(places, ["home", "profile", "device", "root"]);
+    assert_eq!(places, ["home", "screenshots", "profile", "device", "root"]);
     assert_eq!(info["uploads"].as_str().unwrap(), prefix.join("device/remote-uploads").to_str().unwrap());
     assert!(info["system"]["storage"][0]["total"].as_u64().unwrap() > 0);
 

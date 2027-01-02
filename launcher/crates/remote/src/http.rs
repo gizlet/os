@@ -634,6 +634,7 @@ impl Server {
         let mut places = Vec::new();
         if cfg!(feature = "gizlet-os") {
             places.push(json!({ "id": "home", "path": "/home" }));
+            places.push(json!({ "id": "screenshots", "path": "/home/Screenshots" }));
             if let Some(tf1) = gizlet_packages::storage_v2::detect_tf1(&self.prefix) {
                 places.push(json!({ "id": "tf1", "path": tf1.public_root }));
             }
@@ -645,6 +646,7 @@ impl Server {
         } else {
             let profile = self.library().profile().to_path_buf();
             places.push(json!({ "id": "home", "path": profile.join("home") }));
+            places.push(json!({ "id": "screenshots", "path": profile.join("home/Screenshots") }));
             places.push(json!({ "id": "profile", "path": profile }));
             places.push(json!({ "id": "device", "path": self.prefix.join("device") }));
         }
@@ -738,6 +740,9 @@ impl Server {
             (&Method::POST, ["system", what @ ("restart-launcher" | "reboot")]) => self.power(what),
             (&Method::GET, ["diagnostics"]) => self.diagnostics(&query).await,
             (&Method::POST, ["diagnostics", "save"]) => self.save_diagnostics().await,
+            (&Method::GET, ["screenshots"]) => self.screenshots().await,
+            (&Method::GET, ["screenshots", "zip"]) => self.screenshots_zip(&query).await,
+            (&Method::POST, ["screenshots", "capture"]) => self.capture_screenshot().await,
             (&Method::GET, ["logs"]) => self.logs(&query),
             _ => fs_error(&FsError::NotFound("no such request".into())),
         }
@@ -1508,6 +1513,98 @@ impl Server {
         outcome(result)
     }
 
+    async fn screenshots(self: &Arc<Self>) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let result = blocking(move || {
+            let profile_dir = gizlet_base::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
+            let lib = gizlet_packages::apps::Library::new(prefix.clone());
+            let lang = gizlet_base::settings::Settings::load(&gizlet_base::settings::settings_path(&profile_dir))
+                .language
+                .resolve_with_default(gizlet_base::settings::load_default_language(&prefix))
+                .app_code();
+            let index = gizlet_screenshots::store::list_for_library(&profile_dir, &lib, lang);
+            Ok(json!({
+                "items": index.items,
+                "total_bytes": index.total_bytes,
+            }))
+        })
+        .await;
+        outcome(result)
+    }
+
+    async fn capture_screenshot(self: &Arc<Self>) -> Response<Body> {
+        let prefix = self.prefix.clone();
+        let result = blocking(move || {
+            let profile_dir = gizlet_base::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
+            let entry = gizlet_screenshots::capture_and_save(&profile_dir, None)
+                .map_err(|msg| FsError::from_io(std::io::Error::other(msg), "screenshot"))?;
+            Ok(json!({ "ok": true, "item": entry }))
+        })
+        .await;
+        outcome(result)
+    }
+
+    async fn screenshots_zip(self: &Arc<Self>, query: &Query) -> Response<Body> {
+        let filter = query.get("filter").to_string();
+        let prefix = self.prefix.clone();
+        let listed = blocking(move || {
+            let profile_dir = gizlet_base::profiles::Profiles::new(prefix.clone()).current_dir_or_mount();
+            let lib = gizlet_packages::apps::Library::new(prefix.clone());
+            let lang = gizlet_base::settings::Settings::load(&gizlet_base::settings::settings_path(&profile_dir))
+                .language
+                .resolve_with_default(gizlet_base::settings::load_default_language(&prefix))
+                .app_code();
+            let index = gizlet_screenshots::store::list_for_library(&profile_dir, &lib, lang);
+            let items: Vec<_> = index
+                .items
+                .into_iter()
+                .filter(|item| match filter.as_str() {
+                    "" | "all" => true,
+                    "system" => item.source == gizlet_screenshots::ScreenshotSource::System,
+                    app_id => item.app_id == app_id,
+                })
+                .collect();
+            Ok((profile_dir, items))
+        })
+        .await;
+        let (profile_dir, items) = match listed {
+            Ok((dir, items)) if !items.is_empty() => (dir, items),
+            Ok(_) => return fs_error(&FsError::Invalid("no screenshots to download".into())),
+            Err(e) => return fs_error(&e),
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let awake = self.awake.clone();
+        let busy = self.awake.hold();
+        std::thread::spawn(move || {
+            let mut report = |_: u64| awake.touch();
+            let mut zip = ZipWriter::new(Channel::new(tx));
+            let mut used = std::collections::HashSet::new();
+            let mut result = Ok(());
+            for item in &items {
+                let Ok((mut file, size)) =
+                    gizlet_screenshots::store::open_screenshot_for_read(&profile_dir, &item.path)
+                else {
+                    continue;
+                };
+                let zip_name = screenshot_zip_path(&item.id, &mut used);
+                let modified = std::time::UNIX_EPOCH + Duration::from_secs(item.modified);
+                result = zip.add_file(&zip_name, modified, size, &mut file, &mut report);
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                let _ = zip.finish();
+            }
+            drop(busy);
+        });
+        let mut response = stream_response(StatusCode::OK, rx);
+        let h = response.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+        h.insert(header::CONTENT_DISPOSITION, disposition("attachment", "screenshots.zip"));
+        response
+    }
+
     /// This boot's journal: as server-sent events that follow it, or as text to download.
     fn logs(&self, query: &Query) -> Response<Body> {
         let unit = match query.get("unit") {
@@ -1778,6 +1875,43 @@ fn failed(result: Result<Result<serde_json::Value, String>, FsError>) -> Respons
 /// A command or the installer refused: what it said.
 fn failure(message: &str) -> Response<Body> {
     json_response(StatusCode::UNPROCESSABLE_ENTITY, json!({ "code": "failed", "message": message }))
+}
+
+/// Maps one screenshot's profile-relative `id` (`home/Screenshots/...` or `apps/...`) to a
+/// unique ZIP archive entry path, avoiding basename collisions across apps and case-insensitive
+/// archive extractors.
+fn screenshot_zip_path(rel_id: &str, used_lower: &mut std::collections::HashSet<String>) -> String {
+    let base = if let Some(rest) = rel_id.strip_prefix("home/Screenshots/") {
+        if rest.starts_with("system/") {
+            rest.to_string()
+        } else {
+            format!("system/{rest}")
+        }
+    } else {
+        rel_id.trim_start_matches('/').to_string()
+    };
+    let clean = if base.is_empty() { "screenshot.png".to_string() } else { base };
+    if used_lower.insert(clean.to_ascii_lowercase()) {
+        return clean;
+    }
+    let (dir_prefix, file_name) = match clean.rsplit_once('/') {
+        Some((d, f)) => (format!("{d}/"), f),
+        None => (String::new(), clean.as_str()),
+    };
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    for n in 1u32..10_000 {
+        let candidate = match ext {
+            Some(e) => format!("{dir_prefix}{stem}-{n}.{e}"),
+            None => format!("{dir_prefix}{stem}-{n}"),
+        };
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    clean
 }
 
 /// Adds `name` in `dir` to the archive as `zip_name`: a file, or a folder
@@ -2309,7 +2443,7 @@ mod tests {
         // Every place id emitted by Server::places() and storage id emitted by system::info()
         // must have localized labels (zh + en) and metadata entries in web/app.js.
         let (zh, en) = SCRIPT.split_once("\n  en: {").expect("app.js defines zh and en string tables");
-        for id in ["home", "tf1", "tf2", "profile", "device", "root"] {
+        for id in ["home", "screenshots", "tf1", "tf2", "profile", "device", "root"] {
             let key = format!("{id}: '");
             assert!(zh.contains(&key), "STR.zh missing place label {key}");
             assert!(en.contains(&key), "STR.en missing place label {key}");
@@ -2322,5 +2456,22 @@ mod tests {
         for guide_key in ["'tf1:'", "'tf2:'", "'tf1:roms'", "'tf2:roms'", "'tf1:apps'", "'tf1:shared'"] {
             assert!(SCRIPT.contains(guide_key), "DIR_GUIDES missing {guide_key}");
         }
+    }
+
+    #[test]
+    fn screenshot_zip_paths_stay_unique_across_apps_and_case_collisions() {
+        let mut used = std::collections::HashSet::new();
+        let a = screenshot_zip_path("apps/io.ppsspp/PSP/SCREENSHOT/ULUS1/0001.png", &mut used);
+        let b = screenshot_zip_path("apps/io.ppsspp/PSP/SCREENSHOT/ULUS2/0001.png", &mut used);
+        let c = screenshot_zip_path("apps/io.other/screenshots/0001.png", &mut used);
+        let d = screenshot_zip_path("home/Screenshots/system/0001.png", &mut used);
+        let e = screenshot_zip_path("home/Screenshots/io.other/0001.png", &mut used);
+        let f = screenshot_zip_path("apps/io.other/screenshots/0001.PNG", &mut used);
+        assert_eq!(a, "apps/io.ppsspp/PSP/SCREENSHOT/ULUS1/0001.png");
+        assert_eq!(b, "apps/io.ppsspp/PSP/SCREENSHOT/ULUS2/0001.png");
+        assert_eq!(c, "apps/io.other/screenshots/0001.png");
+        assert_eq!(d, "system/0001.png");
+        assert_eq!(e, "system/io.other/0001.png");
+        assert_eq!(f, "apps/io.other/screenshots/0001-1.PNG");
     }
 }

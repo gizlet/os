@@ -442,6 +442,8 @@ pub enum Glyph {
     Usb,
     Grid,
     List,
+    Camera,
+    Images,
 }
 
 impl Glyph {
@@ -484,17 +486,19 @@ impl Glyph {
             Glyph::Usb => '\u{e956}',
             Glyph::Grid => '\u{e464}',
             Glyph::List => '\u{e2f2}',
+            Glyph::Camera => '\u{e10e}',
+            Glyph::Images => '\u{e836}',
         }
     }
 
-    pub const ALL: [Glyph; 37] = [
+    pub const ALL: [Glyph; 39] = [
         Glyph::Home, Glyph::Chip, Glyph::Bag, Glyph::Gear, Glyph::Power, Glyph::Wifi,
         Glyph::Bluetooth, Glyph::Cast, Glyph::Mute, Glyph::Sun, Glyph::Speaker, Glyph::Globe,
         Glyph::Network, Glyph::Terminal, Glyph::Moon, Glyph::Restart, Glyph::Filter,
         Glyph::Contrast, Glyph::Printer, Glyph::Gamepad, Glyph::Battery, Glyph::Storage,
         Glyph::Person, Glyph::Lock, Glyph::Clock, Glyph::Download, Glyph::Package, Glyph::Info,
         Glyph::Star, Glyph::Spark, Glyph::Layers, Glyph::Note, Glyph::Bell, Glyph::Search,
-        Glyph::Usb, Glyph::Grid, Glyph::List,
+        Glyph::Usb, Glyph::Grid, Glyph::List, Glyph::Camera, Glyph::Images,
     ];
 }
 
@@ -532,6 +536,23 @@ pub fn glyph(p: &mut Painter, g: Glyph, cx: f32, cy: f32, s: f32, c: Color, hole
         Glyph::Usb => usb(p, cx, cy, s, c),
         Glyph::Grid => icons::grid(p, cx, cy, s * 0.9, c),
         Glyph::List => list_bullets(p, cx, cy, s, c),
+        Glyph::Camera => {
+            p.rect(cx - s * 0.42, cy - s * 0.24, s * 0.84, s * 0.56, s * 0.12, c);
+            p.rect(cx - s * 0.16, cy - s * 0.36, s * 0.32, s * 0.16, s * 0.06, c);
+            p.circle(cx, cy + s * 0.04, s * 0.18, hole);
+            p.circle(cx, cy + s * 0.04, s * 0.10, c);
+        }
+        Glyph::Images => {
+            p.rect(cx - s * 0.42, cy - s * 0.30, s * 0.84, s * 0.62, s * 0.10, c);
+            p.rect(cx - s * 0.34, cy - s * 0.22, s * 0.68, s * 0.46, s * 0.05, hole);
+            p.circle(cx - s * 0.16, cy - s * 0.08, s * 0.07, c);
+            p.triangle(
+                (cx - s * 0.28, cy + s * 0.20),
+                (cx - s * 0.02, cy - s * 0.04),
+                (cx + s * 0.22, cy + s * 0.20),
+                c,
+            );
+        }
         Glyph::Printer => icons::printer(p, cx, cy, s, c, hole),
         Glyph::Gamepad => icons::gamepad(p, cx, cy, s * 1.05, c, hole),
         Glyph::Battery => {

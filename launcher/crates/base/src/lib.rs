@@ -22,6 +22,7 @@ pub mod ownership;
 pub mod parental;
 pub mod paths;
 pub mod platforms;
+pub mod png;
 pub mod process;
 pub mod profiles;
 pub mod region_timezones;

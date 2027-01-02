@@ -743,7 +743,7 @@ index 6e0810d..a92e7fc 100644
 +	kref_init(&osd->refcount);
 +	mutex_init(&osd->lock);
 +	osd->mixer = mixer;
-+	osd->dma_dev = get_device(mixer->dev);
++	osd->dma_dev = get_device(mixer->planes_dev ? mixer->planes_dev : mixer->dev);
 +	osd->miscdev.minor = MISC_DYNAMIC_MINOR;
 +	osd->miscdev.name = "gizlet-osd";
 +	osd->miscdev.fops = &sun8i_osd_fops;

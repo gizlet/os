@@ -289,7 +289,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
  
  		DRM_DEBUG_DRIVER("  plane %d: chan=%d ovl=%d en=%d zpos=%d x=%d y=%d w=%d h=%d\n",
  				 plane->base.id, layer->index, layer->overlay,
-@@ -389,8 +414,295 @@
+@@ -389,8 +414,296 @@
  			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
  
  	mutex_unlock(&mixer->osd_hw_lock);
@@ -342,6 +342,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +				       struct drm_atomic_state *state,
 +				       size_t need_size)
 +{
++	struct device *dma_dev = mixer->planes_dev ? mixer->planes_dev : mixer->dev;
 +	void *new_va[SUN8I_ROT_BUF_COUNT] = { };
 +	dma_addr_t new_da[SUN8I_ROT_BUF_COUNT] = { };
 +	struct sun8i_rot_retire *retire = NULL;
@@ -366,11 +367,11 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +	}
 +
 +	for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {
-+		new_va[i] = dma_alloc_wc(mixer->dev, need_size,
++		new_va[i] = dma_alloc_wc(dma_dev, need_size,
 +					 &new_da[i], GFP_KERNEL);
 +		if (!new_va[i]) {
 +			while (--i >= 0)
-+				dma_free_wc(mixer->dev, need_size,
++				dma_free_wc(dma_dev, need_size,
 +					    new_va[i], new_da[i]);
 +			kfree(retire);
 +			return -ENOMEM;
@@ -392,7 +393,7 @@ Subject: [PATCH] drm/sun4i: propagate panel orientation and wire CONFIG_DRM_GIZL
 +		list_add_tail(&retire->node, &layer->rot_retire_list);
 +		spin_unlock(&layer->rot_retire_lock);
 +	} else {
-+		layer->rot_dma_dev = get_device(mixer->dev);
++		layer->rot_dma_dev = get_device(dma_dev);
 +	}
 +
 +	for (i = 0; i < SUN8I_ROT_BUF_COUNT; i++) {

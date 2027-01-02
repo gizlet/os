@@ -16,6 +16,7 @@ gizlet-os = [
     "gizlet-controllers/gizlet-os",
     "gizlet-diagnostics/gizlet-os",
     "gizlet-print/gizlet-os",
+    "gizlet-screenshots/gizlet-os",
     "gizlet-usb-link/gizlet-os",
     "gizlet-session/gizlet-os",
     "gizlet-remote/gizlet-os",
@@ -31,6 +32,7 @@ gizlet-cast.workspace = true
 gizlet-controllers.workspace = true
 gizlet-diagnostics.workspace = true
 gizlet-print.workspace = true
+gizlet-screenshots.workspace = true
 gizlet-usb-link.workspace = true
 gizlet-session.workspace = true
 gizlet-remote.workspace = true

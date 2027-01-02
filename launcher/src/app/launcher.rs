@@ -20,9 +20,17 @@ pub struct OpenedFor {
     dialog: bool,
     /// A `--open confirm` session: wait until every accepted submission finishes before returning.
     confirm: bool,
+    /// A `--open screenshots` session: leaving `HomeView::Screenshots` hands the screen back.
+    home_screenshots: bool,
     return_to: Target,
     /// The profile's launcher when it opened: one chosen anew meanwhile gets the screen instead.
     launcher: Option<String>,
+}
+
+impl OpenedFor {
+    pub(super) fn is_home_screenshots(&self) -> bool {
+        self.home_screenshots
+    }
 }
 
 /// A page asked for with `--open` that shows what has not come yet as the Launcher starts: the
@@ -163,9 +171,15 @@ impl App {
     }
 
     fn open_page_for_launcher(&mut self, page: &SystemTarget, return_to: Option<Target>) {
-        let (mut settings_content, mut dialog, mut confirm) = (false, false, false);
+        let (mut settings_content, mut dialog, mut confirm, mut home_screenshots) = (false, false, false, false);
         match page {
             SystemTarget::Home => return,
+            SystemTarget::Screenshots => {
+                if !self.kids {
+                    self.open_home_screenshots(false);
+                    home_screenshots = true;
+                }
+            }
             SystemTarget::Services => self.open_services(),
             SystemTarget::ServiceDetail(id) => self.open_service(id.clone()),
             SystemTarget::AppDetail(id) => {
@@ -213,9 +227,17 @@ impl App {
             }
         }
         let Some(return_to) = return_to else { return };
-        if dialog || self.pages.len() > 1 {
+        if dialog || home_screenshots || self.pages.len() > 1 {
             let launcher = self.settings.launcher.clone();
-            self.opened_for = Some(OpenedFor { depth: self.pages.len(), settings_content, dialog, confirm, return_to, launcher });
+            self.opened_for = Some(OpenedFor {
+                depth: self.pages.len(),
+                settings_content,
+                dialog,
+                confirm,
+                home_screenshots,
+                return_to,
+                launcher,
+            });
         } else {
             // Nothing opened: the launcher has the screen back, not the person left on this home.
             self.hand_off(return_to);
@@ -253,6 +275,8 @@ impl App {
                 }
             } else if opened.dialog {
                 self.dialog.is_none()
+            } else if opened.home_screenshots {
+                self.page() != Page::Home || self.redesign.home_view != super::HomeView::Screenshots
             } else {
                 self.pages.len() < opened.depth
                     || (opened.settings_content && self.pages.len() == opened.depth && self.page() == Page::Settings && !self.focus.in_content)

@@ -13,7 +13,7 @@
 //! - Motion-aware cover upload defer: caps `Shape::Frame` uploads at 1/frame and defers off-screen
 //!   `low` frame uploads while `Store::Featured` is actively sliding (`|store_x - target| > 2.0`).
 
-use super::{prepare_frame, prepare_icon};
+use super::{prepare_frame, prepare_frame_from_memory, prepare_icon};
 use gizlet_packages::apps;
 use rayui::ffi::{self, Color, ShaderUniformDataType};
 use rayui::paint::Painter;
@@ -69,6 +69,9 @@ pub(super) struct ArtKey {
     // Capture the bucket at enqueue time. A resize during decoding cannot
     // change the lookup, decode or write destination for this request.
     max_dim: u32,
+    /// When set, validate and decode from an `O_NOFOLLOW` descriptor strictly contained
+    /// within this profile directory (used for app-writable screenshot galleries).
+    safe_profile_root: Option<PathBuf>,
 }
 
 /// Parameters for drawing a [`Shape::Frame`] texture via [`FrameShader`].
@@ -261,6 +264,48 @@ enum DecodeResult {
 
 impl Prepared {
     fn read(key: &ArtKey, cache_dir: Option<&Path>) -> DecodeResult {
+        if let Some(profile_root) = &key.safe_profile_root {
+            let Ok(validated) =
+                gizlet_screenshots::store::open_validated_screenshot(profile_root, &key.path)
+            else {
+                return DecodeResult::Invalid;
+            };
+            let stamp = validated.stamp;
+            let disk_cache = cache_dir.filter(|_| !skip_disk_cache(&key.path));
+            if let Some(dir) = disk_cache {
+                if let Some(hit) = read_cached_rgba(dir, key, stamp) {
+                    return DecodeResult::Ready(hit);
+                }
+            }
+            let ext = validated.ext.clone();
+            let Ok(bytes) = validated.read_bounded() else {
+                return DecodeResult::Invalid;
+            };
+            let Some(owned) = prepare_frame_from_memory(&ext, &bytes, key.max_dim) else {
+                return DecodeResult::Invalid;
+            };
+            let prepared = unsafe {
+                let image = &owned.0;
+                let bytes = (image.width as usize).saturating_mul(image.height as usize).saturating_mul(4);
+                if bytes == 0 || image.data.is_null() {
+                    return DecodeResult::Invalid;
+                }
+                let pixels = std::slice::from_raw_parts(image.data.cast::<u8>(), bytes).to_vec();
+                let opaque = pixels_opaque(&pixels);
+                Self {
+                    pixels,
+                    width: image.width,
+                    height: image.height,
+                    format: image.format,
+                    opaque,
+                }
+            };
+            if let Some(dir) = disk_cache {
+                write_cached_rgba(dir, key, stamp, &prepared);
+            }
+            return DecodeResult::Ready(prepared);
+        }
+
         let Some(stamp) = file_stamp(&key.path) else {
             return DecodeResult::Missing;
         };
@@ -967,6 +1012,22 @@ impl ArtCache {
         self.missing_local.retain(|(path, stamp)| keep.contains(&(path.as_path(), *stamp)));
     }
 
+    /// Immediately unloads any cached GPU textures for `path` (called from `prepare_frame`
+    /// after a screenshot is deleted) and clears matching pending/tombstone entries.
+    pub fn evict_path(&mut self, path: &Path) {
+        let opaque_by_id = &mut self.opaque_by_id;
+        self.loaded.retain(|key, entry| {
+            let keep = key.path != path;
+            if !keep && entry.texture.id != 0 {
+                opaque_by_id.remove(&entry.texture.id);
+                unsafe { ffi::UnloadTexture(entry.texture) };
+            }
+            keep
+        });
+        self.pending.retain(|key, _| key.path != path);
+        self.missing_local.retain(|(p, _)| p != path);
+    }
+
     pub fn take_missing_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.missing_paths)
     }
@@ -978,7 +1039,7 @@ impl ArtCache {
 
     /// True unless the local icon at `(path, stamp)` is already loaded and has transparent pixels.
     pub fn local_icon_opaque(&self, path: &Path, stamp: Option<apps::FileId>) -> bool {
-        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256 };
+        let key = ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
         self.loaded.get(&key).map_or(true, |e| e.opaque)
     }
 
@@ -1211,7 +1272,31 @@ impl ArtCache {
 
     fn remote_key(&self, path: &Path, shape: Shape) -> ArtKey {
         let max_dim = if shape == Shape::Icon { 256 } else { self.frame_max_dim };
-        ArtKey { path: path.to_path_buf(), stamp: None, shape, max_dim }
+        ArtKey { path: path.to_path_buf(), stamp: None, shape, max_dim, safe_profile_root: None }
+    }
+
+    fn screenshot_key(&self, profile_dir: &Path, path: &Path) -> ArtKey {
+        ArtKey {
+            path: path.to_path_buf(),
+            stamp: None,
+            shape: Shape::Frame,
+            max_dim: self.frame_max_dim,
+            safe_profile_root: Some(profile_dir.to_path_buf()),
+        }
+    }
+
+    pub fn get_screenshot(&mut self, profile_dir: &Path, path: &Path, now: f64) -> Option<(ffi::Texture2D, f32)> {
+        let key = self.screenshot_key(profile_dir, path);
+        self.lookup(key, false, true, now)
+    }
+
+    pub fn prefetch_screenshot(&mut self, profile_dir: &Path, path: &Path, now: f64) {
+        let key = self.screenshot_key(profile_dir, path);
+        if let Some(entry) = self.loaded.get_mut(&key) {
+            entry.used = now;
+        } else {
+            self.enqueue(key, false, false);
+        }
     }
 
     /// Looks up Store artwork (non-blocking; queues decode if missing, zero GL calls).
@@ -1231,7 +1316,12 @@ impl ArtCache {
         if self.missing_local.contains(&(path.to_path_buf(), stamp)) {
             return None;
         }
-        self.lookup(ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256 }, true, visible, now)
+        self.lookup(
+            ArtKey { path: path.to_path_buf(), stamp, shape: Shape::Icon, max_dim: 256, safe_profile_root: None },
+            true,
+            visible,
+            now,
+        )
             .map(|(texture, _)| texture)
     }
 
@@ -1347,8 +1437,8 @@ mod tests {
     #[test]
     fn visible_request_promotes_queued_prefetch_item() {
         let mut state = QueueState::default();
-        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon, max_dim: 256 };
-        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon, max_dim: 256 };
+        let k1 = ArtKey { path: PathBuf::from("/a.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
+        let k2 = ArtKey { path: PathBuf::from("/b.png"), stamp: None, shape: Shape::Icon, max_dim: 256, safe_profile_root: None };
         state.low.push_back(k1.clone());
         state.low.push_back(k2.clone());
         if let Some(pos) = state.low.iter().position(|item| item == &k2) {
@@ -1369,7 +1459,7 @@ mod tests {
     fn disk_cache_roundtrips_and_invalidates_on_stamp_change() {
         let dir = std::env::temp_dir().join(format!("gizlet-art-disk-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame, max_dim: 640 };
+        let key = ArtKey { path: PathBuf::from("/app/cover.png"), stamp: None, shape: Shape::Frame, max_dim: 640, safe_profile_root: None };
         let prepared = Prepared {
             pixels: vec![12, 34, 56, 255, 78, 90, 12, 255, 1, 2, 3, 255, 4, 5, 6, 255],
             width: 2,
@@ -1465,6 +1555,7 @@ mod tests {
             stamp: None,
             shape: Shape::Icon,
             max_dim: 256,
+            safe_profile_root: None,
         };
         cache.pending.insert(remote_hi.clone(), Pending { visible: true, local: false });
         cache.pending.insert(remote_lo.clone(), Pending { visible: false, local: false });

@@ -193,6 +193,7 @@ pub enum HomeNavItem {
     Apps,
     Services,
     Launchers,
+    Screenshots,
     Updates,
     All,
     Platform(usize),
@@ -206,6 +207,7 @@ impl HomeNavItem {
             (Self::Apps, HomeView::Apps) => true,
             (Self::Services, HomeView::Services) => true,
             (Self::Launchers, HomeView::Launchers) => true,
+            (Self::Screenshots, HomeView::Screenshots) => true,
             (Self::All, HomeView::All) => true,
             (Self::Updates, HomeView::Updates) => true,
             (Self::Platform(i), HomeView::Platforms) => {
@@ -243,7 +245,7 @@ impl NavModule {
     pub fn from_page(page: Page) -> Self {
         match page {
             Page::Home | Page::Library | Page::AppDetails | Page::Kids | Page::Welcome => Self::Home,
-            Page::Roms => Self::Roms,
+            Page::Roms | Page::RomMatchPicker => Self::Roms,
             Page::NowPlaying => Self::NowPlaying,
             Page::Store | Page::StoreDetail | Page::StoreComments | Page::StoreSearch => Self::Store,
             Page::Services
@@ -312,6 +314,7 @@ pub enum HomeView {
     Apps,
     Services,
     Launchers,
+    Screenshots,
     Updates,
     List,
     All,
@@ -666,6 +669,11 @@ impl App {
             HomeView::Launchers => {
                 self.redesign.home_view = HomeView::Launchers;
                 self.redesign.home_platform = None;
+            }
+            HomeView::Screenshots => {
+                self.redesign.home_view = HomeView::Screenshots;
+                self.redesign.home_platform = None;
+                self.request_screenshots_scan(false);
             }
             HomeView::Updates => {
                 self.redesign.home_view = HomeView::Updates;
@@ -1080,7 +1088,7 @@ impl App {
         }
         !matches!(
             self.redesign.home_view,
-            HomeView::Updates | HomeView::Launchers | HomeView::Services
+            HomeView::Updates | HomeView::Launchers | HomeView::Services | HomeView::Screenshots
         )
     }
 
@@ -1093,10 +1101,10 @@ impl App {
         }
     }
 
-    /// `Recent`, `Games`, `Apps`, `Services`, `Launchers`, and `Updates` (`L2`/`R2` subview bar).
+    /// `Recent`, `Games`, `Apps`, `Services`, `Launchers`, `Screenshots`, and `Updates` (`L2`/`R2` subview bar).
     pub fn home_nav_items(&self) -> Vec<HomeNavItem> {
         use HomeNavItem::*;
-        vec![Shelf, Games, Apps, Services, Launchers, Updates]
+        vec![Shelf, Games, Apps, Services, Launchers, Screenshots, Updates]
     }
 
     pub(super) fn select_home_nav_item(&mut self, chosen: HomeNavItem) {
@@ -1125,6 +1133,7 @@ impl App {
             | HomeNavItem::Apps
             | HomeNavItem::Services
             | HomeNavItem::Launchers
+            | HomeNavItem::Screenshots
             | HomeNavItem::All
             | HomeNavItem::Updates => {
                 let target = match chosen {
@@ -1133,6 +1142,7 @@ impl App {
                     HomeNavItem::Apps => HomeView::Apps,
                     HomeNavItem::Services => HomeView::Services,
                     HomeNavItem::Launchers => HomeView::Launchers,
+                    HomeNavItem::Screenshots => HomeView::Screenshots,
                     HomeNavItem::All => HomeView::All,
                     HomeNavItem::Updates => HomeView::Updates,
                     HomeNavItem::Platform(_) => unreachable!(),
@@ -1143,6 +1153,9 @@ impl App {
                 self.redesign.home_view = target;
                 self.redesign.home_platform = None;
                 if prev != target {
+                    self.screenshots.return_to_storage = false;
+                    self.screenshots.fullscreen = false;
+                    self.screenshots.action_sheet = false;
                     self.redesign.home_filter.kind = StoreKind::All;
                     self.redesign.home_filter.tags = 0;
                     self.redesign.home_grid_sel = 0;
@@ -1153,6 +1166,8 @@ impl App {
                     self.store.check_updates_if_stale();
                 } else if target == HomeView::Services && self.services.list.is_none() {
                     self.services.asked = f64::NEG_INFINITY;
+                } else if target == HomeView::Screenshots {
+                    self.request_screenshots_scan(false);
                 }
                 self.revision += 1;
             }
@@ -1562,7 +1577,7 @@ impl App {
                 }
                 HomeView::Shelf if self.home_row == super::HomeRow::Banner => None,
                 HomeView::Shelf => self.home_shelf_items().get(self.home_tile).copied(),
-                HomeView::Updates | HomeView::Services => None,
+                HomeView::Updates | HomeView::Services | HomeView::Screenshots => None,
                 HomeView::Platforms if self.home_on_platform_picker() => None,
                 HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => {
                     self.home_grid_focused_item()
@@ -1646,7 +1661,7 @@ impl App {
                         _ => None,
                     })
                     .collect(),
-                HomeView::Updates | HomeView::Services => Vec::new(),
+                HomeView::Updates | HomeView::Services | HomeView::Screenshots => Vec::new(),
                 HomeView::All | HomeView::Games | HomeView::Apps | HomeView::Launchers | HomeView::Platforms => self
                     .home_grid_items()
                     .into_iter()
@@ -1744,7 +1759,7 @@ impl App {
                 self.revision += 1;
                 None
             }
-            HomeView::Updates | HomeView::Services => {
+            HomeView::Updates | HomeView::Services | HomeView::Screenshots => {
                 self.redesign.home_view = HomeView::List;
                 self.redesign.home_platform = None;
                 self.redesign.home_filter = HomeFilter::default();
@@ -2383,6 +2398,7 @@ impl App {
                 HomeView::Apps => format!("{} · {}", T::NavHome.get(l), T::StoreKindApp.get(l)),
                 HomeView::Services => format!("{} · {}", T::NavHome.get(l), T::StoreKindService.get(l)),
                 HomeView::Launchers => format!("{} · {}", T::NavHome.get(l), T::TagLauncher.get(l)),
+                HomeView::Screenshots => format!("{} · {}", T::NavHome.get(l), T::HomeTabScreenshots.get(l)),
                 HomeView::Updates => format!("{} · {}", T::NavHome.get(l), T::StoreSecUpdates.get(l)),
                 HomeView::List => T::NavHomeList.get(l).into(),
                 HomeView::All => T::NavHomeAll.get(l).into(),
@@ -2396,6 +2412,15 @@ impl App {
             Page::Kids => T::NavHome.get(l).into(),
             Page::Library => T::NavHomeAll.get(l).into(),
             Page::Roms => T::NavRoms.get(l).into(),
+            Page::RomMatchPicker => {
+                let plat = self
+                    .roms
+                    .picker
+                    .as_ref()
+                    .and_then(|p| self.rom_platform_label(Some(&p.platform)))
+                    .unwrap_or_else(|| "ROM".into());
+                T::RomsMatchPickerTitle.fmt(l, &[&plat])
+            }
             Page::NowPlaying => T::NowPlaying.get(l).into(),
             Page::Services => T::Services.get(l).into(),
             Page::Power => T::Power.get(l).into(),
@@ -2432,7 +2457,7 @@ impl App {
             }
             Page::AppDetails => self
                 .selected_app()
-                .map(|a| a.manifest.name_for(self.lang_code()).to_string())
+                .map(|a| self.app_display_name(a))
                 .or_else(|| {
                     self.selected_pending_rom()
                         .map(|g| g.name_for(self.lang_code()).to_string())
@@ -3241,6 +3266,12 @@ impl App {
                 }
                 Action::X if self.home_can_filter() => return self.open_drawer(Drawer::HomeFilter),
                 _ => {}
+            }
+            if self.redesign.home_view == HomeView::Screenshots {
+                if self.screenshots_grid_input(a) {
+                    return;
+                }
+                continue;
             }
             if self.redesign.home_view == HomeView::Services {
                 let items_len = self.home_service_items().len();
@@ -4490,6 +4521,7 @@ mod home_download_visibility_tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,

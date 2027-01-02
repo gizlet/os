@@ -99,6 +99,68 @@ impl Layout {
             slide_px,
         })
     }
+
+    /// Computes a centered top-bar toast geometry of logical size `want_w × want_h`
+    /// (in 640×480 reference pixels, scaled cleanly and aligned to 4-pixel hardware bounds)
+    /// within both `crtc_w × crtc_h` and `max_w × max_h`.
+    pub fn for_toast(
+        crtc_w: u32,
+        crtc_h: u32,
+        max_w: u32,
+        max_h: u32,
+        want_pill_w: f32,
+        want_pill_h: f32,
+    ) -> Option<Self> {
+        if crtc_w < 160 || crtc_h < 120 || max_w < 64 || max_h < 32 || want_pill_w < 48.0 || want_pill_h < 24.0 {
+            return None;
+        }
+        let raw_scale = (crtc_w as f32 / 640.0).min(crtc_h as f32 / 480.0).clamp(0.75, 2.0);
+        let fit_scale = ((max_w as f32) / (want_pill_w + 16.0))
+            .min((max_h as f32) / (want_pill_h + 28.0))
+            .min(((crtc_w as f32 - 16.0).max(64.0)) / (want_pill_w + 16.0));
+        let scale = raw_scale.min(fit_scale);
+
+        let pill_w = (want_pill_w * scale).round();
+        let pill_h = (want_pill_h * scale).round();
+        let slide_px = (6.0 * scale).round().max(2.0);
+        let pad_x = (8.0 * scale).round();
+        let pad_top_aa = (4.0 * scale).round().max(2.0);
+        let pad_top = pad_top_aa + slide_px;
+        let pad_bottom = (14.0 * scale).round();
+
+        let want_w = (pill_w + pad_x * 2.0).ceil() as u32;
+        let want_h = (pill_h + pad_top + pad_bottom).ceil() as u32;
+
+        let win_w = ((want_w + 3) & !3).min(max_w & !3).min(crtc_w & !3);
+        let win_h = ((want_h + 3) & !3).min(max_h & !3).min(crtc_h & !3);
+        if win_w < 64 || win_h < 32 {
+            return None;
+        }
+
+        let target_pill_top = (18.0 * scale).round();
+        let win_y_raw = (target_pill_top - pad_top).max(0.0) as u32;
+        let win_y = (win_y_raw & !3).min(crtc_h.saturating_sub(win_h) & !3);
+        let win_x = (((crtc_w - win_w) / 2) & !3).min(crtc_w.saturating_sub(win_w) & !3);
+
+        let pill_x = ((win_w as f32 - pill_w) * 0.5).max(2.0);
+        let pill_y = (target_pill_top - win_y as f32)
+            .clamp(slide_px + 2.0, (win_h as f32 - pill_h - 2.0).max(slide_px + 2.0));
+
+        Some(Layout {
+            crtc_w,
+            crtc_h,
+            win_x: win_x as i32,
+            win_y: win_y as i32,
+            win_w,
+            win_h,
+            scale,
+            pill_x,
+            pill_y,
+            pill_w: pill_w.min(win_w as f32 - 4.0),
+            pill_h: pill_h.min(win_h as f32 - slide_px - 4.0),
+            slide_px,
+        })
+    }
 }
 
 /// Fade-in, hold, and fade-out timing constants.
@@ -1013,6 +1075,20 @@ mod tests {
         assert!(max2.win_y as u32 + max2.win_h <= 768);
 
         assert!(Layout::for_screen(0, 0, 448, 128).is_none());
+
+        let toast_640 = Layout::for_toast(640, 480, 640, 480, 260.0, 48.0).unwrap();
+        assert_eq!(toast_640.win_w % 4, 0);
+        assert_eq!(toast_640.win_h % 4, 0);
+        assert_eq!(toast_640.win_x % 4, 0);
+        assert_eq!(toast_640.win_y % 4, 0);
+        assert!(toast_640.win_x as u32 + toast_640.win_w <= 640);
+        assert!(toast_640.win_y as u32 + toast_640.win_h <= 480);
+
+        let toast_legacy = Layout::for_toast(1024, 768, 448, 128, 300.0, 52.0).unwrap();
+        assert!(toast_legacy.win_w <= 448 && toast_legacy.win_h <= 128);
+        assert_eq!(toast_legacy.win_w % 4, 0);
+        assert_eq!(toast_legacy.win_h % 4, 0);
+        assert!(Layout::for_toast(0, 0, 448, 128, 260.0, 48.0).is_none());
     }
 
     #[test]

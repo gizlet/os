@@ -238,3 +238,33 @@ def check(dtb, fdt, check_device_tree):
     assert fdt(dtb, "/gizlet-audio", "speaker-boost-default-db", "u") == "4"
     assert fdt(dtb, "/gizlet-audio", "speaker-boost-stock-max-db", "u") == "6"
     assert fdt(dtb, "/gizlet-audio", "speaker-boost-max-db", "u") == "12"
+
+    # A100/A133 IOMMU (no reset line), DE2 mixer0 master 0, and Cedrus V4L2 video engine.
+    de2_sram = "/soc/syscon@3000000/sram@24000/sram-section@0"
+    assert fdt(dtb, de2_sram, "compatible", "s").split() == [
+        "allwinner,sun50i-a100-sram-c",
+        "allwinner,sun50i-a64-sram-c",
+    ]
+    ve_sram = "/soc/syscon@3000000/sram@1a00000/sram-section@0"
+    assert fdt(dtb, ve_sram, "compatible", "s").split() == [
+        "allwinner,sun50i-a100-ve-sram",
+        "allwinner,sun50i-h616-ve-sram",
+    ]
+    iommu_node = "/soc/iommu@30f0000"
+    assert fdt(dtb, iommu_node, "compatible", "s").split() == ["allwinner,sun50i-a100-iommu"]
+    assert fdt(dtb, iommu_node, "interrupts", "u").split() == ["0", "66", "4"]
+    tree.absent(iommu_node, "resets")
+    iommu_phandle = fdt(dtb, iommu_node, "phandle", "u")
+    assert fdt(dtb, "/soc/bus@6000000/mixer@100000", "iommus", "u").split() == [
+        iommu_phandle,
+        "0",
+    ], "DE2 mixer0 must attach to IOMMU master 0"
+    ve_node = "/soc/video-codec@1c0e000"
+    assert fdt(dtb, ve_node, "compatible", "s").split() == ["allwinner,sun50i-a100-video-engine"]
+    assert fdt(dtb, ve_node, "interrupts", "u").split() == ["0", "94", "4"]
+    assert fdt(dtb, ve_node, "clock-names", "s").split() == ["ahb", "mod", "ram"]
+    assert fdt(dtb, ve_node, "iommus", "u").split() == [iommu_phandle, "2"]
+    assert fdt(dtb, ve_node, "allwinner,sram", "x").split() == [
+        fdt(dtb, ve_sram, "phandle", "x"),
+        "1",
+    ]

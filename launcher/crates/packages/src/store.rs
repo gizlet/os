@@ -1648,7 +1648,7 @@ impl Store {
         struct WirePlatforms {
             platforms: Vec<gizlet_base::platforms::PlatformEntry>,
         }
-        let cached = gizlet_base::platforms::PlatformRegistry::load(&self.prefix);
+        let cached = gizlet_base::platforms::load(&self.prefix);
         let url = format!("{}/v1/platforms", self.api());
         let mut headers = self.anonymous_device_headers(&url);
         if let Some(tag) = cached.etag() {
@@ -1675,7 +1675,7 @@ impl Store {
             return Ok(cached);
         }
         let reg = gizlet_base::platforms::PlatformRegistry::from_entries(parsed.platforms, etag);
-        let _ = reg.save(&self.prefix);
+        let _ = gizlet_base::platforms::save(&reg, &self.prefix);
         gizlet_base::platforms::update_current(reg.clone());
         Ok(reg)
     }

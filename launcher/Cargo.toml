@@ -38,6 +38,7 @@ gizlet-os = [
     "gizlet-controllers/gizlet-os",
     "gizlet-diagnostics/gizlet-os",
     "gizlet-print/gizlet-os",
+    "gizlet-screenshots/gizlet-os",
     "gizlet-usb-link/gizlet-os",
     "gizlet-session/gizlet-os",
     "gizlet-remote/gizlet-os",
@@ -56,6 +57,7 @@ gizlet-cast.workspace = true
 gizlet-controllers.workspace = true
 gizlet-diagnostics.workspace = true
 gizlet-print.workspace = true
+gizlet-screenshots.workspace = true
 gizlet-usb-link.workspace = true
 gizlet-session.workspace = true
 gizlet-remote.workspace = true
@@ -94,6 +96,7 @@ gizlet-cast = { path = "crates/cast" }
 gizlet-controllers = { path = "crates/controllers" }
 gizlet-diagnostics = { path = "crates/diagnostics" }
 gizlet-print = { path = "crates/print" }
+gizlet-screenshots = { path = "crates/screenshots" }
 gizlet-usb-link = { path = "crates/usb-link" }
 gizlet-session = { path = "crates/session" }
 gizlet-remote = { path = "crates/remote" }
@@ -105,6 +108,7 @@ encoding_rs = "0.8"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false }
 gizlet-device-input = { git = "https://github.com/gizlet/device-input", tag = "v2.4.0" }
+gizlet-rom = { git = "https://github.com/gizlet/gizlet", tag = "rom-v0.1.0" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-graceful", "http1"] }

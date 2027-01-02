@@ -6,13 +6,25 @@ use super::{App, Dialog, DialogAction, DialogDetail, Item, ItemId, ItemValue, Pa
 use crate::i18n::T;
 use crate::input::Action;
 use gizlet_packages::apps::{Kind, Library};
+use gizlet_packages::gizlet_rom::generic::{
+    descriptor_extensions, descriptor_runtime_label, file_matches_descriptor,
+    runtime_id_for_runner,
+};
+use gizlet_packages::gizlet_rom::matcher::{filter_unclaimed_picker_shells, PickerShellCandidate};
 use gizlet_packages::local_assets::{self, MountedVolumes, ScanMode, ScanProgress};
 use gizlet_packages::rom_catalog::{
     self, RomCard, RomGameRow, RomGameState, RomRulesCache, VolumeMatchCache,
 };
+use gizlet_packages::rom_overrides::{
+    self, AdditionalBinding, ManualRomEntry, RomOverridesFile,
+};
+use gizlet_packages::rom_saves::{
+    self, SaveCandidate, SaveImportAction, SaveImportMode, SaveImportState, SaveImportSummary,
+};
 use gizlet_packages::store::{Channel, Rating, Store, Summary};
 use rayui::platform::sound::Sfx;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -24,6 +36,7 @@ use std::time::SystemTime;
 pub enum RomsSidebarItem {
     AllCards,
     Card(usize),
+    Manual,
     Tools,
 }
 
@@ -33,6 +46,7 @@ pub enum RomsScope {
     #[default]
     AllCards,
     Card(String),
+    Manual,
 }
 
 /// Action cards inside the right-pane `工具` (`Tools`) menu.
@@ -41,6 +55,7 @@ pub enum RomsToolAction {
     FastScan,
     DeepScan,
     SyncRules,
+    ImportSaves,
     ClearOfflineCards,
 }
 
@@ -56,8 +71,24 @@ pub enum RomsEmptyAction {
     ClearFilter,
     /// Explicit user-triggered initialization: sync latest rules (non-fatal if offline) + fast scan & match.
     AutoInit,
+    /// Add a local ROM manually inside the orthogonal `手动添加` tab.
+    AddManualGame,
     /// Remove the cached index for the currently selected unplugged/offline UUID card.
     RemoveOfflineCard,
+}
+
+/// Active state for `Page::RomMatchPicker` (pure positive Additional Binding selector).
+#[derive(Clone, Debug)]
+pub struct RomMatchPickerState {
+    pub file_key: String,
+    pub platform: String,
+    pub old_app_id: String,
+    pub volume_key: String,
+    pub display_path: String,
+    pub zip_entry: Option<String>,
+    pub zip_entry_b64: Option<String>,
+    pub current_title: String,
+    pub candidates: Vec<PickerShellCandidate>,
 }
 
 /// Active background task on `Page::Roms`.
@@ -79,6 +110,7 @@ struct RomsDiskSnapshot {
     /// `None` means `rom-rules.json` matched the already-loaded `(mtime, len)` stamp and
     /// was not re-read or re-parsed.
     rules: Option<(RomRulesCache, Option<(SystemTime, u64)>)>,
+    overrides: RomOverridesFile,
     cards: Vec<RomCard>,
     match_caches: HashMap<String, VolumeMatchCache>,
     played_times: BTreeMap<String, u64>,
@@ -143,12 +175,14 @@ fn finish_roms_worker_snapshot(
         rebind_unready_installed_apps(prefix, library, installed_apps, mounted, cancel);
     }
     let (cards, match_caches) = rom_catalog::list_rom_cards(prefix, mounted);
+    let overrides = rom_overrides::load(prefix);
     let played_times = library.played();
     let asset_state = Some(load_asset_state(prefix));
     let rules_stamp = rom_catalog::rom_rules_stamp(prefix);
     RomsDiskSnapshot {
         mounted: include_mounted.then(|| mounted.clone()),
         rules: Some((rules, rules_stamp)),
+        overrides,
         cards,
         match_caches,
         played_times,
@@ -254,6 +288,14 @@ pub struct RomsState {
     /// `(mtime, len)` stamp of the last loaded `rom-rules.json` so background refreshes
     /// triggered by app installs or card mounts skip re-parsing an unchanged multi-MB file.
     rules_stamp: Option<(SystemTime, u64)>,
+    /// Persisted pure-positive additional bindings, custom titles, and orthogonal manual games.
+    pub overrides: RomOverridesFile,
+    /// Latest in-memory snapshot of `asset-bindings.json` for sticky 1-to-1 affinity.
+    pub asset_bindings: local_assets::AssetBindings,
+    /// Store game IDs claimed by automatic exact rules (never offered in `RomMatchPicker`).
+    pub auto_occupied_game_ids: HashSet<String>,
+    /// Store game IDs claimed by either automatic exact rules or active `additional_bindings`.
+    pub occupied_game_ids: HashSet<String>,
     pub cards: Vec<RomCard>,
     pub match_caches: HashMap<String, VolumeMatchCache>,
     /// Unfiltered matched games for `active_card_volume` (all platforms).
@@ -261,6 +303,8 @@ pub struct RomsState {
     /// Cached `RomsScope::AllCards` game list (all playable games + installed unplayable
     /// games) so switching sidebar cards back to `AllCards` avoids rebuilding from rules.
     all_cards_scope_games: Vec<RomGameRow>,
+    /// Orthogonal user-created manual games shown exclusively in `RomsScope::Manual`.
+    pub manual_games: Vec<RomGameRow>,
     /// Precomputed per-card visible game lists (built with `Some(volume_key)` before
     /// cross-repository deduplication so two repositories sharing an app ID across
     /// different cards each appear on their matching card, while keeping sidebar counts
@@ -285,12 +329,12 @@ pub struct RomsState {
     pub tool_sel: usize,
     /// Focused index inside `sidebar_items()`.
     pub sidebar_sel: usize,
-    /// Currently selected game scope (`AllCards`, or specific card).
+    /// Currently selected game scope (`AllCards`, specific card, or orthogonal `Manual`).
     /// Stays preserved while focus moves to `Tools`.
     pub active_scope: RomsScope,
     /// False = focus in left sidebar, True = focus in right pane (game grid or tools buttons).
     pub in_content: bool,
-    /// Focused tile index inside `games`.
+    /// Focused tile index inside right pane (in `Manual` scope with games, `0` is `＋ 添加游戏`).
     pub game_sel: usize,
     /// Multi-select canonical game genre tag bitmask (`X` filter drawer, OR semantics).
     pub filter_tags: u32,
@@ -316,12 +360,22 @@ pub struct RomsState {
     /// Background worker for offline direct-launch shell provisioning so acquiring the
     /// Store lock never blocks the UI thread during concurrent installs.
     direct_launch_rx: Option<Receiver<(String, Result<String, String>)>>,
+    /// Background discovery worker for `RomsToolAction::ImportSaves`.
+    save_scan_rx: Option<Receiver<Vec<SaveCandidate>>>,
+    /// Background importer worker for batch save import.
+    save_import_rx: Option<Receiver<Result<SaveImportSummary, String>>>,
+    /// Pending candidates discovered by `RomsToolAction::ImportSaves` awaiting Dialog confirm.
+    pub pending_save_candidates: Vec<SaveCandidate>,
+    /// Cached single-game legacy save candidate `(app_id, Option<SaveCandidate>)` so
+    /// `Page::AppDetails` renders in O(1) RAM with zero disk I/O per frame.
+    pub detail_save: Option<(String, Option<SaveCandidate>)>,
+    /// Active state for `Page::RomMatchPicker` (Additional Binding).
+    pub picker: Option<RomMatchPickerState>,
     /// Game queued for Store install or offline direct-launch provisioning that should
     /// auto-launch once the post-install app rescan completes.
     pub pending_launch: Option<PendingRomLaunch>,
-    /// Unprovisioned generic local ROM currently open inside `Page::AppDetails`
-    /// (cleared on `close_details`, and superseded automatically once the per-ROM shell
-    /// is provisioned into `App.apps`).
+    /// Unprovisioned generic/manual/additional-bound local ROM currently open inside
+    /// `Page::AppDetails` (cleared on `close_details`, superseded once installed).
     pub detail_game: Option<RomGameRow>,
     /// Last movement timestamp for focus pop animations.
     pub moved: f64,
@@ -342,10 +396,15 @@ impl Default for RomsState {
         Self {
             rules: RomRulesCache::default(),
             rules_stamp: None,
+            overrides: RomOverridesFile::default(),
+            asset_bindings: local_assets::AssetBindings::default(),
+            auto_occupied_game_ids: HashSet::new(),
+            occupied_game_ids: HashSet::new(),
             cards: Vec::new(),
             match_caches: HashMap::new(),
             scope_games: Vec::new(),
             all_cards_scope_games: Vec::new(),
+            manual_games: Vec::new(),
             card_scope_games: HashMap::new(),
             all_playable_games: Vec::new(),
             revision: 0,
@@ -372,6 +431,11 @@ impl Default for RomsState {
             disk_load_rx: None,
             disk_reload_queued: false,
             direct_launch_rx: None,
+            save_scan_rx: None,
+            save_import_rx: None,
+            pending_save_candidates: Vec::new(),
+            detail_save: None,
+            picker: None,
             pending_launch: None,
             detail_game: None,
             moved: -10.0,
@@ -386,11 +450,12 @@ impl Default for RomsState {
 
 impl RomsState {
     pub fn sidebar_items(&self) -> Vec<RomsSidebarItem> {
-        let mut items = Vec::with_capacity(self.cards.len() + 2);
+        let mut items = Vec::with_capacity(self.cards.len() + 3);
         items.push(RomsSidebarItem::AllCards);
         for i in 0..self.cards.len() {
             items.push(RomsSidebarItem::Card(i));
         }
+        items.push(RomsSidebarItem::Manual);
         items.push(RomsSidebarItem::Tools);
         items
     }
@@ -413,7 +478,7 @@ impl RomsState {
     pub fn active_card_volume(&self) -> Option<&str> {
         match &self.active_scope {
             RomsScope::Card(vk) => Some(vk.as_str()),
-            RomsScope::AllCards => None,
+            RomsScope::AllCards | RomsScope::Manual => None,
         }
     }
 
@@ -423,8 +488,35 @@ impl RomsState {
             .and_then(|p| p.as_deref())
     }
 
+    /// True when the right pane is showing the orthogonal `手动添加` tab.
+    pub fn showing_manual_scope(&self) -> bool {
+        !self.showing_tools_pane() && self.active_scope == RomsScope::Manual
+    }
+
+    /// Total interactive tiles in the right-pane grid. In `Manual` scope with >=1 game,
+    /// tile 0 is the `＋ 添加游戏` card and tiles `1..` are the manual games.
+    pub fn grid_tile_count(&self) -> usize {
+        if self.showing_manual_scope() && !self.games.is_empty() {
+            self.games.len() + 1
+        } else {
+            self.games.len()
+        }
+    }
+
+    pub fn is_add_manual_tile_focused(&self) -> bool {
+        self.showing_manual_scope() && !self.games.is_empty() && self.game_sel == 0
+    }
+
     pub fn focused_game(&self) -> Option<&RomGameRow> {
-        self.games.get(self.game_sel)
+        if self.showing_manual_scope() {
+            if self.games.is_empty() || self.game_sel == 0 {
+                None
+            } else {
+                self.games.get(self.game_sel - 1)
+            }
+        } else {
+            self.games.get(self.game_sel)
+        }
     }
 
     /// True when the `工具` (`Tools`) action menu is shown in the right pane.
@@ -443,6 +535,7 @@ impl RomsState {
             RomsToolAction::FastScan,
             RomsToolAction::DeepScan,
             RomsToolAction::SyncRules,
+            RomsToolAction::ImportSaves,
         ];
         if self.offline_cards_count() > 0 {
             actions.push(RomsToolAction::ClearOfflineCards);
@@ -472,6 +565,10 @@ impl RomsState {
         self.all_cards_scope_games.len()
     }
 
+    pub fn manual_games_count(&self) -> usize {
+        self.manual_games.len()
+    }
+
     /// Count displayed beside a storage card in the sidebar and caption bar; matches
     /// the exact number of unfiltered games shown in `RomsScope::Card(volume_key)`.
     pub fn card_games_count(&self, volume_key: &str) -> usize {
@@ -480,6 +577,8 @@ impl RomsState {
 
     pub fn busy(&self) -> bool {
         self.active_job.is_some()
+            || self.save_scan_rx.is_some()
+            || self.save_import_rx.is_some()
     }
 
     pub fn is_loading_disk(&self) -> bool {
@@ -490,6 +589,45 @@ impl RomsState {
         self.direct_launch_rx.is_some()
     }
 
+    pub fn find_row_by_id(&self, id: &str) -> Option<&RomGameRow> {
+        self.all_cards_scope_games
+            .iter()
+            .find(|g| g.id == id)
+            .or_else(|| self.manual_games.iter().find(|g| g.id == id))
+            .or_else(|| self.scope_games.iter().find(|g| g.id == id))
+            .or_else(|| {
+                self.card_scope_games
+                    .values()
+                    .find_map(|games| games.iter().find(|g| g.id == id))
+            })
+            .or_else(|| self.detail_game.as_ref().filter(|g| g.id == id))
+    }
+
+    pub fn display_name_for_app(&self, id: &str) -> Option<String> {
+        if let Some(m) = self.overrides.manual_game(id) {
+            return Some(m.display_title());
+        }
+        if let Some(row) = self.find_row_by_id(id) {
+            if let Some(fk) = rom_catalog::primary_rom_source_for_game(row).map(|(vk, p, ze)| {
+                let b64 = row
+                    .exact_source
+                    .as_ref()
+                    .and_then(|s| s.zip_entry_b64.as_deref())
+                    .or_else(|| {
+                        row.generic_source
+                            .as_ref()
+                            .and_then(|s| s.zip_entry_b64.as_deref())
+                    });
+                rom_overrides::rom_file_key(vk, p, ze, b64)
+            }) {
+                if let Some(custom) = self.overrides.title_for(&fk) {
+                    return Some(custom.to_owned());
+                }
+            }
+        }
+        None
+    }
+
     fn sidebar_index_for_active_scope(&self) -> usize {
         match &self.active_scope {
             RomsScope::AllCards => 0,
@@ -498,6 +636,7 @@ impl RomsState {
                 .iter()
                 .position(|c| c.volume_key == *vk)
                 .map_or(0, |idx| 1 + idx),
+            RomsScope::Manual => 1 + self.cards.len(),
         }
     }
 }
@@ -549,7 +688,12 @@ impl App {
     /// first-time uninitialized state (0 indexed cards and 0 matched games), OR while an
     /// `AutoInit` launched from that cover is animating through Beats 1–4.
     pub fn roms_in_welcome_cover(&self) -> bool {
-        if self.in_roms_list() || self.roms.showing_tools_pane() {
+        if self.in_roms_list()
+            || self.roms.showing_tools_pane()
+            || self.roms.showing_manual_scope()
+            || self.roms.focused_sidebar_item() == RomsSidebarItem::Manual
+            || !self.roms.manual_games.is_empty()
+        {
             return false;
         }
         if self.roms.welcome_init_active || self.roms_celebrate_elapsed().is_some() {
@@ -583,10 +727,21 @@ impl App {
         if self.roms.is_loading_disk() && !self.roms.loaded {
             return None;
         }
+        if self.roms.showing_manual_scope() {
+            return (!self.kids).then_some(RomsEmptyAction::AddManualGame);
+        }
         if self.roms.active_card().is_some_and(|c| !c.online) {
             return (!self.roms.busy()).then_some(RomsEmptyAction::RemoveOfflineCard);
         }
         Some(RomsEmptyAction::AutoInit)
+    }
+
+    /// True when the `Y` shortcut can quickly add a manual game inside the Manual tab.
+    pub fn roms_can_add_manual(&self) -> bool {
+        !self.kids
+            && !self.in_roms_list()
+            && !self.roms.busy()
+            && self.roms.showing_manual_scope()
     }
 
     /// True when the `Y` shortcut can prompt to remove the selected offline UUID card's index.
@@ -653,10 +808,12 @@ impl App {
                 let library = Library::new(prefix.clone());
                 let _ = rom_catalog::prune_non_uuid_volume_caches(&library, &mounted);
                 let (cards, match_caches) = rom_catalog::list_rom_cards(&prefix, &mounted);
+                let overrides = rom_overrides::load(&prefix);
                 let played_times = library.played();
                 let _ = tx.send(RomsDiskSnapshot {
                     mounted: mounted_opt,
                     rules,
+                    overrides,
                     cards,
                     match_caches,
                     played_times,
@@ -677,6 +834,7 @@ impl App {
         let unchanged = was_loaded
             && !had_asset_state
             && snap.rules.is_none()
+            && self.roms.overrides == snap.overrides
             && self.roms.cards == snap.cards
             && self.roms.match_caches == snap.match_caches
             && self.roms.played_times == snap.played_times;
@@ -687,6 +845,7 @@ impl App {
             self.roms.rules = rules;
             self.roms.rules_stamp = rules_stamp;
         }
+        self.roms.overrides = snap.overrides;
         self.roms.cards = snap.cards;
         self.roms.match_caches = snap.match_caches;
         self.roms.played_times = snap.played_times;
@@ -701,6 +860,11 @@ impl App {
         let max_tool = self.roms.tool_actions().len().saturating_sub(1);
         self.roms.tool_sel = self.roms.tool_sel.min(max_tool);
         self.rebuild_roms_games(None);
+        if self.page() == Page::AppDetails {
+            if let Some(id) = self.app_id.clone() {
+                self.refresh_detail_save_for(&id);
+            }
+        }
         if self.page() == Page::Roms {
             if self.in_roms_list() {
                 self.sync_search_indices();
@@ -721,11 +885,13 @@ impl App {
     pub fn reload_roms_from_disk(&mut self) {
         let rules_stamp = rom_catalog::rom_rules_stamp(&self.prefix);
         let rules = rom_catalog::load_rom_rules(&self.prefix);
+        let overrides = rom_overrides::load(&self.prefix);
         let (cards, match_caches) = rom_catalog::list_rom_cards(&self.prefix, &self.mounted_volumes);
         let played_times = self.library.played();
         self.apply_roms_disk_snapshot(RomsDiskSnapshot {
             mounted: None,
             rules: Some((rules, rules_stamp)),
+            overrides,
             cards,
             match_caches,
             played_times,
@@ -823,6 +989,7 @@ impl App {
             color: pkg.manifest.color.clone(),
             device_icon_url: None,
             runner: pkg.manifest.runner.clone(),
+            runner_id: None,
             runtimes: pkg.manifest.runtimes.clone(),
             args: pkg.manifest.args.clone(),
             entry: (!pkg.manifest.entry.is_empty()).then(|| pkg.manifest.entry.clone()),
@@ -839,6 +1006,8 @@ impl App {
             primary_path: String::new(),
             online,
             generic_source: None,
+            exact_source: None,
+            manual_source: None,
         }
     }
 
@@ -884,9 +1053,8 @@ impl App {
             installing.insert(job.id.clone());
         }
         if let Some(pending) = &self.roms.pending_launch {
-            if pending.phase == PendingRomLaunchPhase::Provisioning {
-                installing.insert(pending.id.clone());
-            }
+            installing.insert(pending.id.clone());
+            installing.insert(pending.game.id.clone());
         }
         installing
     }
@@ -955,13 +1123,14 @@ impl App {
                 .get(vk)
                 .cloned()
                 .unwrap_or_default(),
+            RomsScope::Manual => self.roms.manual_games.clone(),
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
         self.refresh_roms_platforms_and_filter(keep_plat.as_deref(), keep_id.as_deref());
     }
 
     /// Recomputes `all_playable_games`, `all_cards_scope_games`, `card_scope_games`,
-    /// `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
+    /// `manual_games`, `scope_games`, dynamic `platforms`, and filtered `games` purely in RAM
     /// (zero disk I/O) while preserving focus by ID.
     pub fn rebuild_roms_games(&mut self, focus_id: Option<&str>) {
         let keep_id = focus_id
@@ -980,17 +1149,27 @@ impl App {
             (p.max(i), p, i)
         };
 
+        let manual_ids: HashSet<String> = self
+            .roms
+            .overrides
+            .manual_games
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+
         let fallback_installed: Vec<RomGameRow> = self
             .apps
             .iter()
             .filter(|pkg| {
                 self.is_local_asset_package(pkg)
                     && !pkg.manifest.is_generic_rom_descriptor()
+                    && !manual_ids.contains(pkg.id())
+                    && !pkg.id().starts_with("io.gizlet.manual.")
             })
             .map(|pkg| self.fallback_installed_rom_row(pkg))
             .collect();
 
-        let mut all_resolved = rom_catalog::build_rom_games_with_runtimes(
+        let built_all = rom_catalog::build_rom_games_full(
             &self.roms.rules,
             &self.roms.cards,
             &self.roms.match_caches,
@@ -998,8 +1177,13 @@ impl App {
             &self.apps,
             &runtime_specs,
             &installing,
+            &self.roms.asset_bindings,
+            &self.roms.overrides,
             self.lang_code(),
         );
+        self.roms.auto_occupied_game_ids = built_all.auto_occupied_game_ids;
+        self.roms.occupied_game_ids = built_all.occupied_game_ids;
+        let mut all_resolved = built_all.games;
         self.apply_installed_readiness(&mut all_resolved, &installing);
         let all_emitted: HashSet<String> = all_resolved.iter().map(|g| g.id.clone()).collect();
         for row in &fallback_installed {
@@ -1009,11 +1193,27 @@ impl App {
         }
         all_resolved.sort_by(|a, b| activity(b).cmp(&activity(a)));
 
-        let playable: Vec<RomGameRow> = all_resolved
+        let mut manual_rows = rom_catalog::build_manual_rom_games(
+            &self.roms.overrides,
+            &self.roms.cards,
+            &self.apps,
+            &runtime_specs,
+            &installing,
+            self.lang_code(),
+        );
+        self.apply_installed_readiness(&mut manual_rows, &installing);
+        manual_rows.sort_by(|a, b| activity(b).cmp(&activity(a)));
+
+        let mut playable: Vec<RomGameRow> = all_resolved
             .iter()
             .filter(|g| g.is_playable())
             .cloned()
             .collect();
+        for m in &manual_rows {
+            if m.is_playable() && !playable.iter().any(|g| g.id == m.id) {
+                playable.push(m.clone());
+            }
+        }
         let all_cards_scope: Vec<RomGameRow> = all_resolved
             .into_iter()
             .filter(|g| rom_row_visible_in_scope(g, None))
@@ -1021,7 +1221,7 @@ impl App {
 
         let mut card_scopes = HashMap::with_capacity(self.roms.cards.len());
         for card in &self.roms.cards {
-            let mut card_games = rom_catalog::build_rom_games_with_runtimes(
+            let built_card = rom_catalog::build_rom_games_full(
                 &self.roms.rules,
                 &self.roms.cards,
                 &self.roms.match_caches,
@@ -1029,8 +1229,11 @@ impl App {
                 &self.apps,
                 &runtime_specs,
                 &installing,
+                &self.roms.asset_bindings,
+                &self.roms.overrides,
                 self.lang_code(),
             );
+            let mut card_games = built_card.games;
             self.apply_installed_readiness(&mut card_games, &installing);
             let card_emitted: HashSet<String> = card_games.iter().map(|g| g.id.clone()).collect();
             for row in &fallback_installed {
@@ -1047,6 +1250,7 @@ impl App {
 
         self.roms.all_playable_games = playable;
         self.roms.all_cards_scope_games = all_cards_scope;
+        self.roms.manual_games = manual_rows;
         self.roms.card_scope_games = card_scopes;
         self.roms.total_matched_games = self.roms.all_cards_scope_games.len();
 
@@ -1058,6 +1262,7 @@ impl App {
                 .get(vk)
                 .cloned()
                 .unwrap_or_default(),
+            RomsScope::Manual => self.roms.manual_games.clone(),
         };
         self.roms.revision = self.roms.revision.wrapping_add(1);
         self.roms.rule_unique_games = self.roms.rules.unique_game_count();
@@ -1102,16 +1307,18 @@ impl App {
             .cloned()
             .collect();
 
+        let tile_offset = usize::from(self.roms.showing_manual_scope() && !self.roms.games.is_empty());
         if let Some(id) = keep_id {
             if let Some(pos) = self.roms.games.iter().position(|g| g.id == id) {
-                self.roms.game_sel = pos;
+                self.roms.game_sel = pos + tile_offset;
                 return;
             }
         }
-        if self.roms.games.is_empty() {
+        let tile_count = self.roms.grid_tile_count();
+        if tile_count == 0 {
             self.roms.game_sel = 0;
         } else {
-            self.roms.game_sel = self.roms.game_sel.min(self.roms.games.len() - 1);
+            self.roms.game_sel = self.roms.game_sel.min(tile_count - 1);
         }
     }
 
@@ -1453,6 +1660,10 @@ impl App {
                 let target_vol = self.roms.active_card_volume().map(ToOwned::to_owned);
                 self.ui_sound(Sfx::Confirm);
                 self.start_roms_auto_init(target_vol);
+            }
+            Some(RomsEmptyAction::AddManualGame) => {
+                self.ui_sound(Sfx::Confirm);
+                self.open_manual_runtime_picker();
             }
             Some(RomsEmptyAction::RemoveOfflineCard) => {
                 self.prompt_remove_focused_offline_rom_card();
@@ -1847,17 +2058,68 @@ impl App {
             }
         }
 
+        // Poll background batch save discovery (`RomsToolAction::ImportSaves`).
+        if let Some(rx) = &self.roms.save_scan_rx {
+            match rx.try_recv() {
+                Ok(candidates) => {
+                    self.roms.save_scan_rx = None;
+                    self.on_batch_save_scan_done(candidates);
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.roms.save_scan_rx = None;
+                    self.revision += 1;
+                }
+            }
+        }
+        // Poll background batch save import worker.
+        if let Some(rx) = &self.roms.save_import_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.roms.save_import_rx = None;
+                    let l = self.lang();
+                    match result {
+                        Ok(summary) => {
+                            let imported = summary.total_imported().to_string();
+                            let backed = summary.imported_with_backup.to_string();
+                            if !summary.failed.is_empty() && summary.total_imported() == 0 {
+                                let first_err = &summary.failed[0].1;
+                                self.toast(T::Failed.fmt(l, &[first_err]));
+                            } else {
+                                self.toast(T::RomsImportBatchDoneToast.fmt(l, &[&imported, &backed]));
+                            }
+                            if let Some(id) = self.app_id.clone() {
+                                self.refresh_detail_save_for(&id);
+                            }
+                        }
+                        Err(err) => {
+                            self.toast(T::Failed.fmt(l, &[&err]));
+                        }
+                    }
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.roms.save_import_rx = None;
+                    self.revision += 1;
+                }
+            }
+        }
+
         // Handle pending on-demand install/update/provisioning -> auto-launch once the forced
-        // post-install app rescan has finished updating `self.apps`.
+        // post-install app rescan has finished updating `self.apps` and `self.runtimes`.
         if self.roms.pending_launch.as_ref().is_some_and(|p| {
             p.phase == PendingRomLaunchPhase::WaitingAppsRefresh
                 && !self.apps_work
                 && !self.apps_refresh_queued
         }) {
             let pending = self.roms.pending_launch.take().unwrap();
-            if pending.game.generic_source.is_some() && pending.id != pending.game.id {
-                // The generic platform descriptor + its shared runner runtime just finished
-                // installing; now provision this ROM's isolated per-ROM shell and launch it.
+            if (pending.game.generic_source.is_some() || pending.game.manual_source.is_some())
+                && pending.id != pending.game.id
+            {
+                // The shared emulator runtime (`Kind::Runtime`) just finished installing;
+                // now provision this ROM's isolated per-ROM shell and launch it.
                 self.direct_launch_rom_game(&pending.game);
             } else if self.apps.iter().any(|a| a.id() == pending.id) {
                 self.ensure_rom_app_bound_and_launch(&pending.id);
@@ -1982,6 +2244,11 @@ impl App {
     }
 
     fn open_focused_rom_detail(&mut self) {
+        if self.roms.is_add_manual_tile_focused() {
+            self.ui_sound(Sfx::Confirm);
+            self.open_manual_runtime_picker();
+            return;
+        }
         let Some(game) = self.roms.focused_game().cloned() else {
             return;
         };
@@ -1995,10 +2262,11 @@ impl App {
             .any(|a| a.id() == game.id && !a.manifest.is_generic_rom_descriptor())
         {
             self.open_details(game.id.clone(), Kind::App);
+            self.refresh_detail_save_for(&game.id);
             self.ui_sound(Sfx::Confirm);
             return;
         }
-        if game.generic_source.is_some() {
+        if game.generic_source.is_some() || game.manual_source.is_some() {
             self.open_pending_rom_details(game.clone());
             self.ui_sound(Sfx::Confirm);
             return;
@@ -2015,9 +2283,11 @@ impl App {
         );
     }
 
-    fn open_pending_rom_details(&mut self, game: RomGameRow) {
-        self.app_id = Some(game.id.clone());
+    pub(super) fn open_pending_rom_details(&mut self, game: RomGameRow) {
+        let id = game.id.clone();
+        self.app_id = Some(id.clone());
         self.roms.detail_game = Some(game);
+        self.refresh_detail_save_for(&id);
         self.push(Page::AppDetails);
         self.focus.item = self
             .app_items()
@@ -2026,44 +2296,39 @@ impl App {
             .unwrap_or(1);
     }
 
-    /// The unprovisioned generic ROM currently shown on `Page::AppDetails`, if any.
+    /// The unprovisioned generic/manual/additional-bound ROM currently shown on `Page::AppDetails`.
     /// Yields automatically once its per-ROM shell has been provisioned into `self.apps`,
-    /// and prefers the freshest row from `all_cards_scope_games` so live download / card
-    /// state transitions update immediately.
+    /// and prefers the freshest row from `all_cards_scope_games` / `manual_games` so live
+    /// download or card state transitions update immediately.
     pub(crate) fn selected_pending_rom(&self) -> Option<&RomGameRow> {
         if self.selected_app().is_some() {
             return None;
         }
         let id = self.app_id.as_deref()?;
         let fallback = self.roms.detail_game.as_ref().filter(|g| g.id == id)?;
-        self.roms
-            .all_cards_scope_games
-            .iter()
-            .find(|g| g.id == id)
-            .or_else(|| self.roms.scope_games.iter().find(|g| g.id == id))
-            .or_else(|| {
-                self.roms
-                    .card_scope_games
-                    .values()
-                    .find_map(|games| games.iter().find(|g| g.id == id))
-            })
-            .or(Some(fallback))
+        self.roms.find_row_by_id(id).or(Some(fallback))
+    }
+
+    fn rom_runtime_job_id(game: &RomGameRow) -> Option<String> {
+        game.runner_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| game.runner.as_deref().and_then(runtime_id_for_runner))
     }
 
     pub(crate) fn pending_rom_can_start(&self) -> bool {
         let Some(game) = self.selected_pending_rom() else {
             return false;
         };
-        let descriptor_busy = game
-            .generic_source
-            .as_ref()
-            .is_some_and(|src| self.store.job_for_id(&src.descriptor_id).is_some());
+        let rt_busy = Self::rom_runtime_job_id(game)
+            .is_some_and(|rid| self.store.job_for_id(&rid).is_some())
+            || self.store.job_for_id(&game.id).is_some();
         let provisioning = self
             .roms
             .pending_launch
             .as_ref()
             .is_some_and(|p| p.game.id == game.id);
-        !descriptor_busy
+        !rt_busy
             && !provisioning
             && matches!(
                 game.state,
@@ -2073,7 +2338,7 @@ impl App {
             )
     }
 
-    fn rom_platform_label(&self, plat: Option<&str>) -> Option<String> {
+    pub(super) fn rom_platform_label(&self, plat: Option<&str>) -> Option<String> {
         let key = plat?.trim();
         if key.is_empty() {
             return None;
@@ -2106,6 +2371,149 @@ impl App {
         })
     }
 
+    /// Appends the unified `本地 ROM` management section for any local ROM game
+    /// (both installed apps in `package_items` and unprovisioned rows in `pending_rom_items`).
+    /// Strictly enforces zero negative rules: automatic Store matches never expose a detach action.
+    pub(super) fn append_rom_local_section(&self, items: &mut Vec<Item>, game: &RomGameRow) {
+        let l = self.lang();
+        let t = |k: T| k.get(l).to_string();
+
+        let source_tuple = rom_catalog::primary_rom_source_for_game(game);
+        let (zip_entry, zip_entry_b64) = if let Some(s) = &game.manual_source {
+            (s.zip_entry.clone(), s.zip_entry_b64.clone())
+        } else if let Some(s) = &game.exact_source {
+            (s.zip_entry.clone(), s.zip_entry_b64.clone())
+        } else if let Some(s) = &game.generic_source {
+            (s.zip_entry.clone(), s.zip_entry_b64.clone())
+        } else {
+            (None, None)
+        };
+        let file_key = source_tuple.map(|(vk, path, ze)| {
+            rom_overrides::rom_file_key(vk, path, ze, zip_entry_b64.as_deref())
+        });
+        let rel_path = match zip_entry.as_deref().filter(|e| !e.trim().is_empty()) {
+            Some(entry) if !game.primary_path.is_empty() => format!("{}#{entry}", game.primary_path),
+            _ => game.primary_path.clone(),
+        };
+        let cached_save = self
+            .roms
+            .detail_save
+            .as_ref()
+            .filter(|(id, _)| id == &game.id)
+            .and_then(|(_, opt)| opt.as_ref());
+
+        let is_additional = game
+            .exact_source
+            .as_ref()
+            .is_some_and(|s| s.is_additional_binding);
+        let is_generic = game.generic_source.is_some();
+        let is_manual = game.manual_source.is_some();
+        let has_any_row = !rel_path.is_empty()
+            || (!self.kids && file_key.is_some())
+            || cached_save.is_some()
+            || is_manual;
+        if !has_any_row {
+            return;
+        }
+
+        items.push(Item::section(t(T::RomsLocalRomSection)));
+        if !rel_path.is_empty() {
+            let file_loc = if game.primary_card_name.trim().is_empty() {
+                rel_path
+            } else {
+                format!("{} · {rel_path}", game.primary_card_name)
+            };
+            items.push(Item::info(t(T::RomsDetailFile), file_loc));
+        }
+
+        if !self.kids {
+            if let (Some(fk), Some((vk, path, _))) = (file_key.as_ref(), source_tuple) {
+                if is_generic {
+                    if let Some(plat) = game.platform.as_deref().filter(|p| !p.trim().is_empty()) {
+                        items.push(Item::new(
+                            ItemId::RomMatchPicker {
+                                file_key: fk.clone(),
+                                platform: plat.to_owned(),
+                                old_app_id: game.id.clone(),
+                                volume_key: vk.to_owned(),
+                                display_path: path.to_owned(),
+                                zip_entry: zip_entry.clone(),
+                                zip_entry_b64: zip_entry_b64.clone(),
+                                current_title: game.name_for(self.lang_code()).to_owned(),
+                            },
+                            t(T::RomsMatchStore),
+                            ItemValue::Button,
+                        ));
+                    }
+                } else if is_additional {
+                    if let Some(plat) = game.platform.as_deref().filter(|p| !p.trim().is_empty()) {
+                        items.push(Item::new(
+                            ItemId::RomMatchPicker {
+                                file_key: fk.clone(),
+                                platform: plat.to_owned(),
+                                old_app_id: game.id.clone(),
+                                volume_key: vk.to_owned(),
+                                display_path: path.to_owned(),
+                                zip_entry: zip_entry.clone(),
+                                zip_entry_b64: zip_entry_b64.clone(),
+                                current_title: game.name_for(self.lang_code()).to_owned(),
+                            },
+                            t(T::RomsMatchChange),
+                            ItemValue::Button,
+                        ));
+                    }
+                    items.push(Item::new(
+                        ItemId::RomClearAdditionalBinding {
+                            file_key: fk.clone(),
+                            app_id: game.id.clone(),
+                        },
+                        t(T::RomsMatchClear),
+                        ItemValue::Button,
+                    ));
+                }
+
+                items.push(Item::new(
+                    ItemId::RomRename {
+                        file_key: fk.clone(),
+                        app_id: game.id.clone(),
+                        is_manual,
+                    },
+                    t(T::RomsRename),
+                    ItemValue::Button,
+                ));
+            }
+        }
+
+        if let Some(cand) = cached_save {
+            let fname = cand
+                .source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("save");
+            let sz = super::human_size(cand.source_size);
+            if cand.state == SaveImportState::AlreadySynced {
+                items.push(Item::info(
+                    t(T::RomsImportSaveSynced),
+                    format!("{fname} · {sz}"),
+                ));
+            } else {
+                items.push(Item::new(
+                    ItemId::RomImportSaveSingle(game.id.clone()),
+                    format!("{} · {fname} ({sz})", t(T::RomsImportSaveSingle)),
+                    ItemValue::Button,
+                ));
+            }
+        }
+
+        if is_manual && !self.kids {
+            items.push(Item::new(
+                ItemId::RomRemoveManual(game.id.clone()),
+                t(T::RomsManualRemove),
+                ItemValue::Button,
+            ));
+        }
+    }
+
     pub(super) fn pending_rom_items(&self, game: &RomGameRow) -> Vec<Item> {
         let l = self.lang();
         let t = |k: T| k.get(l).to_string();
@@ -2117,17 +2525,16 @@ impl App {
         };
         let mut items = vec![Item::section(heading)];
 
-        let descriptor_job = game
-            .generic_source
-            .as_ref()
-            .and_then(|src| self.store.job_for_id(&src.descriptor_id));
+        let active_job = self.store.job_for_id(&game.id).or_else(|| {
+            Self::rom_runtime_job_id(game).and_then(|rid| self.store.job_for_id(&rid))
+        });
         let provisioning = self
             .roms
             .pending_launch
             .as_ref()
             .is_some_and(|p| p.game.id == game.id);
 
-        if let Some((job, status)) = descriptor_job {
+        if let Some((job, status)) = active_job {
             items.push(Item::new(ItemId::None, status.label(l), ItemValue::Busy));
             if job.can_cancel && !job.cancelling {
                 items.push(Item::new(
@@ -2177,24 +2584,9 @@ impl App {
             }
         }
 
+        self.append_rom_local_section(&mut items, game);
+
         items.push(Item::section(t(T::PackageAbout)));
-        let rel_path = match game
-            .generic_source
-            .as_ref()
-            .and_then(|s| s.zip_entry.as_deref())
-            .filter(|e| !e.trim().is_empty())
-        {
-            Some(entry) if !game.primary_path.is_empty() => format!("{}#{entry}", game.primary_path),
-            _ => game.primary_path.clone(),
-        };
-        if !rel_path.is_empty() {
-            let file_loc = if game.primary_card_name.trim().is_empty() {
-                rel_path
-            } else {
-                format!("{} · {rel_path}", game.primary_card_name)
-            };
-            items.push(Item::info(t(T::RomsDetailFile), file_loc));
-        }
         if let Some(plat) = platform_label {
             items.push(Item::info(t(T::FilterPlatform), plat));
         }
@@ -2338,38 +2730,45 @@ impl App {
                 self.ensure_rom_app_bound_and_launch(&game.id);
             }
             RomGameState::ReadyDirectLaunch | RomGameState::NeedPrepare => {
-                if let Some(src) = &game.generic_source {
+                if game.generic_source.is_some() || game.manual_source.is_some() {
                     if game.state == RomGameState::ReadyDirectLaunch {
                         self.ui_sound(Sfx::Confirm);
                         self.direct_launch_rom_game(&game);
                     } else if self.snapshot.as_ref().is_some_and(|s| s.has_network()) {
-                        match self.store.install(
-                            &src.descriptor_repo,
-                            &src.descriptor_id,
-                            &name,
-                            Kind::App,
-                            Channel::Stable,
-                        ) {
-                            Ok(n) if n > 0 => {
-                                self.roms.pending_launch = Some(PendingRomLaunch {
-                                    id: src.descriptor_id.clone(),
-                                    game: game.clone(),
-                                    upgrading: false,
-                                    phase: PendingRomLaunchPhase::Installing,
-                                });
-                                self.rebuild_roms_games(Some(&game.id));
-                                self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
-                                self.ui_sound(Sfx::Confirm);
-                                self.revision += 1;
+                        let runner_repo = game.runner.as_deref().unwrap_or("");
+                        let runner_id = Self::rom_runtime_job_id(&game);
+                        if let (false, Some(rid)) = (runner_repo.trim().is_empty(), runner_id) {
+                            match self.store.install(
+                                runner_repo,
+                                &rid,
+                                &name,
+                                Kind::Runtime,
+                                Channel::Stable,
+                            ) {
+                                Ok(n) if n > 0 => {
+                                    self.roms.pending_launch = Some(PendingRomLaunch {
+                                        id: rid,
+                                        game: game.clone(),
+                                        upgrading: false,
+                                        phase: PendingRomLaunchPhase::Installing,
+                                    });
+                                    self.rebuild_roms_games(Some(&game.id));
+                                    self.toast(T::RomsPreparingLaunchToast.fmt(l, &[&name]));
+                                    self.ui_sound(Sfx::Confirm);
+                                    self.revision += 1;
+                                }
+                                Ok(_) => {
+                                    self.toast(self.t(T::StoreWait));
+                                    self.ui_sound(Sfx::Edge);
+                                }
+                                Err(err) => {
+                                    self.toast(T::Failed.fmt(l, &[&err.to_string()]));
+                                    self.ui_sound(Sfx::Edge);
+                                }
                             }
-                            Ok(_) => {
-                                self.toast(self.t(T::StoreWait));
-                                self.ui_sound(Sfx::Edge);
-                            }
-                            Err(err) => {
-                                self.toast(T::Failed.fmt(l, &[&err.to_string()]));
-                                self.ui_sound(Sfx::Edge);
-                            }
+                        } else {
+                            self.toast(self.t(T::RomsOfflineNeedNetToast));
+                            self.ui_sound(Sfx::Edge);
                         }
                     } else {
                         self.toast(self.t(T::RomsOfflineNeedNetToast));
@@ -2501,7 +2900,10 @@ impl App {
                     return;
                 }
                 Action::Y => {
-                    if self.roms_can_remove_offline_card() {
+                    if self.roms_can_add_manual() {
+                        self.ui_sound(Sfx::Confirm);
+                        self.open_manual_runtime_picker();
+                    } else if self.roms_can_remove_offline_card() {
                         self.prompt_remove_focused_offline_rom_card();
                     } else {
                         self.ui_sound(Sfx::Edge);
@@ -2556,7 +2958,7 @@ impl App {
                     }
                     Action::A | Action::Start => {
                         match self.roms.focused_sidebar_item() {
-                            RomsSidebarItem::AllCards | RomsSidebarItem::Card(_) => {
+                            RomsSidebarItem::AllCards | RomsSidebarItem::Card(_) | RomsSidebarItem::Manual => {
                                 if !self.roms.games.is_empty() {
                                     self.roms.in_content = true;
                                     self.roms.moved = self.time;
@@ -2626,6 +3028,7 @@ impl App {
                         RomsToolAction::FastScan => self.start_roms_scan(ScanMode::Fast, None),
                         RomsToolAction::DeepScan => self.start_roms_scan(ScanMode::Deep, None),
                         RomsToolAction::SyncRules => self.start_roms_sync_rules(true),
+                        RomsToolAction::ImportSaves => self.start_batch_save_scan(),
                         RomsToolAction::ClearOfflineCards => {
                             self.prompt_clear_all_offline_rom_cards();
                         }
@@ -2665,7 +3068,7 @@ impl App {
                     _ => {}
                 }
             } else {
-                let n = self.roms.games.len();
+                let n = self.roms.grid_tile_count();
                 let cols = self.roms.grid_cols.get().max(1);
                 match a {
                     Action::Up => {
@@ -2729,7 +3132,12 @@ impl App {
                         self.open_focused_rom_detail();
                     }
                     Action::Start => {
-                        self.activate_focused_rom_game();
+                        if self.roms.is_add_manual_tile_focused() {
+                            self.ui_sound(Sfx::Confirm);
+                            self.open_manual_runtime_picker();
+                        } else {
+                            self.activate_focused_rom_game();
+                        }
                     }
                     _ => {}
                 }
@@ -2750,6 +3158,7 @@ impl App {
                 .cards
                 .get(i)
                 .map(|c| RomsScope::Card(c.volume_key.clone())),
+            RomsSidebarItem::Manual => Some(RomsScope::Manual),
             RomsSidebarItem::Tools => None,
         };
         if let Some(scope) = next_scope {
@@ -2763,6 +3172,1031 @@ impl App {
                 self.want_visible_rom_icons();
             }
         }
+    }
+
+    // =========================================================================
+    // T#329 Additional Binding (`Page::RomMatchPicker`), Rename, Manual Tab,
+    // and T#337 Legacy Battery Save Discovery & Import
+    // =========================================================================
+
+    /// Refreshes the cached single-game legacy save candidate for `Page::AppDetails`.
+    pub(super) fn refresh_detail_save_for(&mut self, app_id: &str) {
+        let Some(row) = self.roms.find_row_by_id(app_id).cloned() else {
+            self.roms.detail_save = None;
+            return;
+        };
+        let mut cache = rom_saves::DirCache::default();
+        let cand = rom_saves::discover_save_for_game(
+            &self.prefix,
+            self.library.profile(),
+            &self.mounted_volumes,
+            &row,
+            self.lang_code(),
+            &mut cache,
+        );
+        self.roms.detail_save = Some((app_id.to_owned(), cand));
+    }
+
+    /// Persists a custom display title (or resets to default if empty) for a ROM.
+    pub(super) fn apply_rom_rename(
+        &mut self,
+        file_key: &str,
+        app_id: &str,
+        is_manual: bool,
+        new_title: &str,
+    ) {
+        let trimmed = new_title.trim();
+        let fk = file_key.to_owned();
+        let aid = app_id.to_owned();
+        let title_owned = trimmed.to_owned();
+        match rom_overrides::update(&self.prefix, |ov| {
+            if is_manual {
+                if let Some(m) = ov.manual_games.iter_mut().find(|m| m.id == aid) {
+                    m.title = (!title_owned.is_empty()).then(|| title_owned.clone());
+                }
+            }
+            ov.set_title(fk, title_owned);
+        }) {
+            Ok((next_ov, ())) => {
+                self.roms.overrides = next_ov;
+                self.rebuild_roms_games(Some(app_id));
+                self.apps_revision += 1;
+                self.revision += 1;
+                self.toast(self.t(T::RomsRenamedToast));
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+        }
+    }
+
+    /// Opens `Page::RomMatchPicker` showing all unclaimed same-platform Store shells
+    /// for an unmatched generic ROM or an existing user-attached Additional Binding.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_rom_match_picker(
+        &mut self,
+        file_key: String,
+        platform: String,
+        old_app_id: String,
+        volume_key: String,
+        display_path: String,
+        zip_entry: Option<String>,
+        zip_entry_b64: Option<String>,
+        current_title: String,
+    ) {
+        let installed_ids: HashSet<String> = self
+            .apps
+            .iter()
+            .filter(|a| !a.manifest.is_generic_rom_descriptor())
+            .map(|a| a.id().to_owned())
+            .collect();
+        let current_target = self
+            .roms
+            .overrides
+            .additional_binding_for(&file_key)
+            .map(|b| b.id.as_str());
+        let fname_for_match = display_path.clone();
+        let zip_for_match = zip_entry.clone();
+        let candidates = filter_unclaimed_picker_shells(
+            &self.roms.rules.entries,
+            &platform,
+            &self.roms.occupied_game_ids,
+            current_target,
+            &installed_ids,
+            self.lang_code(),
+            |entry| {
+                local_assets::rule_tree::filename_matches_game_title(
+                    &fname_for_match,
+                    zip_for_match.as_deref(),
+                    &entry.id,
+                    &entry.name,
+                    &entry.names,
+                )
+            },
+        );
+        self.roms.picker = Some(RomMatchPickerState {
+            file_key,
+            platform,
+            old_app_id,
+            volume_key,
+            display_path,
+            zip_entry,
+            zip_entry_b64,
+            current_title,
+            candidates,
+        });
+        self.redesign.search.picker_query.clear();
+        self.redesign.search.picker_list_sel = 0;
+        self.redesign.search.picker_index_key = (u64::MAX, self.lang());
+        self.redesign.search.ime = crate::ime::Ime::default();
+        self.redesign.search.focus_list = true;
+        self.push(Page::RomMatchPicker);
+        self.sync_search_indices();
+        self.redesign.drawer = super::Drawer::Search;
+        self.revision += 1;
+        self.ui_sound(Sfx::Confirm);
+    }
+
+    /// Confirms the currently selected Store shell in `Page::RomMatchPicker`,
+    /// saves the pure-positive `AdditionalBinding`, migrates any played generic saves,
+    /// cleans up any redundant generic shell, and opens the target Store page/details.
+    pub(super) fn confirm_rom_match_picker(&mut self) {
+        let rows = self.picker_list_rows();
+        if rows.is_empty() {
+            self.ui_sound(Sfx::Edge);
+            return;
+        }
+        let sel = self.redesign.search.picker_list_sel.min(rows.len() - 1);
+        let chosen = rows[sel].candidate.clone();
+        let Some(picker) = self.roms.picker.take() else {
+            return;
+        };
+        let binding = AdditionalBinding {
+            repo: chosen.repo.clone(),
+            id: chosen.id.clone(),
+            volume_key: Some(picker.volume_key.clone()),
+            display_path: Some(picker.display_path.clone()),
+            zip_entry: picker.zip_entry.clone(),
+            zip_entry_b64: picker.zip_entry_b64.clone(),
+        };
+        let fk = picker.file_key.clone();
+        let updated = match rom_overrides::update(&self.prefix, |ov| {
+            ov.set_additional_binding(fk, binding);
+        }) {
+            Ok((ov, ())) => ov,
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+                self.roms.picker = Some(picker);
+                return;
+            }
+        };
+        self.roms.overrides = updated;
+
+        // If the ROM previously ran under an installed generic shell (`io.gizlet.rom.*`),
+        // migrate its battery saves to the newly bound Store shell's exact entry stem and
+        // remove the now-redundant generic shell so Home doesn't keep a duplicate icon.
+        if picker.old_app_id != chosen.id && picker.old_app_id.starts_with("io.gizlet.rom.") {
+            let src_stem = self
+                .roms
+                .find_row_by_id(&picker.old_app_id)
+                .and_then(|r| {
+                    rom_catalog::resolve_rom_entry_stem(
+                        r,
+                        &picker.display_path,
+                        picker.zip_entry.as_deref(),
+                    )
+                })
+                .or_else(|| Some("game".to_owned()));
+            let dst_stem = self
+                .roms
+                .rules
+                .entries
+                .iter()
+                .find(|r| {
+                    !r.generic
+                        && r.id == chosen.id
+                        && r.repo.eq_ignore_ascii_case(&chosen.repo)
+                        && r.entry.is_some()
+                })
+                .or_else(|| {
+                    self.roms
+                        .rules
+                        .entries
+                        .iter()
+                        .find(|r| !r.generic && r.id == chosen.id && r.entry.is_some())
+                })
+                .and_then(|r| r.entry.as_deref())
+                .and_then(|entry| {
+                    let fname = entry.rsplit('/').next().unwrap_or(entry);
+                    rom_saves::rom_filename_stem(fname)
+                })
+                .or_else(|| Some("game".to_owned()));
+            let (_, migration_errors) = rom_saves::migrate_saves_across_all_profiles(
+                &self.library,
+                &picker.old_app_id,
+                &chosen.id,
+                src_stem.as_deref(),
+                dst_stem.as_deref(),
+            );
+            if migration_errors.is_empty() {
+                if self.apps.iter().any(|a| a.id() == picker.old_app_id) {
+                    let _ = self.library.remove(&picker.old_app_id);
+                    self.force_apps_refresh();
+                }
+            } else {
+                let reason = migration_errors
+                    .iter()
+                    .map(|(p, e)| format!("{p}: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.toast(T::Failed.fmt(self.lang(), &[&reason]));
+            }
+        }
+
+        // If the target Store shell is already installed, bind its primary slot immediately.
+        if self.apps.iter().any(|a| a.id() == chosen.id) {
+            let _ = local_assets::bind_rom_source_manual(
+                &self.prefix,
+                &chosen.id,
+                &chosen.primary_slot,
+                &picker.volume_key,
+                &picker.display_path,
+                picker.zip_entry.as_deref(),
+                picker.zip_entry_b64.as_deref(),
+                &self.mounted_volumes,
+            );
+            self.refresh_asset_state();
+        }
+
+        self.redesign.drawer = super::Drawer::None;
+        self.rebuild_roms_games(Some(&chosen.id));
+
+        // Pop `Page::RomMatchPicker` (and the old generic `Page::AppDetails` underneath).
+        while matches!(self.page(), Page::RomMatchPicker | Page::AppDetails) && self.pages.len() > 1 {
+            self.pages.pop();
+        }
+
+        if let Some(row) = self.roms.find_row_by_id(&chosen.id).cloned() {
+            self.open_rom_game_detail(&row);
+        } else {
+            self.open_rom_detail_by_meta(
+                &chosen.id,
+                &chosen.repo,
+                &chosen.name,
+                &chosen.names,
+                &[],
+                Some(&chosen.platform),
+                None,
+                None,
+            );
+        }
+        let l = self.lang();
+        self.toast(T::RomsMatchBoundToast.fmt(l, &[&chosen.display_name]));
+        self.revision += 1;
+    }
+
+    /// Removes a user-added positive `AdditionalBinding` (zero negative rules: simply deletes the entry).
+    pub(super) fn clear_additional_binding(&mut self, file_key: &str, app_id: &str) {
+        let fk = file_key.to_owned();
+        let aid = app_id.to_owned();
+        match rom_overrides::update(&self.prefix, |ov| {
+            ov.remove_additional_binding(&fk);
+            ov.remove_additional_binding_by_id(&aid);
+        }) {
+            Ok((ov, ())) => {
+                self.roms.overrides = ov;
+                if let Some(pkg) = self.apps.iter().find(|a| a.id() == app_id).cloned() {
+                    if let Some(slot) = pkg.manifest.assets.iter().find(|a| {
+                        a.kind == gizlet_packages::apps::AssetKind::File
+                            && !a.name.to_ascii_lowercase().starts_with("bios")
+                    }) {
+                        let _ = local_assets::unbind(&self.library, app_id, &slot.name);
+                        let _ = local_assets::bind_single_app_from_file_index(
+                            &self.prefix,
+                            &pkg.manifest,
+                            &self.mounted_volumes,
+                        );
+                    }
+                    self.refresh_asset_state();
+                }
+                self.rebuild_roms_games(None);
+                if self.page() == Page::AppDetails && self.selected_app().is_none() {
+                    self.roms.detail_game = None;
+                    if self.pages.len() > 1 {
+                        self.pages.pop();
+                    }
+                }
+                self.toast(self.t(T::RomsMatchClearedToast));
+                self.revision += 1;
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+        }
+    }
+
+    /// Step 1 of the orthogonal `手动添加` workflow: pick emulator Runtime first.
+    pub(super) fn open_manual_runtime_picker(&mut self) {
+        if self.kids {
+            return;
+        }
+        let l = self.lang();
+        let lc = self.lang_code();
+        let installed_specs = self.cached_installed_runtime_specs();
+        let mut descs: Vec<&gizlet_packages::rom_catalog::RomRuleEntry> =
+            rom_catalog::builtin_generic_descriptors().iter().collect();
+        descs.sort_by(|a, b| {
+            let a_inst = a
+                .runner
+                .as_deref()
+                .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()))
+                || a.runner_id
+                    .as_deref()
+                    .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()));
+            let b_inst = b
+                .runner
+                .as_deref()
+                .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()))
+                || b.runner_id
+                    .as_deref()
+                    .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()));
+            b_inst
+                .cmp(&a_inst)
+                .then_with(|| {
+                    canonical_platform_order(a.platform.as_deref().unwrap_or("other"))
+                        .cmp(&canonical_platform_order(b.platform.as_deref().unwrap_or("other")))
+                })
+                .then_with(|| a.name_for(lc).cmp(b.name_for(lc)))
+        });
+
+        let mut buttons = Vec::with_capacity(descs.len() + 1);
+        for d in descs {
+            let plat_name = self
+                .rom_platform_label(d.platform.as_deref())
+                .unwrap_or_else(|| d.name_for(lc).to_owned());
+            let rt_summary = descriptor_runtime_label(d);
+            let is_inst = d
+                .runner
+                .as_deref()
+                .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()))
+                || d.runner_id
+                    .as_deref()
+                    .is_some_and(|r| installed_specs.contains(&r.to_ascii_lowercase()));
+            let tag = if is_inst {
+                T::RomsManualInstalledTag.get(l)
+            } else {
+                T::RomsManualDownloadTag.get(l)
+            };
+            buttons.push((
+                format!("{plat_name} · {rt_summary} · {tag}"),
+                DialogAction::RomManualPickRuntime {
+                    descriptor_id: d.id.clone(),
+                },
+            ));
+        }
+        buttons.push((T::Cancel.get(l).into(), DialogAction::Close));
+
+        self.dialog = Some(Dialog {
+            title: T::RomsManualPickRuntime.get(l).into(),
+            details: Vec::new(),
+            warning: None,
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    /// Step 1.5 of `手动添加`: choose storage card (auto-skipped if only 1 online card).
+    pub(super) fn open_manual_card_or_file_browser(&mut self, descriptor_id: String) {
+        self.mounted_volumes = MountedVolumes::detect();
+        let vols = self.mounted_volumes.scannable_volumes(&self.prefix);
+        let l = self.lang();
+        if vols.is_empty() {
+            self.toast(T::RomsManualNoCardsToast.get(l));
+            return;
+        }
+        if vols.len() == 1 {
+            let v = &vols[0];
+            let start = self.manual_browser_start_dir(&descriptor_id, &v.mount_root);
+            self.open_manual_file_browser(descriptor_id, v.key.clone(), start, false, 0);
+            return;
+        }
+        let mut buttons: Vec<(String, DialogAction)> = vols
+            .iter()
+            .map(|v| {
+                let lbl = if v.label.trim().is_empty() {
+                    v.key.clone()
+                } else {
+                    format!("{} ({})", v.label, v.mount_root.display())
+                };
+                (
+                    lbl,
+                    DialogAction::RomManualPickCard {
+                        descriptor_id: descriptor_id.clone(),
+                        volume_key: v.key.clone(),
+                    },
+                )
+            })
+            .collect();
+        buttons.push((T::Cancel.get(l).into(), DialogAction::Close));
+        self.dialog = Some(Dialog {
+            title: T::RomsManualPickCard.get(l).into(),
+            details: Vec::new(),
+            warning: None,
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    pub(super) fn manual_browser_start_dir(&self, descriptor_id: &str, vol_root: &std::path::Path) -> PathBuf {
+        let desc = rom_catalog::builtin_generic_descriptors()
+            .iter()
+            .find(|d| d.id == descriptor_id);
+        if let Some(plat) = desc.and_then(|d| d.platform.as_deref()) {
+            let reg = gizlet_base::platforms::current();
+            for hint in reg.folder_hints(plat) {
+                for base in [vol_root.join("roms"), vol_root.join("Roms"), vol_root.to_path_buf()] {
+                    let cand = base.join(hint);
+                    if cand.is_dir() {
+                        return cand;
+                    }
+                }
+            }
+        }
+        for fallback in ["roms", "Roms", "ROMS"] {
+            let cand = vol_root.join(fallback);
+            if cand.is_dir() {
+                return cand;
+            }
+        }
+        vol_root.to_path_buf()
+    }
+
+    /// Step 2 of `手动添加`: paginated extension-filtered directory browser inside one mounted card.
+    pub(super) fn open_manual_file_browser(
+        &mut self,
+        descriptor_id: String,
+        volume_key: String,
+        dir: PathBuf,
+        show_all: bool,
+        page: usize,
+    ) {
+        const PAGE_SIZE: usize = 60;
+        let l = self.lang();
+        let Some(vol) = self
+            .mounted_volumes
+            .volumes
+            .iter()
+            .find(|v| v.key == volume_key)
+            .cloned()
+        else {
+            self.toast(T::RomsManualNoCardsToast.get(l));
+            return;
+        };
+        let Some(desc) = rom_catalog::builtin_generic_descriptors()
+            .iter()
+            .find(|d| d.id == descriptor_id)
+        else {
+            return;
+        };
+        let safe_dir = if dir.starts_with(&vol.mount_root) && dir.is_dir() {
+            dir
+        } else {
+            vol.mount_root.clone()
+        };
+        let allow_transparent_zip = !desc.platform.as_deref().is_some_and(|p| {
+            gizlet_base::platforms::current().preserves_rom_stem(p)
+        });
+
+        let mut buttons: Vec<(String, DialogAction)> = Vec::new();
+        if safe_dir != vol.mount_root {
+            if let Some(parent) = safe_dir.parent().filter(|p| p.starts_with(&vol.mount_root)) {
+                buttons.push((
+                    T::AssetBrowseParent.get(l).into(),
+                    DialogAction::RomManualBrowse {
+                        descriptor_id: descriptor_id.clone(),
+                        volume_key: volume_key.clone(),
+                        dir: parent.to_path_buf(),
+                        show_all,
+                        page: 0,
+                    },
+                ));
+            }
+        }
+        let toggle_lbl = if show_all {
+            T::RomsManualFilterSupported.get(l)
+        } else {
+            T::RomsManualShowAllFiles.get(l)
+        };
+        buttons.push((
+            toggle_lbl.into(),
+            DialogAction::RomManualBrowse {
+                descriptor_id: descriptor_id.clone(),
+                volume_key: volume_key.clone(),
+                dir: safe_dir.clone(),
+                show_all: !show_all,
+                page: 0,
+            },
+        ));
+
+        let mut entries: Vec<(bool, String, PathBuf)> = std::fs::read_dir(&safe_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if ft.is_symlink() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let path = e.path();
+                if ft.is_dir() {
+                    if local_assets::is_forbidden_dir_name(&name.to_ascii_lowercase()) {
+                        return None;
+                    }
+                    Some((true, name, path))
+                } else if ft.is_file() {
+                    if show_all || file_matches_descriptor(&name, desc, allow_transparent_zip) {
+                        Some((false, name, path))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+
+        let total_pages = entries.len().div_ceil(PAGE_SIZE).max(1);
+        let cur_page = page.min(total_pages - 1);
+        let start_idx = cur_page * PAGE_SIZE;
+        let end_idx = (start_idx + PAGE_SIZE).min(entries.len());
+
+        if cur_page > 0 {
+            buttons.push((
+                T::RomsManualPrevPage.fmt(l, &[&cur_page.to_string(), &total_pages.to_string()]),
+                DialogAction::RomManualBrowse {
+                    descriptor_id: descriptor_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    show_all,
+                    page: cur_page - 1,
+                },
+            ));
+        }
+
+        for (is_dir, name, path) in &entries[start_idx..end_idx] {
+            if *is_dir {
+                buttons.push((
+                    format!("{name}/"),
+                    DialogAction::RomManualBrowse {
+                        descriptor_id: descriptor_id.clone(),
+                        volume_key: volume_key.clone(),
+                        dir: path.clone(),
+                        show_all,
+                        page: 0,
+                    },
+                ));
+            } else {
+                buttons.push((
+                    name.clone(),
+                    DialogAction::RomManualSelectFile {
+                        descriptor_id: descriptor_id.clone(),
+                        volume_key: volume_key.clone(),
+                        path: path.clone(),
+                    },
+                ));
+            }
+        }
+
+        if cur_page + 1 < total_pages {
+            buttons.push((
+                T::RomsManualNextPage.fmt(
+                    l,
+                    &[&(cur_page + 2).to_string(), &total_pages.to_string()],
+                ),
+                DialogAction::RomManualBrowse {
+                    descriptor_id: descriptor_id.clone(),
+                    volume_key: volume_key.clone(),
+                    dir: safe_dir.clone(),
+                    show_all,
+                    page: cur_page + 1,
+                },
+            ));
+        }
+        buttons.push((T::Cancel.get(l).into(), DialogAction::Close));
+
+        let base_title = safe_dir
+            .strip_prefix(&vol.mount_root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("{} / {r}", vol.label))
+            .unwrap_or_else(|| {
+                if vol.label.trim().is_empty() {
+                    T::RomsManualPickFile.get(l).into()
+                } else {
+                    vol.label.clone()
+                }
+            });
+        let rel_title = if total_pages > 1 {
+            format!("{base_title} ({}/{total_pages})", cur_page + 1)
+        } else {
+            base_title
+        };
+        self.dialog = Some(Dialog {
+            title: rel_title,
+            details: Vec::new(),
+            warning: None,
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    /// Finalizes creating an orthogonal manual ROM game entry in `rom-overrides.json`.
+    pub(super) fn create_manual_rom_game(
+        &mut self,
+        descriptor_id: &str,
+        volume_key: &str,
+        path: &std::path::Path,
+    ) {
+        let l = self.lang();
+        let Some(desc) = rom_catalog::builtin_generic_descriptors()
+            .iter()
+            .find(|d| d.id == descriptor_id)
+        else {
+            return;
+        };
+        let Some(vol) = self
+            .mounted_volumes
+            .volumes
+            .iter()
+            .find(|v| v.key == volume_key)
+            .cloned()
+        else {
+            self.toast(T::RomsManualNoCardsToast.get(l));
+            return;
+        };
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            self.toast(T::Failed.fmt(l, &[&path.display().to_string()]));
+            return;
+        };
+        let resolve_root = local_assets::file_index::load_volume_file_index(&self.prefix, &vol.key)
+            .map(|fi| local_assets::resolve_file_index_root(&vol, &fi))
+            .unwrap_or_else(|| vol.mount_root.clone());
+        let Ok(rel) = canonical
+            .strip_prefix(&resolve_root)
+            .or_else(|_| canonical.strip_prefix(&vol.mount_root))
+        else {
+            self.toast(T::RomsManualNoCardsToast.get(l));
+            return;
+        };
+        let display_path = rel.to_string_lossy().replace('\\', "/");
+
+        let plat = desc.platform.as_deref().unwrap_or("other");
+        let keeps_zip_intact = gizlet_base::platforms::current().preserves_rom_stem(plat)
+            || descriptor_extensions(desc).iter().any(|e| e == ".zip");
+        let allowed_exts: BTreeSet<String> = descriptor_extensions(desc).into_iter().collect();
+        let (zip_entry, zip_entry_b64) =
+            match local_assets::inspect_single_rom_zip(&canonical, &allowed_exts, keeps_zip_intact)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.toast(T::Failed.fmt(l, &[&err]));
+                    return;
+                }
+            };
+
+        let runner = desc.runner.clone().unwrap_or_default();
+        let runner_id = desc
+            .runner_id
+            .clone()
+            .or_else(|| runtime_id_for_runner(&runner));
+        let manual_id = rom_overrides::manual_rom_synthetic_id(
+            plat,
+            &runner,
+            &desc.args,
+            volume_key,
+            &display_path,
+            zip_entry.as_deref(),
+            zip_entry_b64.as_deref(),
+        );
+        let entry = ManualRomEntry {
+            id: manual_id.clone(),
+            platform: plat.to_owned(),
+            runner,
+            runner_id,
+            args: desc.args.clone(),
+            entry: desc.entry.clone(),
+            volume_key: volume_key.to_owned(),
+            display_path: display_path.clone(),
+            zip_entry,
+            zip_entry_b64,
+            title: None,
+        };
+        let title_display = entry.display_title();
+        match rom_overrides::update(&self.prefix, |ov| {
+            ov.upsert_manual_game(entry);
+        }) {
+            Ok((ov, ())) => {
+                self.roms.overrides = ov;
+                self.roms.active_scope = RomsScope::Manual;
+                self.roms.sidebar_sel = self.roms.sidebar_index_for_active_scope();
+                self.rebuild_roms_games(Some(&manual_id));
+                self.roms.in_content = true;
+                self.toast(T::RomsManualAddedToast.fmt(l, &[&title_display]));
+                if let Some(row) = self.roms.find_row_by_id(&manual_id).cloned() {
+                    self.open_rom_game_detail(&row);
+                }
+                self.revision += 1;
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err]));
+            }
+        }
+    }
+
+    pub(super) fn prompt_remove_manual_rom(&mut self, app_id: &str) {
+        let l = self.lang();
+        let title = self
+            .roms
+            .overrides
+            .manual_game(app_id)
+            .map(ManualRomEntry::display_title)
+            .unwrap_or_else(|| app_id.to_owned());
+        self.dialog = Some(Dialog {
+            title: T::RomsManualRemove.get(l).into(),
+            details: vec![DialogDetail {
+                text: T::RomsManualRemoveConfirm.fmt(l, &[&title]),
+                danger: false,
+            }],
+            warning: None,
+            buttons: vec![
+                (T::Cancel.get(l).into(), DialogAction::Close),
+                (
+                    T::RomsManualRemove.get(l).into(),
+                    DialogAction::RomManualRemoveConfirm {
+                        app_id: app_id.to_owned(),
+                        title,
+                    },
+                ),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    pub(super) fn remove_manual_rom(&mut self, app_id: &str, title: &str) {
+        let aid = app_id.to_owned();
+        match rom_overrides::update(&self.prefix, |ov| {
+            ov.remove_manual_game(&aid);
+        }) {
+            Ok((ov, ())) => {
+                self.roms.overrides = ov;
+                if self.apps.iter().any(|a| a.id() == app_id) {
+                    let _ = self.library.remove(app_id);
+                    self.force_apps_refresh();
+                }
+                self.rebuild_roms_games(None);
+                if self.page() == Page::AppDetails {
+                    self.roms.detail_game = None;
+                    if self.pages.len() > 1 {
+                        self.pages.pop();
+                    }
+                }
+                let l = self.lang();
+                self.toast(T::RomsManualRemovedToast.fmt(l, &[title]));
+                self.revision += 1;
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(self.lang(), &[&err]));
+            }
+        }
+    }
+
+    /// Single-game T#337 legacy save import confirmation dialog.
+    pub(super) fn open_single_save_import_dialog(&mut self, app_id: &str) {
+        let l = self.lang();
+        let Some(cand) = self
+            .roms
+            .detail_save
+            .as_ref()
+            .filter(|(id, _)| id == app_id)
+            .and_then(|(_, opt)| opt.clone())
+        else {
+            self.toast(T::RomsImportBatchNoneToast.get(l));
+            return;
+        };
+        if cand.state == SaveImportState::AlreadySynced {
+            self.toast(T::RomsImportSaveSynced.get(l));
+            return;
+        }
+        let fname = cand
+            .source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("save");
+        let sz = super::human_size(cand.source_size);
+        let (title, details, btn_lbl, mode) = if cand.state == SaveImportState::Conflict {
+            (
+                T::RomsImportSaveSingleConflictTitle.get(l).into(),
+                vec![
+                    DialogDetail {
+                        text: format!("{fname} ({sz})"),
+                        danger: false,
+                    },
+                    DialogDetail {
+                        text: T::RomsImportSaveSingleConflictDesc.get(l).into(),
+                        danger: true,
+                    },
+                ],
+                T::RomsImportSaveSingleConfirmBtn.get(l).into(),
+                SaveImportMode::AllWithBackup,
+            )
+        } else {
+            (
+                T::RomsImportSaveSingle.get(l).into(),
+                vec![DialogDetail {
+                    text: format!("{} · {fname} ({sz})", cand.game_title),
+                    danger: false,
+                }],
+                T::RomsImportSaveSingle.get(l).into(),
+                SaveImportMode::NewOnly,
+            )
+        };
+        self.dialog = Some(Dialog {
+            title,
+            details,
+            warning: None,
+            buttons: vec![
+                (T::Cancel.get(l).into(), DialogAction::Close),
+                (
+                    btn_lbl,
+                    DialogAction::RomImportSaveSingleConfirm {
+                        app_id: app_id.to_owned(),
+                        mode,
+                    },
+                ),
+            ],
+            focus: 0,
+            opened: self.time,
+        });
+        self.revision += 1;
+    }
+
+    pub(super) fn confirm_single_save_import(&mut self, app_id: &str, mode: SaveImportMode) {
+        let l = self.lang();
+        let Some(cand) = self
+            .roms
+            .detail_save
+            .as_ref()
+            .filter(|(id, _)| id == app_id)
+            .and_then(|(_, opt)| opt.clone())
+        else {
+            return;
+        };
+        match rom_saves::import_one_for_profile(
+            &self.library,
+            self.library.profile(),
+            &cand,
+            mode,
+        ) {
+            Ok(SaveImportAction::ImportedNew) => {
+                self.refresh_detail_save_for(app_id);
+                self.toast(T::RomsImportSaveDoneToast.fmt(l, &[&cand.game_title]));
+            }
+            Ok(SaveImportAction::ImportedWithBackup) => {
+                self.refresh_detail_save_for(app_id);
+                self.toast(T::RomsImportSaveBackupToast.fmt(l, &[&cand.game_title]));
+            }
+            Ok(SaveImportAction::SkippedAlreadySynced) => {
+                self.refresh_detail_save_for(app_id);
+                self.toast(T::RomsImportSaveSynced.get(l));
+            }
+            Ok(SaveImportAction::SkippedConflict) => {
+                self.refresh_detail_save_for(app_id);
+                self.toast(T::RomsImportSaveSingleConflictTitle.get(l));
+            }
+            Err(err) => {
+                self.toast(T::Failed.fmt(l, &[&err]));
+            }
+        }
+        self.revision += 1;
+    }
+
+    /// Background batch discovery across ALL automatic + manual ROMs (`RomsToolAction::ImportSaves`).
+    pub(super) fn start_batch_save_scan(&mut self) {
+        if self.roms.busy() {
+            self.toast(self.t(T::RomsScanBusyToast));
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let profile_root = self.library.profile().to_path_buf();
+        let mut games = self.roms.all_cards_scope_games.clone();
+        games.extend(self.roms.manual_games.iter().cloned());
+        let lang = self.lang_code().to_owned();
+        let (tx, rx) = mpsc::channel();
+        self.roms.save_scan_rx = Some(rx);
+        self.revision += 1;
+        let _ = std::thread::Builder::new()
+            .name("roms-save-scan".into())
+            .spawn(move || {
+                let mounted = MountedVolumes::detect();
+                let found = rom_saves::discover_saves_for_games(
+                    &prefix,
+                    &profile_root,
+                    &mounted,
+                    &games,
+                    &lang,
+                );
+                let _ = tx.send(found);
+            });
+    }
+
+    fn on_batch_save_scan_done(&mut self, candidates: Vec<SaveCandidate>) {
+        let l = self.lang();
+        let new_count = candidates
+            .iter()
+            .filter(|c| c.state == SaveImportState::New)
+            .count();
+        let conflict_count = candidates
+            .iter()
+            .filter(|c| c.state == SaveImportState::Conflict)
+            .count();
+        let synced_count = candidates
+            .iter()
+            .filter(|c| c.state == SaveImportState::AlreadySynced)
+            .count();
+        let actionable = new_count + conflict_count;
+        if actionable == 0 {
+            self.roms.pending_save_candidates.clear();
+            if synced_count > 0 {
+                self.toast(T::RomsImportSaveSynced.get(l));
+            } else {
+                self.toast(T::RomsImportBatchNoneToast.get(l));
+            }
+            return;
+        }
+
+        self.roms.pending_save_candidates = candidates;
+        let mut details = Vec::new();
+        if new_count > 0 {
+            details.push(DialogDetail {
+                text: format!("{}: {new_count}", T::RomsImportBatchNew.get(l)),
+                danger: false,
+            });
+        }
+        if conflict_count > 0 {
+            details.push(DialogDetail {
+                text: format!("{}: {conflict_count}", T::RomsImportBatchConflict.get(l)),
+                danger: true,
+            });
+        }
+        if synced_count > 0 {
+            details.push(DialogDetail {
+                text: format!("{}: {synced_count}", T::RomsImportBatchSynced.get(l)),
+                danger: false,
+            });
+        }
+
+        let mut buttons = vec![(T::Cancel.get(l).into(), DialogAction::Close)];
+        if new_count > 0 {
+            buttons.push((
+                T::RomsImportBatchNewOnlyBtn.fmt(l, &[&new_count.to_string()]),
+                DialogAction::RomImportSavesBatch {
+                    mode: SaveImportMode::NewOnly,
+                },
+            ));
+        }
+        if conflict_count > 0 {
+            buttons.push((
+                T::RomsImportBatchAllBtn.fmt(l, &[&actionable.to_string()]),
+                DialogAction::RomImportSavesBatch {
+                    mode: SaveImportMode::AllWithBackup,
+                },
+            ));
+        }
+
+        self.dialog = Some(Dialog {
+            title: T::RomsImportBatchTitle.fmt(l, &[&actionable.to_string()]),
+            details,
+            warning: None,
+            buttons,
+            focus: 0,
+            opened: self.time,
+        });
+    }
+
+    pub(super) fn start_batch_save_import(&mut self, mode: SaveImportMode) {
+        if self.roms.save_import_rx.is_some() {
+            return;
+        }
+        let candidates = std::mem::take(&mut self.roms.pending_save_candidates);
+        if candidates.is_empty() {
+            return;
+        }
+        let prefix = self.prefix.clone();
+        let profile_root = self.library.profile().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        self.roms.save_import_rx = Some(rx);
+        self.revision += 1;
+        let _ = std::thread::Builder::new()
+            .name("roms-save-import".into())
+            .spawn(move || {
+                let library = Library::new(prefix);
+                let res = rom_saves::import_batch_for_profile(&library, &profile_root, &candidates, mode);
+                let _ = tx.send(res);
+            });
     }
 }
 
@@ -2907,6 +4341,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -2947,6 +4382,8 @@ mod tests {
                         label: "TF2".into(),
                         display_path: "roms/nes/homebrew.nes".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -3033,6 +4470,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -3255,6 +4693,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.nes".into()),
@@ -3282,6 +4721,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.nes".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.nes".into()),
@@ -3298,6 +4738,8 @@ mod tests {
             primary_path: "roms/nes/mario.nes".into(),
             online: true,
             generic_source: None,
+            exact_source: None,
+            manual_source: None,
         };
 
         let mut app = App::with_prefix(prefix.clone(), None);
@@ -3451,6 +4893,7 @@ mod tests {
             color: None,
             device_icon_url: Some("https://example.invalid/contra.png".into()),
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -3491,6 +4934,8 @@ mod tests {
                         label: "TF2".into(),
                         display_path: "roms/nes/contra.nes".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }],
                 ..Default::default()
@@ -3554,6 +4999,7 @@ mod tests {
                 color: None,
                 device_icon_url: Some(format!("https://example.invalid/{plat}-{i:02}.png")),
                 runner: None,
+                runner_id: None,
                 runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
@@ -3577,6 +5023,8 @@ mod tests {
                     label: "TF2".into(),
                     display_path: format!("roms/{plat}/g{i:02}.bin"),
                     zip_entry: None,
+                    zip_entry_b64: None,
+                    hash_verified: false,
                 }],
             });
         }
@@ -3691,6 +5139,7 @@ mod tests {
                 color: None,
                 device_icon_url: None,
                 runner: Some("retroarch".into()),
+                runner_id: None,
                 runtimes: Vec::new(),
                 args: Vec::new(),
                 entry: None,
@@ -3781,6 +5230,8 @@ mod tests {
                         label: label.into(),
                         display_path: "roms/nes/contra.nes".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: false,
                     }],
                 }]
             } else {
@@ -3818,6 +5269,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: None,
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: None,
@@ -4007,6 +5459,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.rag".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.bin".into()),
@@ -4106,6 +5559,8 @@ mod tests {
                             label: "Samsung".into(),
                             display_path: "roms/psx/ok.chd".into(),
                             zip_entry: None,
+                            zip_entry_b64: None,
+                            hash_verified: false,
                         }],
                     },
                     StatelessRuleResult {
@@ -4117,6 +5572,8 @@ mod tests {
                             label: "Samsung".into(),
                             display_path: "bios/scph5501.bin".into(),
                             zip_entry: None,
+                            zip_entry_b64: None,
+                            hash_verified: false,
                         }],
                     },
                 ],
@@ -4138,6 +5595,8 @@ mod tests {
                             label: "EASYROMS".into(),
                             display_path: "roms/nes/contra.nes".into(),
                             zip_entry: None,
+                            zip_entry_b64: None,
+                            hash_verified: false,
                         }],
                     },
                     StatelessRuleResult {
@@ -4149,6 +5608,8 @@ mod tests {
                             label: "EASYROMS".into(),
                             display_path: "bios/disksys.rom".into(),
                             zip_entry: None,
+                            zip_entry_b64: None,
+                            hash_verified: false,
                         }],
                     },
                 ],
@@ -4221,6 +5682,7 @@ mod tests {
             color: None,
             device_icon_url: None,
             runner: Some("io.gizlet.runtime.rag".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: Vec::new(),
             entry: Some("rom.gba".into()),
@@ -4277,6 +5739,8 @@ mod tests {
                         label: "CardA".into(),
                         display_path: "roms/gba/rev-a.gba".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: true,
                     }],
                 }],
                 ..Default::default()
@@ -4295,6 +5759,8 @@ mod tests {
                         label: "CardB".into(),
                         display_path: "roms/gba/rev-b.gba".into(),
                         zip_entry: None,
+                        zip_entry_b64: None,
+                        hash_verified: true,
                     }],
                 }],
                 ..Default::default()
@@ -4442,6 +5908,7 @@ mod tests {
             color: Some("#d9484d".into()),
             device_icon_url: None,
             runner: Some("io.gizlet.runtime-rag".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: vec!["--core".into(), "nestopia".into()],
             entry: Some("rom/game.nes".into()),
@@ -4759,6 +6226,7 @@ mod tests {
             color: Some("#d9484d".into()),
             device_icon_url: None,
             runner: Some("github.com/gizlet/runtime-rag".into()),
+            runner_id: None,
             runtimes: Vec::new(),
             args: vec!["--core".into(), "nestopia".into()],
             entry: Some("rom/game.nes".into()),
@@ -4783,6 +6251,8 @@ mod tests {
                 zip_entry: None,
                 zip_entry_b64: None,
             }),
+            exact_source: None,
+            manual_source: None,
         };
 
         app.open_rom_game_detail(&mk_generic(RomGameState::NeedPrepare));
@@ -4801,5 +6271,114 @@ mod tests {
         assert!(off_items.iter().any(|i| matches!(i.value, ItemValue::Notice { .. })));
 
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn manual_file_browser_paginates_beyond_120_and_opens_uninstalled_manual_detail() {
+        let base = std::env::temp_dir().join(format!(
+            "gizlet-roms-manual-page-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let prefix = base.join("data");
+        let card = base.join("tf2");
+        let gba_dir = card.join("roms/gba");
+        std::fs::create_dir_all(&gba_dir).unwrap();
+        std::fs::create_dir_all(&prefix).unwrap();
+        for i in 0..145 {
+            std::fs::write(gba_dir.join(format!("game_{i:03}.gba")), b"GBA").unwrap();
+        }
+
+        let mut app = App::with_prefix(prefix.clone(), None);
+        let card_canon = std::fs::canonicalize(&card).unwrap();
+        app.mounted_volumes = gizlet_packages::local_assets::MountedVolumes::from_volumes(vec![
+            gizlet_packages::local_assets::VolumeInfo {
+                key: "uuid:TF2-PAGE".into(),
+                label: "TF2".into(),
+                mount_root: card_canon.clone(),
+            },
+        ]);
+        let gba_desc = rom_catalog::builtin_generic_descriptors()
+            .iter()
+            .find(|d| d.platform.as_deref() == Some("gba"))
+            .expect("builtin gba descriptor")
+            .id
+            .clone();
+
+        // Page 0: has game_000..game_059 + Next button, no Prev button.
+        app.open_manual_file_browser(
+            gba_desc.clone(),
+            "uuid:TF2-PAGE".into(),
+            card_canon.join("roms/gba"),
+            false,
+            0,
+        );
+        let dlg0 = app.dialog.as_ref().expect("page 0 dialog");
+        assert!(dlg0.title.contains("(1/3)"), "title={}", dlg0.title);
+        assert!(dlg0.buttons.iter().any(|(lbl, _)| lbl == "game_000.gba"));
+        assert!(!dlg0.buttons.iter().any(|(lbl, _)| lbl == "game_144.gba"));
+        assert!(dlg0.buttons.iter().any(|(_, a)| matches!(a, DialogAction::RomManualBrowse { page: 1, .. })));
+
+        // Page 2: reaches game_144.gba (beyond 120) and exposes Prev button.
+        app.open_manual_file_browser(
+            gba_desc.clone(),
+            "uuid:TF2-PAGE".into(),
+            card_canon.join("roms/gba"),
+            false,
+            2,
+        );
+        let dlg2 = app.dialog.as_ref().expect("page 2 dialog");
+        assert!(dlg2.title.contains("(3/3)"), "title={}", dlg2.title);
+        assert!(dlg2.buttons.iter().any(|(lbl, _)| lbl == "game_144.gba"));
+        assert!(dlg2.buttons.iter().any(|(_, a)| matches!(a, DialogAction::RomManualBrowse { page: 1, .. })));
+
+        // Shared `open_rom_game_detail` opens an uninstalled manual game cleanly (e.g. from search list).
+        let manual_row = RomGameRow {
+            repo: String::new(),
+            id: "io.gizlet.manual.gba.deadbeef1234".into(),
+            platform: Some("gba".into()),
+            name: "game_144".into(),
+            names: BTreeMap::new(),
+            tags: Vec::new(),
+            color: None,
+            device_icon_url: None,
+            runner: Some("github.com/gizlet/runtime-rag".into()),
+            runner_id: None,
+            runtimes: Vec::new(),
+            args: vec!["--core".into(), "mgba".into()],
+            entry: Some("rom/game.gba".into()),
+            can_direct_launch: true,
+            slots: Arc::from([]),
+            state: RomGameState::NeedPrepare,
+            installed: false,
+            runtime_installed: false,
+            matched_slots: 1,
+            required_slots: 1,
+            missing_slot_names: Vec::new(),
+            volume_keys: vec!["uuid:TF2-PAGE".into()],
+            primary_card_name: "TF2".into(),
+            primary_path: "roms/gba/game_144.gba".into(),
+            online: true,
+            generic_source: None,
+            exact_source: None,
+            manual_source: Some(ManualRomEntry {
+                id: "io.gizlet.manual.gba.deadbeef1234".into(),
+                platform: "gba".into(),
+                runner: "github.com/gizlet/runtime-rag".into(),
+                runner_id: None,
+                args: vec!["--core".into(), "mgba".into()],
+                entry: Some("rom/game.gba".into()),
+                volume_key: "uuid:TF2-PAGE".into(),
+                display_path: "roms/gba/game_144.gba".into(),
+                zip_entry: None,
+                zip_entry_b64: None,
+                title: None,
+            }),
+        };
+        app.open_rom_game_detail(&manual_row);
+        assert_eq!(app.page(), Page::AppDetails);
+        assert!(app.selected_pending_rom().is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -518,7 +518,7 @@ mod tests {
         repeater.step_at(&[Action::Home, Action::A], &[Action::Home], 0.016, t0 + ms(16), &mut f2);
         assert_eq!(f2.pressed, [Action::A]);
 
-        // 3. Release arms the 200 ms cooldown; bounce 20 ms later is suppressed.
+        // 3. Release arms the 60 ms cooldown; bounce 20 ms later is suppressed.
         let mut f3 = Input::default();
         repeater.step_at(&[], &[], 0.016, t0 + ms(80), &mut f3);
         assert!(f3.pressed.is_empty());
@@ -527,20 +527,20 @@ mod tests {
         repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(100), &mut f4);
         assert!(f4.pressed.is_empty(), "single-frame release bounce must be suppressed");
 
-        // 4. Cooldown extended to t0 + 300 ms; still blocked at 299 ms, allowed at 300 ms.
+        // 4. Cooldown extended to t0 + 160 ms; still blocked at 159 ms, allowed after release + 60 ms.
         let mut f5 = Input::default();
-        repeater.step_at(&[Action::Home], &[Action::Home], 0.016, t0 + ms(299), &mut f5);
+        repeater.step_at(&[Action::Home], &[Action::Home], 0.016, t0 + ms(159), &mut f5);
         assert!(f5.pressed.is_empty());
 
-        // Release the suppressed hold at 310 ms -> cooldown until 510 ms.
-        repeater.step_at(&[], &[], 0.016, t0 + ms(310), &mut Input::default());
+        // Release the suppressed hold at 170 ms -> cooldown until 230 ms.
+        repeater.step_at(&[], &[], 0.016, t0 + ms(170), &mut Input::default());
         let mut f6 = Input::default();
-        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(510), &mut f6);
-        assert_eq!(f6.pressed, [Action::Home], "single-frame clean tap (e.g. pulse_mode) fires at 200 ms boundary");
+        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(230), &mut f6);
+        assert_eq!(f6.pressed, [Action::Home], "single-frame clean tap (e.g. pulse_mode) fires at 60 ms boundary");
 
         // 5. Immediate follow-up bounce after single-frame tap is suppressed.
         let mut f7 = Input::default();
-        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(530), &mut f7);
+        repeater.step_at(&[Action::Home], &[], 0.016, t0 + ms(250), &mut f7);
         assert!(f7.pressed.is_empty());
     }
 }

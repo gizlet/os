@@ -11,7 +11,7 @@ const LAYERS: [&[&str]; 8] = [
     &["device"],
     &["account"],
     &["packages"],
-    &["ai", "cast", "controllers", "diagnostics", "print", "usb-link"],
+    &["ai", "cast", "controllers", "diagnostics", "print", "screenshots", "usb-link"],
     &["session"],
     &["remote"],
     &["cli", "system-ui"],

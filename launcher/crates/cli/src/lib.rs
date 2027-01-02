@@ -118,6 +118,8 @@ PROFILE is a profile's ID or name.
                          remove one cached volume from asset-index.json (keeps files)
   assets bind APP_ID SLOT PATH
                          manually bind a local directory, ROM file, or single-ROM .zip
+  screenshot take [--app ID] | list [--json] | export [--to tf1|tf2] [--all | PATH] | delete PATH
+                         capture, list, export to TF1/TF2, or delete screenshots
   assets import APP_ID SLOT ARCHIVE
                          import a local .zip or .gzla into device/user-assets/
   assets unbind APP_ID SLOT
@@ -417,6 +419,7 @@ pub fn main(args: &[String]) -> i32 {
         ("system", [sub]) if sub == "ssh-inhibit" => ssh_inhibit_command(),
         ("storage", rest) => storage_command(&library, rest),
         ("print", rest) => gizlet_print::cli::main(rest),
+        ("screenshot" | "screenshots", rest) => screenshot_command(&library, rest),
         #[cfg(unix)]
         ("download" | "shared", rest) => gizlet_packages::downloads::command(&library, command, rest),
         ("install" | "uninstall" | "remove" | "list" | "run" | "start" | "target", _) => {
@@ -1877,6 +1880,160 @@ fn storage_command(library: &Library, args: &[String]) -> Result<(), String> {
         _ => Err(format!(
             "usage: gizlet system storage status [--json] | migrate-v2 [--yes] [--no-reboot] | finish-migrate-v2 [--json]\n{USAGE}"
         )),
+    }
+}
+
+fn screenshot_command(library: &Library, args: &[String]) -> Result<(), String> {
+    let profile_dir = Profiles::new(library.prefix().to_path_buf()).current_dir_or_mount();
+    let lang = settings::Settings::load(&settings::settings_path(&profile_dir))
+        .language
+        .resolve_with_default(settings::load_default_language(library.prefix()))
+        .app_code();
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { &[] as &[String] } else { &args[1..] };
+    match sub {
+        "take" => {
+            let mut app_id: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--app" if i + 1 < rest.len() => {
+                        app_id = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option {other:?}\nusage: gizlet screenshot take [--app ID] [--json]")),
+                }
+            }
+            let entry = gizlet_screenshots::capture_and_save(&profile_dir, app_id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?);
+            } else {
+                println!("{} ({}x{}, {} bytes)", entry.path.display(), entry.width, entry.height, entry.size);
+            }
+            Ok(())
+        }
+        "list" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let index = gizlet_screenshots::store::list_for_library(&profile_dir, library, lang);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?);
+            } else if index.items.is_empty() {
+                println!("no screenshots");
+            } else {
+                for item in &index.items {
+                    let src = match item.source {
+                        gizlet_screenshots::ScreenshotSource::System => "system",
+                        gizlet_screenshots::ScreenshotSource::App => "app",
+                    };
+                    println!(
+                        "{src}\t{}\t{}x{}\t{}\t{}",
+                        item.app_id,
+                        item.width,
+                        item.height,
+                        item.size,
+                        item.path.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        "export" => {
+            let mut want_to: Option<&str> = None;
+            let mut want_all = false;
+            let mut single_path: Option<std::path::PathBuf> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--to" if i + 1 < rest.len() => {
+                        want_to = Some(rest[i + 1].as_str());
+                        i += 2;
+                    }
+                    "--all" => {
+                        want_all = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    arg if !arg.starts_with('-') && single_path.is_none() => {
+                        single_path = Some(std::path::PathBuf::from(arg));
+                        i += 1;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown argument {other:?}\nusage: gizlet screenshot export [--to tf1|tf2] [--all | PATH] [--json]"
+                        ));
+                    }
+                }
+            }
+            let targets = gizlet_screenshots::export::detect_export_targets(library.prefix());
+            let target = match want_to {
+                Some("tf1") => targets
+                    .into_iter()
+                    .find(|t| t.kind == gizlet_screenshots::ExportTargetKind::Tf1)
+                    .ok_or_else(|| "TF1 user volume is not mounted or writable".to_string())?,
+                Some("tf2") => targets
+                    .into_iter()
+                    .find(|t| t.kind == gizlet_screenshots::ExportTargetKind::Tf2)
+                    .ok_or_else(|| "TF2 card is not mounted or writable".to_string())?,
+                Some(other) => return Err(format!("unknown export target {other:?} (expected tf1 or tf2)")),
+                None => targets
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "no writable TF2 or TF1 card available for export".to_string())?,
+            };
+            let index = gizlet_screenshots::store::list_for_library(&profile_dir, library, lang);
+            let entries: Vec<_> = if let Some(path) = single_path {
+                index
+                    .items
+                    .into_iter()
+                    .filter(|e| e.path == path || e.id == path.to_string_lossy())
+                    .collect()
+            } else if want_all {
+                index.items
+            } else {
+                return Err("specify --all or a screenshot PATH to export".into());
+            };
+            if entries.is_empty() {
+                return Err("no matching screenshots to export".into());
+            }
+            let summary = gizlet_screenshots::export::export_entries(&profile_dir, &entries, &target)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?);
+            } else {
+                println!(
+                    "exported to {} (copied={}, skipped={}, failed={})",
+                    summary.dest_dir.display(),
+                    summary.copied,
+                    summary.skipped,
+                    summary.failed
+                );
+            }
+            Ok(())
+        }
+        "delete" => {
+            let [path_str] = rest else {
+                return Err("usage: gizlet screenshot delete PATH".into());
+            };
+            let raw = Path::new(path_str);
+            let target = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                profile_dir.join(raw)
+            };
+            gizlet_screenshots::store::delete_screenshot(&profile_dir, &target)
+        }
+        _ => Err(
+            "usage: gizlet screenshot take [--app ID] | list [--json] | export [--to tf1|tf2] [--all | PATH] | delete PATH"
+                .into(),
+        ),
     }
 }
 

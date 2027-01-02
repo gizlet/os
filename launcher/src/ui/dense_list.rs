@@ -140,11 +140,19 @@ pub fn prewarm(p: &mut Painter, app: &App) {
         T::StoreUpdateCount,
         T::BadgeNeedCard,
         T::BadgeMissingAsset,
+        T::RomsMatchPickerEmpty,
+        T::RomsMatchRecommended,
+        T::RomsMatchStore,
     ] {
         p.prewarm_text(tok.get(l), SMALL, Weight::Bold);
         p.prewarm_text(tok.get(l), CAPTION, Weight::Bold);
     }
-    if app.in_home_list() {
+    if app.in_rom_match_picker() {
+        for row in app.picker_list_rows().iter().take(24) {
+            p.prewarm_text(&row.candidate.display_name, CAPTION, Weight::Regular);
+            p.prewarm_text(&row.candidate.display_name, CAPTION, Weight::Bold);
+        }
+    } else if app.in_home_list() {
         for row in app.home_list_rows().iter().take(24) {
             let name = match row.item {
                 HomeItem::Installed(pkg) => pkg.manifest.name_for(lc),
@@ -303,6 +311,7 @@ enum DenseListMode {
     Home,
     Roms,
     Store,
+    Picker,
 }
 
 fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode: DenseListMode) {
@@ -310,6 +319,7 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
     let l = app.lang();
     let is_store = mode == DenseListMode::Store;
     let is_roms = mode == DenseListMode::Roms;
+    let is_picker = mode == DenseListMode::Picker;
     let top = p.h - HINT_BAR_H;
     let cy = top + HINT_BAR_H * 0.5;
     let bar_bg = if pal.dark {
@@ -358,6 +368,14 @@ fn draw_compact_hints(p: &mut Painter, app: &App, sel: usize, count: usize, mode
         items.push(("L/R", T::KbCandidates.get(l), false));
         items.push(("Y", T::KbCommit.get(l), false));
         items.push(("B", T::SearchKeyBack.get(l), false));
+    } else if is_picker {
+        items.push(("B", T::Back.get(l), false));
+        items.push(("X", T::HintSearch.get(l), false));
+        if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
+            items.push(("B", T::SearchKeyBack.get(l), false));
+        } else if count > 0 {
+            items.push(("A", T::Ok.get(l), true));
+        }
     } else {
         items.push(("Select", T::Close.get(l), true));
         if app.redesign.drawer == Drawer::Search && !app.redesign.search.focus_list {
@@ -802,6 +820,152 @@ pub fn draw_roms_list(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
     draw_compact_hints(p, app, sel, count, DenseListMode::Roms);
 }
 
+/// Draws `Page::RomMatchPicker`'s zero-icon same-platform unclaimed Store shell selector
+/// paired with the shared right-side live pinyin search drawer (`Drawer::Search`).
+pub fn draw_rom_match_picker(ui: &mut Ui, p: &mut Painter, app: &App, dt: f32) {
+    let pal = p.colors();
+    let l = app.lang();
+    let rows = app.picker_list_rows();
+    let count = rows.len();
+    let sel = if count > 0 {
+        app.redesign.search.picker_list_sel.min(count - 1)
+    } else {
+        0
+    };
+
+    let drawer_t = ui.panels.search_t();
+    let drawer_w = search_drawer_width(p.w, SearchInputMode::Qwerty) * drawer_t;
+    let avail_w = (p.w - drawer_w).max(160.0);
+    let list_x = PAD_X;
+    let list_w = (avail_w - PAD_X * 2.0).max(120.0);
+
+    // Source ROM context bar right under Top Bar.
+    let ctx_h = 28.0f32;
+    let ctx_y = TOP_H + 6.0;
+    let source_name = app
+        .roms
+        .picker
+        .as_ref()
+        .map(|pk| {
+            let file = pk
+                .display_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&pk.display_path);
+            let title = pk.current_title.trim();
+            if title.is_empty() || title.eq_ignore_ascii_case(file) {
+                file.to_owned()
+            } else {
+                format!("{title} · {file}")
+            }
+        })
+        .unwrap_or_default();
+    p.rect(list_x, ctx_y, list_w, ctx_h, 6.0, alpha(pal.on_surface, 0.06));
+    let cnt_lbl = T::ShelfCount.fmt(l, &[&count.to_string()]);
+    let cw = p.measure(&cnt_lbl, SMALL, Weight::Bold);
+    p.text_right(&cnt_lbl, list_x + list_w - 8.0, ctx_y + ctx_h * 0.5, SMALL, Weight::Bold, pal.faint);
+    let src_fit = super::fit_line(p, &source_name, (list_w - cw - 24.0).max(40.0), SMALL, Weight::Bold);
+    p.text_mid(&src_fit, list_x + 8.0, ctx_y + ctx_h * 0.5, SMALL, Weight::Bold, pal.on_surface);
+
+    let top = ctx_y + ctx_h + 6.0;
+    let bottom = p.h - HINT_BAR_H - PAD_Y;
+    let room = (bottom - top).max(1.0);
+    let scroll = compute_scroll(
+        ui.roms_ui.picker_list_y,
+        &mut ui.roms_ui.picker_list_target,
+        sel,
+        count,
+        room,
+        dt,
+        0.0,
+    );
+    ui.roms_ui.picker_list_y = scroll;
+
+    let list_has_focus = app.redesign.drawer == Drawer::None
+        || (app.redesign.drawer == Drawer::Search && app.redesign.search.focus_list);
+
+    if count == 0 {
+        let cy = top + room * 0.48;
+        let has_q = !app.redesign.search.picker_query.trim().is_empty();
+        let title = if has_q {
+            T::StoreNoMatch.get(l)
+        } else {
+            T::RomsMatchPickerEmpty.get(l)
+        };
+        let tf = p.fit(title, list_w - 16.0, BODY, Weight::Bold);
+        p.text_center(&tf, list_x + list_w * 0.5, cy, BODY, Weight::Bold, pal.on_surface);
+    } else {
+        let clip_y = top - 2.0;
+        p.push_clip(rayui::geom::Rect::new(0.0, clip_y, avail_w, (p.h - clip_y - HINT_BAR_H).max(1.0)));
+        let first_vis = ((scroll - ROW_H) / ROW_STRIDE).floor().max(0.0) as usize;
+        let last_vis = (((scroll + room) / ROW_STRIDE).ceil() as usize + 1).min(count);
+
+        for (i, row) in rows.iter().enumerate().take(last_vis).skip(first_vis) {
+            let y = top + i as f32 * ROW_STRIDE - scroll;
+            let cy = y + ROW_H * 0.5;
+            let is_sel = i == sel;
+            let cand = row.candidate;
+
+            let bg = if is_sel && list_has_focus {
+                pal.surface_variant
+            } else if is_sel {
+                alpha(pal.primary, if pal.dark { 0.16 } else { 0.12 })
+            } else if i % 2 == 1 {
+                alpha(pal.on_surface, if pal.dark { 0.045 } else { 0.035 })
+            } else {
+                alpha(pal.on_surface, if pal.dark { 0.02 } else { 0.015 })
+            };
+            p.rect(list_x, y, list_w, ROW_H, 6.0, bg);
+
+            let (plat_color, _) = roms_platform_pill_visual(app, Some(&cand.platform));
+            p.rect(list_x + 6.0, cy - 8.5, 3.0, 17.0, 1.5, plat_color);
+
+            let mut right_edge = list_x + list_w - 8.0;
+            if cand.recommended {
+                let lbl = T::RomsMatchRecommended.get(l);
+                let rw = p.measure(lbl, SMALL, Weight::Bold) + 10.0;
+                if right_edge - rw > list_x + 80.0 {
+                    right_edge -= rw;
+                    draw_mini_pill(p, lbl, right_edge, cy, alpha(rgb(TEAL), 0.22), tone(p, rgb(TEAL)));
+                    right_edge -= 5.0;
+                }
+            }
+            if cand.installed {
+                let lbl = T::ServicesInstalled.get(l);
+                let rw = p.measure(lbl, SMALL, Weight::Bold) + 10.0;
+                if right_edge - rw > list_x + 80.0 {
+                    right_edge -= rw;
+                    draw_mini_pill(p, lbl, right_edge, cy, alpha(rgb(BLUE), 0.22), tone(p, rgb(BLUE)));
+                    right_edge -= 5.0;
+                }
+            }
+            if let Some(mk) = row.match_kind.and_then(|k| match_badge_text(k, l)) {
+                let mw = p.measure(mk, SMALL, Weight::Bold) + 10.0;
+                if right_edge - mw > list_x + 80.0 {
+                    right_edge -= mw;
+                    let col = rgb(0x8a62e8);
+                    draw_mini_pill(p, mk, right_edge, cy, alpha(col, 0.20), tone(p, col));
+                    right_edge -= 5.0;
+                }
+            }
+
+            let tx = list_x + 15.0;
+            let title_room = (right_edge - tx).max(40.0);
+            let weight = if is_sel { Weight::Bold } else { Weight::Regular };
+            let fitted = super::fit_line(p, &cand.display_name, title_room, CAPTION, weight);
+            p.text_mid(&fitted, tx, cy, CAPTION, weight, pal.on_surface);
+
+            if is_sel {
+                let ring_col = if list_has_focus { pal.primary } else { alpha(pal.primary, 0.45) };
+                p.outline(list_x, y, list_w, ROW_H, 6.0, if list_has_focus { 2.0 } else { 1.0 }, ring_col);
+            }
+        }
+        p.pop_clip();
+    }
+
+    draw_compact_hints(p, app, sel, count, DenseListMode::Picker);
+}
+
 fn roms_platform_pill_visual(app: &App, key: Option<&str>) -> (Color, &'static str) {
     let l = app.lang();
     match key {
@@ -950,6 +1114,7 @@ pub(super) fn draw_home_subview_bar(p: &mut Painter, app: &App, x: f32, y: f32, 
                 HomeNavItem::Apps => T::StoreKindApp.get(l).to_string(),
                 HomeNavItem::Services => T::StoreKindService.get(l).to_string(),
                 HomeNavItem::Launchers => T::TagLauncher.get(l).to_string(),
+                HomeNavItem::Screenshots => T::HomeTabScreenshots.get(l).to_string(),
                 HomeNavItem::All => T::StoreKindAll.get(l).to_string(),
                 HomeNavItem::Platform(pi) => PLATFORMS[pi].display_name(l).to_string(),
                 HomeNavItem::Updates => {
@@ -1722,7 +1887,7 @@ pub fn draw_search_drawer(p: &mut Painter, app: &App, t: f32) {
             token.get(l)
         } else if is_store {
             T::SearchInputHintStore.get(l)
-        } else if app.page() == crate::app::Page::Roms {
+        } else if matches!(app.page(), crate::app::Page::Roms | crate::app::Page::RomMatchPicker) {
             T::SearchInputHintRoms.get(l)
         } else {
             T::SearchInputHintHome.get(l)

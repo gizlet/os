@@ -431,3 +431,32 @@ input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var
 .screen.over.gone { z-index: 46; }
 .gone .fbtn.big { margin-top: 1.5rem; }
 @media (max-width: 600px) { .acct .an { display: none; } }
+
+/* ---------- Screenshots gallery ---------- */
+.shbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .7rem; margin-bottom: .75rem; }
+.shfilters { display: flex; flex-wrap: wrap; gap: .4rem; }
+.shf { padding: .35rem .75rem; border: 1px solid var(--ln); border-radius: 99px; background: var(--sf); color: var(--tx2); font-size: 13px; font-weight: 600; }
+.shf.on { background: var(--ac); border-color: var(--ac); color: #fff; }
+.shacts { display: flex; flex-wrap: wrap; gap: .45rem; }
+.shmeta { font-size: 13px; color: var(--mu); margin-bottom: .75rem; }
+.shgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: .85rem; }
+.shcard { position: relative; border: 1px solid var(--ln); border-radius: 12px; overflow: hidden; background: var(--sf); cursor: pointer; transition: transform .12s, box-shadow .12s; }
+.shcard:hover { transform: translateY(-1px); box-shadow: var(--sh); }
+.shcard img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; background: #10131a; }
+.shbadge { position: absolute; top: 8px; left: 8px; padding: 2px 7px; border-radius: 6px; font-size: 11px; font-weight: 700; background: rgba(12, 15, 22, .74); color: #eef2f9; }
+.shcap { padding: .5rem .65rem; display: flex; flex-direction: column; gap: 2px; }
+.shcap b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.shcap small { font-size: 11.5px; color: var(--mu); font-family: var(--mono); }
+.shbox { position: fixed; inset: 0; z-index: 35; background: rgba(8, 10, 14, .88); display: flex; align-items: center; justify-content: center; padding: 1rem; }
+.shbox[hidden] { display: none; }
+.shbox-in { width: min(980px, 100%); max-height: 100%; display: flex; flex-direction: column; gap: .75rem; background: var(--sf); border: 1px solid var(--ln); border-radius: 16px; padding: .9rem; box-shadow: var(--sh); }
+.shbox-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; }
+.shbox-title { display: flex; flex-direction: column; min-width: 0; }
+.shbox-title small { color: var(--mu); font-family: var(--mono); font-size: 12px; }
+.shbox-acts { display: flex; gap: .45rem; align-items: center; }
+.shbox-stage { position: relative; display: flex; align-items: center; justify-content: center; background: #07090d; border-radius: 10px; min-height: 260px; max-height: 74vh; overflow: hidden; }
+.shbox-stage img { max-width: 100%; max-height: 74vh; object-fit: contain; display: block; }
+.shnav { position: absolute; top: 50%; transform: translateY(-50%); width: 40px; height: 40px; border-radius: 99px; background: rgba(20, 24, 32, .75); color: #fff; display: flex; align-items: center; justify-content: center; border: 1px solid rgba(255, 255, 255, .18); }
+.shnav.prev { left: 10px; }
+.shnav.next { right: 10px; }
+.shnav.next svg { transform: rotate(180deg); }

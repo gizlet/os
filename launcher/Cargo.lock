@@ -553,6 +553,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "flate2",
+ "gizlet-rom",
  "libc",
  "reqwest",
  "ring",
@@ -591,6 +592,7 @@ dependencies = [
  "gizlet-packages",
  "gizlet-print",
  "gizlet-remote",
+ "gizlet-screenshots",
  "gizlet-session",
  "gizlet-usb-link",
  "serde_json",
@@ -663,6 +665,7 @@ dependencies = [
  "gizlet-packages",
  "gizlet-print",
  "gizlet-remote",
+ "gizlet-screenshots",
  "gizlet-session",
  "gizlet-system-ui",
  "gizlet-usb-link",
@@ -689,6 +692,7 @@ dependencies = [
  "gizlet-account",
  "gizlet-base",
  "gizlet-device",
+ "gizlet-rom",
  "libc",
  "reqwest",
  "serde",
@@ -721,6 +725,7 @@ dependencies = [
  "gizlet-device",
  "gizlet-diagnostics",
  "gizlet-packages",
+ "gizlet-screenshots",
  "gizlet-session",
  "http-body-util",
  "hyper",
@@ -733,6 +738,30 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "gizlet-rom"
+version = "0.1.0"
+source = "git+https://github.com/gizlet/gizlet?tag=rom-v0.1.0#d9c6d476125974c12d2c24dc9beb139509858777"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "gizlet-screenshots"
+version = "0.0.0"
+dependencies = [
+ "gizlet-base",
+ "gizlet-device",
+ "gizlet-packages",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -763,6 +792,7 @@ dependencies = [
  "gizlet-device",
  "gizlet-device-input",
  "gizlet-packages",
+ "gizlet-screenshots",
  "gizlet-session",
  "libc",
  "rayui",

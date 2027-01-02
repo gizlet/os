@@ -1129,6 +1129,7 @@ impl CompiledRuleTree {
                     zip_entry: None,
                     zip_entry_b64: None,
                     rule_index: src.rule_index,
+                    hash_verified: src.rule.has_hash_check(),
                 };
                 if record_match(&mut matches, &src.app_id, &src.asset_name, entry) {
                     stats.matches_found += 1;
@@ -1575,6 +1576,7 @@ impl CompiledRuleTree {
                     zip_entry: None,
                     zip_entry_b64: None,
                     rule_index: src.rule_index,
+                    hash_verified: src.rule.has_hash_check(),
                 };
                 if record_match(&mut matches, &src.app_id, &src.asset_name, entry) {
                     stats.matches_found += 1;
@@ -1671,6 +1673,7 @@ impl CompiledRuleTree {
                                 zip_entry: Some(single.entry.display_name.clone()),
                                 zip_entry_b64: zip_entry_b64.clone(),
                                 rule_index: src.rule_index,
+                                hash_verified: src.rule.has_hash_check(),
                             };
                             if record_match(matches, &src.app_id, &src.asset_name, entry) {
                                 stats.matches_found += 1;
@@ -1729,6 +1732,7 @@ impl CompiledRuleTree {
                 zip_entry: None,
                 zip_entry_b64: None,
                 rule_index: src.rule_index,
+                hash_verified: src.rule.has_hash_check(),
             };
             if record_match(matches, &src.app_id, &src.asset_name, entry) {
                 stats.matches_found += 1;
@@ -1936,11 +1940,16 @@ fn record_match(
         .or_default()
         .entry(asset_name.to_string())
         .or_default();
-    if slot_list.iter().any(|existing| {
+    if let Some(existing) = slot_list.iter_mut().find(|existing| {
         existing.path == entry.path
             && existing.root == entry.root
             && existing.zip_entry == entry.zip_entry
     }) {
+        existing.hash_verified |= entry.hash_verified;
+        existing.rule_index = existing.rule_index.min(entry.rule_index);
+        if existing.zip_entry_b64.is_none() && entry.zip_entry_b64.is_some() {
+            existing.zip_entry_b64 = entry.zip_entry_b64;
+        }
         return false;
     }
     slot_list.push(entry);
@@ -3026,6 +3035,43 @@ pub fn extract_exact_title_stems(
         }
     }
     out.into_iter().collect()
+}
+
+/// True when the ROM's filename (or `.zip` inner entry name) shares at least one
+/// normalized title token with `(app_id, name, names)`. Used for T#329 1-to-1
+/// title affinity ranking and `Page::RomMatchPicker` recommendations.
+pub fn filename_matches_game_title(
+    display_path: &str,
+    zip_entry: Option<&str>,
+    app_id: &str,
+    name: &str,
+    names: &BTreeMap<String, String>,
+) -> bool {
+    let tokens = extract_name_tokens(app_id, name, names);
+    if tokens.is_empty() {
+        return false;
+    }
+    let fname = display_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(display_path);
+    let stem = fname
+        .rfind('.')
+        .filter(|&d| d > 0)
+        .map_or(fname, |d| &fname[..d]);
+    let norm_outer = normalize_match_key(stem);
+    let norm_inner = zip_entry.map(|ze| {
+        let base = ze.rsplit(['/', '\\']).next().unwrap_or(ze);
+        let st = base.rfind('.').filter(|&d| d > 0).map_or(base, |d| &base[..d]);
+        normalize_match_key(st)
+    });
+    tokens.iter().any(|tok| {
+        !tok.is_empty()
+            && (norm_outer.contains(tok.as_str())
+                || norm_inner
+                    .as_deref()
+                    .is_some_and(|inner| inner.contains(tok.as_str())))
+    })
 }
 
 #[cfg(test)]

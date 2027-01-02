@@ -20,6 +20,7 @@
     <div class="dev"><span class="logo" data-i="globe" data-s="17"></span><b id="devName"></b><small id="devSub"></small></div>
     <nav class="tabs" id="tabs" role="tablist">
       <button type="button" role="tab" data-tab="files" data-t="tabFiles"></button>
+      <button type="button" role="tab" data-tab="screenshots" data-t="tabShots"></button>
       <button type="button" role="tab" data-tab="apps" data-t="tabApps"></button>
       <button type="button" role="tab" data-tab="system" data-t="tabSystem"></button>
       <button type="button" role="tab" data-tab="logs" data-t="tabLogs"></button>
@@ -63,6 +64,22 @@
         </div>
         <div class="list" id="list" role="list"></div>
       </main>
+    </div>
+  </section>
+
+  <!-- screenshots -->
+  <section class="pane" id="pShots" data-pane="screenshots" hidden>
+    <div class="wrap">
+      <div class="shbar">
+        <div class="shfilters" id="shFilters"></div>
+        <div class="shacts">
+          <button type="button" class="fbtn" id="shCap"><span data-i="camera" data-s="16"></span><span data-t="shCapture"></span></button>
+          <button type="button" class="fbtn" id="shZip"><span data-i="down" data-s="16"></span><span data-t="shZipAll"></span></button>
+          <button type="button" class="fbtn" id="shRef" data-t="shRefresh"></button>
+        </div>
+      </div>
+      <div class="shmeta" id="shMeta"></div>
+      <div class="shgrid" id="shGrid"></div>
     </div>
   </section>
 
@@ -120,6 +137,24 @@
     <p id="mBody"></p>
     <label class="mall" id="mAllWrap"><input type="checkbox" id="mAll"><span data-t="dupAll"></span></label>
     <div class="btns" id="mBtns"></div>
+  </div>
+</div>
+
+<div class="shbox" id="shBox" hidden>
+  <div class="shbox-in" role="dialog" aria-modal="true">
+    <div class="shbox-top">
+      <div class="shbox-title"><b id="shBoxName"></b><small id="shBoxInfo"></small></div>
+      <div class="shbox-acts">
+        <a class="fbtn" id="shBoxDl" download><span data-i="down" data-s="16"></span><span data-t="download"></span></a>
+        <button type="button" class="fbtn dg" id="shBoxRm"><span data-i="trash" data-s="16"></span><span data-t="delete"></span></button>
+        <button type="button" class="fbtn" id="shBoxX"><span data-i="x" data-s="16"></span></button>
+      </div>
+    </div>
+    <div class="shbox-stage">
+      <button type="button" class="shnav prev" id="shPrev" aria-label="Previous"><span data-i="back" data-s="22"></span></button>
+      <img id="shBoxImg" alt="">
+      <button type="button" class="shnav next" id="shNext" aria-label="Next"><span data-i="back" data-s="22"></span></button>
+    </div>
   </div>
 </div>
 

@@ -428,7 +428,11 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetDownload { .. }
             | DialogAction::AssetBrowse { .. }
             | DialogAction::AssetEnterPath { .. }
-            | DialogAction::AssetImportPrompt { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
+            | DialogAction::AssetImportPrompt { .. }
+            | DialogAction::ExportScreenshots { .. }
+            | DialogAction::RomManualPickRuntime { .. }
+            | DialogAction::RomManualPickCard { .. }
+            | DialogAction::RomManualBrowse { .. } => icons::chevron(p, icon_x, cy, 26.0, true, ic),
             DialogAction::ProfileSwitch(_) | DialogAction::ConfirmStorageMigrateV2 => {
                 icons::restart(p, icon_x, cy, 26.0, ic)
             }
@@ -437,6 +441,9 @@ pub fn dialog(p: &mut Painter, app: &App) {
             }
             DialogAction::PrinterDefault(_)
             | DialogAction::AssetBindPath { .. }
+            | DialogAction::RomManualSelectFile { .. }
+            | DialogAction::RomImportSaveSingleConfirm { .. }
+            | DialogAction::RomImportSavesBatch { .. }
             | DialogAction::PerfSaveAndLeave => {
                 icons::check(p, icon_x, cy, 26.0, ic)
             }
@@ -449,6 +456,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
@@ -457,6 +465,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
             | DialogAction::AssetUnbind { .. }
             | DialogAction::RemoveOfflineRomCard { .. }
             | DialogAction::ClearOfflineRomCards
+            | DialogAction::RomManualRemoveConfirm { .. }
             | DialogAction::PerfDiscardAndLeave
             | DialogAction::ConfirmDecline(_)
             | DialogAction::Close => icons::cross_circle(p, icon_x, cy, 26.0, ic),
@@ -519,7 +528,7 @@ pub fn dialog(p: &mut Painter, app: &App) {
     // The page's hints would show through the scrim under these.
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, pal.background_bottom);
     p.rect(0.0, p.h - chrome::BOTTOM_H, p.w, chrome::BOTTOM_H, 0.0, alpha(pal.scrim, t));
-    if matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None)))) {
+    if d.buttons.len() > 10 || matches!(d.buttons.first(), Some((_, DialogAction::SiteRegion(None)))) {
         chrome::hints(p, app, &[("L/R", app.t(T::SiteRegionJump)), ("B", app.t(T::Back)), ("A", app.t(T::Ok))]);
     } else if d.buttons.iter().any(|(_, action)| matches!(action, DialogAction::ConfirmDecline(_))) {
         // An app's install request: B is its Cancel.
@@ -539,6 +548,7 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::BtDisconnect(_)
             | DialogAction::BtForget(_)
             | DialogAction::ProfileDelete(_)
+            | DialogAction::DeleteScreenshot(_)
             | DialogAction::ClearShared(_)
             | DialogAction::RuntimeCleanUnused
             | DialogAction::StoreRemove { .. }
@@ -547,6 +557,9 @@ fn is_danger_action(action: &DialogAction) -> bool {
             | DialogAction::AssetUnbind { unpacked: true, .. }
             | DialogAction::RemoveOfflineRomCard { .. }
             | DialogAction::ClearOfflineRomCards
+            | DialogAction::RomManualRemoveConfirm { .. }
+            | DialogAction::RomImportSaveSingleConfirm { mode: gizlet_packages::rom_saves::SaveImportMode::AllWithBackup, .. }
+            | DialogAction::RomImportSavesBatch { mode: gizlet_packages::rom_saves::SaveImportMode::AllWithBackup }
             | DialogAction::PrinterRemoveAsk(_)
             | DialogAction::PrinterRemove(_)
             | DialogAction::PrintCancel(_)
